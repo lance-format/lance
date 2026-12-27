@@ -96,7 +96,9 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction, StagedUpdateBuilder};
+pub use staged::{
+    StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
+};
 
 /// Transaction definitions for updating datasets
 ///
@@ -1566,6 +1568,10 @@ impl Dataset {
     ///
     /// Serialize same-path drop and recreation with cleanup and version expiry.
     /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -2067,32 +2073,16 @@ impl Dataset {
             .await
     }
 
-    /// Scan every row of this dataset with its blob v2 columns as values another
+    /// Scan every row of this dataset with its blobs as values another
     /// dataset can be written from: the payload bytes of every blob this dataset
     /// stores, and an External blob's absolute URI and byte range, at any depth.
     ///
-    /// Each batch holds the payloads of its blobs in memory.
+    /// Give the other dataset storage options that find the same stores: this does not
+    /// check that an External blob's URI means the same object there.
+    /// [`Scanner::try_into_logical_blob_stream`] refuses External blobs, and it can copy
+    /// part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
-        let mut scan = self.scan();
-        scan.with_row_address();
-        let batches = scan.try_into_stream().await?;
-        let plan = Arc::new(blob::BlobV2BatchRewritePlan::try_new(
-            self.schema(),
-            lance_io::stream::RecordBatchStream::schema(&batches).as_ref(),
-            false,
-            false,
-        )?);
-        let schema = plan.output_schema().clone();
-        let dataset = self.clone();
-        let batches = batches
-            .and_then(move |batch| {
-                let (plan, dataset) = (plan.clone(), dataset.clone());
-                async move { plan.transform_batch(&dataset, batch).await }
-            })
-            .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)));
-        Ok(DatasetRecordBatchStream::new(Box::pin(
-            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
-        )))
+        self.scan().logical_blob_stream(false).await
     }
 
     /// Take [BlobFile] by row indices (offsets in the dataset).
@@ -2962,7 +2952,7 @@ impl Dataset {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.table_state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Return the highest retained version ID on the current branch whose commit
@@ -3070,7 +3060,7 @@ impl Dataset {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.table_state
+        self.table_view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -3114,7 +3104,7 @@ impl Dataset {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.table_state.count_versions().await
+        self.table_view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -3125,7 +3115,7 @@ impl Dataset {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.table_state.version_refs().await
+        self.table_view().version_refs().await
     }
 
     /// List all detached manifest locations.
@@ -4074,7 +4064,8 @@ impl Dataset {
         let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
-        for fragment in self.manifest.fragments.iter() {
+        let fragments = view.load_all_fragments().await?;
+        for fragment in fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
                 let store = view.storage(data_file.base_id).await?;
@@ -4221,6 +4212,14 @@ impl Dataset {
     /// stored lists in every row. If all stored lists or all new lists of a
     /// fragment are null, the others can have items only if the null side has no
     /// required (non-nullable) field in them.
+    ///
+    /// A child can be added to a stored struct as well. In a row where the stored
+    /// struct is null and the new one is not, a required field of the stored struct
+    /// would have no value, so the new struct has to be null there too. The same
+    /// holds the other way round for a required new field, and for a struct in a
+    /// list. Making the required field nullable with [`Self::alter_columns`] before
+    /// the child is added lifts the limit.
+    ///
     /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
@@ -4262,7 +4261,8 @@ impl Dataset {
     /// [cleanup::cleanup_old_versions()] on the dataset.
     ///
     /// A field under a column with an Arrow extension type cannot be renamed,
-    /// because the extension type fixes the column's storage layout.
+    /// because the extension type fixes the column's storage layout. A map
+    /// column's `entries` and `key` fields must stay non-nullable.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4291,7 +4291,9 @@ impl Dataset {
     ///
     /// A field under a column with an Arrow extension type cannot be dropped
     /// while the column stays, because the extension type fixes the column's
-    /// storage layout. Drop the whole column instead.
+    /// storage layout. Drop the whole column instead. Likewise, dropping a map
+    /// column's `key`, `value`, or the only field of a key or value struct is
+    /// rejected while the map stays; drop the whole map or `entries` instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.

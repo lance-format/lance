@@ -2544,7 +2544,7 @@ async fn test_update_struct_column_keeps_nested_index(
             .iter()
             .find(|index| index.fields == [field_id])
             .unwrap()
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .unwrap()
             .iter()
             .collect::<Vec<_>>()
@@ -2681,16 +2681,12 @@ async fn test_merge_insert_flat_index_stable_row_id() {
     // coverage ({0}) is a strict subset of the live fragments ({0, 1}), so the
     // rewritten fragment is left to a full scan.
     assert_eq!(
-        dataset
-            .table_state
-            .fragment_bitmap
-            .iter()
-            .collect::<Vec<_>>(),
+        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
         vec![0, 1],
         "the update should have produced a second fragment"
     );
     let effective = val_idx
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -2698,7 +2694,7 @@ async fn test_merge_insert_flat_index_stable_row_id() {
         "index effectively covers only fragment 0"
     );
     assert!(
-        effective.len() < dataset.table_state.fragment_bitmap.len(),
+        effective.len() < dataset.fragment_bitmap().len(),
         "scan must be partially indexed: the rewritten fragment is not covered by the index"
     );
 
@@ -2957,11 +2953,7 @@ async fn test_merge_insert_flat_index_stable_row_id_multiple_indexes() {
 
     // The update produced a second fragment holding the rewritten row id=1.
     assert_eq!(
-        dataset
-            .table_state
-            .fragment_bitmap
-            .iter()
-            .collect::<Vec<_>>(),
+        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
         vec![0, 1],
         "update should have produced a second fragment"
     );
@@ -3178,7 +3170,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let indices = dataset.load_indices().await.unwrap();
     let a_index = indices.iter().find(|idx| idx.name == "a_idx").unwrap();
     let effective = a_index
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .unwrap();
     assert!(
         !effective.contains(0),

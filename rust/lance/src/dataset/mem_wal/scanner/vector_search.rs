@@ -40,6 +40,7 @@ use super::projection::{
     null_columns, project_to_canonical, validate_projection_names, wants_row_address, wants_row_id,
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
+use super::unload_blob_v2_schema;
 use crate::session::Session;
 use lance_io::storage::StorageParams;
 
@@ -297,6 +298,7 @@ impl LsmVectorSearchPlanner {
         vector_column: String,
         distance_type: lance_linalg::distance::DistanceType,
     ) -> Self {
+        let base_schema = Arc::new(unload_blob_v2_schema(&base_schema));
         Self {
             collector: Arc::new(collector),
             pk_columns,
@@ -391,7 +393,7 @@ impl LsmVectorSearchPlanner {
     /// Defaults to the base schema, so a caller that has no ids to give is
     /// matched by name as it was.
     pub fn with_identity_schema(mut self, schema: SchemaRef) -> Self {
-        self.identity_schema = schema;
+        self.identity_schema = Arc::new(unload_blob_v2_schema(&schema));
         self
     }
 
@@ -549,8 +551,9 @@ impl LsmVectorSearchPlanner {
 
         // Per-source PK block sets (`NEWER(G)`; base = union of all gens).
         // `Box::pin` keeps the future off `clippy::large_futures`.
-        let block_lists = Box::pin(super::block_list::compute_source_block_lists(
+        let block_lists = Box::pin(super::block_list::source_block_lists(
             &sources,
+            &self.pk_columns,
             self.session.as_ref(),
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
@@ -561,13 +564,24 @@ impl LsmVectorSearchPlanner {
 
         // The merge needs every arm on one scale. A blocked base over-fetches
         // approximate candidates, so it refines.
-        // `block_lists` is non-empty exactly when a newer generation exists.
         let has_base = sources
             .iter()
             .any(|source| matches!(source, LsmDataSource::BaseTable { .. }));
+        // Without a primary key there are no block lists, so look at the rows.
+        let has_newer_rows = !block_lists.is_empty()
+            || self.pk_columns.is_empty()
+                && sources.iter().any(|source| match source {
+                    LsmDataSource::BaseTable { .. } => false,
+                    LsmDataSource::SsTable { .. } => true,
+                    LsmDataSource::ActiveMemTable {
+                        batch_store,
+                        visible_batch_count,
+                        ..
+                    } => batch_store.max_visible_row(*visible_batch_count).is_some(),
+                });
         let refine_factor = self
             .refine_factor
-            .or_else(|| (refine_base_table || (has_base && !block_lists.is_empty())).then_some(1));
+            .or_else(|| (refine_base_table || (has_base && has_newer_rows)).then_some(1));
 
         let refill_planner =
             (overfetch_factor.is_none() && !block_lists.is_empty() && !self.pk_columns.is_empty())

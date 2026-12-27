@@ -63,29 +63,17 @@ pub const BLOCK_SIZE: usize = BitPacker4x::BLOCK_LEN;
 // By default this is roughly `num_cpus / 2`, but it can be overridden
 // with `LANCE_FTS_NUM_SHARDS`.
 pub static LANCE_FTS_NUM_SHARDS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_NUM_SHARDS")
-        .unwrap_or_else(|_| default_num_workers().to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_NUM_SHARDS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_NUM_SHARDS", default_num_workers(), 0)
 });
 // The default per-worker memory limit in MiB for FTS builds.
 pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_PARTITION_SIZE")
-        .unwrap_or_else(|_| "2048".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_PARTITION_SIZE")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_PARTITION_SIZE", 2048, 0)
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "4".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_WRITE_QUEUE_SIZE", 4, 0)
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "4096".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_POSTING_BATCH_ROWS", 4096, 0)
 });
 const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 // Bound the payload copied into each v3 write batch. A single posting can
@@ -534,8 +522,8 @@ impl InvertedIndexBuilder {
                     .extend(index.deleted_fragments().iter());
             }
             let partitions = match Arc::try_unwrap(index) {
-                Ok(owned) => owned.partitions,
-                Err(shared) => shared.partitions.clone(),
+                Ok(owned) => Arc::unwrap_or_clone(owned.partitions),
+                Err(shared) => shared.partitions.as_ref().clone(),
             };
             for partition in partitions {
                 let partition = Arc::unwrap_or_clone(partition);
@@ -4582,7 +4570,7 @@ mod tests {
         let updated =
             InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache()).await?;
         assert_eq!(updated.partitions.len(), 1);
-        for partition in &updated.partitions {
+        for partition in updated.partitions.iter() {
             assert_eq!(
                 partition.inverted_list.posting_tail_codec(),
                 posting_tail_codec

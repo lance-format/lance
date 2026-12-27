@@ -126,6 +126,7 @@ pub fn canonical_norm_sq_f32_x8_no_fma(a: &[f32]) -> f32 {
 }
 
 /// Canonical distance for `L2`, `Cosine`, or `Dot` under `CanonicalF32x8NoFma`.
+/// The cosine distance to a zero vector is `NaN`.
 pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(Error::invalid_input(format!(
@@ -142,7 +143,13 @@ pub fn canonical_distance_f32_x8_no_fma(metric: MetricType, a: &[f32], b: &[f32]
             let nb = canonical_norm_sq_f32_x8_no_fma(b).sqrt();
             let denom = na * nb;
             if denom == 0.0_f32 {
-                Ok(1.0_f32)
+                // The norm of a tiny vector can round to zero too.
+                let is_zero = |v: &[f32]| v.iter().all(|x| *x == 0.0);
+                Ok(if is_zero(a) || is_zero(b) {
+                    f32::NAN
+                } else {
+                    1.0
+                })
             } else {
                 Ok((1.0_f32 - (canonical_dot_f32_x8_no_fma(a, b) / denom)).clamp(0.0_f32, 2.0_f32))
             }
@@ -242,6 +249,7 @@ pub fn canonical_norm_sq_f64_x8_no_fma(a: &[f64]) -> f64 {
 
 /// Canonical distance for `L2`, `Cosine`, or `Dot` in `f64`, casting only the final
 /// scalar distance to `f32` so `Float64` subtraction/accumulation retains full precision.
+/// The cosine distance to a zero vector is `NaN`.
 pub fn canonical_distance_f64_x8_no_fma(metric: MetricType, a: &[f64], b: &[f64]) -> Result<f32> {
     if a.len() != b.len() {
         return Err(Error::invalid_input(format!(
@@ -258,7 +266,13 @@ pub fn canonical_distance_f64_x8_no_fma(metric: MetricType, a: &[f64], b: &[f64]
             let nb = canonical_norm_sq_f64_x8_no_fma(b).sqrt();
             let denom = na * nb;
             if denom == 0.0_f64 {
-                Ok(1.0_f32)
+                // The norm of a tiny vector can round to zero too.
+                let is_zero = |v: &[f64]| v.iter().all(|x| *x == 0.0);
+                Ok(if is_zero(a) || is_zero(b) {
+                    f32::NAN
+                } else {
+                    1.0
+                })
             } else {
                 Ok(
                     (1.0_f64 - (canonical_dot_f64_x8_no_fma(a, b) / denom)).clamp(0.0_f64, 2.0_f64)
@@ -563,6 +577,32 @@ mod tests {
             canonical_distance_f64_x8_no_fma(MetricType::Cosine, &c, &c).unwrap(),
             0.0_f32
         );
+    }
+
+    #[test]
+    fn canonical_cosine_has_no_score_for_a_zero_row() {
+        use lance_arrow::FixedSizeListArrayExt;
+
+        // A zero row, and a row whose norm rounds to zero.
+        let f32_rows = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![0.0_f32, -0.0, 1e-30, 0.0]),
+            2,
+        )
+        .unwrap();
+        let f64_rows = FixedSizeListArray::try_new_from_values(
+            Float64Array::from(vec![0.0_f64, -0.0, 1e-200, 0.0]),
+            2,
+        )
+        .unwrap();
+        for (row, cosine) in [(0, None), (1, Some(1.0))] {
+            for (metric, expected) in [(MetricType::Cosine, cosine), (MetricType::Dot, Some(1.0))] {
+                let got =
+                    canonical_score_fsl_row(metric, &[3.0, 4.0], &f32_rows, row, &mut Vec::new());
+                assert_eq!(got.unwrap(), expected, "f32 {metric:?} row {row}");
+                let got = canonical_score_fsl_row_f64(metric, &[3.0, 4.0], &f64_rows, row);
+                assert_eq!(got.unwrap(), expected, "f64 {metric:?} row {row}");
+            }
+        }
     }
 
     #[test]

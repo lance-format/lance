@@ -85,4 +85,9 @@ public abstract class SchemaOperation implements Operation {
     SchemaOperation that = (SchemaOperation) o;
     return Objects.equals(schema, that.schema);
   }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(schema);
+  }
 }

@@ -18,6 +18,7 @@ import com.google.common.base.MoreObjects;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -260,6 +261,23 @@ public class UpdateConfig implements Operation {
   @Override
   public String name() {
     return "UpdateConfig";
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) return true;
+    if (o == null || getClass() != o.getClass()) return false;
+    UpdateConfig that = (UpdateConfig) o;
+    return Objects.equals(configUpdates, that.configUpdates)
+        && Objects.equals(tableMetadataUpdates, that.tableMetadataUpdates)
+        && Objects.equals(schemaMetadataUpdates, that.schemaMetadataUpdates)
+        && Objects.equals(fieldMetadataUpdates, that.fieldMetadataUpdates);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        configUpdates, tableMetadataUpdates, schemaMetadataUpdates, fieldMetadataUpdates);
   }
 
   @Override

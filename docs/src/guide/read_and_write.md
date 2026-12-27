@@ -765,7 +765,7 @@ resolving stable row IDs to physical addresses when needed.
 Searches, limits, offsets, pagination, ordering, aggregates, existing
 physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
-manifests from Lance 0.16 and earlier can contain. A plan holds at most
+manifests written before 11.0.0 can contain. A plan holds at most
 100,000 splits.
 
 ### Size splits by scalar index coverage
@@ -921,6 +921,37 @@ columns and filter of the planning scan.
         &read_options,
     )
     .await?;
+    ```
+
+=== "Java"
+
+    `LanceScanner.scanPartialState` takes the storage options, base store
+    parameters and session of a `ReadOptions`, and read options in a
+    `PartialScanOptions`. It returns an `ArrowReader`. Any version or ref
+    on the `ReadOptions` is replaced by the encoded snapshot.
+
+    ```java
+    import org.lance.ipc.PartialScanOptions;
+
+    // On the coordinator:
+    byte[] state = dataset.serializePartialState(split);
+
+    // On a worker:
+    ReadOptions readOptions = new ReadOptions.Builder().setStorageOptions(options).build();
+    PartialScanOptions scanOptions = new PartialScanOptions.Builder().batchSize(1024).build();
+    try (ArrowReader reader =
+        LanceScanner.scanPartialState(
+            allocator,
+            uri,
+            state,
+            Collections.singletonList("image"),
+            Optional.of("label = 2"),
+            readOptions,
+            scanOptions)) {
+        while (reader.loadNextBatch()) {
+            consume(reader.getVectorSchemaRoot());
+        }
+    }
     ```
 
 The worker sends no request for the manifest file. Filters use no

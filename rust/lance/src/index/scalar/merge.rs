@@ -105,7 +105,7 @@ impl<'a> ScalarMergePlan<'a> {
         let (stale, selection) = refresh
             .row_replacements(dataset, unindexed, address_domain)
             .await?;
-        let live = dataset.table_state.fragment_bitmap.as_ref();
+        let live = dataset.fragment_bitmap().as_ref();
         let mut coverage = RoaringBitmap::new();
         let mut filters = Vec::with_capacity(segments.len());
         for segment in segments {
@@ -154,7 +154,7 @@ impl<'a> ScalarMergePlan<'a> {
         sources: &'a MergeSources<'a>,
     ) -> Result<Self> {
         let segments = sources.segments();
-        let live_fragments = &dataset.table_state.fragment_bitmap;
+        let live_fragments = dataset.fragment_bitmap();
         // Pure merges preserve values from the source snapshot. A deletion
         // in a still-live fragment can be undone before committing this segment.
         let mut coverage = RoaringBitmap::new();

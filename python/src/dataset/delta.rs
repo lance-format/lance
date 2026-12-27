@@ -149,6 +149,18 @@ impl DatasetDeltaBuilder {
         }
     }
 
+    fn with_expected_begin_version(&self, version: u64) -> Self {
+        Self {
+            builder: self.builder.clone().with_expected_begin_version(version),
+        }
+    }
+
+    fn with_expected_end_version(&self, version: u64) -> Self {
+        Self {
+            builder: self.builder.clone().with_expected_end_version(version),
+        }
+    }
+
     #[pyo3(signature = (timestamp))]
     fn with_begin_date(&self, timestamp: DateTime<Utc>) -> Self {
         // Chronology uses the caller's instant. Expanding first would turn

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import operator
 import uuid
 from datetime import datetime, timedelta
@@ -22,16 +23,31 @@ import pyarrow as pa
 from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .lance import _Hnsw, _KMeans
+from .lance import _Hnsw, _KMeans, _parse_field_path
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
+
+    from . import LanceDataset
 
     # ``pd.Timestamp`` is a ``datetime``, but pandas types its constructor as
     # ``Timestamp | NaTType``; ``sanitize_ts`` rejects ``NaT`` at runtime.
     ts_types = Union[datetime, NaTType, str]
 
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
+
+
+def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
+    """The dataset without its default scan options.
+
+    An index or a transform covers every row, so it must not read through a
+    saved filter, limit or fragment selection. An index would leave the other
+    rows out while it still reports them as indexed.
+    """
+    if getattr(dataset, "_default_scan_options", None):
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = None
+    return dataset
 
 
 def _check_take_indices(indices, name: str = "indices") -> None:
@@ -297,12 +313,13 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
+    dataset = _whole_dataset(dataset)
     data = (
         dataset.to_table(columns=[column])
         if sample_size is None
         else dataset.sample(sample_size, columns=[column])
     )
-    vecs = data[column].to_numpy(zero_copy_only=False)
+    vecs = _extract_column(data, column).to_numpy(zero_copy_only=False)
     passes = 0
     total = len(vecs)
     metric = _index_metric(dataset, column)
@@ -345,10 +362,26 @@ def validate_vector_index(
         )
 
 
+def _extract_column(data: pa.Table, column: str):
+    """Extract a top-level or nested struct column from ``data``."""
+    if column in data.column_names:
+        return data[column]
+    segments = _parse_field_path(column)
+    col = data[segments[0]]
+    if len(segments) > 1:
+        import pyarrow.compute as pc
+
+        return pc.call_function(
+            "struct_field", [col], pc.StructFieldOptions(segments[1:])
+        )
+    return col
+
+
 def _index_metric(dataset, column: str) -> Optional[str]:
     """Return the lower-case metric of the vector index on ``column``, if known."""
+    path = _parse_field_path(column)
     for index in dataset.describe_indices():
-        if column in index.field_names:
+        if any(_parse_field_path(name) == path for name in index.field_names):
             metric = (index.details or {}).get("metric_type")
             if isinstance(metric, str):
                 return metric.lower()

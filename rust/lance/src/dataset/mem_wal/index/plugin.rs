@@ -278,7 +278,7 @@ impl GenerationWrite<'_> {
             fields: field_ids,
             covering_fields: vec![],
             dataset_version: self.dataset.version().version,
-            fragment_bitmap: Some(self.dataset.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(self.dataset.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(index_details)),
             index_version,
             created_at: Some(chrono::Utc::now()),
@@ -701,6 +701,28 @@ impl MemIndexSpec {
         check_column_count(&self.name, &self.columns, &self.field_ids)?;
         self.plugin
             .create(&self.build_context(schema, capacity_rows, capacity_batches))
+    }
+
+    /// Build the index for read-only WAL recovery.
+    ///
+    /// Built-in [`FtsMemIndexPlugin`](super::FtsMemIndexPlugin) disables
+    /// background tiered-merge threads so dropped, cancelled, or retried
+    /// recovery attempts never retain detached partitions on background
+    /// threads.
+    pub(crate) fn build_for_recovery(
+        &self,
+        schema: &LanceSchema,
+        capacity_rows: usize,
+        capacity_batches: usize,
+    ) -> Result<Arc<dyn MemIndex>> {
+        check_column_count(&self.name, &self.columns, &self.field_ids)?;
+        let ctx = self.build_context(schema, capacity_rows, capacity_batches);
+        if let Some(fts_plugin) =
+            (self.plugin.as_ref() as &dyn Any).downcast_ref::<super::FtsMemIndexPlugin>()
+        {
+            return fts_plugin.create_with_maintenance(&ctx, false);
+        }
+        self.plugin.create(&ctx)
     }
 }
 

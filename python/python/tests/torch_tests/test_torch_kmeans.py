@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance.arrow import BFloat16Type, bfloat16_array
 
 torch = pytest.importorskip("torch")
 
+from lance.indices import IndicesBuilder  # noqa: E402
 from lance.torch import preferred_device  # noqa: E402
 from lance.torch.distance import dot_distance, l2_distance  # noqa: E402
 from lance.torch.kmeans import KMeans  # noqa: E402
@@ -17,6 +20,7 @@ from lance.util import validate_vector_index  # noqa: E402
 from lance.vector import (  # noqa: E402
     compute_partitions,
     one_pass_assign_ivf_pq_on_accelerator,
+    one_pass_train_ivf_pq_on_accelerator,
     train_ivf_centroids_on_accelerator,
 )
 
@@ -70,6 +74,52 @@ def test_kmeans_fit_sliced_fixed_size_list():
     model.fit(vectors.slice(1, 4))
 
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+@pytest.mark.parametrize(
+    "kind,pa_type,torch_dtype",
+    [
+        ("fsl", pa.float16(), torch.float16),
+        ("fsl", BFloat16Type(), torch.bfloat16),
+        ("fsl", pa.float32(), torch.float32),
+        ("fsl", pa.float64(), torch.float64),
+        ("fst", pa.float32(), torch.float32),
+    ],
+    ids=["fsl-f16", "fsl-bf16", "fsl-f32", "fsl-f64", "fst-f32"],
+)
+def test_kmeans_fit_skips_null_arrow_vectors(kind, pa_type, torch_dtype):
+    raw = [-10, 0, 0, 0, 999, 999, 0, 2, 8, 0, 888, 888, 10, 0, 20, 0]
+    values = (
+        bfloat16_array(raw)
+        if isinstance(pa_type, BFloat16Type)
+        else pa.array(raw, type=pa_type)
+    )
+    mask = pa.array([False, False, True, False, False, True, False, False])
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2, mask=mask)
+    if kind == "fst":
+        vectors = pa.FixedShapeTensorArray.from_storage(
+            pa.fixed_shape_tensor(pa_type, [2]), vectors
+        )
+    centroids = torch.tensor([[0, 0], [8, 0]], dtype=torch_dtype)
+    model = KMeans(2, centroids=centroids, device="cpu", max_iters=1)
+
+    model.fit(vectors.slice(1, 6))
+
+    assert model.centroids.dtype == torch_dtype
+    assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+def test_kmeans_fit_all_null_arrow_vectors():
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([1, 0, 0, 1], type=pa.float32()), 2, mask=pa.array([True, True])
+    )
+    preset = torch.eye(2)
+    model = KMeans(2, centroids=preset.clone(), device="cpu", max_iters=2)
+    model.fit(vectors)
+    assert torch.equal(model.centroids, preset)
+
+    with pytest.raises(ValueError, match="no finite vectors"):
+        KMeans(2, seed=0, device="cpu", max_iters=2).fit(vectors)
 
 
 def test_kmeans_float16_total_distance():
@@ -145,7 +195,7 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
-@pytest.mark.parametrize("column", ["my vector", "vector-1"])
+@pytest.mark.parametrize("column", ["my vector", "vector-1", "my`vector"])
 def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
     values = np.random.default_rng(0).standard_normal(600 * 8).astype(np.float32)
     vectors = pa.FixedSizeListArray.from_arrays(pa.array(values), 8)
@@ -160,6 +210,61 @@ def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
         ds, column, kmeans, dst_dataset_uri=tmp_path / "partitions"
     )
     assert lance.dataset(partitions).count_rows() == 600
+
+
+@pytest.mark.parametrize("nulls", ["struct", "vector", None])
+@pytest.mark.parametrize("name", ["vector", "my.vector"])
+def test_accelerated_index_of_nested_column(tmp_path, name, nulls):
+    dim, num_rows = 8, 1000
+    values = np.random.default_rng(0).standard_normal((num_rows, dim), dtype=np.float32)
+    has_vector = np.arange(num_rows) % 7 != 3 if nulls else np.ones(num_rows, bool)
+    vectors = pa.array(
+        [
+            None if nulls == "vector" and not has else value
+            for value, has in zip(values.tolist(), has_vector)
+        ],
+        pa.list_(pa.float32(), dim),
+    )
+    # Only the field that holds the nulls is nullable.
+    items = pa.StructArray.from_arrays(
+        [vectors],
+        fields=[pa.field(name, vectors.type, nullable=nulls == "vector")],
+        mask=pa.array(~has_vector) if nulls == "struct" else None,
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("item", items.type, nullable=nulls == "struct"),
+        ]
+    )
+    table = pa.table([pa.array(range(num_rows)), items], schema=schema)
+    ds = lance.write_dataset(table, tmp_path / "source")
+    column = f"item.`{name}`" if "." in name else f"item.{name}"
+    expected = np.flatnonzero(has_vector).tolist()
+    accelerator = torch.device("cpu")
+
+    builder = IndicesBuilder(ds, column)
+    # 2 * 256 rows are a partial sample, which must leave out the null rows.
+    ivf = builder.train_ivf(2, accelerator=accelerator)
+    assert np.isfinite(np.stack(ivf.centroids.to_numpy(zero_copy_only=False))).all()
+    partitions = lance.dataset(
+        builder.assign_ivf_partitions(ivf, accelerator=accelerator)
+    ).to_table()
+    row_ids = ds.to_table(
+        columns=[], filter=f"item.`{name}` is not null", with_row_id=True
+    )
+    assert sorted(partitions["row_id"].to_pylist()) == row_ids["_rowid"].to_pylist()
+
+    ds = ds.create_index(
+        column, "IVF_PQ", num_partitions=2, num_sub_vectors=4, accelerator=accelerator
+    )
+    query = {"column": column, "q": values[0], "nprobes": 2}
+    hits = ds.to_table(nearest={**query, "k": num_rows}, columns=["id"])
+    assert sorted(hits["id"].to_pylist()) == expected
+    hits = ds.to_table(nearest={**query, "k": 5, "refine_factor": 200}, columns=["id"])
+    distances = ((values - values[0]) ** 2).sum(axis=1)
+    distances[~has_vector] = np.inf
+    assert hits["id"].to_pylist() == np.argsort(distances)[:5].tolist()
 
 
 def test_sampled_partitions_keep_source_row_ids(tmp_path):
@@ -218,6 +323,47 @@ def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
     )
     assigned = lance.dataset(codes_uri).to_table()["row_id"].to_pylist()
     assert sorted(assigned) == row_ids
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("num_rows", [300, 900])
+def test_accelerated_index_build_ignores_distributed_rank(
+    tmp_path, monkeypatch, rank, num_rows
+):
+    # Training for two partitions samples 512 rows, so 900 rows are sampled and
+    # 300 rows are read in full. All rows are in one fragment, which leaves
+    # nothing for rank 1 if the training reads are sharded.
+    dim = 4
+    values = np.random.default_rng(0).standard_normal((num_rows, dim), dtype=np.float32)
+    table = pa.table(
+        {
+            "id": np.arange(num_rows),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), dim),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path / "source")
+
+    # As in one process of a two-process torchrun job.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *_: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: rank)
+
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=torch.device("cpu"),
+    )
+
+    query = {"column": "vector", "q": values[0], "nprobes": 2}
+    hits = ds.to_table(nearest={**query, "k": num_rows}, columns=["id"])
+    assert sorted(hits["id"].to_pylist()) == list(range(num_rows))
+    hits = ds.to_table(
+        nearest={**query, "k": 10, "refine_factor": num_rows}, columns=["id"]
+    )
+    expected = np.argsort(((values - values[0]) ** 2).sum(axis=1))[:10]
+    assert hits["id"].to_pylist() == expected.tolist()
 
 
 @pytest.mark.parametrize("scope", ["filter", "limit", "fragments"])
@@ -400,6 +546,119 @@ def test_kmeans_random_init_is_seeded():
     first, second = init(7), init(7)
     assert torch.equal(first, second)
     assert not torch.equal(first, init(8))
+    expected = data[np.random.default_rng(7).choice(len(data), 16)]
+    assert torch.equal(first, expected)
+
+
+def test_kmeans_random_init_skips_non_finite_rows():
+    mixed = torch.tensor(
+        [[float("nan"), float("nan")], [float("inf"), 0.0], [1.0, 0.0], [0.0, 1.0]]
+    )
+    for seed in (1, 3):
+        assert not torch.isfinite(
+            mixed[np.random.default_rng(seed).choice(len(mixed), 2)]
+        ).all()
+        model = KMeans(2, seed=seed, device="cpu")
+        model._random_init(mixed)
+        assert torch.isfinite(model.centroids).all()
+
+    nan_data = torch.tensor([[float("nan"), float("nan")], [1.0, 0.0], [0.0, 1.0]])
+    model = KMeans(2, seed=2, max_iters=3, device="cpu")
+    model.fit(nan_data)
+    assert torch.isfinite(model.centroids).all()
+
+    # Fewer than k finite rows still sample with replacement instead of failing.
+    model = KMeans(3, seed=3, max_iters=3, device="cpu")
+    model.fit(nan_data)
+    assert model.centroids.shape == (3, 2)
+    assert torch.isfinite(model.centroids).all()
+
+    all_bad = torch.tensor([[float("nan"), 1.0], [float("inf"), 0.0]])
+    with pytest.raises(ValueError, match="no finite vectors"):
+        KMeans(2, seed=0, max_iters=2, device="cpu").fit(all_bad)
+
+
+@pytest.mark.parametrize("rows", [12, 40])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_fit_skips_infinite_rows(metric, rows):
+    # Torch computes the L2 distances of small and large batches differently.
+    clean = torch.from_numpy(
+        np.random.default_rng(0).standard_normal((rows, 4)).astype(np.float32)
+    )
+    bad = clean[:3].clone()
+    bad[0, 1] = float("inf")
+    bad[1, 2] = float("-inf")
+    bad[2] = torch.tensor([float("inf"), float("-inf"), 0.0, float("nan")])
+
+    def fit(data):
+        model = KMeans(
+            2, metric=metric, centroids=clean[:2].clone(), max_iters=5, device="cpu"
+        )
+        model.fit(data)
+        return model
+
+    expected = fit(clean)
+    actual = fit(torch.cat([bad, clean]))
+    torch.testing.assert_close(actual.centroids, expected.centroids)
+    assert actual.total_distance == pytest.approx(expected.total_distance)
+
+
+def test_kmeans_fit_keeps_finite_rows_with_infinite_distance():
+    # The squared distance does not fit in float16, but the row is valid.
+    data = torch.tensor([[1000.0, 0.0], [1004.0, 0.0]], dtype=torch.float16)
+    centroids = torch.zeros((1, 2), dtype=torch.float16)
+    model = KMeans(1, centroids=centroids, max_iters=1, device="cpu")
+
+    model.fit(data)
+    assert model.centroids.tolist() == [[1002.0, 0.0]]
+
+
+@pytest.mark.parametrize("accelerator", [None, torch.device("cpu")])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_ivf_pq_leaves_out_infinite_rows(tmp_path: Path, metric, accelerator):
+    values = np.random.default_rng(0).standard_normal((300, 4)).astype(np.float32)
+    values[:5, 0] = np.inf
+    values[5:10, 0] = -np.inf
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 4)
+    ds = lance.write_dataset(
+        pa.table({"id": range(300), "vector": vectors}), tmp_path / "source"
+    )
+    if accelerator is not None:
+        ivf_centroids, _, pq_codebook, _ = one_pass_train_ivf_pq_on_accelerator(
+            ds, "vector", 2, metric, accelerator, num_sub_vectors=2
+        )
+        assert np.isfinite(ivf_centroids).all()
+        assert np.isfinite(pq_codebook).all()
+
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=accelerator,
+    )
+    hits = ds.to_table(
+        nearest={"column": "vector", "q": values[10], "k": 300, "nprobes": 2},
+        columns=["id"],
+    )
+    assert sorted(hits["id"].to_pylist()) == list(range(10, 300))
+
+
+@pytest.mark.parametrize("value", [np.inf, np.nan])
+def test_ivf_pq_assignment_skips_batch_without_finite_rows(tmp_path: Path, value):
+    values = np.ones((24, 4), dtype=np.float32)
+    values[8:16, 0] = value
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 4)
+    ds = lance.write_dataset(pa.table({"vector": vectors}), tmp_path / "source")
+    ivf = KMeans(1, metric="dot", centroids=torch.ones(1, 4), device="cpu")
+    pq = [KMeans(1, centroids=torch.ones(1, 2), device="cpu")] * 2
+
+    uri, _ = one_pass_assign_ivf_pq_on_accelerator(
+        ds, "vector", "dot", "cpu", ivf, pq, tmp_path / "codes", batch_size=8
+    )
+    row_ids = lance.dataset(uri).to_table()["row_id"].to_pylist()
+    assert sorted(row_ids) == [*range(8), *range(16, 24)]
 
 
 @pytest.mark.gpu
@@ -417,3 +676,205 @@ def test_create_ivf_pq_float64_on_accelerator(tmp_path: Path):
     )
 
     validate_vector_index(ds, "vector", sample_size=16)
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine"])
+def test_accelerated_ivf_pq_uses_given_centroids(tmp_path: Path, monkeypatch, metric):
+    rng = np.random.default_rng(123)
+    centers = rng.standard_normal((8, 16)).astype(np.float32) * 3.0
+    vectors = centers[rng.integers(0, 8, 320)]
+    vectors = vectors + 0.25 * rng.standard_normal((320, 16)).astype(np.float32)
+    vectors[0] = np.nan
+    rows = [None if i == 1 else vectors[i].tolist() for i in range(320)]
+    table = pa.table({"vector": pa.array(rows, pa.list_(pa.float32(), 16))})
+
+    centroids = centers[:2]
+    if metric == "cosine":
+        centroids = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)
+    centroids_file = tmp_path / "centroids.npy"
+    np.save(centroids_file, centroids)
+
+    train_ivf = Mock(side_effect=AssertionError("IVF training must be skipped"))
+    monkeypatch.setattr("lance.vector.train_ivf_centroids_on_accelerator", train_ivf)
+
+    from_array = lance.write_dataset(table, tmp_path / "from_array")
+    from_array.create_index(
+        "vector",
+        "IVF_PQ",
+        metric=metric,
+        num_sub_vectors=4,
+        ivf_centroids=centroids,
+        accelerator=torch.device("cpu"),
+    )
+    from_file = lance.write_dataset(table, tmp_path / "from_file")
+    from_file.create_index(
+        "vector",
+        "IVF_PQ",
+        metric=metric,
+        num_sub_vectors=4,
+        ivf_centroids_file=str(centroids_file),
+        accelerator=torch.device("cpu"),
+    )
+
+    train_ivf.assert_not_called()
+    for dataset in (from_array, from_file):
+        stored = np.array(
+            dataset.centroids(column="vector").to_pylist(), dtype=np.float32
+        )
+        np.testing.assert_array_equal(stored, centroids)
+    validate_vector_index(from_array, "vector", sample_size=16)
+
+
+def test_accelerated_ivf_pq_skips_training_when_model_given(
+    tmp_path: Path, monkeypatch
+):
+    rng = np.random.default_rng(7)
+    vectors = rng.standard_normal((300, 16)).astype(np.float32)
+    table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(vectors.ravel(), 16)})
+    centroids = rng.standard_normal((2, 16)).astype(np.float32)
+    codebook = rng.standard_normal((4, 256, 4)).astype(np.float32)
+
+    skip_accel = Mock(side_effect=AssertionError("accelerator must be skipped"))
+    monkeypatch.setattr("lance.vector.one_pass_train_ivf_pq_on_accelerator", skip_accel)
+    monkeypatch.setattr(
+        "lance.vector.one_pass_assign_ivf_pq_on_accelerator", skip_accel
+    )
+
+    dataset = lance.write_dataset(table, tmp_path / "both")
+    dataset.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=4,
+        ivf_centroids=centroids,
+        pq_codebook=codebook,
+        accelerator=torch.device("cpu"),
+    )
+
+    skip_accel.assert_not_called()
+    stored = np.array(dataset.centroids(column="vector").to_pylist(), dtype=np.float32)
+    np.testing.assert_array_equal(stored, centroids)
+
+
+def test_accelerated_ivf_pq_requires_num_sub_vectors(tmp_path: Path, monkeypatch):
+    vectors = np.random.default_rng(7).standard_normal((300, 16)).astype(np.float32)
+    table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(vectors.ravel(), 16)})
+    dataset = lance.write_dataset(table, tmp_path / "missing_sub_vectors")
+
+    train_accel = Mock(side_effect=AssertionError("training must not run"))
+    monkeypatch.setattr(
+        "lance.vector.one_pass_train_ivf_pq_on_accelerator", train_accel
+    )
+
+    with pytest.raises(ValueError, match="num_sub_vectors are required"):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            num_partitions=2,
+            accelerator=torch.device("cpu"),
+        )
+    train_accel.assert_not_called()
+
+
+def test_accelerated_uncommitted_fragment_ids(tmp_path: Path, monkeypatch):
+    from lance._dataset.index import VectorIndexReader
+    from lance.indices import IndicesBuilder
+
+    def read_row_ids(uri: str) -> list[int]:
+        reader = VectorIndexReader(lance.dataset(uri), "vector_idx")
+        row_ids = []
+        for partition in range(2):
+            row_ids.extend(reader.read_partition(partition)["_rowid"].to_pylist())
+        return row_ids
+
+    rng = np.random.default_rng(99)
+    vectors = rng.standard_normal((600, 16)).astype(np.float32)
+    vectors[0] = np.nan
+    rows = [None if i == 300 else vectors[i].tolist() for i in range(600)]
+    table = pa.table(
+        {"id": np.arange(600), "vector": pa.array(rows, pa.list_(pa.float32(), 16))}
+    )
+    dataset = lance.write_dataset(table, tmp_path / "shared", max_rows_per_file=300)
+    artifacts = IndicesBuilder(dataset, "vector").prepare_global_ivf_pq(
+        2, 4, sample_rate=2, max_iters=2
+    )
+
+    assign_accel = Mock(
+        side_effect=AssertionError("fragment build must assign in Rust")
+    )
+    monkeypatch.setattr(
+        "lance.vector.one_pass_assign_ivf_pq_on_accelerator", assign_accel
+    )
+
+    first_segment = dataset.create_index_uncommitted(
+        "vector",
+        "IVF_PQ",
+        name="vector_idx",
+        num_partitions=2,
+        num_sub_vectors=4,
+        ivf_centroids=artifacts["ivf_centroids"],
+        pq_codebook=artifacts["pq_codebook"],
+        fragment_ids=[0],
+        accelerator=torch.device("cpu"),
+    )
+    second_segment = dataset.create_index_uncommitted(
+        "vector",
+        "IVF_PQ",
+        name="vector_idx",
+        num_partitions=2,
+        num_sub_vectors=4,
+        ivf_centroids=artifacts["ivf_centroids"],
+        pq_codebook=artifacts["pq_codebook"],
+        fragment_ids=[1],
+        accelerator=torch.device("cpu"),
+    )
+    merged_segment = dataset.merge_existing_index_segments(
+        [first_segment, second_segment]
+    )
+    dataset.commit_existing_index_segments("vector_idx", "vector", [merged_segment])
+
+    merged_row_ids = read_row_ids(dataset.uri)
+    assert len(merged_row_ids) == 598
+    assert len(set(merged_row_ids)) == 598
+    query = {"column": "vector", "q": vectors[1], "k": 20, "nprobes": 2}
+    result_ids = (
+        lance.dataset(dataset.uri)
+        .to_table(columns=["id"], nearest=query)["id"]
+        .to_pylist()
+    )
+    assert len(result_ids) == 20
+    assert len(set(result_ids)) == 20
+    assert 1 in result_ids
+
+    trained_dataset = lance.write_dataset(
+        table, tmp_path / "trained", max_rows_per_file=300
+    )
+    with pytest.raises(ValueError, match="Unknown fragment id"):
+        trained_dataset.create_index_uncommitted(
+            "vector",
+            "IVF_PQ",
+            name="vector_idx",
+            num_partitions=2,
+            num_sub_vectors=4,
+            ivf_centroids=artifacts["ivf_centroids"],
+            pq_codebook=artifacts["pq_codebook"],
+            fragment_ids=[999],
+            accelerator=torch.device("cpu"),
+        )
+    trained_segment = trained_dataset.create_index_uncommitted(
+        "vector",
+        "IVF_PQ",
+        name="vector_idx",
+        num_partitions=2,
+        num_sub_vectors=4,
+        fragment_ids=[0],
+        accelerator=torch.device("cpu"),
+    )
+    trained_dataset.commit_existing_index_segments(
+        "vector_idx", "vector", [trained_segment]
+    )
+
+    trained_row_ids = read_row_ids(trained_dataset.uri)
+    assert len(trained_row_ids) == 299
+    assert {row_id >> 32 for row_id in trained_row_ids} == {0}
+    assign_accel.assert_not_called()

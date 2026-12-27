@@ -667,8 +667,57 @@ fn single_physical_source_repeats_replay_every_term_index(
     };
     let params = FtsSearchParams::default().with_limit(Some(10));
     let scorer = || VariedBm25ShapeScorer;
-    let (classic, narrow, wide, auto) =
-        assert_forced_paths_match_classic(&build, &docs, &scorer, &params, "single source");
+    let classic = run_reuse_path(
+        &build,
+        &docs,
+        &scorer,
+        &params,
+        BulkAndMode::Off,
+        WideOverride::Off,
+    );
+    assert!(
+        !classic.rows.is_empty(),
+        "single source: classic returned no rows"
+    );
+    let narrow = run_reuse_path(
+        &build,
+        &docs,
+        &scorer,
+        &params,
+        BulkAndMode::On,
+        WideOverride::Off,
+    );
+    assert!(narrow.bulk, "single source: forced narrow did not use bulk");
+    assert_eq!(
+        narrow.windows, 0,
+        "single source: forced narrow opened a wide window"
+    );
+    assert_rows_match(&narrow, &classic, "single source forced narrow");
+    let wide = run_reuse_path(
+        &build,
+        &docs,
+        &scorer,
+        &params,
+        BulkAndMode::On,
+        WideOverride::Always,
+    );
+    assert!(wide.bulk, "single source: forced wide did not use bulk");
+    assert_eq!(
+        (wide.windows, wide.fit_windows),
+        (0, 0),
+        "one physical source has no follower even when wide is forced"
+    );
+    assert_rows_match(&wide, &classic, "single source forced wide");
+    let auto = run_reuse_path(
+        &build,
+        &docs,
+        &scorer,
+        &params,
+        BulkAndMode::On,
+        WideOverride::Auto,
+    );
+    assert!(auto.bulk, "single source: auto did not use bulk");
+    assert_rows_match(&auto, &classic, "single source auto");
     assert_ne!(classic.floor, 0, "top-10 must raise the floor from zero");
     for row in &classic.rows {
         assert_eq!(row.2.len(), 3);

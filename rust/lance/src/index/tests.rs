@@ -79,6 +79,7 @@ mod nested_fields;
 mod optimize;
 mod optimize_deletions;
 mod replayed_segment_commits;
+mod segment_merge;
 mod statistics;
 pub(super) mod support;
 mod vector_compatibility;

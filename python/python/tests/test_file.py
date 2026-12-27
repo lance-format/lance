@@ -145,16 +145,69 @@ def test_aborted_write(tmp_path):
     assert not path.exists()
 
 
-def test_multiple_close(tmp_path):
+def _check_rejects_use(writer, message):
+    for use in [
+        lambda: writer.write_batch(pa.table({"a": [4]})),
+        # An empty table can have no batches.
+        lambda: writer.write_batch(pa.table({"a": pa.array([], pa.int64())})),
+        lambda: writer.add_schema_metadata("key", "value"),
+        lambda: writer.add_global_buffer(b"data"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            use()
+
+
+@pytest.mark.parametrize("schema", [pa.schema([pa.field("a", pa.int64())]), None])
+def test_exception_in_context_aborts_write(tmp_path, schema):
+    path = tmp_path / "foo.lance"
+    with pytest.raises(RuntimeError, match="source failed"):
+        with LanceFileWriter(str(path), schema) as writer:
+            if schema is not None:
+                writer.write_batch(pa.table({"a": [1, 2, 3]}))
+            raise RuntimeError("source failed")
+    assert list(tmp_path.iterdir()) == []
+    writer.close()
+    assert list(tmp_path.iterdir()) == []
+    _check_rejects_use(writer, "after its write was aborted")
+
+
+def test_failed_write_removes_temporary_file(tmp_path):
+    schema = pa.schema([pa.field("a", pa.int64())])
+    try:
+        with LanceFileWriter(str(tmp_path / "foo.lance"), schema) as writer:
+            writer.write_batch(pa.table({"b": [1]}))
+    except Exception:
+        # The traceback is still alive here and must not keep the writer open.
+        assert list(tmp_path.iterdir()) == []
+    else:
+        pytest.fail("a batch without the column was written")
+
+
+def test_failed_close_removes_temporary_file(tmp_path):
+    with pytest.raises(ValueError, match="No schema provided"):
+        with LanceFileWriter(str(tmp_path / "foo.lance")) as writer:
+            try:
+                writer.close()
+            finally:
+                assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("from_session", [False, True])
+def test_use_after_close(tmp_path, from_session):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])
-    writer = LanceFileWriter(str(path), schema)
+    if from_session:
+        writer = LanceFileSession(str(tmp_path)).open_writer("foo.lance", schema=schema)
+    else:
+        writer = LanceFileWriter(str(path), schema)
     writer.write_batch(pa.table({"a": [1, 2, 3]}))
     writer.close()
     size_bytes = writer.size_bytes
     # The second close is a no-op and must not clear the recorded size
     writer.close()
     assert writer.size_bytes == size_bytes
+    _check_rejects_use(writer, "after it was closed")
+    assert path.stat().st_size == size_bytes
 
 
 @pytest.mark.parametrize("num_rows", [0, 3])

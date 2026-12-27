@@ -269,7 +269,7 @@ async fn combined_fields_search_impl(
         let weight = column.weight;
         for index in &column.indices {
             let mask_seg = index.restrict_mask(mask.clone());
-            for partition in &index.partitions {
+            for partition in index.partitions.iter() {
                 let mask_part = mask_seg.clone();
                 let partition = partition.clone();
                 let io_stats = io_stats.clone();

@@ -25,12 +25,12 @@ impl InvertedPrewarmState {
 
 #[derive(Clone)]
 pub struct InvertedIndex {
-    pub(super) params: InvertedIndexParams,
+    pub(super) params: Arc<InvertedIndexParams>,
     pub(in crate::scalar::inverted) store: Arc<dyn IndexStore>,
-    pub(super) tokenizer: Box<dyn LanceTokenizer>,
+    pub(super) tokenizer: Arc<dyn LanceTokenizer>,
     pub(super) token_set_format: TokenSetFormat,
     pub(super) format_version: InvertedListFormatVersion,
-    pub(crate) partitions: Vec<Arc<InvertedPartition>>,
+    pub(crate) partitions: Arc<Vec<Arc<InvertedPartition>>>,
     pub(super) corpus_stats: Arc<OnceCell<(u64, usize)>>,
     pub(super) prewarm_state: Arc<Mutex<InvertedPrewarmState>>,
     /// Optimistic fast-path hint. Cache eviction can make it stale; the
@@ -38,7 +38,7 @@ pub struct InvertedIndex {
     pub(super) document_projections_resident: Arc<AtomicBool>,
     // Fragments which are contained in the index, but no longer in the dataset.
     // These should be pruned at search time since we don't prune them at update time.
-    pub(super) deleted_fragments: RoaringBitmap,
+    pub(super) deleted_fragments: Arc<RoaringBitmap>,
     /// Rows this segment may report, intersected into every mask it searches with.
     /// See [`Self::with_allowed_rows`].
     pub(super) allowed_rows: Option<Arc<RowAddrMask>>,
@@ -53,6 +53,12 @@ pub struct InvertedIndex {
     /// dataset without stable row IDs or fragment reuse).
     pub(super) identities_are_row_addresses: bool,
     _admitted_settings: Option<Arc<dyn Send + Sync>>,
+    /// Keeps the root cached `Arc<InvertedIndex>` strongly alive when a query
+    /// creates a lightweight `allowed_rows`-restricted view via
+    /// [`Self::with_allowed_rows_shared`], so cache-side weak live references
+    /// stay valid for the query lifetime and drop cleanly afterwards.
+    /// Always `None` in snapshots and rebound handles; excluded from `DeepSizeOf`.
+    _live_owner: Option<Arc<Self>>,
 }
 
 struct IndexOpenSettings {
@@ -257,24 +263,24 @@ impl InvertedIndex {
         let builder = if self.is_legacy() {
             // for legacy format, we re-create the index in the new format
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                self.params.as_ref().clone(),
                 None,
                 Vec::new(),
                 self.token_set_format,
                 None,
-                self.deleted_fragments.clone(),
+                self.deleted_fragments.as_ref().clone(),
             )
             .with_posting_tail_codec(self.posting_tail_codec())
         } else {
             let partitions = self.partitions.iter().map(|part| part.id()).collect();
 
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                self.params.as_ref().clone(),
                 Some(self.store.clone()),
                 partitions,
                 self.token_set_format,
                 None,
-                self.deleted_fragments.clone(),
+                self.deleted_fragments.as_ref().clone(),
             )
             .with_format_version(self.format_version())
         };
@@ -282,7 +288,7 @@ impl InvertedIndex {
     }
 
     pub fn tokenizer(&self) -> Box<dyn LanceTokenizer> {
-        self.tokenizer.clone()
+        self.tokenizer.box_clone()
     }
 
     /// Tokenize one exact plain-text query with the index's own analyzer.
@@ -374,6 +380,30 @@ impl InvertedIndex {
     pub fn with_allowed_rows(mut self, allowed: Arc<RowAddrMask>) -> Self {
         self.allowed_rows = Some(allowed);
         self
+    }
+
+    /// Return a lightweight view restricted to `allowed` rows, sharing this
+    /// handle's immutable state (`params`, `tokenizer`, `partitions`,
+    /// `deleted_fragments`) without cloning them and keeping the root live
+    /// `Arc<InvertedIndex>` alive for the lifetime of the view.
+    pub fn with_allowed_rows_shared(self: &Arc<Self>, allowed: Arc<RowAddrMask>) -> Arc<Self> {
+        Arc::new(Self {
+            params: self.params.clone(),
+            store: self.store.clone(),
+            tokenizer: self.tokenizer.clone(),
+            token_set_format: self.token_set_format,
+            format_version: self.format_version,
+            partitions: self.partitions.clone(),
+            corpus_stats: self.corpus_stats.clone(),
+            prewarm_state: self.prewarm_state.clone(),
+            document_projections_resident: self.document_projections_resident.clone(),
+            deleted_fragments: self.deleted_fragments.clone(),
+            allowed_rows: Some(allowed),
+            results_are_row_addresses: self.results_are_row_addresses,
+            identities_are_row_addresses: self.identities_are_row_addresses,
+            _admitted_settings: self._admitted_settings.clone(),
+            _live_owner: Some(self._live_owner.clone().unwrap_or_else(|| Arc::clone(self))),
+        })
     }
 
     /// The rows this segment may answer for, when the opener restricted it
@@ -509,7 +539,7 @@ struct MergeCompatibility {
 impl MergeCompatibility {
     fn from_index(index: &InvertedIndex) -> Self {
         Self {
-            params: index.params.clone(),
+            params: index.params.as_ref().clone(),
             token_set_format: index.token_set_format,
             format_version: index.format_version(),
             posting_tail_codec: index.posting_tail_codec(),
@@ -519,7 +549,7 @@ impl MergeCompatibility {
     }
 
     fn check(&self, segment: &InvertedIndex) -> Result<()> {
-        if segment.params != self.params {
+        if segment.params.as_ref() != &self.params {
             if !segment.params.same_tokenization(&self.params) {
                 return Err(Error::invalid_input(
                     "FTS index has inconsistent tokenization across segments",
@@ -663,6 +693,7 @@ impl InvertedIndex {
             return Ok(None);
         }
         let mut snapshot = self.clone();
+        snapshot._live_owner = None;
         snapshot.partitions = self
             .partitions
             .iter()
@@ -681,7 +712,8 @@ impl InvertedIndex {
                     ..part.as_ref().clone()
                 }))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?
+            .into();
         Ok(Some(snapshot))
     }
 
@@ -711,7 +743,11 @@ impl InvertedIndex {
             // reused under the same budget and unchanged physical mapping.
             let same_request =
                 remapping.is_none() && self.store.is_same_storage_binding(store.as_ref());
-            return Ok(same_request.then(|| self.clone()));
+            return Ok(same_request.then(|| {
+                let mut cloned = self.clone();
+                cloned._live_owner = None;
+                cloned
+            }));
         }
         if self.is_legacy() || self.partitions.iter().any(|part| part.is_legacy()) {
             return Ok(None);
@@ -751,7 +787,7 @@ impl InvertedIndex {
             tokenizer: self.tokenizer.clone(),
             token_set_format: self.token_set_format,
             format_version: self.format_version,
-            partitions,
+            partitions: Arc::new(partitions),
             corpus_stats: self.corpus_stats.clone(),
             prewarm_state: self.prewarm_state.clone(),
             document_projections_resident: self.document_projections_resident.clone(),
@@ -760,6 +796,7 @@ impl InvertedIndex {
             results_are_row_addresses: self.results_are_row_addresses,
             identities_are_row_addresses: self.identities_are_row_addresses,
             _admitted_settings: self._admitted_settings.clone(),
+            _live_owner: None,
         }))
     }
 
@@ -807,12 +844,12 @@ impl InvertedIndex {
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
-            params: tokenizer_config,
+            params: Arc::new(tokenizer_config),
             store: store.clone(),
-            tokenizer,
+            tokenizer: Arc::from(tokenizer),
             token_set_format: TokenSetFormat::Arrow,
             format_version: InvertedListFormatVersion::V1,
-            partitions: vec![Arc::new(InvertedPartition {
+            partitions: Arc::new(vec![Arc::new(InvertedPartition {
                 id: 0,
                 store,
                 tokens: Arc::new(tokens),
@@ -823,13 +860,14 @@ impl InvertedIndex {
                 is_same_position_union_eager: false,
                 #[cfg(test)]
                 member_split_probe: None,
-            })],
+            })]),
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
             document_projections_resident: Arc::new(AtomicBool::new(false)),
-            deleted_fragments: RoaringBitmap::new(),
+            deleted_fragments: Arc::new(RoaringBitmap::new()),
             allowed_rows: None,
             _admitted_settings: None,
+            _live_owner: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
@@ -883,12 +921,12 @@ impl InvertedIndex {
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
         Ok(Arc::new(Self {
-            params: tokenizer_config,
+            params: Arc::new(tokenizer_config),
             store: store.clone(),
-            tokenizer,
+            tokenizer: Arc::from(tokenizer),
             token_set_format: TokenSetFormat::Arrow,
             format_version: InvertedListFormatVersion::V1,
-            partitions: vec![Arc::new(InvertedPartition {
+            partitions: Arc::new(vec![Arc::new(InvertedPartition {
                 id: 0,
                 store,
                 tokens: tokens.into(),
@@ -899,13 +937,14 @@ impl InvertedIndex {
                 is_same_position_union_eager: false,
                 #[cfg(test)]
                 member_split_probe: None,
-            })],
+            })]),
             corpus_stats: Arc::new(OnceCell::new()),
             prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
             document_projections_resident: Arc::new(AtomicBool::new(false)),
-            deleted_fragments: RoaringBitmap::new(),
+            deleted_fragments: Arc::new(RoaringBitmap::new()),
             allowed_rows: None,
             _admitted_settings: None,
+            _live_owner: None,
             // This ancient (pre-partitioned, no `metadata.lance`) format
             // predates the row-address-domain migration entirely.
             results_are_row_addresses: false,
@@ -1226,20 +1265,21 @@ impl InvertedIndex {
 
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {
-                    params,
+                    params: Arc::new(params),
                     store,
-                    tokenizer,
+                    tokenizer: Arc::from(tokenizer),
                     token_set_format,
                     format_version,
-                    partitions,
+                    partitions: Arc::new(partitions),
                     corpus_stats: Arc::new(OnceCell::new()),
                     prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
                     document_projections_resident: Arc::new(AtomicBool::new(false)),
-                    deleted_fragments,
+                    deleted_fragments: Arc::new(deleted_fragments),
                     allowed_rows: None,
                     results_are_row_addresses,
                     identities_are_row_addresses,
                     _admitted_settings: admission,
+                    _live_owner: None,
                 }))
             }
             Err(metadata_error) if admitted => Err(metadata_error),
@@ -1366,20 +1406,21 @@ impl InvertedIndex {
 
                 let tokenizer = params.build()?;
                 Ok(Arc::new(Self {
-                    params,
+                    params: Arc::new(params),
                     store,
-                    tokenizer,
+                    tokenizer: Arc::from(tokenizer),
                     token_set_format,
                     format_version,
-                    partitions,
+                    partitions: Arc::new(partitions),
                     corpus_stats: Arc::new(OnceCell::new()),
                     prewarm_state: Arc::new(Mutex::new(InvertedPrewarmState::default())),
                     document_projections_resident: Arc::new(AtomicBool::new(false)),
-                    deleted_fragments,
+                    deleted_fragments: Arc::new(deleted_fragments),
                     allowed_rows: None,
                     results_are_row_addresses,
                     identities_are_row_addresses,
                     _admitted_settings: admission,
+                    _live_owner: None,
                 }))
             }
             Err(metadata_error) if admitted => Err(metadata_error),
@@ -1555,7 +1596,7 @@ impl InvertedIndex {
             partition_count = self.partitions.len(),
             with_position, best_effort, chunk_concurrency, "fts index prewarm started"
         );
-        for part in &self.partitions {
+        for part in self.partitions.iter() {
             let partition_started = Instant::now();
             info!(
                 partition_id = part.id(),
@@ -1601,7 +1642,7 @@ impl InvertedIndex {
             );
         }
         self.aggregate_corpus_stats().await?;
-        for part in &self.partitions {
+        for part in self.partitions.iter() {
             part.docs.prewarm().await?;
         }
         let diagnostics = self.prewarm_readiness_diagnostics(with_position).await;
@@ -1796,7 +1837,7 @@ impl ScalarIndex for InvertedIndex {
 
         match query {
             TokenQuery::TokensContains(text) => {
-                let mut tokenizer = self.tokenizer.clone();
+                let mut tokenizer = self.tokenizer.box_clone();
                 let tokens = try_collect_query_tokens(text, &mut tokenizer)?;
                 // A query the index tokenizer empties, such as one made only of
                 // stop words, may still match rows; the index cannot narrow them.
@@ -1861,7 +1902,7 @@ impl ScalarIndex for InvertedIndex {
 
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         Self::to_scalar_params(Self::params_for_training(
-            self.params.clone(),
+            self.params.as_ref().clone(),
             self.format_version(),
         ))
     }

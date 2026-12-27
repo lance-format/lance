@@ -199,8 +199,15 @@ impl DirectoryNamespace {
             } else {
                 10
             };
+            // The scanner takes the offset out of the neighbors it finds, so find that many
+            // more to return k rows after it. A negative offset is rejected below.
+            let num_skipped = request
+                .offset
+                .and_then(|offset| usize::try_from(offset).ok())
+                .unwrap_or(0);
+            let num_neighbors = k.saturating_add(num_skipped);
             scanner
-                .nearest(vector_column, query_array.as_ref(), k)
+                .nearest(vector_column, query_array.as_ref(), num_neighbors)
                 .map_err(|e| NamespaceError::InvalidInput {
                     message: format!("Invalid vector search: {:?}", e),
                 })?;
@@ -323,8 +330,8 @@ impl DirectoryNamespace {
             scanner.with_row_id();
         }
 
-        // Vector search applies k in nearest(). A scalar query uses a scan limit
-        // only when k is positive. Both can apply an offset independently.
+        // Vector search applies k in nearest(), on top of the offset. A scalar query uses
+        // a scan limit only when k is positive. Both skip the offset here.
         let limit = (!has_vector_query && request.k > 0).then_some(i64::from(request.k));
         let offset = request.offset.map(i64::from);
         if limit.is_some() || offset.is_some() {

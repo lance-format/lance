@@ -150,6 +150,8 @@ async fn resolve_store(
 pub struct PartitionArtifactBuilder {
     context: Arc<WriteContext>,
     flush_workers: NonZeroUsize,
+    // Explicit staging rows per bucket; `None` keeps the layout's default.
+    bucket_buffer_rows: Option<NonZeroUsize>,
     // An in-progress operation owns staging. Cancellation or a write failure
     // drops it, aborts its workers, and makes publishing a partial batch impossible.
     staging: Option<ArtifactStaging>,
@@ -226,6 +228,7 @@ impl PartitionArtifactBuilder {
                 arrow_schema,
             }),
             flush_workers: DEFAULT_FLUSH_WORKERS,
+            bucket_buffer_rows: None,
             staging: Some(ArtifactStaging {
                 buffers: (0..num_buckets).map(|_| BucketBuffer::default()).collect(),
                 workers: None,
@@ -247,6 +250,41 @@ impl PartitionArtifactBuilder {
             ));
         }
         self.flush_workers = workers;
+        Ok(self)
+    }
+
+    /// Set the number of rows staged per bucket before it is sorted and flushed.
+    /// The default is 32,768 rows (grouped placement chooses a smaller value).
+    ///
+    /// A larger buffer writes larger contiguous row ranges per partition, so the
+    /// merge reads fewer, larger ranges. The gain flattens once a partition has
+    /// only a handful of ranges. The costs are:
+    ///
+    /// - Staging memory of about `rows * num_buckets * row_bytes`, where
+    ///   `num_buckets` is `min(num_partitions, 256)` and `row_bytes` is 12 plus
+    ///   the PQ code width. For example, 262,144 rows at 268 bytes per row is
+    ///   about 18 GB. This covers staging only: full buffers queued for flush
+    ///   workers add up to `flush_workers * 4 * rows * row_bytes`, and encoder
+    ///   and writer buffers add more.
+    /// - A longer final flush. Partially filled buffers are written when
+    ///   [`Self::finish`] is called, after the last append, so that work is not
+    ///   overlapped with the producer. In steady state, flushes overlap with the
+    ///   producer as long as the flush workers keep up with it.
+    ///
+    /// An explicit value overrides the buffer size chosen by
+    /// [`Self::with_grouped_partitions`].
+    ///
+    /// Set this before the first nonempty append. This changes the layout of
+    /// temporary artifact files, but not the manifest or index format.
+    pub fn with_bucket_buffer_rows(mut self, rows: NonZeroUsize) -> Result<Self> {
+        if self.staging.as_ref().is_none_or(|staging| {
+            staging.workers.is_some() || staging.buffers.iter().any(|b| !b.row_ids.is_empty())
+        }) {
+            return Err(Error::invalid_input(
+                "partition artifact bucket buffer rows must be configured before appending any rows",
+            ));
+        }
+        self.bucket_buffer_rows = Some(rows);
         Ok(self)
     }
 
@@ -315,6 +353,15 @@ impl PartitionArtifactBuilder {
         }
         let width = self.context.code_width as usize;
         let num_buckets = staging.buffers.len();
+        let buffer_rows = self.bucket_buffer_rows.map_or_else(
+            || {
+                self.context
+                    .grouped_layout
+                    .as_ref()
+                    .map_or(BUCKET_BUFFER_ROWS, |layout| layout.buffer_rows)
+            },
+            NonZeroUsize::get,
+        );
         for (row_index, (&row_id, &partition_id)) in columns
             .row_ids
             .iter()
@@ -346,13 +393,7 @@ impl PartitionArtifactBuilder {
             buffer
                 .codes
                 .extend_from_slice(&columns.codes[start..start + width]);
-            if buffer.row_ids.len()
-                == self
-                    .context
-                    .grouped_layout
-                    .as_ref()
-                    .map_or(BUCKET_BUFFER_ROWS, |layout| layout.buffer_rows)
-            {
+            if buffer.row_ids.len() == buffer_rows {
                 staging
                     .flush_bucket(bucket_id, &self.context, self.flush_workers)
                     .await?;
@@ -1634,6 +1675,70 @@ mod tests {
             writer.context.grouped_layout.as_ref().unwrap().cache_bytes,
             expected_bytes
         );
+    }
+
+    async fn max_ranges_per_partition(buffer_rows: Option<usize>) -> usize {
+        // Four partitions share bucket 0 of 256 buckets when num_partitions is 1024.
+        let store = Arc::new(Storage::memory());
+        let root = Path::from("bucket-buffer-rows");
+        let mut builder =
+            PartitionArtifactBuilder::try_new_with_store(store.clone(), root.clone(), 1024, 2)
+                .unwrap();
+        if let Some(rows) = buffer_rows {
+            builder = builder
+                .with_bucket_buffer_rows(NonZeroUsize::new(rows).unwrap())
+                .unwrap();
+        }
+        let num_rows = 4096u64;
+        let row_ids: Vec<u64> = (0..num_rows).collect();
+        let partitions = row_ids.iter().map(|&id| (id % 4) as u32 * 256).collect();
+        builder
+            .append_batch(&encoded_batch(row_ids, partitions))
+            .await
+            .unwrap();
+        builder.finish("metadata.json", None).await.unwrap();
+        let mut path = root;
+        path.extend(Path::parse(MANIFEST_FILE).unwrap().parts());
+        let manifest: ArtifactManifest =
+            serde_json::from_slice(&store.read_one_all(&path).await.unwrap()).unwrap();
+        manifest
+            .partitions
+            .iter()
+            .map(|partition| partition.ranges.len())
+            .max()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn larger_bucket_buffer_gives_fewer_ranges_per_partition() {
+        // 4096 rows over 4 partitions in one bucket: 1024 rows per partition.
+        // A 256-row buffer flushes 16 times and yields 16 ranges per partition,
+        // a 1024-row buffer yields 4, and the default holds all rows in one flush.
+        let small = max_ranges_per_partition(Some(256)).await;
+        let large = max_ranges_per_partition(Some(1024)).await;
+        let default = max_ranges_per_partition(None).await;
+        assert_eq!(small, 16);
+        assert_eq!(large, 4);
+        assert_eq!(default, 1);
+    }
+
+    #[tokio::test]
+    async fn bucket_buffer_rows_cannot_change_after_append() {
+        let mut writer = PartitionArtifactBuilder::try_new_with_store(
+            Arc::new(Storage::memory()),
+            Path::from("late-buffer-rows"),
+            513,
+            2,
+        )
+        .unwrap();
+        writer
+            .append_batch(&encoded_batch(vec![1], vec![0]))
+            .await
+            .unwrap();
+        let Err(error) = writer.with_bucket_buffer_rows(NonZeroUsize::new(64).unwrap()) else {
+            panic!("buffer rows changed")
+        };
+        assert!(error.to_string().contains("before appending"));
     }
 
     #[tokio::test]

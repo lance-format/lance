@@ -358,8 +358,9 @@ def test_bf16_array_cast():
         assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
 
     bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
-    with pytest.raises(ValueError, match="floating"):
-        lance.arrow.cast(bf16_arr, "int32")
+    for invalid_src in (bf16_arr, pa.chunked_array([], type=BFloat16Type())):
+        with pytest.raises(ValueError, match="floating"):
+            lance.arrow.cast(invalid_src, "int32")
 
 
 def test_bf16_array_cast_with_nulls():
@@ -444,6 +445,8 @@ def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
 
     same_fsl = lance.arrow.cast(bf16_fsl, pa.list_(BFloat16Type(), 2))
     assert same_fsl == bf16_fsl
+    chunked_bf16 = pa.chunked_array([bf16_arr])
+    assert lance.arrow.cast(chunked_bf16, "bfloat16") is chunked_bf16
 
     # String target types on FixedSizeList should fall back to pyarrow instead of
     # raising AttributeError inside pa.types.is_fixed_size_list(target_type).
@@ -462,9 +465,63 @@ def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
     assert lance.arrow.cast(fsl_f32, custom_type).type == custom_type
 
     fsl_f64 = pa.FixedSizeListArray.from_arrays(pa.array([1.5, 2.5], pa.float64()), 2)
-    assert lance.arrow.cast(
-        fsl_f64, pa.list_(pa.int32(), 2), safe=False
-    ).to_pylist() == [[1, 2]]
+    for arr in (fsl_f64, pa.chunked_array([fsl_f64])):
+        assert lance.arrow.cast(
+            arr, pa.list_(pa.int32(), 2), safe=False
+        ).to_pylist() == [[1, 2]]
+
+
+@pytest.mark.parametrize(
+    ("values", "src_type", "target"),
+    [
+        ([1.0, None, 3.0], BFloat16Type(), "halffloat"),
+        ([1.0, None, 3.0], pa.float32(), "bfloat16"),
+        ([1.0, 2.0, 3.0], pa.float32(), "bf16"),
+        (
+            [[[1.0, None]], None, [[3.0, 4.0]]],
+            pa.list_(pa.list_(pa.float32(), 2), 1),
+            pa.list_(pa.list_(BFloat16Type(), 2), 1),
+        ),
+    ],
+)
+def test_cast_chunked_array(values, src_type, target):
+    if isinstance(src_type, BFloat16Type):
+        chunks = [bfloat16_array(values[:2]), bfloat16_array(values[1:]).slice(1)]
+    else:
+        chunks = [pa.array(values[:2], src_type), pa.array(values[1:], src_type)[1:]]
+    column = pa.table({"col": pa.chunked_array(chunks)})["col"]
+    casted = lance.arrow.cast(column, target)
+    expected = pa.chunked_array([lance.arrow.cast(part, target) for part in chunks])
+    assert isinstance(casted, pa.ChunkedArray) and casted == expected
+    empty = lance.arrow.cast(pa.chunked_array([], type=src_type), target)
+    assert empty.num_chunks == 0 and empty.type == expected.type
+
+
+@pytest.mark.parametrize(
+    "kind", ["string", "large_string", "binary", "large_binary", "tensor", "permuted"]
+)
+def test_image_array_from_chunked_columns(kind):
+    if kind in ("tensor", "permuted"):
+        perm = [1, 0] if kind == "permuted" else None
+        dtype = pa.fixed_shape_tensor(pa.uint8(), [2, 2], permutation=perm)
+        values, storage = [list(range(4)), None, list(range(4, 8))], dtype.storage_type
+    else:
+        dtype = storage = getattr(pa, kind)()
+        values = ["a", None, "b"] if "string" in kind else [b"a", None, b"b"]
+    chunks = [pa.array(values[:2], storage), pa.array(values[1:], storage).slice(1)]
+    if kind in ("tensor", "permuted"):
+        chunks = [pa.ExtensionArray.from_storage(dtype, part) for part in chunks]
+    column = pa.table({"col": pa.chunked_array(chunks)})["col"]
+    expected = ImageArray.from_array(column.combine_chunks())
+    empty_img = ImageArray.from_array(pa.nulls(0, type=dtype))
+    image_col = pa.chunked_array([ImageArray.from_array(part) for part in chunks])
+    assert ImageArray.from_array(column) == ImageArray.from_array(image_col) == expected
+    for empty_type in (dtype, expected.type):
+        assert ImageArray.from_array(pa.chunked_array([], type=empty_type)) == empty_img
+    if "string" in kind:
+        uris = ImageURIArray.from_uris(column)
+        assert uris == expected and uris.to_pylist() == values
+        assert ImageURIArray.from_uris(pa.chunked_array([], type=dtype)) == empty_img
 
 
 def test_bf16_roundtrip(tmp_path: Path):
@@ -584,6 +641,13 @@ def test_image_uri_arrays_with_nulls(png_uris):
     assert encoded.is_null().to_pylist() == [False, True, False]
     expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
     assert encoded.to_pylist() == [expected, None, expected]
+
+    dict_col = pa.table({"uri": pa.array(["a", None]).dictionary_encode()})["uri"]
+    assert ImageURIArray.from_uris(dict_col).to_pylist() == ["a", None]
+    assert ImageArray.from_array(dict_col).to_pylist() == ["a", None]
+    assert ImageArray.from_array(dict_col.combine_chunks()).to_pylist() == ["a", None]
+    scalars = [pa.scalar("a", pa.string()), pa.scalar(None, pa.string())]
+    assert ImageURIArray.from_uris(scalars).to_pylist() == ["a", None]
 
 
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
