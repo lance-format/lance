@@ -835,7 +835,7 @@ impl Table {
                                     Ok(ConditionalTailOutcome::Ready(refreshed_size, bytes))
                                 }
                                 ManifestSuffixRead::NotFound { path, source } => {
-                                    return Err(Error::dataset_not_found(path, source));
+                                    Err(Error::dataset_not_found(path, source))
                                 }
                                 ManifestSuffixRead::Fallback => {
                                     let (meta2, _range2, bytes2, _offset2) =
