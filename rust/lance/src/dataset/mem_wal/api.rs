@@ -52,6 +52,7 @@ use lance_index::mem_wal::{
     MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec,
 };
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_io::storage::Storage;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -74,6 +75,7 @@ use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, InMemoryMemTables, ShardSnapshot, SsTableWarmer};
 use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
+use super::wal::VerifiedReplayPrefetch;
 use super::write::{
     BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, BudgetLease, MAX_IN_FLIGHT_WAL_PUTS_KEY,
     ShardWriter, SharedMemoryBudget, WriterSchema, blob_table_settings, encode_millis,
@@ -593,6 +595,7 @@ impl Dataset {
             warmer: None,
             observer: None,
             backpressure: None,
+            replay_prefetch: None,
             options: WriterOptions::default(),
         }
     }
@@ -610,6 +613,7 @@ pub struct MemWalWriterBuilder<'a> {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     observer: Option<Arc<dyn WalObserver>>,
     backpressure: Option<Arc<dyn BackpressureController>>,
+    replay_prefetch: Option<VerifiedReplayPrefetch>,
     pub(super) options: WriterOptions,
 }
 
@@ -664,6 +668,25 @@ impl MemWalWriterBuilder<'_> {
         self
     }
 
+    /// Allow startup WAL prefetch on a verified native S3 Standard storage chain.
+    ///
+    /// The caller must verify that the wrapper preserves ordered native pagination,
+    /// ranged GET response metadata, conditional reads and streaming cancellation.
+    /// This setting applies to this open only, and only when its actual backend
+    /// matches `verified_storage`.
+    ///
+    /// The caller reserves `max_bytes` for replay workspace through writer open
+    /// and accounts for recovered resident memtables separately. A budget too
+    /// small for speculation keeps replay serial.
+    pub fn with_verified_replay_prefetch(
+        mut self,
+        verified_storage: &Storage,
+        max_bytes: usize,
+    ) -> Self {
+        self.replay_prefetch = Some(VerifiedReplayPrefetch::new(verified_storage, max_bytes));
+        self
+    }
+
     fn resolve_config(self, defaults: &HashMap<String, String>) -> Result<ShardWriterConfig> {
         let mut config = ShardWriterConfig {
             shard_spec_id: self.shard_spec_id,
@@ -679,12 +702,13 @@ impl MemWalWriterBuilder<'_> {
 
     /// Resolve the table defaults, sharding spec and maintained indexes
     /// against the same dataset snapshot, then open the writer.
-    pub async fn open(self) -> Result<ShardWriter> {
+    pub async fn open(mut self) -> Result<ShardWriter> {
         let dataset = self.dataset;
+        let replay_prefetch = self.replay_prefetch.take();
         let details = require_mem_wal_details(dataset).await?;
         let config = self.resolve_config(&details.writer_config_defaults)?;
         let (config, index_specs) = prepare_shard_writer(dataset, details, config).await?;
-        ShardWriter::open_with_dataset(dataset, config, index_specs).await
+        ShardWriter::open_with_dataset(dataset, config, index_specs, replay_prefetch).await
     }
 }
 
@@ -1370,7 +1394,7 @@ impl DatasetMemWalExt for Dataset {
         let details = require_mem_wal_details(self).await?;
         config.shard_id = shard_id;
         let (config, index_specs) = prepare_shard_writer(self, details, config).await?;
-        ShardWriter::open_with_dataset(self, config, index_specs).await
+        ShardWriter::open_with_dataset(self, config, index_specs, None).await
     }
 
     async fn refresh_mem_wal_index_configs(
