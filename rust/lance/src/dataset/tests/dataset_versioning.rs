@@ -8909,6 +8909,48 @@ async fn merge_branch_appends_rejects_invalid_records_on_replay(#[case] value: &
 }
 
 #[tokio::test]
+async fn merge_branch_appends_accepts_stats_filled_at_commit() {
+    MockClock::set_system_time(Duration::from_secs(1));
+    let dir = TempDir::default();
+    let uri = dir.path_str();
+    let mut main = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
+    let child = Arc::new(main.create_branch("checked", 1, None).await.unwrap());
+    let mut tx = crate::dataset::write::InsertBuilder::new(child.clone())
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+        .execute_uncommitted(vec![id_rows(1, 3).next().unwrap().unwrap()])
+        .await
+        .unwrap();
+    let Operation::Append { fragments } = &mut tx.operation else {
+        panic!("expected an append")
+    };
+    fragments[0].files[0].file_size_bytes = Default::default();
+    fragments[1].physical_rows = None;
+    fragments[2].physical_rows = None;
+    fragments[2].files[0].file_size_bytes = Default::default();
+    CommitBuilder::new(child).execute(tx).await.unwrap();
+
+    let cold = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::new(crate::session::Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let source = cold.checkout_version(("checked", 2)).await.unwrap();
+    let published = cold.merge_appends(&source, 1, "batch").await.unwrap();
+    assert_eq!(published.version_id(), 2);
+    let replay = cold.merge_appends(&source, 1, "batch").await.unwrap();
+    assert_eq!(replay.version_id(), 2);
+    let rows = replay.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        rows["id"].as_primitive::<Int32Type>().values().as_ref(),
+        &[0, 1, 2, 3]
+    );
+}
+
+#[tokio::test]
 async fn merge_branch_appends_reads_cold_tips() {
     MockClock::set_system_time(Duration::from_secs(1));
     let dir = TempDir::default();

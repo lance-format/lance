@@ -14,6 +14,7 @@ use lance_table::transaction::{Operation, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::{BranchIntent, Operation as Intent, standardize_branch};
+use crate::commit::index::data_file_identity;
 use crate::commit::{CommitArtifacts, CommitBuilder, CommitLifecycleHook, ManifestPublication};
 use crate::fragment::write::generate_random_filename;
 use crate::{Table, TableView};
@@ -146,6 +147,27 @@ fn history(
         .buffered(table.state.storage.io_parallelism().clamp(1, 8))
 }
 
+// The transaction is encoded before manifest migration fills missing row
+// counts and file sizes. Never disregard a statistic the writer supplied.
+fn matches_append(recorded: &Fragment, committed: &Fragment) -> bool {
+    recorded
+        .physical_rows
+        .is_none_or(|rows| committed.physical_rows == Some(rows))
+        && recorded.files.len() == committed.files.len()
+        && recorded
+            .files
+            .iter()
+            .zip(&committed.files)
+            .all(|(before, after)| {
+                data_file_identity(before) == data_file_identity(after)
+                    && before.file_metadata_size_bytes == after.file_metadata_size_bytes
+                    && before
+                        .file_size_bytes
+                        .get()
+                        .is_none_or(|size| after.file_size_bytes.get() == Some(size))
+            })
+}
+
 async fn plan<'a>(
     target: TableView<'_>,
     source: TableView<'a>,
@@ -227,9 +249,10 @@ async fn plan<'a>(
         for fragment in fragments {
             // A later delete can remove an earlier fragment. Report that
             // operation before diagnosing a malformed append history.
-            tail_matches &= child.fragments.get(offset).is_some_and(|f| {
-                f.files == fragment.files && f.physical_rows == fragment.physical_rows
-            });
+            tail_matches &= child
+                .fragments
+                .get(offset)
+                .is_some_and(|committed| matches_append(fragment, committed));
             offset += 1;
         }
         if version == after {
@@ -435,4 +458,50 @@ async fn stage_file(
         log::warn!("Failed to remove unpublished branch copy {to}: {err}");
     }
     Err(failure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZero;
+
+    #[test]
+    fn append_requires_matching_files_and_known_statistics() {
+        let mut recorded = Fragment::new(0);
+        recorded.physical_rows = Some(2);
+        recorded.files = ["a.lance", "b.lance"]
+            .into_iter()
+            .map(|path| {
+                DataFile::new(
+                    path,
+                    vec![0],
+                    vec![0],
+                    ConcreteFileVersion::V2_1,
+                    NonZero::new(10),
+                    None,
+                )
+            })
+            .collect();
+        let mut committed = recorded.clone();
+        committed.physical_rows = Some(3);
+        assert!(!matches_append(&recorded, &committed));
+        committed.physical_rows = Some(2);
+        committed.files[1].file_size_bytes = NonZero::new(11).into();
+        assert!(!matches_append(&recorded, &committed));
+
+        committed.files[1].file_size_bytes = Default::default();
+        assert!(!matches_append(&recorded, &committed));
+        recorded.files[1].file_size_bytes = Default::default();
+        assert!(matches_append(&recorded, &committed));
+        committed.files[1].file_size_bytes = NonZero::new(10).into();
+        assert!(matches_append(&recorded, &committed));
+        committed.files[1].base_id = Some(1);
+        assert!(!matches_append(&recorded, &committed));
+        committed.files[1].base_id = None;
+        committed.files.swap(0, 1);
+        assert!(!matches_append(&recorded, &committed));
+        committed.files.swap(0, 1);
+        committed.files.pop();
+        assert!(!matches_append(&recorded, &committed));
+    }
 }
