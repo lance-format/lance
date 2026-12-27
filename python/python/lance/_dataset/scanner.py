@@ -911,9 +911,9 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
         # Older Arrow versions lack Float16 widening kernels. Keep all
         # other casts in Arrow, including its checks for integer queries.
         if isinstance(query, (pa.ListArray, pa.LargeListArray)):
-            if (
-                query.type.value_type != pa.float16()
-                or target.value_type != pa.float32()
+            if query.type.value_type != pa.float16() or target.value_type not in (
+                pa.float32(),
+                pa.float64(),
             ):
                 raise
             offsets = query.offsets

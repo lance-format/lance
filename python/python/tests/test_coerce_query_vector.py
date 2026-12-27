@@ -214,6 +214,25 @@ def test_float16_arrow_batch_on_float32_vectors(vector_dataset, list_type):
     assert not widened[1].is_valid
 
 
+@pytest.mark.parametrize(
+    "list_type", [pa.list_, pa.large_list], ids=["list", "large_list"]
+)
+def test_float16_arrow_batch_widens_to_float64(list_type):
+    field = pa.field("coordinate", pa.float16(), metadata={"unit": "pixels"})
+    source = pa.array(
+        [[np.float16(9), np.float16(9)], [np.float16(1.5), None], None],
+        type=list_type(field),
+    ).slice(1)
+
+    widened, dim = _coerce_query_vector(source, target_element_type=pa.float64())
+
+    assert dim == 2
+    assert widened.type.value_field.equals(
+        field.with_type(pa.float64()), check_metadata=True
+    )
+    assert widened.to_pylist() == [[1.5, None], None]
+
+
 @pytest.mark.parametrize("values", [QUERIES[0], QUERIES], ids=["single", "batch"])
 def test_nearest_series_with_integer_labels(vector_dataset, values):
     import pandas as pd
