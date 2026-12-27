@@ -6253,6 +6253,7 @@ mod tests {
     struct MultipartObservations {
         pause_first_part: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
         pause_completion: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
+        fail_single_put_during_completion: bool,
         part_count: AtomicUsize,
         abort_count: AtomicUsize,
         aborted: tokio::sync::Notify,
@@ -6365,6 +6366,14 @@ mod tests {
             bytes: PutPayload,
             opts: PutOptions,
         ) -> StorageResult<PutResult> {
+            if self.observations.fail_single_put_during_completion {
+                let (completing, _) = self.observations.pause_completion.as_ref().unwrap();
+                completing.notified().await;
+                return Err(StorageError::Generic {
+                    store: "ObservedMultipartStore",
+                    source: "injected sibling destination PUT failure".into(),
+                });
+            }
             self.inner.put_opts(location, bytes, opts).await
         }
 
@@ -7345,6 +7354,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_admitted_parallel_copy_aborts_sibling_pending_multipart_completion() {
+        let observations = Arc::new(MultipartObservations {
+            pause_completion: Some(Default::default()),
+            fail_single_put_during_completion: true,
+            ..Default::default()
+        });
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        let size = crate::object_writer::initial_upload_size() + 64;
+        store.max_single_copy_size = Some(0);
+        store.max_iop_size = size as u64;
+
+        let large_source = Path::from("large-source.bin");
+        let small_source = Path::from("small-source.bin");
+        let large_destination = Path::from("large-destination.bin");
+        let small_destination = Path::from("small-destination.bin");
+        let inner = memory_backend();
+        inner
+            .put_opts(&large_source, vec![42; size].into(), PutOptions::default())
+            .await
+            .unwrap();
+        inner
+            .put_opts(
+                &small_source,
+                Bytes::from_static(b"small").into(),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner,
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+
+        let events = CopyEvents::default();
+        let copy_budget = tokio::sync::Semaphore::new(3);
+        let copy = async {
+            let _admitted = copy_budget.acquire_many(3).await.unwrap();
+            tokio::try_join!(
+                store.copy_admitted_index_file_inner(
+                    &large_source,
+                    &store,
+                    &large_destination,
+                    Some(size as u64),
+                    true,
+                    Some(&events),
+                ),
+                store.copy_admitted_index_file_inner(
+                    &small_source,
+                    &store,
+                    &small_destination,
+                    Some(5),
+                    true,
+                    Some(&events),
+                ),
+            )
+        };
+        let error = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("the small PUT fails after the large upload enters completion")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected sibling destination PUT failure"),
+            "{error}"
+        );
+        assert_eq!(copy_budget.available_permits(), 3);
+        tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+            .await
+            .expect("dropping the sibling completing upload must abort it");
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+        assert!(observations.part_count.load(Ordering::SeqCst) > 0);
+        assert!(!store.exists(&large_destination).await.unwrap());
+        assert!(!store.exists(&small_destination).await.unwrap());
+        assert_eq!(store.size(&large_source).await.unwrap(), size as u64);
+        assert_eq!(store.size(&small_source).await.unwrap(), 5);
+        let events = events.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.0 == large_destination && event.2 == CopyEvent::Completing)
+        );
+        assert!(!events.iter().any(|event| event.2 == CopyEvent::Complete));
+    }
+
+    #[tokio::test]
     async fn test_bulk_copy_streams_for_distinct_clients_with_same_prefix() {
         let shared_inner = memory_backend();
         let source_observations = Arc::new(MultipartObservations::default());
@@ -7634,6 +7733,7 @@ mod tests {
         assert!(!destination_store.exists(&destination).await.unwrap());
         resume.notify_one();
         let result = copy.await.unwrap();
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 0);
         {
             let ops = operations.lock().unwrap();
             let finished: Vec<_> = ops
