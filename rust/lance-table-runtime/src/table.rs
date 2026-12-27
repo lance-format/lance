@@ -265,9 +265,9 @@ impl TableState {
     }
 
     pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
-        self.snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+        self.snapshot_manifest.as_ref().is_some_and(|snapshot| {
+            snapshot.strong_count() > 0 && std::ptr::eq(snapshot.as_ptr(), manifest)
+        })
     }
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
@@ -1262,6 +1262,24 @@ impl<'a> TableView<'a> {
     /// Ids of the fragments in this version.
     pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
         &self.state.fragment_bitmap
+    }
+
+    /// Ids of the fragments in the active manifest, reusing `state.fragment_bitmap`
+    /// when the manifest has not been replaced and computing from `manifest.fragments`
+    /// otherwise.
+    #[doc(hidden)]
+    pub fn current_fragment_bitmap(&self) -> Cow<'a, RoaringBitmap> {
+        if self.state.is_same_manifest(self.manifest) {
+            Cow::Borrowed(self.state.fragment_bitmap.as_ref())
+        } else {
+            Cow::Owned(
+                self.manifest
+                    .fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            )
+        }
     }
 
     pub fn tags(&self) -> Tags<'a> {
