@@ -4360,6 +4360,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 self.accumulation_queue.buffered_arrays_capacity(),
                 &self.accumulated_repdefs,
                 self.accumulated_repdefs.capacity(),
+                0,
                 &array,
                 &repdef,
                 start_row_number,
@@ -4393,6 +4394,23 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 self.accumulation_queue.flush()
             {
                 let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+                // `do_flush` returns lazy `EncodeTask` futures that retain `arrays`
+                // and `flushed_repdefs` until the caller polls them; charge their
+                // live bytes so standalone activation cannot exceed `cache_bytes`.
+                let flushed_live_bytes = arrays
+                    .iter()
+                    .map(|a| a.get_array_memory_size() as u64)
+                    .fold(0u64, u64::saturating_add)
+                    .saturating_add((arrays.capacity() * std::mem::size_of::<ArrayRef>()) as u64)
+                    .saturating_add(
+                        (flushed_repdefs.capacity() * std::mem::size_of::<RepDefBuilder>()) as u64,
+                    )
+                    .saturating_add(
+                        flushed_repdefs
+                            .iter()
+                            .map(RepDefBuilder::retained_heap_bytes)
+                            .fold(0u64, u64::saturating_add),
+                    );
                 self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
                 self.streaming_dict_half_cache_probed = false;
                 combined_summary = chunk_summary;
@@ -4422,6 +4440,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                             0,
                             &[],
                             0,
+                            flushed_live_bytes,
                             &array,
                             &repdef,
                             row_number,

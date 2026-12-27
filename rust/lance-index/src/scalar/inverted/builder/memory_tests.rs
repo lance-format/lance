@@ -6214,9 +6214,12 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         ConcreteFileVersion::V2_2,
     ));
 
-    // 48-term constant positional V2.2 fixture (~140 KiB on disk via
-    // ConstantLayout, expanding to ~1.86+ MiB across smaller pages during
-    // tight-budget streaming rewrite).
+    // 48-term constant positional V2.2 fixture: every term starts with 512 docs
+    // sharing identical positions (compressing to ~140 KiB via ConstantLayout),
+    // staggered over doc ranges `t..t+512`. Deleting docs `0..48` leaves 48
+    // distinct per-term lengths (`464..511`), genuinely expanding the rewritten
+    // posting file to ~1.7+ MiB even when streaming dictionary/constant encoding
+    // is active.
     let mut inner = InnerBuilder::new_with_format_version_and_block_size(
         0,
         true,
@@ -6224,21 +6227,23 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         InvertedListFormatVersion::V2,
         128,
     );
-    let num_docs = 512u32;
+    let num_terms = 48u32;
+    let docs_per_term = 512u32;
+    let num_docs = docs_per_term + num_terms;
     for d in 0..num_docs {
         inner
             .docs
             .append(u64::from(RowAddress::new_from_parts(0, d)), 128);
     }
     let shared_positions: Vec<u32> = (0..128u32).map(|p| p * 80_000 + (p * 37) % 1_009).collect();
-    for t in 0..48u32 {
+    for t in 0..num_terms {
         inner.tokens.get_or_add(&format!("term{t:03}"));
         let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
             true,
             InvertedListFormatVersion::V2.posting_tail_codec(),
             128,
         );
-        for d in 0..num_docs {
+        for d in t..(t + docs_per_term) {
             pb.add(
                 d,
                 PositionRecorder::Position(shared_positions.clone().into()),
@@ -6267,7 +6272,9 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
             (old, Some(new))
         })
         .collect();
-    mapping.insert(u64::from(RowAddress::new_from_parts(0, 0)), None);
+    for d in 0..num_terms {
+        mapping.insert(u64::from(RowAddress::new_from_parts(0, d)), None);
+    }
     let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
 
     let mut remapper = InvertedIndexBuilder::from_existing_index(
@@ -6305,7 +6312,7 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
 
     let remapped = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
     let hits = run_fts_query(&remapped, &["term000"], Operator::Or, false).await;
-    assert_eq!(hits.len(), (num_docs - 1) as usize);
+    assert_eq!(hits.len(), (docs_per_term - num_terms) as usize);
     assert!(
         hits.iter()
             .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 4)
@@ -6325,7 +6332,9 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
     )
     .await?;
     let mut deleted_rows = lance_select::RowAddrTreeMap::new();
-    deleted_rows.insert(u64::from(RowAddress::new_from_parts(0, 0)));
+    for d in 0..num_terms {
+        deleted_rows.insert(u64::from(RowAddress::new_from_parts(0, d)));
+    }
     let mut to_keep = RoaringBitmap::new();
     to_keep.insert(0);
     let filter = OldIndexDataFilter::RowAddresses {
@@ -6359,7 +6368,7 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         .await?;
     assert!(rewritten_files.is_some());
     let filter_docs = dest_filter.open_index_file(&doc_file_path(0)).await?;
-    assert_eq!(filter_docs.num_rows(), (num_docs - 1) as usize);
+    assert_eq!(filter_docs.num_rows(), (num_docs - num_terms) as usize);
     let filter_posting_size = dest_filter
         .list_files_with_sizes()
         .await?

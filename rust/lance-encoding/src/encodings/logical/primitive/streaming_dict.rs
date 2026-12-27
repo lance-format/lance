@@ -851,6 +851,7 @@ impl StreamingDictAccumulator {
             buffered_arrays.len(),
             buffered_repdefs,
             buffered_repdefs.len(),
+            0,
             incoming_array,
             incoming_repdef,
             row_number,
@@ -861,7 +862,9 @@ impl StreamingDictAccumulator {
     /// Attempts to initialize a `StreamingDictAccumulator` from the currently
     /// buffered chunks plus the incoming chunk, charging exact backing
     /// capacities (`buffered_arrays_capacity`, `buffered_repdefs_capacity`) of
-    /// the caller's queue vectors while they coexist with activation.
+    /// the caller's queue vectors and any additional live bytes (`extra_live_bytes`,
+    /// e.g. an unpolled `EncodeTask` emitted in the same `maybe_encode` call)
+    /// while they coexist with activation.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_from_chunks_with_queue_capacity(
         config: StreamingDictConfig,
@@ -869,6 +872,7 @@ impl StreamingDictAccumulator {
         buffered_arrays_capacity: usize,
         buffered_repdefs: &[RepDefBuilder],
         buffered_repdefs_capacity: usize,
+        extra_live_bytes: u64,
         incoming_array: &ArrayRef,
         incoming_repdef: &RepDefBuilder,
         row_number: u64,
@@ -881,8 +885,11 @@ impl StreamingDictAccumulator {
         // `AccumulationQueue` retains `buffered_arrays` (plus its full `Vec<ArrayRef>`
         // backing capacity) and `buffered_repdefs` (full `Vec<RepDefBuilder>` backing
         // capacity, retained validity backing buffers, and spare `RawRepDef` capacity)
-        // until activation returns `Ok(Some(_))`, so all of those bytes coexist with
-        // activation allocations.
+        // until activation returns `Ok(Some(_))`. `incoming_repdef` may also already
+        // hold deep-copied validity bytes (from `extract_validity`), and the caller
+        // may hold `extra_live_bytes` (e.g. an unpolled flush future from the same
+        // `maybe_encode` call). Charge all of them before sizing the prefilter, shell,
+        // or commit plan.
         let chunk_count = buffered_arrays.len().saturating_add(1);
         let temp_views_bytes = (chunk_count.saturating_mul(
             std::mem::size_of::<ByteArrayView<'_>>() + std::mem::size_of::<&RepDefBuilder>(),
@@ -904,6 +911,7 @@ impl StreamingDictAccumulator {
             .iter()
             .map(RepDefBuilder::retained_heap_bytes)
             .fold(0u64, u64::saturating_add);
+        let incoming_repdef_retained_bytes = incoming_repdef.retained_heap_bytes();
         // `take_repdefs` clones each buffered and incoming `RepDefBuilder` (sharing
         // Arc-backed validity bitmaps, while allocating a new `Vec<RawRepDef>` per
         // builder and a temporary `Vec<RepDefBuilder>`).
@@ -918,9 +926,11 @@ impl StreamingDictAccumulator {
         let temp_owned_repdefs_bytes =
             (chunk_count.saturating_mul(std::mem::size_of::<RepDefBuilder>())) as u64;
 
-        let pre_probe_live_bytes = buffered_arrays_bytes
+        let pre_probe_live_bytes = extra_live_bytes
+            .saturating_add(buffered_arrays_bytes)
             .saturating_add(buffered_repdefs_struct_bytes)
             .saturating_add(buffered_repdefs_retained_bytes)
+            .saturating_add(incoming_repdef_retained_bytes)
             .saturating_add(temp_views_bytes);
         if pre_probe_live_bytes >= config.cache_bytes_per_column {
             return Ok(None);
@@ -1003,7 +1013,8 @@ impl StreamingDictAccumulator {
         // the Arc-shared validity bitmaps and one copy of each `RawRepDef` Vec),
         // so `activation_external_bytes` charges the remaining coexisting queue
         // and temporary allocations without double-counting shared validity Arcs.
-        let activation_external_bytes = buffered_arrays_bytes
+        let activation_external_bytes = extra_live_bytes
+            .saturating_add(buffered_arrays_bytes)
             .saturating_add(buffered_repdefs_struct_bytes)
             .saturating_add(cloned_layer_vec_bytes)
             .saturating_add(temp_views_bytes)
@@ -2185,11 +2196,12 @@ mod tests {
         let tiny_inc_rd = repdef_from_array(&tiny_inc);
         assert!(
             StreamingDictAccumulator::try_from_chunks_with_queue_capacity(
-                min_cfg,
+                min_cfg.clone(),
                 std::slice::from_ref(&tiny_buf),
                 4096,
                 std::slice::from_ref(&tiny_buf_rd),
                 1,
+                0,
                 &tiny_inc,
                 &tiny_inc_rd,
                 0,
@@ -2198,6 +2210,57 @@ mod tests {
             .unwrap()
             .is_none(),
             "spare buffered_arrays Vec capacity alone fills 64 KiB budget and must reject"
+        );
+
+        // Incoming deep-copied validity bytes must be charged in `pre_probe_live_bytes`
+        // BEFORE sizing the fingerprint prefilter or initial accumulator shell:
+        // 112 x 256 B (~28 KiB) buffered + 32,768-row nullable incoming (4 KiB validity)
+        // leaves < 32 KiB headroom under a 64 KiB cache, so the prefilter shrinks and
+        // exact activation rejects cleanly without exceeding 64 KiB.
+        let buf112 = exact_large_binary_array((0..112).map(|_| b256.as_slice()));
+        let buf112_rd = repdef_from_array(&buf112);
+        let nullable_32k: ArrayRef = Arc::new(LargeBinaryArray::from_iter((0..32_768).map(|i| {
+            if i % 8 == 0 {
+                None
+            } else {
+                Some(b256.as_slice())
+            }
+        })));
+        let nullable_32k_rd = repdef_from_array(&nullable_32k);
+        assert!(nullable_32k_rd.retained_heap_bytes() >= 4096);
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                min_cfg.clone(),
+                std::slice::from_ref(&buf112),
+                std::slice::from_ref(&buf112_rd),
+                &nullable_32k,
+                &nullable_32k_rd,
+                0,
+                112 + 32_768,
+            )
+            .unwrap()
+            .is_none(),
+            "buffered payload + incoming validity + indices exceeds 64 KiB cache"
+        );
+
+        // Caller-held `extra_live_bytes` (e.g. an unpolled flush future from the same
+        // `maybe_encode` call) must also be charged against `cache_bytes_per_column`.
+        assert!(
+            StreamingDictAccumulator::try_from_chunks_with_queue_capacity(
+                min_cfg,
+                &[],
+                0,
+                &[],
+                0,
+                min_budget - 512,
+                &tiny_inc,
+                &tiny_inc_rd,
+                0,
+                4,
+            )
+            .unwrap()
+            .is_none(),
+            "extra_live_bytes leaving 512 B headroom must reject activation"
         );
     }
 }

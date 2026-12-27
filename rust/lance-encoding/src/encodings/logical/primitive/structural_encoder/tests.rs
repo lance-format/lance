@@ -4628,21 +4628,22 @@ async fn test_streaming_dict_activates_at_half_cache_and_after_high_card_flush()
         assert_eq!(page.num_rows, 32);
     }
 
-    // Case C: High-cardinality buffered page (> half-cache) followed by repeated
-    // low-cardinality > half-cache batches must flush the high-card page and
-    // activate streaming dict on the low-card batches (2 pages total, not 5).
+    // Case C: High-cardinality buffered page (> half-cache, 1.5 MiB) followed by
+    // repeated low-cardinality batches (2 x 256 KiB = 512 KiB dict) under a 3 MiB
+    // cache (1.5 MiB unpolled flush + 512 KiB dict <= 3 MiB) flushes the high-card
+    // page and activates streaming dict immediately (2 pages total, not 5).
     {
         let options = EncodingOptions {
-            cache_bytes_per_column: 2 << 20,
+            cache_bytes_per_column: 3 << 20,
             max_page_bytes: 16 << 20,
             keep_original_array: false,
             buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
         };
         let mut enc = PrimitiveStructuralEncoder::try_new(
             &options,
-            Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
             0,
-            field,
+            field.clone(),
             Arc::new(HashMap::new()),
         )
         .unwrap();
@@ -4686,5 +4687,62 @@ async fn test_streaming_dict_activates_at_half_cache_and_after_high_card_flush()
             "expected compact ~512 KiB dictionary page for 28 low-card rows, got {} bytes",
             page_sizes[1]
         );
+    }
+
+    // Case D: Strict memory-bound negative control on split retry.
+    // Under a 2 MiB cache, 6 unique 256 KiB buffered values (~1.5 MiB retained in
+    // the lazy flush task) followed by 7 rows alternating across 3 new 256 KiB
+    // values (768 KiB dict) would total ~2.25 MiB > 2 MiB, so standalone retry
+    // must NOT activate streaming dict while the flushed page is still unpolled.
+    {
+        let options = EncodingOptions {
+            cache_bytes_per_column: 2 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+            0,
+            field,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let unique: Vec<Vec<u8>> = (0..6)
+            .map(|i| pseudo_random_bytes(850 + i as u64, 256 * 1024))
+            .collect();
+        let high_card: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+            unique.iter().map(Vec::as_slice),
+        ));
+        assert!(
+            enc.maybe_encode(high_card, &mut ext, RepDefBuilder::default(), 0, 6)
+                .unwrap()
+                .is_empty()
+        );
+        let b2 = pseudo_random_bytes(93, 256 * 1024);
+        let three_val_chunk: ArrayRef =
+            Arc::new(LargeBinaryArray::from_iter_values((0..7).map(|i| {
+                match i % 3 {
+                    0 => b0.as_slice(),
+                    1 => b1.as_slice(),
+                    _ => b2.as_slice(),
+                }
+            })));
+        let tasks = enc
+            .maybe_encode(three_val_chunk, &mut ext, RepDefBuilder::default(), 6, 7)
+            .unwrap();
+        assert_eq!(tasks.len(), 1, "high-card page should flush");
+        assert!(
+            enc.streaming_dict.is_none(),
+            "split retry must not activate streaming dict when unpolled flush + dict > 2 MiB"
+        );
+        for task in tasks {
+            let _ = task.await.unwrap();
+        }
+        for task in enc.flush(&mut ext).unwrap() {
+            let _ = task.await.unwrap();
+        }
     }
 }

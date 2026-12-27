@@ -409,56 +409,26 @@ impl AccumulationQueue {
         standalone_extra_bytes: u64,
     ) -> bool {
         let array_mem = array.get_array_memory_size() as u64;
+        let compacted_bytes = flat_copy_sizes(array.as_ref())
+            .map(|(_, compacted)| compacted as u64)
+            .unwrap_or(array_mem);
+        let stored_bytes = if self.keep_original_array {
+            array_mem
+        } else {
+            compacted_bytes
+        };
         if !self.buffered_arrays.is_empty() {
-            if !self.keep_original_array || coalesce_extra_bytes > 0 {
-                let required_bytes = match flat_copy_sizes(array.as_ref()) {
-                    Some((_, compacted_bytes)) => compacted_bytes as u64,
-                    None => array_mem,
-                }
-                .saturating_add(coalesce_extra_bytes);
-                if required_bytes > self.remaining_bytes() {
-                    return true;
-                }
-            }
-            if !self.keep_original_array {
-                match flat_copy_sizes(array.as_ref()) {
-                    Some((_, compacted_bytes))
-                        if (compacted_bytes as u64).saturating_add(coalesce_extra_bytes)
-                            > self.remaining_bytes() =>
-                    {
-                        return true;
-                    }
-                    None if coalesce_extra_bytes > 0
-                        && array_mem.saturating_add(coalesce_extra_bytes)
-                            > self.remaining_bytes() =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
+            if (!self.keep_original_array || coalesce_extra_bytes > 0)
+                && compacted_bytes.saturating_add(coalesce_extra_bytes) > self.remaining_bytes()
+            {
+                return true;
             }
             self.current_bytes
-                .saturating_add(array_mem)
+                .saturating_add(stored_bytes)
                 .saturating_add(coalesce_extra_bytes)
                 > self.cache_bytes
         } else {
-            if !self.keep_original_array {
-                match flat_copy_sizes(array.as_ref()) {
-                    Some((_, compacted_bytes))
-                        if (compacted_bytes as u64).saturating_add(standalone_extra_bytes)
-                            > self.cache_bytes =>
-                    {
-                        return true;
-                    }
-                    None if standalone_extra_bytes > 0
-                        && array_mem.saturating_add(standalone_extra_bytes) > self.cache_bytes =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                }
-            }
-            array_mem.saturating_add(standalone_extra_bytes) > self.cache_bytes
+            stored_bytes.saturating_add(standalone_extra_bytes) > self.cache_bytes
         }
     }
 
@@ -724,5 +694,41 @@ mod tests {
             let tail = queue.flush().unwrap();
             assert_eq!((tail.1, tail.2), (1, 1));
         }
+    }
+
+    #[test]
+    fn test_would_flush_matches_compacted_slice_sizing() {
+        // Parent holds 128 KiB of strings (> 64 KiB cache), while each 4-row slice
+        // compacts to < 1 KiB. In copy mode (`keep_original_array = false`),
+        // `would_flush` and `would_exceed_half_cache` must predict based on the
+        // compacted slice rather than the parent buffer size.
+        let parent: ArrayRef = Arc::new(StringArray::from_iter_values((0..4096).map(|_| {
+            "0123456789abcdef0123456789abcdef" // 32 B * 4096 = 128 KiB
+        })));
+        assert!(parent.get_array_memory_size() > 64 * 1024);
+
+        let mut copy_queue = AccumulationQueue::new(64 * 1024, 0, false);
+        for i in 0..16 {
+            let slice = parent.slice(i * 4, 4);
+            assert!(
+                !copy_queue.would_flush(&slice, 0, 0),
+                "compacted narrow slice must not spuriously trigger would_flush"
+            );
+            assert!(
+                !copy_queue.would_exceed_half_cache(&slice, 0, 0),
+                "compacted narrow slice must not spuriously trigger would_exceed_half_cache"
+            );
+            assert!(
+                copy_queue
+                    .insert_with_pages_and_extra_bytes(slice, (i * 4) as u64, 4, 0, 0)
+                    .is_empty()
+            );
+        }
+
+        // In keep_original_array mode, the parent buffer is retained directly,
+        // so `would_flush` must report true.
+        let keep_queue = AccumulationQueue::new(64 * 1024, 0, true);
+        let slice = parent.slice(0, 4);
+        assert!(keep_queue.would_flush(&slice, 0, 0));
     }
 }
