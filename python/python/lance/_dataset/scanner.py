@@ -2539,15 +2539,26 @@ class LanceScanner(pa.dataset.Scanner):
             )
 
         blob_sources = _blob_column_sources(schema, self._snapshot, self._ds.schema)
-        snapshot["_with_row_address"] = True
+        row_addr_column = _BLOB_ROW_ADDR_COLUMN
+        transforms = snapshot.get("_columns_with_transform")
+        if row_addr_column not in schema.names:
+            snapshot["_with_row_address"] = True
+        elif transforms and row_addr_column in dict(transforms):
+            # A projection can use _rowaddr as an alias for any expression.
+            # Fetch physical addresses under a separate name for the blob lookup.
+            while row_addr_column in schema.names:
+                row_addr_column += "_"
+            snapshot["_columns_with_transform"] = (
+                *transforms,
+                (row_addr_column, _BLOB_ROW_ADDR_COLUMN),
+            )
         snapshot["_blob_handling"] = "blobs_descriptions"
         table = _scanner_from_snapshot(self._ds, snapshot).to_table()
 
-        requested_rowaddr = bool(self._snapshot.get("_with_row_address", False))
-        if _BLOB_ROW_ADDR_COLUMN not in table.schema.names:
+        if row_addr_column not in table.schema.names:
             raise RuntimeError("blob-aware to_pandas expected _rowaddr in scan results")
 
-        row_addrs = table.column(_BLOB_ROW_ADDR_COLUMN).to_pylist()
+        row_addrs = table.column(row_addr_column).to_pylist()
         blob_files = _fetch_blob_files_for_paths(
             self._ds, table, blob_paths, blob_sources, row_addrs
         )
@@ -2557,8 +2568,8 @@ class LanceScanner(pa.dataset.Scanner):
             segments = _parse_field_path(path)
             if len(segments) == 1 and segments[0] in table.schema.names:
                 columns_to_drop.append(segments[0])
-        if not requested_rowaddr:
-            columns_to_drop.append(_BLOB_ROW_ADDR_COLUMN)
+        if row_addr_column not in schema.names:
+            columns_to_drop.append(row_addr_column)
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )

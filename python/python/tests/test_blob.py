@@ -3749,6 +3749,41 @@ def test_scanner_to_pandas_blob_alias(dataset_for_pandas_blob_tests):
     assert df.iloc[2]["video"].readall() == b"world"
 
 
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ["_rowaddr", "blob"],
+        ["blob", "_rowaddr", "id"],
+        ["blob", "_rowaddr"],
+        {"_rowaddr": "_rowaddr", "blob": "blob"},
+    ],
+)
+def test_lazy_blob_preserves_projected_row_address(
+    dataset_for_pandas_blob_tests, columns
+):
+    scanner = dataset_for_pandas_blob_tests.scanner(columns=columns)
+    frame = scanner.to_pandas()
+    assert list(frame) == scanner.projected_schema.names
+    assert frame["_rowaddr"].tolist() == [0, 1, 2]
+    assert frame["blob"][0].readall() == b"hello"
+    assert frame["blob"][1] is None
+    assert frame["blob"][2].readall() == b"world"
+
+
+def test_lazy_blob_uses_physical_address_when_rowaddr_is_an_alias(tmp_path):
+    ds = lance.write_dataset(
+        pa.table({"id": [2, 1, 0], "video": lance.blob_array([b"a", b"b", b"c"])}),
+        tmp_path,
+        data_storage_version="2.2",
+    )
+    columns = {"_rowaddr_": "id + 1", "video": "video", "_rowaddr": "id"}
+    frame = ds.to_pandas(columns=columns)
+    assert [blob.readall() for blob in frame["video"]] == [b"a", b"b", b"c"]
+    assert list(frame) == list(columns)
+    assert frame["_rowaddr"].tolist() == [2, 1, 0]
+    assert frame["_rowaddr_"].tolist() == [3, 2, 1]
+
+
 @pytest.mark.parametrize("mutation", ["append", "delete"])
 @pytest.mark.parametrize("scope", ["dataset", "fragments", "fragment", "fragment_id"])
 def test_scanner_to_pandas_blob_pins_snapshot(tmp_path, mutation, scope):
