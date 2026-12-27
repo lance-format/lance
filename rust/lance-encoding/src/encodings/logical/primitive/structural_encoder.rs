@@ -4280,6 +4280,27 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
             tasks.extend(self.do_flush_streaming_dict(acc)?);
         }
 
+        // Keep buffered pages layout-homogeneous (e.g. never mix `Utf8` and
+        // `Utf8View` or `Binary` and `BinaryView` in one `do_flush` page, since
+        // constant detection and planar encoding dispatch on `arrays[0]`).
+        if self
+            .accumulation_queue
+            .buffered_arrays()
+            .first()
+            .is_some_and(|first| first.data_type() != array.data_type())
+            && let Some((arrays, flushed_row_number, flushed_num_rows)) =
+                self.accumulation_queue.flush()
+        {
+            let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+            self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+            tasks.extend(self.do_flush(
+                arrays,
+                flushed_repdefs,
+                flushed_row_number,
+                flushed_num_rows,
+            )?);
+        }
+
         let logical_leaf_bytes = match array.data_type() {
             DataType::Null => 0,
             DataType::Boolean => array.len().div_ceil(8) as u64,

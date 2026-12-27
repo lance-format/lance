@@ -3314,27 +3314,50 @@ impl DataBlock {
         }
 
         let mut encoded = match data_type {
-            DataType::Binary | DataType::Utf8 => arrow_binary_to_data_block(arrays, num_values, 32),
-            // View types have no Lance disk representation; cast to the classic offset layout.
-            DataType::Utf8View => {
-                let casted: Vec<ArrayRef> = arrays
+            // View types have no Lance disk representation; cast any view chunks
+            // to the classic offset layout (including when mixed with plain arrays
+            // in the same flushed page).
+            DataType::Binary | DataType::BinaryView => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Utf8)
-                            .expect("Utf8View to Utf8 cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::BinaryView))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::BinaryView) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Binary)
+                                    .expect("BinaryView to Binary cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
-            DataType::BinaryView => {
-                let casted: Vec<ArrayRef> = arrays
+            DataType::Utf8 | DataType::Utf8View => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Binary)
-                            .expect("BinaryView to Binary cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::Utf8View))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::Utf8View) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Utf8)
+                                    .expect("Utf8View to Utf8 cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
             DataType::LargeBinary | DataType::LargeUtf8 => {
                 arrow_binary_to_data_block(arrays, num_values, 64)

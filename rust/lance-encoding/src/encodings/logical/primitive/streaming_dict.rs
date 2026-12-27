@@ -465,6 +465,7 @@ fn fingerprint_prefilter_rejects(
     total_values: u64,
     max_dict_entries: u32,
     max_encoded_size: usize,
+    external_live_bytes: u64,
     config: &StreamingDictConfig,
 ) -> bool {
     let off_sz = config.offset_byte_width();
@@ -473,7 +474,25 @@ fn fingerprint_prefilter_rejects(
     if budget_entries == 0 {
         return true;
     }
-    let table_len = (budget_entries.clamp(16, MAX_FP_ENTRIES) * 2).next_power_of_two();
+    let headroom = config
+        .cache_bytes_per_column
+        .saturating_sub(external_live_bytes);
+    let desired_table_len = (budget_entries.clamp(16, MAX_FP_ENTRIES) * 2).next_power_of_two();
+    let desired_table_bytes = (desired_table_len * std::mem::size_of::<u64>()) as u64;
+    // Never let the pre-filter's temporary hash table push peak memory past
+    // `cache_bytes_per_column`; if headroom is tight, shrink or skip the
+    // optional pre-filter and let the exact peak-checked probe decide.
+    let table_len = if desired_table_bytes <= headroom {
+        desired_table_len
+    } else {
+        let max_slots = (headroom / std::mem::size_of::<u64>() as u64) as usize;
+        if max_slots < 32 {
+            return false;
+        }
+        // Largest power of two <= max_slots.
+        1usize << (usize::BITS - 1 - max_slots.leading_zeros())
+    };
+    let max_fp_entries = (table_len / 2).min(MAX_FP_ENTRIES);
     let mask = table_len - 1;
     let mut slots = vec![0u64; table_len];
     let mut distinct_fp_count = 0usize;
@@ -491,7 +510,7 @@ fn fingerprint_prefilter_rejects(
         loop {
             let existing = slots[slot];
             if existing == 0 {
-                if distinct_fp_count >= MAX_FP_ENTRIES {
+                if distinct_fp_count >= max_fp_entries {
                     // Hit the pre-filter's own table cap without proving impossibility;
                     // hand off to the exact full-value probe.
                     return FpAction::CapReached;
@@ -503,7 +522,9 @@ fn fingerprint_prefilter_rejects(
                 let encoded_lb = distinct_fp_bytes
                     .saturating_add(total_indices_bytes)
                     .saturating_add(offsets_bytes);
-                let mem_lb = (distinct_fp_bytes as u64).saturating_add(total_indices_bytes as u64);
+                let mem_lb = external_live_bytes
+                    .saturating_add(distinct_fp_bytes as u64)
+                    .saturating_add(total_indices_bytes as u64);
                 if distinct_fp_count > max_dict_entries as usize
                     || distinct_fp_bytes > config.max_dict_bytes
                     || encoded_lb > max_encoded_size
@@ -511,7 +532,7 @@ fn fingerprint_prefilter_rejects(
                 {
                     return FpAction::Reject;
                 }
-                return if distinct_fp_count >= MAX_FP_ENTRIES {
+                return if distinct_fp_count >= max_fp_entries {
                     FpAction::CapReached
                 } else {
                     FpAction::Continue
@@ -827,8 +848,54 @@ impl StreamingDictAccumulator {
             return Ok(None);
         }
 
-        let mut views = Vec::with_capacity(buffered_arrays.len() + 1);
-        let mut repdefs_ref = Vec::with_capacity(buffered_repdefs.len() + 1);
+        // `AccumulationQueue` retains `buffered_arrays` (plus its `Vec<ArrayRef>`
+        // slots) and `buffered_repdefs` (including retained validity backing
+        // buffers and spare `RawRepDef` capacity) until `try_from_chunks` returns
+        // `Ok(Some(_))`, so all of those bytes coexist with activation allocations.
+        let chunk_count = buffered_arrays.len().saturating_add(1);
+        let temp_views_bytes = (chunk_count.saturating_mul(
+            std::mem::size_of::<ByteArrayView<'_>>() + std::mem::size_of::<&RepDefBuilder>(),
+        )) as u64;
+        let buffered_arrays_bytes: u64 = buffered_arrays
+            .iter()
+            .map(|a| a.get_array_memory_size() as u64)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add(
+                (buffered_arrays
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ArrayRef>())) as u64,
+            );
+        let buffered_repdefs_struct_bytes = (buffered_repdefs
+            .len()
+            .saturating_mul(std::mem::size_of::<RepDefBuilder>()))
+            as u64;
+        let buffered_repdefs_retained_bytes: u64 = buffered_repdefs
+            .iter()
+            .map(RepDefBuilder::retained_heap_bytes)
+            .fold(0u64, u64::saturating_add);
+        // `take_repdefs` clones each buffered `RepDefBuilder` (sharing Arc-backed
+        // validity bitmaps, while allocating a new `Vec<RawRepDef>` per builder
+        // and a temporary `Vec<RepDefBuilder>`).
+        let cloned_buffered_layer_vec_bytes: u64 = buffered_repdefs
+            .iter()
+            .map(|rd| {
+                (rd.layer_count()
+                    .saturating_mul(RepDefBuilder::raw_layer_size())) as u64
+            })
+            .fold(0u64, u64::saturating_add);
+        let temp_owned_repdefs_bytes =
+            (chunk_count.saturating_mul(std::mem::size_of::<RepDefBuilder>())) as u64;
+
+        let pre_probe_live_bytes = buffered_arrays_bytes
+            .saturating_add(buffered_repdefs_struct_bytes)
+            .saturating_add(buffered_repdefs_retained_bytes)
+            .saturating_add(temp_views_bytes);
+        if pre_probe_live_bytes >= config.cache_bytes_per_column {
+            return Ok(None);
+        }
+
+        let mut views = Vec::with_capacity(chunk_count);
+        let mut repdefs_ref = Vec::with_capacity(chunk_count);
         let mut total_values = 0u64;
         let mut total_payload_bytes = 0u64;
         let mut total_raw_bytes = 0u64;
@@ -837,7 +904,9 @@ impl StreamingDictAccumulator {
         let mut layer_count = incoming_repdef.layer_count();
 
         for (arr, rd) in buffered_arrays.iter().zip(buffered_repdefs.iter()) {
-            if !rd.has_only_validity() {
+            // Preserve normal fallback for compatible alternate layouts such as
+            // `Utf8View`/`BinaryView` written into a `Utf8`/`Binary` column.
+            if !rd.has_only_validity() || arr.data_type() != &config.data_type {
                 return Ok(None);
             }
             let view = ByteArrayView::from_array(arr, &config.data_type)?;
@@ -850,7 +919,7 @@ impl StreamingDictAccumulator {
             views.push(view);
             repdefs_ref.push(rd);
         }
-        if !incoming_repdef.has_only_validity() {
+        if !incoming_repdef.has_only_validity() || incoming_array.data_type() != &config.data_type {
             return Ok(None);
         }
         let incoming_view = ByteArrayView::from_array(incoming_array, &config.data_type)?;
@@ -898,15 +967,44 @@ impl StreamingDictAccumulator {
             return Ok(None);
         }
 
-        // Zero-false-negative bounded fingerprint pre-filter.
+        // `plan_peak_and_caps` already charges `add_repdef_retained` (covering
+        // the Arc-shared validity bitmaps and one copy of each `RawRepDef` Vec),
+        // so `activation_external_bytes` charges the remaining coexisting queue
+        // and temporary allocations without double-counting shared validity Arcs.
+        let activation_external_bytes = buffered_arrays_bytes
+            .saturating_add(buffered_repdefs_struct_bytes)
+            .saturating_add(cloned_buffered_layer_vec_bytes)
+            .saturating_add(temp_views_bytes)
+            .saturating_add(temp_owned_repdefs_bytes);
+        if activation_external_bytes.saturating_add(add_repdef_retained)
+            >= config.cache_bytes_per_column
+        {
+            return Ok(None);
+        }
+
+        // Zero-false-negative bounded fingerprint pre-filter (capped to fit
+        // remaining headroom above `pre_probe_live_bytes`).
         if fingerprint_prefilter_rejects(
             &views,
             &repdefs_ref,
             total_values,
             max_dict_entries,
             max_encoded_size,
+            pre_probe_live_bytes,
             &config,
         ) {
+            return Ok(None);
+        }
+
+        // Verify the tiny empty accumulator shell itself fits in remaining headroom
+        // before allocating its initial interner and offset vectors.
+        let init_interner_entries = (max_dict_entries.min(64) as usize)
+            .min((total_values as usize).min(64))
+            .clamp(16, 1024);
+        let init_shell_bytes = (((init_interner_entries * 2).next_power_of_two()
+            * std::mem::size_of::<u32>())
+            + 16 * config.offset_byte_width()) as u64;
+        if pre_probe_live_bytes.saturating_add(init_shell_bytes) > config.cache_bytes_per_column {
             return Ok(None);
         }
 
@@ -944,8 +1042,9 @@ impl StreamingDictAccumulator {
             total_raw_bytes,
             add_repdef_retained,
             any_nulls,
+            activation_external_bytes,
             || {
-                let mut owned = Vec::with_capacity(buffered_repdefs.len() + 1);
+                let mut owned = Vec::with_capacity(chunk_count);
                 owned.extend(buffered_repdefs.iter().cloned());
                 owned.push(incoming_repdef.clone());
                 owned
@@ -965,7 +1064,9 @@ impl StreamingDictAccumulator {
         incoming_repdef: &RepDefBuilder,
         num_rows: u64,
     ) -> Result<bool> {
-        if !incoming_repdef.has_only_validity() {
+        if !incoming_repdef.has_only_validity()
+            || incoming_array.data_type() != &self.config.data_type
+        {
             return Ok(false);
         }
         let view = ByteArrayView::from_array(incoming_array, &self.config.data_type)?;
@@ -979,6 +1080,7 @@ impl StreamingDictAccumulator {
         if incoming_repdef.layer_count() > self.layer_count {
             return Ok(false);
         }
+        let temp_repdef_vec_bytes = std::mem::size_of::<RepDefBuilder>() as u64;
         let views = [view];
         let repdefs = [incoming_repdef];
         Ok(self.probe_and_commit_views(
@@ -988,6 +1090,7 @@ impl StreamingDictAccumulator {
             add_raw_bytes,
             add_repdef_retained,
             next_has_nulls,
+            temp_repdef_vec_bytes,
             || vec![incoming_repdef.clone()],
         ))
     }
@@ -1007,6 +1110,7 @@ impl StreamingDictAccumulator {
         add_raw_bytes: u64,
         add_repdef_retained: u64,
         next_has_any_nulls: bool,
+        external_live_bytes: u64,
         take_repdefs: impl FnOnce() -> Vec<RepDefBuilder>,
     ) -> bool {
         let Some(next_num_values) = self.num_values.checked_add(add_values) else {
@@ -1038,7 +1142,7 @@ impl StreamingDictAccumulator {
                 views.len(),
                 add_repdef_retained,
                 next_has_any_nulls,
-                base_indices_alloc as u64,
+                external_live_bytes.saturating_add(base_indices_alloc as u64),
             )
             .is_none()
         {
@@ -1140,7 +1244,8 @@ impl StreamingDictAccumulator {
             } else {
                 0
             };
-            let pre_ws = probe_workspace(batch_idx, entries, local)
+            let pre_ws = external_live_bytes
+                .saturating_add(probe_workspace(batch_idx, entries, local))
                 .saturating_add(local_init_bytes)
                 .saturating_add(local_grow_transient)
                 .saturating_add(entries_grow_transient);
@@ -1247,7 +1352,11 @@ impl StreamingDictAccumulator {
             return false;
         }
 
-        let ws = probe_workspace(&batch_indices, &new_entries, &local_interner);
+        let ws = external_live_bytes.saturating_add(probe_workspace(
+            &batch_indices,
+            &new_entries,
+            &local_interner,
+        ));
         let Some((_peak, plan)) = self.plan_peak_and_caps(
             new_dict_bytes,
             new_entries.len(),
@@ -1409,6 +1518,26 @@ mod tests {
         out
     }
 
+    fn exact_large_binary_array<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> ArrayRef {
+        let items: Vec<&'a [u8]> = values.into_iter().collect();
+        let total_bytes: usize = items.iter().map(|s| s.len()).sum();
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut offsets = Vec::with_capacity(items.len() + 1);
+        offsets.push(0i64);
+        for item in items {
+            data.extend_from_slice(item);
+            offsets.push(data.len() as i64);
+        }
+        Arc::new(
+            LargeBinaryArray::try_new(
+                OffsetBuffer::new(ScalarBuffer::from(offsets)),
+                Buffer::from(data),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
     fn repdef_from_array(arr: &ArrayRef) -> RepDefBuilder {
         let mut rd = RepDefBuilder::default();
         if let Some(nulls) = arr.nulls() {
@@ -1496,23 +1625,21 @@ mod tests {
 
     #[test]
     fn test_streaming_dict_prefilter_zero_false_negatives() {
-        // Periodic 88 + 88 rows x 44 KiB with 64 distinct values (period 64) under 6 MiB cache:
-        // must NOT suffer a false negative from sampling.
+        // Periodic 88 + 88 rows x 44 KiB with 64 distinct values (period 64):
+        // buffered queue (~3.8 MiB) + 64 distinct values (~2.8 MiB) fits inside 8 MiB
+        // and must NOT suffer a false negative from sampling.
         let distinct: Vec<Vec<u8>> = (0..64)
             .map(|i| make_pseudo_random_bytes(100 + i as u64, 44 * 1024))
             .collect();
-        let batch0: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-            (0..88).map(|i| distinct[i % 64].as_slice()),
-        ));
-        let batch1: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-            (0..88).map(|i| distinct[(88 + i) % 64].as_slice()),
-        ));
+        let batch0 = exact_large_binary_array((0..88).map(|i| distinct[i % 64].as_slice()));
+        let batch1 = exact_large_binary_array((0..88).map(|i| distinct[(88 + i) % 64].as_slice()));
         let rd0 = repdef_from_array(&batch0);
         let rd1 = repdef_from_array(&batch1);
-        let cfg = test_config(DataType::LargeBinary, 6 << 20);
+        let periodic_budget = 8 << 20;
+        let cfg = test_config(DataType::LargeBinary, periodic_budget);
         let acc = StreamingDictAccumulator::try_from_chunks(
             cfg,
-            &[batch0],
+            std::slice::from_ref(&batch0),
             &[rd0],
             &batch1,
             &rd1,
@@ -1522,26 +1649,38 @@ mod tests {
         .unwrap()
         .expect("88+88 period-64 wide candidate must activate without false negative");
         assert_eq!(acc.distinct_count(), 64);
-        assert!(acc.accounted_memory_bytes() <= 6 << 20);
+        assert!(
+            (batch0.get_array_memory_size() as u64).saturating_add(acc.accounted_memory_bytes())
+                <= periodic_budget
+        );
 
-        // Adjacent equal pairs (64 + 64 rows x 96 KiB, 64 distinct values): must activate.
+        // Adjacent equal pairs (64 + 64 rows x 96 KiB, 32 distinct values):
+        // buffered queue (~6 MiB) + 32 distinct values (~3 MiB) fits inside 12 MiB and activates.
         let pairs: Vec<Vec<u8>> = (0..32)
             .map(|i| make_pseudo_random_bytes(500 + i as u64, 96 * 1024))
             .collect();
-        let p0: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-            (0..64).map(|i| pairs[(i / 2) % 32].as_slice()),
-        ));
-        let p1: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-            (0..64).map(|i| pairs[(i / 2) % 32].as_slice()),
-        ));
+        let p0 = exact_large_binary_array((0..64).map(|i| pairs[(i / 2) % 32].as_slice()));
+        let p1 = exact_large_binary_array((0..64).map(|i| pairs[(i / 2) % 32].as_slice()));
         let prd0 = repdef_from_array(&p0);
         let prd1 = repdef_from_array(&p1);
-        let pcfg = test_config(DataType::LargeBinary, 6 << 20);
-        let pacc =
-            StreamingDictAccumulator::try_from_chunks(pcfg, &[p0], &[prd0], &p1, &prd1, 0, 128)
-                .unwrap()
-                .expect("adjacent-pair wide candidate must activate");
+        let pair_budget = 12 << 20;
+        let pcfg = test_config(DataType::LargeBinary, pair_budget);
+        let pacc = StreamingDictAccumulator::try_from_chunks(
+            pcfg,
+            std::slice::from_ref(&p0),
+            &[prd0],
+            &p1,
+            &prd1,
+            0,
+            128,
+        )
+        .unwrap()
+        .expect("adjacent-pair wide candidate must activate");
         assert_eq!(pacc.distinct_count(), 32);
+        assert!(
+            (p0.get_array_memory_size() as u64).saturating_add(pacc.accounted_memory_bytes())
+                <= pair_budget
+        );
 
         // Shared 64-byte prefix + 64-byte suffix with unique middles: fingerprint collides,
         // so pre-filter MUST NOT reject falsely, and full-value exact interner cleanly rejects
@@ -1789,5 +1928,221 @@ mod tests {
         assert!(!acc.try_append(&mixed_chunk, &mixed_rd, 32).unwrap());
         assert_eq!(acc.num_values, 16);
         assert_eq!(acc.distinct_count(), 2);
+    }
+
+    #[test]
+    fn test_streaming_dict_view_type_fallback_no_error() {
+        use arrow_array::{BinaryViewArray, StringViewArray};
+
+        let s0 = "a".repeat(64 * 1024);
+        let s1 = "b".repeat(64 * 1024);
+        let utf8_arr: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..8).map(|i| if i % 2 == 0 { s0.as_str() } else { s1.as_str() }),
+        ));
+        let utf8_view_arr: ArrayRef = Arc::new(StringViewArray::from_iter_values(
+            (0..8).map(|i| if i % 2 == 0 { s0.as_str() } else { s1.as_str() }),
+        ));
+        let utf8_rd = repdef_from_array(&utf8_arr);
+        let utf8_view_rd = repdef_from_array(&utf8_view_arr);
+        let utf8_cfg = test_config(DataType::Utf8, 256 * 1024);
+
+        // Activation with Utf8View (either incoming or buffered) must return Ok(None), not Err.
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                utf8_cfg.clone(),
+                &[],
+                &[],
+                &utf8_view_arr,
+                &utf8_view_rd,
+                0,
+                8,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                utf8_cfg.clone(),
+                std::slice::from_ref(&utf8_view_arr),
+                std::slice::from_ref(&utf8_view_rd),
+                &utf8_arr,
+                &utf8_rd,
+                0,
+                16,
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Appending Utf8View to an active Utf8 accumulator must return Ok(false), leaving acc intact.
+        let mut utf8_acc = StreamingDictAccumulator::try_from_chunks(
+            utf8_cfg,
+            &[],
+            &[],
+            &utf8_arr,
+            &utf8_rd,
+            0,
+            8,
+        )
+        .unwrap()
+        .expect("utf8 activation should succeed");
+        assert!(
+            !utf8_acc
+                .try_append(&utf8_view_arr, &utf8_view_rd, 8)
+                .unwrap()
+        );
+        assert_eq!(utf8_acc.num_values, 8);
+        assert_eq!(utf8_acc.distinct_count(), 2);
+
+        // Same checks for Binary / BinaryView.
+        let b0 = make_pseudo_random_bytes(501, 64 * 1024);
+        let b1 = make_pseudo_random_bytes(502, 64 * 1024);
+        let bin_arr: ArrayRef = Arc::new(BinaryArray::from_iter_values((0..8).map(|i| {
+            if i % 2 == 0 {
+                b0.as_slice()
+            } else {
+                b1.as_slice()
+            }
+        })));
+        let bin_view_arr: ArrayRef = Arc::new(BinaryViewArray::from_iter_values((0..8).map(|i| {
+            if i % 2 == 0 {
+                b0.as_slice()
+            } else {
+                b1.as_slice()
+            }
+        })));
+        let bin_rd = repdef_from_array(&bin_arr);
+        let bin_view_rd = repdef_from_array(&bin_view_arr);
+        let bin_cfg = test_config(DataType::Binary, 256 * 1024);
+
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                bin_cfg.clone(),
+                &[],
+                &[],
+                &bin_view_arr,
+                &bin_view_rd,
+                0,
+                8,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut bin_acc =
+            StreamingDictAccumulator::try_from_chunks(bin_cfg, &[], &[], &bin_arr, &bin_rd, 0, 8)
+                .unwrap()
+                .expect("binary activation should succeed");
+        assert!(!bin_acc.try_append(&bin_view_arr, &bin_view_rd, 8).unwrap());
+        assert_eq!(bin_acc.num_values, 8);
+        assert_eq!(bin_acc.distinct_count(), 2);
+    }
+
+    #[test]
+    fn test_streaming_dict_activation_charges_buffered_queue_memory() {
+        // 8 MiB cache with 15 buffered distinct 512 KiB values (~7.5 MiB exact capacity)
+        // followed by the same 15 values (~7.5 MiB): keeping the buffered queue alive
+        // while copying all 7.5 MiB into `dict_data` would reach ~15 MiB > 8 MiB and
+        // must be rejected AFTER passing the initial `pre_probe_live_bytes < budget` check.
+        let budget = 8 << 20;
+        let vals: Vec<Vec<u8>> = (0..15)
+            .map(|i| make_pseudo_random_bytes(2000 + i as u64, 512 * 1024))
+            .collect();
+        let buffered = exact_large_binary_array(vals.iter().map(Vec::as_slice));
+        let incoming = exact_large_binary_array(vals.iter().map(Vec::as_slice));
+        assert!(
+            (buffered.get_array_memory_size() as u64) < budget - (256 * 1024),
+            "precondition: exact-capacity buffered array must be strictly < 8 MiB (got {})",
+            buffered.get_array_memory_size()
+        );
+        let buffered_rd = repdef_from_array(&buffered);
+        let incoming_rd = repdef_from_array(&incoming);
+        let cfg = test_config(DataType::LargeBinary, budget);
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                cfg,
+                std::slice::from_ref(&buffered),
+                std::slice::from_ref(&buffered_rd),
+                &incoming,
+                &incoming_rd,
+                0,
+                30,
+            )
+            .unwrap()
+            .is_none(),
+            "buffered queue (~7.5 MiB) + copied dict (~7.5 MiB) exceeds 8 MiB cache"
+        );
+
+        // Positive control: 4 MiB buffered of 2 distinct 256 KiB values (~512 KiB dict)
+        // under a 6 MiB cache fits strictly within 6 MiB even while buffered arrays coexist.
+        let tight_budget = 6 << 20;
+        let d0 = make_pseudo_random_bytes(3001, 256 * 1024);
+        let d1 = make_pseudo_random_bytes(3002, 256 * 1024);
+        let buf4m = exact_large_binary_array((0..16).map(|i| {
+            if i % 2 == 0 {
+                d0.as_slice()
+            } else {
+                d1.as_slice()
+            }
+        }));
+        let inc4m = exact_large_binary_array((0..16).map(|i| {
+            if i % 2 == 0 {
+                d0.as_slice()
+            } else {
+                d1.as_slice()
+            }
+        }));
+        let buf4m_rd = repdef_from_array(&buf4m);
+        let inc4m_rd = repdef_from_array(&inc4m);
+        let tight_cfg = test_config(DataType::LargeBinary, tight_budget);
+        let acc = StreamingDictAccumulator::try_from_chunks(
+            tight_cfg,
+            std::slice::from_ref(&buf4m),
+            std::slice::from_ref(&buf4m_rd),
+            &inc4m,
+            &inc4m_rd,
+            0,
+            32,
+        )
+        .unwrap()
+        .expect("4 MiB buffered + 512 KiB dict fits inside 6 MiB cache");
+        let combined =
+            (buf4m.get_array_memory_size() as u64).saturating_add(acc.accounted_memory_bytes());
+        assert!(
+            combined <= tight_budget,
+            "buffered + accounted {} exceeded budget {}",
+            combined,
+            tight_budget
+        );
+
+        // Tight 64 KiB cache with exact ~60 KiB buffered and 4,096 incoming repeated 256 B
+        // values: passes initial guard (< 64 KiB), caps fingerprint pre-filter slots to fit
+        // remaining headroom instead of allocating 32 KiB, and rejects cleanly because
+        // 60 KiB buffered + 16 KiB indices > 64 KiB.
+        let min_budget = MIN_STREAMING_DICT_CACHE_BYTES; // 64 KiB
+        let b256 = make_pseudo_random_bytes(4001, 256);
+        let buf60k = exact_large_binary_array((0..235).map(|_| b256.as_slice()));
+        let inc4k = exact_large_binary_array((0..4096).map(|_| b256.as_slice()));
+        assert!(
+            (buf60k.get_array_memory_size() as u64) < min_budget - 2048,
+            "precondition: exact-capacity buffered array must be strictly < 62 KiB (got {})",
+            buf60k.get_array_memory_size()
+        );
+        let buf60k_rd = repdef_from_array(&buf60k);
+        let inc4k_rd = repdef_from_array(&inc4k);
+        let min_cfg = test_config(DataType::LargeBinary, min_budget);
+        assert!(
+            StreamingDictAccumulator::try_from_chunks(
+                min_cfg,
+                std::slice::from_ref(&buf60k),
+                std::slice::from_ref(&buf60k_rd),
+                &inc4k,
+                &inc4k_rd,
+                0,
+                235 + 4096,
+            )
+            .unwrap()
+            .is_none(),
+            "60 KiB buffered + 4,096 indices exceeds 64 KiB cache"
+        );
     }
 }
