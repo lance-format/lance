@@ -28,6 +28,27 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Conditional merge updates now apply duplicate handling before the update
+  condition in both indexed and plan execution. The default `Fail` policy
+  rejects multiple source rows matching the same target row even when their
+  update conditions are false or NULL. With `FirstSeen`, a rejected first row
+  still consumes its key; a later row cannot update that target.
+
+    This affects Python's `when_matched_update_all(condition=...)`, Java's
+    `MergeInsertParams.withMatchedUpdateIf(...)`, and Rust's
+    `WhenMatched::UpdateIf` / `WhenMatched::UpdateIfExpr`, including calls through
+    `StagedMergeInsertBuilder::when_matched`.
+
+    If you relied on the condition to skip duplicate matches, select one source
+    row per join key before merging. For versioned upserts, select the greatest
+    version with a deterministic tie breaker, then retain the update condition
+    to reject stale writes. Python's builder uses `Fail`, so deduplicate its
+    input before execution. Java and Rust callers can instead order the source
+    by the desired priority and explicitly select `FirstSeen`, using
+    `withSourceDedupeBehavior(MergeInsertParams.SourceDedupeBehavior.FirstSeen)`
+    or `source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)`, respectively.
+    The update condition is evaluated only after selecting the first row.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
