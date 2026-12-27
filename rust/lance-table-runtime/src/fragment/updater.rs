@@ -9,7 +9,7 @@ use std::{
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use futures::{StreamExt, TryStreamExt, join};
+use futures::{StreamExt, TryStreamExt, join, stream::FuturesOrdered};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::list_merge_check::ListMergeCheck;
 use lance_core::datatypes::{
@@ -488,6 +488,74 @@ impl Updater {
                 Ok(self.last_input.as_ref())
             }
         }
+    }
+
+    /// Map complete input batches concurrently, then update them in input order.
+    ///
+    /// The caller must bound `concurrency` by the retained input and output memory
+    /// budget. Batch boundaries and deletion restoration are identical to calling
+    /// `next` and `update` serially. This requires V2 files and no outstanding input batch.
+    #[doc(hidden)]
+    pub async fn map_batches<F>(&mut self, mapper: Arc<F>, concurrency: usize) -> Result<()>
+    where
+        F: Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static + ?Sized,
+    {
+        if concurrency == 0
+            || self.last_input.is_some()
+            || self.prefetched_input.is_some()
+            || self.finished
+        {
+            return Err(Error::invalid_input(
+                "Fragment Updater: map_batches requires no pending batch and positive concurrency",
+            ));
+        }
+        if self.is_legacy_v1() {
+            return Err(Error::not_supported(
+                "Fragment Updater: parallel batch mapping requires V2 input and output",
+            ));
+        }
+        let mut input = std::mem::replace(&mut self.input_stream, futures::stream::empty().boxed());
+        let mut pending = FuturesOrdered::new();
+        let mut exhausted = false;
+        let result = async {
+            loop {
+                while !exhausted && pending.len() < concurrency {
+                    let Some(task) = input.next().await else {
+                        exhausted = true;
+                        break;
+                    };
+                    let mapper = Arc::clone(&mapper);
+                    pending.push_back(async move {
+                        let batch = task.task.await?;
+                        // User mappers can perform I/O or acquire locks. They must
+                        // not occupy Lance's pure-CPU pool while doing so.
+                        tokio::task::spawn_blocking(move || {
+                            let output = mapper(&batch)?;
+                            Ok::<_, Error>((batch, output, task.num_rows))
+                        })
+                        .await
+                        .map_err(Error::from)?
+                    });
+                }
+                let Some(mapped) = pending.next().await else {
+                    break;
+                };
+                let (batch, output, physical_rows) = mapped?;
+                self.last_input = Some(batch);
+                self.current_batch_physical_rows = Some(physical_rows);
+                self.update(output).await?;
+            }
+            // Reuse the terminal deletion-integrity check from the serial API.
+            self.next().await?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            // Join started mappers before the caller cleans up its writer; never
+            // schedule another input after failure.
+            while pending.next().await.is_some() {}
+        }
+        result
     }
 
     /// Create a new Writer for new columns.

@@ -24,7 +24,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch, RecordBatchReader};
 use arrow_buffer::NullBuffer;
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
-use arrow_schema::{DataType, Field as ArrowField, IntervalUnit, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::common::Column;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::Expr;
@@ -50,8 +50,8 @@ use lance_encoding::constants::{
     MINICHUNK_SIZE_META_KEY, PACKED_STRUCT_LEGACY_META_KEY, PACKED_STRUCT_META_KEY,
     RLE_THRESHOLD_META_KEY, STRUCTURAL_ENCODING_META_KEY,
 };
+#[cfg(test)]
 use lance_file::version::ConcreteFileVersion;
-use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{
@@ -59,17 +59,21 @@ use lance_table::format::{
     plan_metadata_alter_columns,
 };
 use lance_table::system_index::mem_wal::UnsupportedSchemaChange;
-use lance_table_runtime::fragment::{
-    writer_default_data_cache_bytes, writer_options_for_memory_budget,
-};
 
 pub use lance_table::format::ColumnAlteration;
 
 mod blob_copy;
 mod cast;
+mod concurrency;
 pub mod optimize;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
+#[cfg(test)]
+use concurrency::ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES;
+use concurrency::{
+    AddColumnsConcurrencyPlan, add_columns_memory_budget_bytes, plan_add_columns_concurrency,
+    sql_mapper_parallelism,
+};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
 
 /// Field metadata that declares the unenforced primary and clustering keys.
@@ -518,6 +522,7 @@ pub(super) async fn add_columns_to_fragments(
                     .map(|cache| (cache, output_schema.clone())),
                 None,
                 Some(output_schema.as_ref()),
+                1,
             )
             .await?;
             Result::Ok((output_schema, result.fragments, result.fragments_to_cleanup))
@@ -552,6 +557,8 @@ pub(super) async fn add_columns_to_fragments(
                 })
                 .collect::<Vec<_>>();
             let read_schema = Arc::new(arrow_schema.project(&indices)?);
+            let mapper_limit =
+                sql_mapper_parallelism(&exprs, &read_schema.as_ref().clone().try_into()?);
             // Need to re-create the planner with the read schema because physical
             // expressions use positional column references.
             let planner = Planner::new(read_schema.clone());
@@ -615,6 +622,7 @@ pub(super) async fn add_columns_to_fragments(
                 None,
                 None,
                 Some(output_schema.as_ref()),
+                mapper_limit,
             )
             .await?;
             Ok((output_schema, result.fragments, result.fragments_to_cleanup))
@@ -1040,7 +1048,7 @@ async fn add_columns_parallelism(
     fragments: &[FileFragment],
     read_columns: Option<&[String]>,
 ) -> Result<usize> {
-    let [first, _, ..] = fragments else {
+    let Some(first) = fragments.first() else {
         return Ok(1);
     };
     let dataset = first.dataset();
@@ -1090,214 +1098,7 @@ async fn add_columns_parallelism(
     Ok(limit)
 }
 
-const ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
-const ADD_COLUMNS_MIN_UPDATER_OVERHEAD_BYTES: u64 = 256 * 1024;
-const ADD_COLUMNS_MIN_WRITER_CACHE_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone)]
-struct AddColumnsConcurrencyPlan {
-    parallelism: usize,
-    file_writer_options: Option<FileWriterOptions>,
-}
-
-impl AddColumnsConcurrencyPlan {
-    fn serial() -> Self {
-        Self {
-            parallelism: 1,
-            file_writer_options: None,
-        }
-    }
-}
-
-fn add_columns_memory_budget_bytes(cgroup_limit: Option<u64>) -> u64 {
-    match lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit) {
-        Some(limit) => (limit / 8).min(ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES),
-        None => ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
-    }
-}
-
-fn fixed_width_field_row_bytes(field: &ArrowField, enclosing_nullable: bool) -> Option<u64> {
-    if let Some(ext_name) = field.metadata().get(ARROW_EXT_NAME_KEY)
-        && ext_name != lance_arrow::bfloat16::BFLOAT16_EXT_NAME
-    {
-        return None;
-    }
-    if lance_core::datatypes::Field::try_from(field)
-        .ok()
-        .is_some_and(|f| f.is_blob())
-    {
-        return None;
-    }
-    let nullable = enclosing_nullable || field.is_nullable();
-    let base: u64 = match field.data_type() {
-        DataType::Null => 0,
-        DataType::Boolean => return Some(if nullable { 2 } else { 1 }),
-        DataType::Int8 | DataType::UInt8 => return Some(if nullable { 3 } else { 1 }),
-        DataType::Int16 | DataType::UInt16 | DataType::Float16 => 2,
-        DataType::Int32
-        | DataType::UInt32
-        | DataType::Float32
-        | DataType::Date32
-        | DataType::Time32(_)
-        | DataType::Interval(IntervalUnit::YearMonth)
-        | DataType::Decimal32(_, _) => 4,
-        DataType::Int64
-        | DataType::UInt64
-        | DataType::Float64
-        | DataType::Date64
-        | DataType::Time64(_)
-        | DataType::Timestamp(_, _)
-        | DataType::Duration(_)
-        | DataType::Interval(IntervalUnit::DayTime)
-        | DataType::Decimal64(_, _) => 8,
-        DataType::Decimal128(_, _) | DataType::Interval(IntervalUnit::MonthDayNano) => 16,
-        DataType::Decimal256(_, _) => 32,
-        DataType::FixedSizeBinary(width) => u64::try_from(*width).ok()?,
-        DataType::FixedSizeList(item, len) => {
-            let len = u64::try_from(*len).ok()?;
-            let elem_bytes = fixed_width_field_row_bytes(item.as_ref(), nullable)?;
-            elem_bytes.checked_mul(len)?
-        }
-        DataType::Struct(children) => {
-            let mut sum = 0u64;
-            for child in children {
-                sum = sum.checked_add(fixed_width_field_row_bytes(child.as_ref(), nullable)?)?;
-            }
-            sum
-        }
-        _ => return None,
-    };
-    base.checked_add(u64::from(nullable))
-}
-
-fn fixed_width_schema_row_bytes(schema: &ArrowSchema) -> Option<u64> {
-    let mut total = 0u64;
-    for field in schema.fields() {
-        total = total.checked_add(fixed_width_field_row_bytes(field.as_ref(), false)?)?;
-    }
-    Some(total)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_add_columns_concurrency(
-    io_limit: usize,
-    memory_budget: u64,
-    write_version: ConcreteFileVersion,
-    fragments: &[FileFragment],
-    read_schema: &ArrowSchema,
-    output_schema: Option<&ArrowSchema>,
-    write_schema: Option<&Schema>,
-    batch_size: Option<u32>,
-) -> AddColumnsConcurrencyPlan {
-    if io_limit <= 1 || fragments.len() <= 1 || write_version == ConcreteFileVersion::V1 {
-        return AddColumnsConcurrencyPlan::serial();
-    }
-    let Some(output_schema) = output_schema.filter(|s| !s.fields().is_empty()) else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let Some(write_schema) = write_schema else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let (Some(input_row_bytes), Some(output_row_bytes)) = (
-        fixed_width_schema_row_bytes(read_schema),
-        fixed_width_schema_row_bytes(output_schema),
-    ) else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let mut max_frag_rows = 0u64;
-    let mut any_deletion_files = false;
-    for fragment in fragments {
-        let meta = fragment.metadata();
-        let Some(rows) = meta.physical_rows else {
-            return AddColumnsConcurrencyPlan::serial();
-        };
-        if meta
-            .referenced_lance_files()
-            .any(|file| !matches!(file.file_version(), Ok(v) if v != ConcreteFileVersion::V1))
-        {
-            return AddColumnsConcurrencyPlan::serial();
-        }
-        any_deletion_files |= meta.deletion_file.is_some();
-        max_frag_rows = max_frag_rows.max(rows as u64);
-    }
-
-    let effective_batch_rows = u64::from(batch_size.unwrap_or_else(|| {
-        u32::try_from(super::scanner::get_default_batch_size().unwrap_or(1024)).unwrap_or(u32::MAX)
-    }))
-    .max(1)
-    .min(max_frag_rows.max(1));
-    // Account for retained decoded and encoded input pages across the fragment,
-    // not just the row batch delivered to the mapper.
-    let Some(retained_input_bytes) = max_frag_rows
-        .checked_mul(input_row_bytes)
-        .and_then(|bytes| bytes.checked_mul(2))
-    else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let deletion_state_bytes = if any_deletion_files {
-        let Some(bytes) = max_frag_rows.checked_mul(4) else {
-            return AddColumnsConcurrencyPlan::serial();
-        };
-        bytes
-    } else {
-        0
-    };
-    let Some(output_batch_bytes) = effective_batch_rows
-        .checked_mul(output_row_bytes)
-        .and_then(|bytes| bytes.checked_mul(2))
-    else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let Some(max_frag_output_bytes) = max_frag_rows.checked_mul(output_row_bytes) else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let Some(est_file_bytes) = max_frag_output_bytes.checked_add(64 * 1024) else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let initial_upload = lance_io::object_writer::initial_upload_size() as u64;
-    let upload_bytes = if est_file_bytes <= initial_upload {
-        est_file_bytes
-    } else {
-        lance_io::object_writer::upload_memory_bound_bytes(est_file_bytes, false)
-            .min(est_file_bytes)
-    };
-    let Some(base_per_updater) = ADD_COLUMNS_MIN_UPDATER_OVERHEAD_BYTES
-        .checked_add(retained_input_bytes)
-        .and_then(|bytes| bytes.checked_add(deletion_state_bytes))
-        .and_then(|bytes| bytes.checked_add(output_batch_bytes))
-        .and_then(|bytes| bytes.checked_add(upload_bytes))
-    else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    let default_writer_cache = writer_default_data_cache_bytes(write_version, write_schema);
-    let min_encoder_cache = default_writer_cache
-        .min(output_batch_bytes.max(max_frag_output_bytes.min(ADD_COLUMNS_MIN_WRITER_CACHE_BYTES)));
-    let Some(per_updater_floor) = base_per_updater.checked_add(min_encoder_cache) else {
-        return AddColumnsConcurrencyPlan::serial();
-    };
-    if per_updater_floor == 0 {
-        return AddColumnsConcurrencyPlan::serial();
-    }
-    let max_by_memory = usize::try_from(memory_budget / per_updater_floor).unwrap_or(usize::MAX);
-    let parallelism = io_limit.min(max_by_memory).min(fragments.len()).max(1);
-    if parallelism <= 1 {
-        return AddColumnsConcurrencyPlan::serial();
-    }
-    let per_updater_writer_budget = (memory_budget / (parallelism as u64))
-        .saturating_sub(base_per_updater)
-        .max(1);
-    let file_writer_options = Some(writer_options_for_memory_budget(
-        write_version,
-        write_schema,
-        per_updater_writer_budget,
-    ));
-    AddColumnsConcurrencyPlan {
-        parallelism,
-        file_writer_options,
-    }
-}
-
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 async fn add_columns_impl(
     fragments: &[FileFragment],
     read_columns: Option<Vec<String>>,
@@ -1306,6 +1107,7 @@ async fn add_columns_impl(
     result_cache: Option<(Arc<dyn UDFCheckpointStore>, Arc<ArrowSchema>)>,
     schemas: Option<(Schema, Schema)>,
     output_schema: Option<&ArrowSchema>,
+    mapper_limit: usize,
 ) -> Result<AddColumnFragments> {
     let Some(first) = fragments.first() else {
         return Ok(AddColumnFragments {
@@ -1314,6 +1116,7 @@ async fn add_columns_impl(
         });
     };
     let read_columns_ref = read_columns.as_deref();
+    let mapper: Arc<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync> = Arc::from(mapper);
     let mapper_ref = mapper.as_ref();
     // Casts supply their own schemas. For SQL and UDFs, match add_columns_input_schema:
     // only Blob v2 fields become descriptors, even when both versions coexist.
@@ -1361,6 +1164,7 @@ async fn add_columns_impl(
         let write_version = dataset.manifest.data_storage_format.lance_file_format();
         plan_add_columns_concurrency(
             io_limit,
+            mapper_limit,
             add_columns_memory_budget_bytes(lance_core::memory::cgroup_memory_limit_bytes()),
             write_version,
             fragments,
@@ -1371,6 +1175,7 @@ async fn add_columns_impl(
         )
     };
     let parallelism = plan.parallelism;
+    let mapper_parallelism = plan.mapper_parallelism;
     let file_writer_options = plan.file_writer_options;
 
     // Share one primary scheduler and one per-base scheduler cache across all
@@ -1455,63 +1260,77 @@ async fn add_columns_impl(
             if is_aborted() {
                 return Ok(None);
             }
-            // TODO: the structure of the updater prevents batch-level parallelism here,
-            //       but there is no reason why we couldn't do this in parallel.
-            while let Some(batch) = updater.next().await? {
+            if mapper_parallelism > 1 && !updater.is_legacy_v1() {
+                let mapper = Arc::clone(&mapper);
+                let abort = Arc::clone(&abort);
+                let mapper = Arc::new(move |batch: &RecordBatch| {
+                    if abort.load(Ordering::Acquire) {
+                        return Err(Error::internal("add_columns mapping was aborted"));
+                    }
+                    mapper(batch)
+                });
+                let result = updater.map_batches(mapper, mapper_parallelism).await;
                 if is_aborted() {
                     return Ok(None);
                 }
-                let batch_info = BatchInfo {
-                    fragment_id: fragment.id() as u32,
-                    batch_index,
-                };
+                result?;
+            } else {
+                while let Some(batch) = updater.next().await? {
+                    if is_aborted() {
+                        return Ok(None);
+                    }
+                    let batch_info = BatchInfo {
+                        fragment_id: fragment.id() as u32,
+                        batch_index,
+                    };
 
-                let new_batch = if let Some((cache, context)) = &result_cache {
-                    if let Some(mut cached) = cache.get_batch(&batch_info)? {
-                        let previous = validate_checkpoint_context(
-                            cached.schema().metadata().get(UDF_CHECKPOINT_CONTEXT),
-                            context,
-                            fragment.id() as u64,
-                        )?;
-                        cached.schema_metadata_mut().remove(UDF_CHECKPOINT_CONTEXT);
-                        if let Some(previous) = previous {
+                    let new_batch = if let Some((cache, context)) = &result_cache {
+                        if let Some(mut cached) = cache.get_batch(&batch_info)? {
+                            let previous = validate_checkpoint_context(
+                                cached.schema().metadata().get(UDF_CHECKPOINT_CONTEXT),
+                                context,
+                                fragment.id() as u64,
+                            )?;
+                            cached.schema_metadata_mut().remove(UDF_CHECKPOINT_CONTEXT);
+                            if let Some(previous) = previous {
+                                cached
+                                    .schema_metadata_mut()
+                                    .insert(UDF_CHECKPOINT_CONTEXT.to_owned(), previous);
+                            }
+                            if cached.num_rows() != batch.num_rows() {
+                                return Err(Error::invalid_input(format!(
+                                    "UDF checkpoint for fragment {}, batch {} is incompatible: \
+                                 cached rows {}, input rows {}",
+                                    fragment.id(),
+                                    batch_index,
+                                    cached.num_rows(),
+                                    batch.num_rows()
+                                )));
+                            }
+                            cached
+                        } else {
+                            let new_batch = mapper_ref(batch)?;
+                            let mut cached = new_batch.clone();
+                            let marker = serde_json::to_string(&(
+                                context,
+                                cached.schema().metadata().get(UDF_CHECKPOINT_CONTEXT),
+                            ))?;
                             cached
                                 .schema_metadata_mut()
-                                .insert(UDF_CHECKPOINT_CONTEXT.to_owned(), previous);
+                                .insert(UDF_CHECKPOINT_CONTEXT.to_owned(), marker);
+                            cache.insert_batch(batch_info, cached)?;
+                            new_batch
                         }
-                        if cached.num_rows() != batch.num_rows() {
-                            return Err(Error::invalid_input(format!(
-                                "UDF checkpoint for fragment {}, batch {} is incompatible: \
-                                 cached rows {}, input rows {}",
-                                fragment.id(),
-                                batch_index,
-                                cached.num_rows(),
-                                batch.num_rows()
-                            )));
-                        }
-                        cached
                     } else {
-                        let new_batch = mapper_ref(batch)?;
-                        let mut cached = new_batch.clone();
-                        let marker = serde_json::to_string(&(
-                            context,
-                            cached.schema().metadata().get(UDF_CHECKPOINT_CONTEXT),
-                        ))?;
-                        cached
-                            .schema_metadata_mut()
-                            .insert(UDF_CHECKPOINT_CONTEXT.to_owned(), marker);
-                        cache.insert_batch(batch_info, cached)?;
-                        new_batch
-                    }
-                } else {
-                    mapper_ref(batch)?
-                };
+                        mapper_ref(batch)?
+                    };
 
-                if is_aborted() {
-                    return Ok(None);
+                    if is_aborted() {
+                        return Ok(None);
+                    }
+                    updater.update(new_batch).await?;
+                    batch_index += 1;
                 }
-                updater.update(new_batch).await?;
-                batch_index += 1;
             }
 
             if is_aborted() {
@@ -2021,6 +1840,7 @@ pub(super) async fn alter_columns(
             None,
             Some((new_col_schema, new_schema.clone())),
             None,
+            1,
         )
         .await?;
 
@@ -3168,6 +2988,87 @@ mod test {
             .await?;
         assert_eq!(&result["d"], &batch["d"]);
         assert_eq!(result["j"].as_primitive::<Int32Type>().values(), &[1, 2, 3]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_add_columns_preserves_single_fragment_udf_order() -> Result<()> {
+        let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]))?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            None,
+        )
+        .await?;
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let mapper = move |batch: &RecordBatch| {
+            observed
+                .lock()
+                .unwrap()
+                .push(batch["id"].as_primitive::<Int32Type>().value(0));
+            let values = batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .map(|id| id + 100)
+                .collect::<Vec<_>>();
+            Ok(record_batch!(("value", Int32, values))?)
+        };
+        dataset
+            .add_columns(
+                NewColumnTransform::BatchUDF(BatchUDF {
+                    mapper: Box::new(mapper),
+                    output_schema: Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                        "value",
+                        DataType::Int32,
+                        true,
+                    )])),
+                    result_checkpoint: None,
+                }),
+                None,
+                Some(2),
+            )
+            .await?;
+        assert_eq!(*calls.lock().unwrap(), [0, 2, 4, 6]);
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![
+                    ("sql_value".into(), "id + 100".into()),
+                    ("sql_copy".into(), "id".into()),
+                    ("sql_literal".into(), "100".into()),
+                ]),
+                None,
+                Some(2),
+            )
+            .await?;
+        let result = dataset.scan().try_into_batch().await?;
+        assert_eq!(
+            result["value"].as_primitive::<Int32Type>().values(),
+            &[100, 101, 102, 103, 104, 105, 106, 107]
+        );
+        assert_eq!(result["value"].as_ref(), result["sql_value"].as_ref());
+        assert_eq!(result["sql_copy"].as_ref(), batch["id"].as_ref());
+        assert_eq!(
+            result["sql_literal"]
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values(),
+            &[100; 8]
+        );
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("sql_abs".into(), "abs(id - 4)".into())]),
+                None,
+                Some(2),
+            )
+            .await?;
+        let result = dataset.scan().try_into_batch().await?;
+        assert_eq!(
+            result["sql_abs"]
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values(),
+            &[4, 3, 2, 1, 0, 1, 2, 3]
+        );
         Ok(())
     }
 
@@ -5541,6 +5442,7 @@ mod test {
             None,
             None,
             Some(checkpoint_schema.as_ref()),
+            1,
         )
         .await?;
         let mut cached_fragment = checkpoint_result.fragments[0].clone();
@@ -10404,6 +10306,7 @@ mod test {
         let var_write = Schema::try_from(&var_out).unwrap();
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &small_frags,
@@ -10417,8 +10320,24 @@ mod test {
 
         let fixed_out = ArrowSchema::new(vec![ArrowField::new("c", DataType::Int32, false)]);
         let fixed_write = Schema::try_from(&fixed_out).unwrap();
+        let single = plan_add_columns_concurrency(
+            64,
+            4,
+            ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
+            ConcreteFileVersion::V2_1,
+            &small_frags[..1],
+            &fixed_read,
+            Some(&fixed_out),
+            Some(&fixed_write),
+            Some(1),
+        );
+        assert_eq!(single.parallelism, 1);
+        let cores = lance_core::utils::tokio::get_num_compute_intensive_cpus();
+        assert_eq!(single.mapper_parallelism, cores.min(4));
+        assert_eq!(single.file_writer_options.is_some(), cores > 1);
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &small_frags,
@@ -10437,6 +10356,7 @@ mod test {
         ] {
             let plan = plan_add_columns_concurrency(
                 io_limit,
+                4,
                 budget,
                 ConcreteFileVersion::V2_1,
                 &small_frags,
@@ -10457,6 +10377,7 @@ mod test {
         let wide_3m_write = Schema::try_from(&wide_3m).unwrap();
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &small_frags,
@@ -10475,6 +10396,7 @@ mod test {
         let wide_32m_write = Schema::try_from(&wide_32m).unwrap();
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &small_frags,
@@ -10495,6 +10417,7 @@ mod test {
         let ten_write = Schema::try_from(&ten_cols).unwrap();
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &big_frags,
@@ -10527,6 +10450,7 @@ mod test {
         )]);
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &vec_frags,
@@ -10540,6 +10464,7 @@ mod test {
 
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             add_columns_memory_budget_bytes(Some(256 * 1024 * 1024)),
             ConcreteFileVersion::V2_1,
             &vec_frags,
@@ -10549,7 +10474,8 @@ mod test {
             Some(8),
         );
         assert_eq!(plan.parallelism, 1);
-        assert!(plan.file_writer_options.is_none());
+        assert_eq!(plan.mapper_parallelism, cores.min(4));
+        assert_eq!(plan.file_writer_options.is_some(), cores > 1);
 
         let vec_8192_read = ArrowSchema::new(vec![ArrowField::new(
             "vector",
@@ -10561,6 +10487,7 @@ mod test {
         )]);
         let plan = plan_add_columns_concurrency(
             64,
+            4,
             ADD_COLUMNS_DEFAULT_MEMORY_BUDGET_BYTES,
             ConcreteFileVersion::V2_1,
             &vec_frags,

@@ -5,6 +5,7 @@ use arrow_array::RecordBatch;
 use lance_core::{Result, datatypes::Schema};
 use lance_table::format::Fragment;
 use lance_table_runtime::fragment::Updater as RuntimeUpdater;
+use std::sync::Arc;
 
 use super::{Dataset, FileFragment};
 
@@ -43,6 +44,15 @@ impl Updater {
     /// deleted rows unaccounted for and fail the stream at its end.
     pub async fn next(&mut self) -> Result<Option<&RecordBatch>> {
         Box::pin(self.inner.next()).await
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) async fn map_batches(
+        &mut self,
+        mapper: Arc<dyn Fn(&RecordBatch) -> Result<RecordBatch> + Send + Sync>,
+        concurrency: usize,
+    ) -> Result<()> {
+        Box::pin(self.inner.map_batches(mapper, concurrency)).await
     }
 
     pub(super) fn allow_external_blob_outside_bases(&mut self) {
@@ -132,12 +142,16 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use lance_file::version::LanceFileVersion;
 
     use crate::Error;
+    use crate::dataset::fragment::FileFragment;
     use crate::dataset::{Dataset, WriteParams};
 
     fn batch_of(field: Field, array: ArrayRef) -> RecordBatch {
@@ -174,6 +188,87 @@ mod tests {
             Field::new(name, DataType::Int32, false),
             Arc::new(Int32Array::from_iter_values(values)),
         )
+    }
+
+    #[tokio::test]
+    async fn test_parallel_mapping_preserves_batches_and_deletions() {
+        let mut dataset = int_dataset("memory://", 8, LanceFileVersion::Stable, 1024).await;
+        dataset.delete("i >= 2 AND i < 4").await.unwrap();
+        let fragment = dataset.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater::<String>(None, None, Some(2), None)
+            .await
+            .unwrap();
+        let started = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let rendezvous = Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mapper = {
+            let (started, active, peak) = (started.clone(), active.clone(), peak.clone());
+            Arc::new(move |batch: &RecordBatch| {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                if started.fetch_add(1, Ordering::SeqCst) < 2 {
+                    let (lock, ready) = rendezvous.as_ref();
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    ready.notify_all();
+                    let (_guard, timeout) = ready
+                        .wait_timeout_while(count, std::time::Duration::from_secs(2), |count| {
+                            *count < 2
+                        })
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "mappers did not run concurrently");
+                }
+                let output = int_output(
+                    "o",
+                    batch["i"]
+                        .as_primitive::<Int32Type>()
+                        .values()
+                        .iter()
+                        .map(|i| i + 100),
+                );
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(output)
+            })
+        };
+        updater.map_batches(mapper, 2).await.unwrap();
+        assert_eq!(started.load(Ordering::SeqCst), 4);
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        let updated_schema = updater.schema().unwrap().clone();
+        let updated = updater.finish().await.unwrap();
+        Arc::make_mut(&mut dataset.manifest).schema = updated_schema;
+        let fragment = FileFragment::new(Arc::new(dataset), updated);
+        let output = fragment.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            output["i"].as_primitive::<Int32Type>().values(),
+            &[0, 1, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            output["o"].as_primitive::<Int32Type>().values(),
+            &[100, 101, 104, 105, 106, 107]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_parallel_mapping_joins_workers_after_error() {
+        let dataset = int_dataset("memory://", 8, LanceFileVersion::Stable, 1024).await;
+        let fragment = dataset.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater::<String>(None, None, Some(2), None)
+            .await
+            .unwrap();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let calls = completed.clone();
+        let mapper = Arc::new(move |_batch: &RecordBatch| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::invalid_input("injected mapping failure"))
+        });
+        let error = updater.map_batches(mapper, 2).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("injected mapping failure"));
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        updater.cleanup_unfinished_writer().await;
     }
 
     #[tokio::test]

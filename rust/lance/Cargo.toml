@@ -230,6 +230,11 @@ harness = false
 required-features = ["update-join-bench"]
 
 [[bench]]
+name = "column_mapping"
+harness = false
+required-features = ["update-join-bench"]
+
+[[bench]]
 name = "scan"
 harness = false
 
