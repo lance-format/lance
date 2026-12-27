@@ -1678,22 +1678,15 @@ async fn uncached_index_store_for_existing(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Arc<dyn IndexStore>> {
-    let index_dir = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    let format_version = crate::dataset::index::dataset_format_version(dataset);
-    let storage = dataset.storage_for_index(segment).await?;
-    let store = LanceIndexStore::with_format_version(
-        storage,
-        index_dir,
-        Arc::new(LanceCache::no_cache()),
-        format_version,
-    );
-    Ok(Arc::new(
-        store
-            .with_file_sizes(segment.file_size_map())
-            .with_file_metadata_sizes(segment.file_metadata_size_map()),
-    ))
+    Ok(Arc::new(uncached_fts_store(dataset, segment, None).await?))
+}
+
+pub(super) async fn uncached_fts_store(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    shared: Option<&crate::dataset::index::IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    crate::dataset::index::open_uncached_index_store(dataset, segment, shared).await
 }
 
 /// Open an FTS segment solely to read reference training parameters and update

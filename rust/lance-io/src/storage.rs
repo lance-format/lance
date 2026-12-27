@@ -84,6 +84,8 @@ pub mod metrics;
     feature = "goosefs",
 ))]
 pub(crate) mod opendal_store;
+pub(crate) mod physical_id;
+pub use physical_id::PhysicalStoreId;
 pub mod providers;
 pub(crate) mod read_dir;
 pub mod storage_options;
@@ -495,6 +497,7 @@ pub struct Storage {
     commit_handler_type: Option<CommitHandlerType>,
     native_s3_lister_backend: bool,
     builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
+    physical_store_id: Option<PhysicalStoreId>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // A delete-only view of marker keys, passed through the same wrappers as file operations.
@@ -671,6 +674,16 @@ impl Default for StorageParams {
 }
 
 impl StorageParams {
+    pub(crate) fn has_http_client_wrapper(&self) -> bool {
+        #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+        {
+            self.http_client_wrapper.is_some()
+        }
+        #[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
+        {
+            false
+        }
+    }
     fn resolved_io_parallelism(&self, default: usize) -> LanceResult<Arc<IoParallelism>> {
         if let Some(value) = self.io_parallelism {
             validate_io_parallelism(value)?;
@@ -1427,6 +1440,8 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn with_test_backend(mut self, backend: Arc<dyn StorageBackend>) -> Self {
         self.inner = backend;
+        self.physical_store_id = None;
+        self.builtin_physical_store = None;
         self
     }
 
@@ -1977,9 +1992,22 @@ impl Storage {
         self.builtin_physical_store
     }
 
+    /// Opaque identifier for the verified physical storage target, when known.
+    ///
+    /// Returns `None` when physical target identity or stability cannot be
+    /// confirmed (for example, dynamic/custom providers, non-identity-preserving
+    /// [`BackendWrapper`]s, custom HTTP connectors/headers/proxies, or custom
+    /// range-reader factories).
+    pub fn physical_store_id(&self) -> Option<PhysicalStoreId> {
+        self.physical_store_id
+    }
+
     /// Apply a [`BackendWrapper`] to the file, external-blob, and directory-removal views.
     pub fn apply_wrapper(&mut self, wrapper: &dyn BackendWrapper) {
         self.has_backend_wrapper = true;
+        if !wrapper.preserves_physical_store_identity() {
+            self.physical_store_id = None;
+        }
         let external = self
             .external_blob_inner
             .as_ref()
