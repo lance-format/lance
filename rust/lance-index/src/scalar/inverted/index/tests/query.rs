@@ -4596,7 +4596,7 @@ async fn test_bm25_search_prepared_after_cancellation_holds_sync_remap_reservati
             if let Some(rx) = self.release.lock().unwrap().take() {
                 let _ = rx.recv();
             }
-            if row_id % 5 == 0 {
+            if row_id.is_multiple_of(5) {
                 None
             } else {
                 Some(row_id + 50_000)
