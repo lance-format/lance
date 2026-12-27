@@ -2,9 +2,17 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::metrics::NoOpMetricsCollector;
 use crate::progress::NoopIndexBuildProgress;
+use crate::scalar::RowIdRemapper;
 use crate::scalar::inverted::InvertedIndexPlugin;
+use crate::scalar::inverted::index::posting_reader::remap_plain_posting_list;
+use arrow::array::{Int32Builder, ListBuilder};
 use lance_core::ROW_ADDR;
+use lance_core::utils::address::RowAddress;
+use lance_select::RowAddrTreeMap;
+use roaring::RoaringTreemap;
+use std::collections::HashMap;
 
 use crate::{Index, pbold::InvertedIndexDetails};
 
@@ -886,4 +894,145 @@ fn identity_training_stream() -> SendableRecordBatchStream {
         schema,
         stream::iter(vec![Ok(batch)]),
     ))
+}
+
+#[derive(Debug)]
+struct LegacyTestRemapper {
+    mapping: HashMap<u64, Option<u64>>,
+}
+
+impl RowIdRemapper for LegacyTestRemapper {
+    fn remap_row_id(&self, row_id: u64) -> Option<u64> {
+        self.mapping.get(&row_id).copied().unwrap_or(Some(row_id))
+    }
+
+    fn remap_row_addrs_tree_map(&self, _: &RowAddrTreeMap) -> RowAddrTreeMap {
+        unreachable!("not used by legacy FTS remap tests")
+    }
+
+    fn remap_row_ids_roaring_tree_map(&self, _: &RoaringTreemap) -> RoaringTreemap {
+        unreachable!("not used by legacy FTS remap tests")
+    }
+
+    fn remap_row_ids_record_batch(&self, _: RecordBatch, _: usize) -> Result<RecordBatch> {
+        unreachable!("not used by legacy FTS remap tests")
+    }
+}
+
+#[test]
+fn test_legacy_docset_keeps_deleted_rows_as_tombstones_with_aligned_lengths() {
+    let row_ids = UInt64Array::from(vec![10_u64, 20, 30]);
+    let num_tokens = UInt32Array::from(vec![4_u32, 7, 11]);
+    let remapper: Arc<dyn RowIdRemapper> = Arc::new(LegacyTestRemapper {
+        mapping: HashMap::from([(10, None), (20, Some(100)), (30, Some(50))]),
+    });
+
+    let docs = DocSet::from_columns(&row_ids, &num_tokens, true, Some(remapper)).unwrap();
+    assert_eq!(docs.len(), 3);
+    assert_eq!(docs.total_tokens_num(), 22);
+    assert_eq!(docs.row_ids(), &[50, 100, RowAddress::TOMBSTONE_ROW]);
+    assert_eq!(docs.num_tokens_by_row_id(50), 11);
+    assert_eq!(docs.num_tokens_by_row_id(100), 7);
+}
+
+#[test]
+fn test_remap_plain_posting_list_reorders_frequencies_and_positions_and_drops_deleted() {
+    let mut pos_builder = ListBuilder::new(Int32Builder::new());
+    pos_builder.values().append_slice(&[0]);
+    pos_builder.append(true);
+    pos_builder.values().append_slice(&[1, 4]);
+    pos_builder.append(true);
+    pos_builder.values().append_slice(&[2, 5, 9]);
+    pos_builder.append(true);
+    let positions = pos_builder.finish();
+
+    let plain = PlainPostingList::new(
+        ScalarBuffer::from(vec![10_u64, 20, 30]),
+        ScalarBuffer::from(vec![1.0_f32, 2.0, 3.0]),
+        Some(2.5),
+        Some(positions),
+    );
+
+    // Row 10 deleted, row 30 moved before row 20.
+    let remapped = remap_plain_posting_list(&plain, &[(20, 100), (30, 50)]).unwrap();
+    assert_eq!(remapped.row_ids.as_ref(), &[50_u64, 100]);
+    assert_eq!(remapped.frequencies.as_ref(), &[3.0_f32, 2.0]);
+    assert_eq!(remapped.max_score, Some(2.5));
+    let remapped_positions: Vec<Vec<u32>> = remapped
+        .iter()
+        .map(|(_, _, pos)| pos.unwrap().collect())
+        .collect();
+    assert_eq!(remapped_positions, vec![vec![2, 5, 9], vec![1, 4]]);
+
+    // All rows deleted yields an empty posting list and empty positions array.
+    let emptied = remap_plain_posting_list(&plain, &[]).unwrap();
+    assert!(emptied.is_empty());
+    assert!(emptied.frequencies.is_empty());
+    assert_eq!(emptied.positions.as_ref().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_legacy_fts_cache_stays_untranslated_across_remaps() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
+    );
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        object_store::path::Path::from_filesystem_path(&fixture).unwrap(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let cache = LanceCache::with_capacity(16 * 1024 * 1024);
+
+    // Load 1: untranslated, warming the shared posting cache.
+    let unremapped = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    assert!(unremapped.is_legacy());
+    let token_id = unremapped.partitions[0]
+        .tokens
+        .get("puppy")
+        .expect("fixture must contain token 'puppy'");
+    let before = unremapped.partitions[0]
+        .inverted_list
+        .posting_list(token_id, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let PostingList::Plain(before_plain) = &before else {
+        panic!("expected legacy plain posting list");
+    };
+    let original_ids: Vec<u64> = before_plain.row_ids.iter().copied().collect();
+    assert_eq!(original_ids.len(), 3);
+
+    // Load 2: translated over the same cache (delete doc 0, reorder doc 2 before doc 1).
+    let remapper: Arc<dyn RowIdRemapper> = Arc::new(LegacyTestRemapper {
+        mapping: HashMap::from([
+            (original_ids[0], None),
+            (original_ids[1], Some(500)),
+            (original_ids[2], Some(300)),
+        ]),
+    });
+    let remapped = InvertedIndex::load(store.clone(), Some(remapper), &cache)
+        .await
+        .unwrap();
+    let translated = remapped.partitions[0]
+        .inverted_list
+        .posting_list(token_id, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let PostingList::Plain(translated_plain) = &translated else {
+        panic!("expected legacy plain posting list");
+    };
+    assert_eq!(translated_plain.row_ids.as_ref(), &[300_u64, 500]);
+
+    // Load 3: untranslated again over the same cache must still see original IDs.
+    let unremapped_again = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let after = unremapped_again.partitions[0]
+        .inverted_list
+        .posting_list(token_id, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let PostingList::Plain(after_plain) = &after else {
+        panic!("expected legacy plain posting list");
+    };
+    assert_eq!(after_plain.row_ids.as_ref(), original_ids.as_slice());
 }
