@@ -283,6 +283,17 @@ def test_pydantic_enum_values_in_mixed_collections_and_dict_keys(tmp_path: Path)
     assert _enum_values(
         (("count", _Priority.HIGH), ("color", _Color.RED)), preserve_tuples=True
     ) == (("count", 2), ("color", "red"))
+
+    class Weight(float, Enum):
+        HALF = 0.5
+
+    class Label(int, Enum):
+        FIRST = 1
+
+    numeric = _enum_values({"score": 2.5, "weight": Weight.HALF, "label": Label.FIRST})
+    assert numeric == {"score": 2.5, "weight": 0.5, "label": 1}
+    assert type(numeric["weight"]) is float
+    assert type(numeric["label"]) is int
     plain_vec = [0.5, 1.5, 2.5]
     assert _enum_values(plain_vec) is plain_vec
     plain_nested_tuple = (1, [2])
