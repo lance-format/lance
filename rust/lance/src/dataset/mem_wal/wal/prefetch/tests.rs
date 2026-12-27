@@ -816,6 +816,24 @@ mod s3 {
 
     #[tokio::test]
     #[serial(wal_prefetch)]
+    async fn verified_replay_decodes_a_split_entry_with_a_pinned_tail() {
+        let wal = MockWal::new().await;
+        let prefix = MIN_BUDGETED_PREFIX_BYTES;
+        let bytes = entry_with_payload(1, prefix as usize + 128);
+        wal.mount_object(1, bytes, prefix, Duration::ZERO).await;
+        let used = AtomicBool::new(false);
+        let verified = VerifiedReplayPrefetch::new(&wal.tailer.storage, 16 * prefix as usize);
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&wal.tailer, 1, Some(5), &used, Some(verified));
+        let entry = reader.read_entry(1).await.unwrap().unwrap();
+        assert_eq!(id(&entry), 1);
+        // The mock allows the tail only with the prefix ETag in If-Match.
+        assert_eq!(wal.range_requests_for(1).await, 2);
+        assert_eq!(wal.full_get_requests_for(1).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial(wal_prefetch)]
     async fn overlaps_real_keys_with_zero_heads_and_default_16mib_range() {
         let wal = MockWal::new().await;
         for position in 1..5 {

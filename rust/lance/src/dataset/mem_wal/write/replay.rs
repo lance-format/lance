@@ -174,7 +174,7 @@ pub(super) async fn replay_memtable_from_wal(
                         boundary_anchor_loaded = true;
                         let boundary_pos = manifest.replay_after_wal_entry_position;
                         let anchor_epoch = read_replay_boundary_epoch(
-                            &tailer,
+                            &mut reader,
                             boundary_pos,
                             fence_position,
                             position,
@@ -309,7 +309,7 @@ pub(super) async fn replay_memtable_from_wal(
                     {
                         reader.shed_followers_for_frontier();
                         next_generation_position = find_next_generation_position(
-                            &tailer,
+                            &mut reader,
                             position,
                             fence_position,
                             max_seen_epoch,
@@ -420,7 +420,7 @@ pub(super) async fn replay_memtable_from_wal(
 /// Look for a generation stamp before allowing a size-based replay flush. Read
 /// incrementally: a WAL-only run can be much larger than one memtable.
 async fn find_next_generation_position(
-    tailer: &WalTailer,
+    reader: &mut WalReplayReader<'_>,
     mut position: u64,
     fence_position: Option<u64>,
     mut max_seen_epoch: u64,
@@ -435,7 +435,7 @@ async fn find_next_generation_position(
         if fence_position.is_some_and(|fence| position >= fence) {
             return Ok(None);
         }
-        let Some(entry) = tailer.read_entry(position).await? else {
+        let Some((entry, _)) = reader.read_point_entry(position).await? else {
             // A pre-fence gap can hide a stamp that constrains this prefix.
             if let Some(fence) = fence_position {
                 return Err(Error::io(format!(
@@ -448,7 +448,7 @@ async fn find_next_generation_position(
         if entry.pipelined {
             if let Some(boundary_position) = boundary_position.take() {
                 let anchor_epoch = read_replay_boundary_epoch(
-                    tailer,
+                    reader,
                     boundary_position,
                     fence_position,
                     position,
@@ -472,14 +472,14 @@ async fn find_next_generation_position(
 /// Replay and its lookahead must agree on which pipelined entries are orphans,
 /// including when the flushed boundary was pruned by WAL garbage collection.
 async fn read_replay_boundary_epoch(
-    tailer: &WalTailer,
+    reader: &mut WalReplayReader<'_>,
     boundary_pos: u64,
     fence_position: Option<u64>,
     position: u64,
     our_epoch: u64,
     shard_id: Uuid,
 ) -> Result<u64> {
-    if let Some(boundary) = tailer.read_entry(boundary_pos).await? {
+    if let Some((boundary, _)) = reader.read_point_entry(boundary_pos).await? {
         if boundary.writer_epoch > our_epoch {
             return Err(Error::fenced_by_peer(format!(
                 "WAL replay aborted: boundary entry at position {} has writer_epoch {} > our claimed epoch {} for shard {} (writer was fenced during open)",
@@ -488,7 +488,7 @@ async fn read_replay_boundary_epoch(
         }
         Ok(boundary.writer_epoch)
     } else {
-        match tailer
+        match reader
             .find_highest_epoch_at_or_below(boundary_pos, fence_position)
             .await?
         {
@@ -507,6 +507,65 @@ async fn read_replay_boundary_epoch(
                 shard_id, boundary_pos, position
             ))),
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_read_tests {
+    use super::*;
+    use crate::dataset::mem_wal::util::{shard_wal_path, wal_entry_filename};
+    use bytes::Bytes;
+    use rstest::rstest;
+
+    enum AuxiliaryRead {
+        Lookahead,
+        Boundary,
+        SurvivingAnchor,
+    }
+
+    #[rstest]
+    #[case::lookahead(AuxiliaryRead::Lookahead)]
+    #[case::boundary(AuxiliaryRead::Boundary)]
+    #[case::surviving_anchor(AuxiliaryRead::SurvivingAnchor)]
+    #[tokio::test]
+    async fn verified_startup_rejects_malformed_auxiliary_ipc(#[case] read: AuxiliaryRead) {
+        let storage = Arc::new(Storage::memory());
+        let path = Path::from("dataset");
+        let shard_id = Uuid::new_v4();
+        let malformed_position = 2;
+        let malformed = Bytes::copy_from_slice(&i32::MAX.to_le_bytes());
+        storage
+            .put_payload(
+                &shard_wal_path(&path, "", &shard_id).join(wal_entry_filename(malformed_position)),
+                malformed.into(),
+            )
+            .await
+            .unwrap();
+        let verified = VerifiedReplayPrefetch::new(&storage, 16 * 1024 * 1024);
+        let tailer = WalTailer::new(storage, path, "", shard_id);
+        let used = AtomicBool::new(false);
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&tailer, 1, Some(8), &used, Some(verified));
+        let error = match read {
+            AuxiliaryRead::Lookahead => {
+                find_next_generation_position(&mut reader, 1, Some(8), 0, None, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+            AuxiliaryRead::Boundary => {
+                read_replay_boundary_epoch(&mut reader, 2, Some(8), 4, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+            AuxiliaryRead::SurvivingAnchor => {
+                read_replay_boundary_epoch(&mut reader, 3, Some(8), 4, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert!(error.to_string().contains(&format!(
+            "WAL entry at position {malformed_position} for shard {shard_id} has invalid IPC framing"
+        )));
     }
 }
 
@@ -835,7 +894,7 @@ async fn read_replay_boundary_epoch_for_read_only(
         return Ok(BoundaryEpochOutcome::Epoch(boundary.writer_epoch));
     }
     match tailer
-        .find_highest_epoch_at_or_below(boundary_pos, None)
+        .find_highest_epoch_at_or_below(boundary_pos, None, None)
         .await?
     {
         BoundaryEpochAnchor::Found(anchor_epoch) => {

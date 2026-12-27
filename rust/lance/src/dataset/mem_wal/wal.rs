@@ -2111,7 +2111,7 @@ impl WalTailer {
     /// On success, records the position as this tailer's cursor.
     pub async fn read_entry(&self, entry_position: u64) -> Result<Option<WalReadEntry>> {
         Ok(self
-            .read_entry_with_size(entry_position)
+            .read_entry_with_size(entry_position, None)
             .await?
             .map(|(entry, _)| entry))
     }
@@ -2119,11 +2119,21 @@ impl WalTailer {
     async fn read_entry_with_size(
         &self,
         entry_position: u64,
+        frontier_bytes: Option<usize>,
     ) -> Result<Option<(WalReadEntry, u64)>> {
         let Some(bytes) = self.read_entry_bytes(entry_position).await? else {
             return Ok(None);
         };
         let len = bytes.len() as u64;
+        if let Some(frontier_bytes) = frontier_bytes {
+            prefetch::check_ipc(
+                self.shard_id,
+                entry_position,
+                Cursor::new(&bytes),
+                bytes.len(),
+                frontier_bytes,
+            )?;
+        }
         self.decode_entry(entry_position, Cursor::new(bytes))
             .map(|entry| Some((entry, len)))
     }
@@ -2216,6 +2226,7 @@ impl WalTailer {
         &self,
         replay_after: u64,
         fence_position: Option<u64>,
+        frontier_bytes: Option<usize>,
     ) -> Result<BoundaryEpochAnchor> {
         let mut at_or_below = Vec::new();
         let mut has_higher_excluding_fence = false;
@@ -2241,7 +2252,7 @@ impl WalTailer {
         at_or_below.sort_unstable_by(|a, b| b.cmp(a));
         let mut max_epoch: Option<u64> = None;
         for pos in at_or_below {
-            if let Some(entry) = self.read_entry(pos).await? {
+            if let Some((entry, _)) = self.read_entry_with_size(pos, frontier_bytes).await? {
                 max_epoch =
                     Some(max_epoch.map_or(entry.writer_epoch, |m| m.max(entry.writer_epoch)));
             }

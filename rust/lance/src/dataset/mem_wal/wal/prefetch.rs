@@ -22,7 +22,7 @@ use lance_io::traits::ByteStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
-use super::{WalReadEntry, WalTailer, wal_entry_filename};
+use super::{BoundaryEpochAnchor, WalReadEntry, WalTailer, wal_entry_filename};
 
 const PREFETCH_WIDTH: usize = 4;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
@@ -320,18 +320,29 @@ impl<'a> WalReplayReader<'a> {
         result
     }
 
-    async fn read_point_entry(&mut self, position: u64) -> Result<Option<(WalReadEntry, u64)>> {
-        let Some(config) = &self.verified else {
-            return self.tailer.read_entry_with_size(position).await;
-        };
-        let Some(bytes) = self.tailer.read_entry_bytes(position).await? else {
-            return Ok(None);
-        };
-        let len = bytes.len();
-        self.check_ipc(position, Cursor::new(&bytes), len, config.max_bytes / 2)?;
+    fn frontier_bytes(&self) -> Option<usize> {
+        self.verified.as_ref().map(|config| config.max_bytes / 2)
+    }
+
+    /// Read a point for the ordered frontier or its lookahead. This must not
+    /// release admission for an entry the replay loop still owns.
+    pub(in crate::dataset::mem_wal) async fn read_point_entry(
+        &mut self,
+        position: u64,
+    ) -> Result<Option<(WalReadEntry, u64)>> {
         self.tailer
-            .decode_entry(position, Cursor::new(bytes))
-            .map(|entry| Some((entry, len as u64)))
+            .read_entry_with_size(position, self.frontier_bytes())
+            .await
+    }
+
+    pub(in crate::dataset::mem_wal) async fn find_highest_epoch_at_or_below(
+        &mut self,
+        replay_after: u64,
+        fence_position: Option<u64>,
+    ) -> Result<BoundaryEpochAnchor> {
+        self.tailer
+            .find_highest_epoch_at_or_below(replay_after, fence_position, self.frontier_bytes())
+            .await
     }
 
     async fn read_serial_after_prefetch(
@@ -353,21 +364,6 @@ impl<'a> WalReplayReader<'a> {
         self.keep_frontier_admission(result, admission)
     }
 
-    fn check_ipc(
-        &self,
-        position: u64,
-        reader: impl Read,
-        len: usize,
-        frontier_bytes: usize,
-    ) -> Result<IpcMemory> {
-        classify_ipc(reader, len, frontier_bytes).ok_or_else(|| {
-            Error::io(format!(
-                "WAL entry at position {position} for shard {} has invalid IPC framing",
-                self.tailer.shard_id
-            ))
-        })
-    }
-
     fn decode_prefetched_entry(
         &mut self,
         position: u64,
@@ -376,12 +372,13 @@ impl<'a> WalReplayReader<'a> {
     ) -> Result<Option<WalReadEntry>> {
         let tail = tail.unwrap_or_default();
         let read = || Cursor::new(prefix.as_ref()).chain(Cursor::new(tail.as_ref()));
-        if let Some(config) = &self.verified
-            && self.check_ipc(
+        if let Some(frontier_bytes) = self.frontier_bytes()
+            && check_ipc(
+                self.tailer.shard_id,
                 position,
                 read(),
                 prefix.len() + tail.len(),
-                config.max_bytes / 2,
+                frontier_bytes,
             )? == IpcMemory::Compatibility
         {
             self.shed_followers_for_frontier();
@@ -551,9 +548,23 @@ fn can_prefetch(tailer: &WalTailer, verified: Option<&VerifiedReplayPrefetch>) -
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum IpcMemory {
+pub(super) enum IpcMemory {
     Bounded,
     Compatibility,
+}
+
+pub(super) fn check_ipc(
+    shard_id: Uuid,
+    position: u64,
+    reader: impl Read,
+    len: usize,
+    frontier_bytes: usize,
+) -> Result<IpcMemory> {
+    classify_ipc(reader, len, frontier_bytes).ok_or_else(|| {
+        Error::io(format!(
+            "WAL entry at position {position} for shard {shard_id} has invalid IPC framing"
+        ))
+    })
 }
 
 // Check the entire framing before handing the bytes to Arrow. Compressed and
