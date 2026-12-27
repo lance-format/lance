@@ -649,6 +649,7 @@ fn tokens_may_match(
 fn posting_group_demand_counts(
     inverted_list: &PostingListReader,
     token_ids: &[(u32, usize, u32)],
+    restored_bounds: Option<&PostingGroupBoundaries>,
 ) -> HashMap<(u32, u32), usize> {
     let mut demanded_token_ids = token_ids
         .iter()
@@ -659,7 +660,9 @@ fn posting_group_demand_counts(
 
     let mut counts = HashMap::new();
     for token_id in demanded_token_ids {
-        if let Some(group) = inverted_list.group_range_for_token(token_id) {
+        if let Some(group) =
+            inverted_list.group_range_for_token_with_bounds(token_id, restored_bounds)
+        {
             *counts.entry(group).or_default() += 1;
         }
     }
@@ -672,11 +675,13 @@ fn effective_posting_read_policy(
     group_demand_counts: &HashMap<(u32, u32), usize>,
     has_expansions: bool,
     token_id: u32,
+    restored_bounds: Option<&PostingGroupBoundaries>,
 ) -> PostingReadPolicy {
     if requested_policy == PostingReadPolicy::ReadAhead {
         return PostingReadPolicy::ReadAhead;
     }
-    let Some(group) = inverted_list.group_range_for_token(token_id) else {
+    let Some(group) = inverted_list.group_range_for_token_with_bounds(token_id, restored_bounds)
+    else {
         return PostingReadPolicy::CacheAwareExact;
     };
     let demand_count = group_demand_counts.get(&group).copied();
@@ -1588,8 +1593,19 @@ impl InvertedPartition {
 
         let has_expansions = token_ids.windows(2).any(|pair| pair[0].2 == pair[1].2);
 
+        let restored_bounds = if requested_read_policy == PostingReadPolicy::CacheAwareExact {
+            self.inverted_list
+                .ensure_grouping_boundaries_restored()
+                .await
+        } else {
+            None
+        };
         let group_demand_counts = if requested_read_policy == PostingReadPolicy::CacheAwareExact {
-            posting_group_demand_counts(self.inverted_list.as_ref(), &token_ids)
+            posting_group_demand_counts(
+                self.inverted_list.as_ref(),
+                &token_ids,
+                restored_bounds.as_deref(),
+            )
         } else {
             HashMap::new()
         };
@@ -1605,6 +1621,7 @@ impl InvertedPartition {
                     &group_demand_counts,
                     has_expansions,
                     token_id,
+                    restored_bounds.as_deref(),
                 );
                 async move {
                     let posting = match read_policy {
@@ -1733,6 +1750,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             search_after,
+            false,
             &[],
             None,
             None,
@@ -1766,6 +1784,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            false,
             &[],
             None,
             None,
@@ -1785,6 +1804,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1801,6 +1821,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1817,6 +1838,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1837,6 +1859,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1852,7 +1875,7 @@ impl InvertedPartition {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
@@ -1862,7 +1885,7 @@ impl InvertedPartition {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
@@ -2775,16 +2798,19 @@ impl InvertedPartition {
                 format_version,
                 block_size,
             );
-            self.inverted_list.ensure_metadata_loaded().await?;
+            let pinned_v2 = self.inverted_list.ensure_v2_metadata_pinned().await?;
             let chunk_ranges = self
                 .inverted_list
-                .posting_read_chunk_ranges_with_byte_target(
+                .posting_read_chunk_ranges_with_byte_target_and_metadata(
                     POSTING_READ_MAX_CHUNK_TOKENS,
                     POSTING_READ_MAX_LIST_CHILDREN,
                     with_position,
                     Some(read_chunk_target_bytes),
+                    pinned_v2.as_deref(),
                 )?;
-            let state = self.inverted_list.chunk_build_state();
+            let state = self
+                .inverted_list
+                .chunk_build_state_with_metadata(pinned_v2);
 
             let growing_cloud = strict_memory_limit
                 && crate::scalar::lance_format::index_file_write_uses_growing_cloud_parts(

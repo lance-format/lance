@@ -14,10 +14,18 @@ memtest = pytest.importorskip(
 
 def test_insert_memory(tmp_path: Path):
     def batch_generator():
-        # 5MB batches -> 100MB total
-        for _ in range(20):
+        # 5MB batches of distinct 1MB binary payloads -> 100MB total
+        for batch_idx in range(20):
             yield pa.RecordBatch.from_arrays(
-                [pa.array([b"x" * 1024 * 1024] * 5)], names=["data"]
+                [
+                    pa.array(
+                        [
+                            bytes([(batch_idx * 5 + i) & 0xFF]) * (1024 * 1024)
+                            for i in range(5)
+                        ]
+                    )
+                ],
+                names=["data"],
             )
 
     reader = pa.RecordBatchReader.from_batches(

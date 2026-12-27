@@ -1847,7 +1847,12 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
     if !indexed_segments.is_empty() && base_scorer.is_none() {
         let io_parallelism = indexed_segments
             .iter()
-            .map(|segment| segment.store.io_parallelism().max(1))
+            .map(|segment| {
+                segment
+                    .store_ref()
+                    .map_or(1, |store| store.io_parallelism())
+                    .max(1)
+            })
             .min()
             .unwrap_or(1)
             .min(tokio::sync::Semaphore::MAX_PERMITS);
