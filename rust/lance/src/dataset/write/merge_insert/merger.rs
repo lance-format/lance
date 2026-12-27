@@ -243,10 +243,11 @@ impl Merger {
         let has_row_addr = emit_row_addr || enable_stable_row_ids;
         let row_id_col = column_index(ROW_ID)?;
         let row_addr_col = has_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
+        let num_target_columns = row_id_col - num_source_columns;
         let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(has_row_addr);
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
-            || (delete_expr.is_some() && row_id_col < 2 * num_source_columns)
+            || (delete_expr.is_some() && num_target_columns < num_source_columns)
         {
             return Err(Error::internal(format!(
                 "merge insert join schema does not match the merger layout: {joined_schema:?}"
