@@ -393,6 +393,153 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         self.get_range_with_stats_u64(range, stats)
     }
 
+    /// Maximum number of ranges a single [`Self::get_ranges_u64`] call may combine.
+    ///
+    /// The default of `1` keeps the scheduler on the single-range path, so
+    /// existing readers keep their batching, statistics, and concurrency counts.
+    fn max_batched_ranges(&self) -> usize {
+        1
+    }
+
+    /// Maximum total bytes a single batched read call may carry.
+    ///
+    /// A single range larger than this value is submitted as its own batch.
+    fn max_batched_read_bytes(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Read multiple half-open byte ranges in order, returning one buffer per range.
+    ///
+    /// Implementations must return a `'static` future that does not borrow
+    /// `&self`. Empty ranges (`start == end`) yield [`Bytes::new()`]. Success
+    /// requires `out.len() == ranges.len()` and `out[i].len()` equal to the
+    /// corresponding range length. Any sub-read failure fails the whole batch
+    /// and returns its first error.
+    fn get_ranges_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let futures: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                if range.start == range.end {
+                    futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+                } else {
+                    futures::future::Either::Right(self.get_range_u64(range))
+                }
+            })
+            .collect();
+        Box::pin(futures::future::try_join_all(futures))
+    }
+
+    /// Batched fallback after the caller already probed [`Self::try_get_range_sync`]
+    /// for `ranges[0]` and observed `None`.
+    ///
+    /// The default implementation skips the probe only for `ranges[0]`. A
+    /// caller whose skipped element is not first must split that element into
+    /// its own batch or use an interface that carries the skip index.
+    fn get_ranges_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let mut iter = ranges.into_iter();
+        let first = iter.next().unwrap();
+        let first_fut = if first.start == first.end {
+            futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+        } else {
+            futures::future::Either::Right(self.get_range_after_sync_miss_u64(first))
+        };
+        let rest_futs: Vec<_> = iter
+            .map(|range| {
+                if range.start == range.end {
+                    futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+                } else {
+                    futures::future::Either::Right(self.get_range_u64(range))
+                }
+            })
+            .collect();
+        Box::pin(async move {
+            let (first_bytes, mut rest_bytes) =
+                futures::future::try_join(first_fut, futures::future::try_join_all(rest_futs))
+                    .await?;
+            let mut out = Vec::with_capacity(1 + rest_bytes.len());
+            out.push(first_bytes);
+            out.append(&mut rest_bytes);
+            Ok(out)
+        })
+    }
+
+    /// Batched read that forwards transport-attempt statistics to `stats`.
+    fn get_ranges_with_stats_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let futures: Vec<_> = ranges
+            .into_iter()
+            .map(|range| {
+                if range.start == range.end {
+                    futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+                } else {
+                    futures::future::Either::Right(
+                        self.get_range_with_stats_u64(range, Arc::clone(&stats)),
+                    )
+                }
+            })
+            .collect();
+        Box::pin(futures::future::try_join_all(futures))
+    }
+
+    /// Batched fallback after the caller already probed [`Self::try_get_range_sync`]
+    /// for `ranges[0]` and observed `None`, forwarding transport statistics.
+    fn get_ranges_with_stats_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let mut iter = ranges.into_iter();
+        let first = iter.next().unwrap();
+        let first_fut = if first.start == first.end {
+            futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+        } else {
+            futures::future::Either::Right(
+                self.get_range_with_stats_after_sync_miss_u64(first, Arc::clone(&stats)),
+            )
+        };
+        let rest_futs: Vec<_> = iter
+            .map(|range| {
+                if range.start == range.end {
+                    futures::future::Either::Left(futures::future::ready(Ok(Bytes::new())))
+                } else {
+                    futures::future::Either::Right(
+                        self.get_range_with_stats_u64(range, Arc::clone(&stats)),
+                    )
+                }
+            })
+            .collect();
+        Box::pin(async move {
+            let (first_bytes, mut rest_bytes) =
+                futures::future::try_join(first_fut, futures::future::try_join_all(rest_futs))
+                    .await?;
+            let mut out = Vec::with_capacity(1 + rest_bytes.len());
+            out.push(first_bytes);
+            out.append(&mut rest_bytes);
+            Ok(out)
+        })
+    }
+
     /// Read a file range while reporting transport attempts to the supplied recorder.
     #[allow(
         deprecated,
@@ -471,6 +618,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use futures::StreamExt;
     use lance_core::deepsize::DeepSizeOf;
@@ -591,5 +739,211 @@ mod tests {
         let mut stream = stream_reader_range_u64(r, 0..8, 4).unwrap();
         assert!(stream.next().await.unwrap().is_ok());
         assert!(stream.next().await.unwrap().is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct MethodLog {
+        plain: Mutex<Vec<Range<u64>>>,
+        after_miss: Mutex<Vec<Range<u64>>>,
+        stats: Mutex<Vec<Range<u64>>>,
+        stats_after_miss: Mutex<Vec<Range<u64>>>,
+    }
+
+    #[derive(Debug)]
+    struct MethodProbeReader {
+        path: Path,
+        data: Bytes,
+        log: Arc<MethodLog>,
+    }
+
+    impl DeepSizeOf for MethodProbeReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    impl MethodProbeReader {
+        fn slice(&self, range: &Range<u64>) -> StorageResult<Bytes> {
+            if range.start > range.end || range.end > self.data.len() as u64 {
+                return Err(StorageError::Generic {
+                    store: "MethodProbeReader",
+                    source: format!("invalid range {range:?} for {} bytes", self.data.len()).into(),
+                });
+            }
+            Ok(self.data.slice(range.start as usize..range.end as usize))
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for MethodProbeReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            self.data.len().max(1)
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+        fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.log.plain.lock().unwrap().push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+        fn get_range_after_sync_miss_u64(
+            &self,
+            range: Range<u64>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.log.after_miss.lock().unwrap().push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+        fn get_range_with_stats_u64(
+            &self,
+            range: Range<u64>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.log.stats.lock().unwrap().push(range.clone());
+            stats.record_request(std::slice::from_ref(&range));
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+        fn get_range_with_stats_after_sync_miss_u64(
+            &self,
+            range: Range<u64>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.log
+                .stats_after_miss
+                .lock()
+                .unwrap()
+                .push(range.clone());
+            stats.record_request(std::slice::from_ref(&range));
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingStats(AtomicUsize);
+
+    impl IoStatsRecorder for CountingStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn method_probe_reader() -> (MethodProbeReader, Arc<MethodLog>) {
+        let log = Arc::new(MethodLog::default());
+        (
+            MethodProbeReader {
+                path: Path::from("method-probe"),
+                data: Bytes::from_static(b"abcdefghijkl"),
+                log: log.clone(),
+            },
+            log,
+        )
+    }
+
+    #[tokio::test]
+    async fn default_batch_readers_preserve_order_empties_and_method_selection() {
+        let (reader, log) = method_probe_reader();
+        assert_eq!(reader.max_batched_ranges(), 1);
+        assert_eq!(reader.max_batched_read_bytes(), u64::MAX);
+        assert!(reader.get_ranges_u64(vec![]).await.unwrap().is_empty());
+
+        let out = reader
+            .get_ranges_u64(vec![1..3, 5..5, 8..11, 0..2])
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Bytes::from_static(b"bc"),
+                Bytes::new(),
+                Bytes::from_static(b"ijk"),
+                Bytes::from_static(b"ab"),
+            ]
+        );
+        assert_eq!(*log.plain.lock().unwrap(), vec![1..3, 8..11, 0..2]);
+
+        log.plain.lock().unwrap().clear();
+        let out = reader
+            .get_ranges_after_sync_miss_u64(vec![2..4, 6..6, 6..8])
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Bytes::from_static(b"cd"),
+                Bytes::new(),
+                Bytes::from_static(b"gh"),
+            ]
+        );
+        assert_eq!(*log.after_miss.lock().unwrap(), vec![2..4]);
+        assert_eq!(*log.plain.lock().unwrap(), vec![6..8]);
+
+        // An empty first range has no probe to skip.
+        log.after_miss.lock().unwrap().clear();
+        log.plain.lock().unwrap().clear();
+        let out = reader
+            .get_ranges_after_sync_miss_u64(vec![4..4, 1..2])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![Bytes::new(), Bytes::from_static(b"b")]);
+        assert!(log.after_miss.lock().unwrap().is_empty());
+        assert_eq!(*log.plain.lock().unwrap(), vec![1..2]);
+
+        let stats = Arc::new(CountingStats::default());
+        let out = reader
+            .get_ranges_with_stats_u64(vec![0..2, 3..3, 4..6], stats.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                Bytes::from_static(b"ab"),
+                Bytes::new(),
+                Bytes::from_static(b"ef"),
+            ]
+        );
+        assert_eq!(*log.stats.lock().unwrap(), vec![0..2, 4..6]);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 2);
+
+        log.stats.lock().unwrap().clear();
+        let stats = Arc::new(CountingStats::default());
+        let out = reader
+            .get_ranges_with_stats_after_sync_miss_u64(vec![5..7, 8..10], stats.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![Bytes::from_static(b"fg"), Bytes::from_static(b"ij")]
+        );
+        assert_eq!(*log.stats_after_miss.lock().unwrap(), vec![5..7]);
+        assert_eq!(*log.stats.lock().unwrap(), vec![8..10]);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 2);
+
+        let stats = Arc::new(CountingStats::default());
+        assert!(
+            reader
+                .get_ranges_with_stats_after_sync_miss_u64(vec![], stats.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(stats.0.load(Ordering::Relaxed), 0);
     }
 }

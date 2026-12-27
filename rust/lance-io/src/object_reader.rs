@@ -17,7 +17,7 @@ use crate::storage::{
 };
 use bytes::{Bytes, BytesMut};
 use futures::{
-    FutureExt,
+    FutureExt, TryStreamExt,
     future::{BoxFuture, Shared},
     stream::{self, StreamExt},
 };
@@ -895,6 +895,8 @@ pub struct LazyReader {
     size: OnceCell<u64>,
     block_size: usize,
     io_parallelism: usize,
+    max_batched_ranges_hint: usize,
+    max_batched_read_bytes_hint: u64,
 }
 
 impl LazyReader {
@@ -919,11 +921,151 @@ impl LazyReader {
         Self {
             block_size: storage.block_size(),
             io_parallelism: storage.io_parallelism(),
+            max_batched_ranges_hint: storage.max_batched_ranges_hint(),
+            max_batched_read_bytes_hint: storage.max_batched_read_bytes_hint(),
             storage,
             path,
             size: OnceCell::new_with(known_size),
         }
     }
+}
+
+#[derive(Clone)]
+enum LazyBatchMode {
+    Plain,
+    AfterSyncMiss,
+    Stats(Arc<dyn IoStatsRecorder>),
+    StatsAfterSyncMiss(Arc<dyn IoStatsRecorder>),
+}
+
+fn split_ranges_by_batch_limits(
+    ranges: Vec<Range<u64>>,
+    max_ranges: usize,
+    max_bytes: u64,
+) -> Vec<Vec<Range<u64>>> {
+    let max_ranges = max_ranges.max(1);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0u64;
+    for range in ranges {
+        let len = range.end.saturating_sub(range.start);
+        if !current.is_empty()
+            && (current.len() >= max_ranges || current_bytes.saturating_add(len) > max_bytes)
+        {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        current.push(range);
+        current_bytes = current_bytes.saturating_add(len);
+        if len > max_bytes || current.len() >= max_ranges {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+async fn fetch_lazy_chunk(
+    reader: &dyn Reader,
+    chunk: Vec<Range<u64>>,
+    mode: &LazyBatchMode,
+    skip_sync_probe: bool,
+) -> OSResult<Vec<Bytes>> {
+    let chunk_len = chunk.len();
+    if chunk_len == 1 {
+        let range = chunk[0].clone();
+        if range.start == range.end {
+            return Ok(vec![Bytes::new()]);
+        }
+        let bytes = match mode {
+            LazyBatchMode::Plain | LazyBatchMode::AfterSyncMiss => {
+                if skip_sync_probe {
+                    reader.get_range_after_sync_miss_u64(range).await?
+                } else {
+                    reader.get_range_u64(range).await?
+                }
+            }
+            LazyBatchMode::Stats(stats) | LazyBatchMode::StatsAfterSyncMiss(stats) => {
+                if skip_sync_probe {
+                    reader
+                        .get_range_with_stats_after_sync_miss_u64(range, Arc::clone(stats))
+                        .await?
+                } else {
+                    reader
+                        .get_range_with_stats_u64(range, Arc::clone(stats))
+                        .await?
+                }
+            }
+        };
+        return Ok(vec![bytes]);
+    }
+    let bytes = match mode {
+        LazyBatchMode::Plain | LazyBatchMode::AfterSyncMiss => {
+            if skip_sync_probe {
+                reader.get_ranges_after_sync_miss_u64(chunk).await?
+            } else {
+                reader.get_ranges_u64(chunk).await?
+            }
+        }
+        LazyBatchMode::Stats(stats) | LazyBatchMode::StatsAfterSyncMiss(stats) => {
+            if skip_sync_probe {
+                reader
+                    .get_ranges_with_stats_after_sync_miss_u64(chunk, Arc::clone(stats))
+                    .await?
+            } else {
+                reader
+                    .get_ranges_with_stats_u64(chunk, Arc::clone(stats))
+                    .await?
+            }
+        }
+    };
+    if bytes.len() != chunk_len {
+        return Err(StorageError::Generic {
+            store: "LazyReader",
+            source: format!(
+                "batched read returned {} buffers for {chunk_len} ranges",
+                bytes.len()
+            )
+            .into(),
+        });
+    }
+    Ok(bytes)
+}
+
+async fn read_lazy_batch(
+    reader: &dyn Reader,
+    ranges: Vec<Range<u64>>,
+    mode: LazyBatchMode,
+) -> OSResult<Vec<Bytes>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chunks = split_ranges_by_batch_limits(
+        ranges,
+        reader.max_batched_ranges(),
+        reader.max_batched_read_bytes(),
+    );
+    let after_sync_miss = matches!(
+        mode,
+        LazyBatchMode::AfterSyncMiss | LazyBatchMode::StatsAfterSyncMiss(_)
+    );
+    if chunks.len() == 1 {
+        let chunk = chunks.into_iter().next().unwrap();
+        return fetch_lazy_chunk(reader, chunk, &mode, after_sync_miss).await;
+    }
+    let parallelism = reader.io_parallelism().max(1);
+    let futures = chunks.into_iter().enumerate().map(|(chunk_idx, chunk)| {
+        let skip_sync_probe = chunk_idx == 0 && after_sync_miss;
+        fetch_lazy_chunk(reader, chunk, &mode, skip_sync_probe).boxed()
+    });
+    let results: Vec<Vec<Bytes>> = futures::stream::iter(futures)
+        .buffered(parallelism)
+        .try_collect()
+        .await?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 impl Reader for LazyReader {
@@ -937,6 +1079,14 @@ impl Reader for LazyReader {
 
     fn io_parallelism(&self) -> usize {
         self.io_parallelism
+    }
+
+    fn max_batched_ranges(&self) -> usize {
+        self.max_batched_ranges_hint
+    }
+
+    fn max_batched_read_bytes(&self) -> u64 {
+        self.max_batched_read_bytes_hint
     }
 
     fn size(&self) -> BoxFuture<'_, OSResult<usize>> {
@@ -989,6 +1139,70 @@ impl Reader for LazyReader {
         })
     }
 
+    fn get_ranges_u64(&self, ranges: Vec<Range<u64>>) -> BoxFuture<'static, OSResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let storage = self.storage.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let reader = storage.open(&path).await?;
+            read_lazy_batch(reader.as_ref(), ranges, LazyBatchMode::Plain).await
+        })
+    }
+
+    fn get_ranges_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, OSResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let storage = self.storage.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let reader = storage.open(&path).await?;
+            read_lazy_batch(reader.as_ref(), ranges, LazyBatchMode::AfterSyncMiss).await
+        })
+    }
+
+    fn get_ranges_with_stats_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, OSResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let storage = self.storage.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let reader = storage.open(&path).await?;
+            read_lazy_batch(reader.as_ref(), ranges, LazyBatchMode::Stats(stats)).await
+        })
+    }
+
+    fn get_ranges_with_stats_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, OSResult<Vec<Bytes>>> {
+        if ranges.is_empty() {
+            return futures::future::ready(Ok(Vec::new())).boxed();
+        }
+        let storage = self.storage.clone();
+        let path = self.path.clone();
+        Box::pin(async move {
+            let reader = storage.open(&path).await?;
+            read_lazy_batch(
+                reader.as_ref(),
+                ranges,
+                LazyBatchMode::StatsAfterSyncMiss(stats),
+            )
+            .await
+        })
+    }
+
     fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, OSResult<ByteStream>> {
         Box::pin(async move {
             let reader = self.storage.open(&self.path).await?;
@@ -1029,11 +1243,12 @@ mod tests {
     use crate::storage::{
         Attributes, BackendConfig, CopyOptions, Error as StorageError, GetResult, GetResultPayload,
         ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-        Result as StorageResult, StorageBackend, backend::object_store::from_object_store,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, RangeReaderFactory,
+        ReaderOpenContext, RenameOptions, Result as StorageResult, StorageBackend,
+        backend::object_store::from_object_store,
     };
     use crate::traits::{WriteExt, Writer};
-    use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
+    use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
     use crate::utils::tracking_store::{IoStats, IoTrackingBackend};
 
     /// Injects request failures, response metadata, and partial streaming bodies.
@@ -2382,5 +2597,279 @@ mod tests {
         // return None immediately rather than blocking the calling thread.
         let _guard = reader.inner.state.lock().unwrap();
         assert!(reader.try_get_range_sync(0..4).is_none());
+    }
+
+    #[derive(Debug, Default)]
+    struct LazyBatchCalls {
+        batches: Vec<Vec<Range<u64>>>,
+        after_sync_batches: Vec<Vec<Range<u64>>>,
+        stats_batches: Vec<Vec<Range<u64>>>,
+        stats_after_sync_batches: Vec<Vec<Range<u64>>>,
+        singles: Vec<Range<u64>>,
+    }
+
+    #[derive(Debug)]
+    struct LazyBatchReader {
+        path: Path,
+        data: Bytes,
+        max_ranges: usize,
+        max_bytes: u64,
+        calls: Arc<Mutex<LazyBatchCalls>>,
+    }
+
+    impl LazyBatchReader {
+        fn slice(&self, range: &Range<u64>) -> StorageResult<Bytes> {
+            if range.start > range.end || range.end > self.data.len() as u64 {
+                return Err(StorageError::Generic {
+                    store: "LazyBatchReader",
+                    source: format!("invalid range {range:?} for {} bytes", self.data.len()).into(),
+                });
+            }
+            Ok(self.data.slice(range.start as usize..range.end as usize))
+        }
+
+        fn slice_all(&self, ranges: &[Range<u64>]) -> StorageResult<Vec<Bytes>> {
+            ranges.iter().map(|range| self.slice(range)).collect()
+        }
+    }
+
+    impl DeepSizeOf for LazyBatchReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for LazyBatchReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn max_batched_ranges(&self) -> usize {
+            self.max_ranges
+        }
+        fn max_batched_read_bytes(&self) -> u64 {
+            self.max_bytes
+        }
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+        fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.calls.lock().unwrap().singles.push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls.lock().unwrap().batches.push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .after_sync_batches
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_with_stats_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_batches
+                .push(ranges.clone());
+            stats.record_request(&ranges);
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_with_stats_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_after_sync_batches
+                .push(ranges.clone());
+            stats.record_request(&ranges);
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct LazyBatchFactory {
+        data: Bytes,
+        actual_ranges: usize,
+        actual_bytes: u64,
+        opens: Arc<AtomicUsize>,
+        calls: Arc<Mutex<LazyBatchCalls>>,
+    }
+
+    #[lance_derive::async_trait]
+    impl RangeReaderFactory for LazyBatchFactory {
+        async fn open_range_reader(
+            &self,
+            ctx: ReaderOpenContext<'_>,
+        ) -> StorageResult<Option<Box<dyn Reader>>> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Box::new(LazyBatchReader {
+                path: ctx.path().clone(),
+                data: self.data.clone(),
+                max_ranges: self.actual_ranges,
+                max_bytes: self.actual_bytes,
+                calls: self.calls.clone(),
+            })))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct LazyCountingStats(AtomicUsize);
+
+    impl IoStatsRecorder for LazyCountingStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn lazy_batch_reader(
+        data: Bytes,
+        hint_ranges: usize,
+        hint_bytes: u64,
+        actual_ranges: usize,
+        actual_bytes: u64,
+    ) -> (LazyReader, Arc<AtomicUsize>, Arc<Mutex<LazyBatchCalls>>) {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(Mutex::new(LazyBatchCalls::default()));
+        let factory = Arc::new(LazyBatchFactory {
+            data: data.clone(),
+            actual_ranges,
+            actual_bytes,
+            opens: opens.clone(),
+            calls: calls.clone(),
+        });
+        let config = BackendConfig::new(memory_backend(), "batchtest")
+            .with_range_reader_factory(factory)
+            .with_max_batched_ranges_hint(hint_ranges)
+            .with_max_batched_read_bytes_hint(hint_bytes);
+        let store = Arc::new(TestStorageProvider(config).build(
+            url::Url::parse("batchtest:///").unwrap(),
+            &StorageParams::default(),
+        ));
+        let reader =
+            LazyReader::new_with_size_u64(store, Path::from("lazy-batch"), Some(data.len() as u64));
+        (reader, opens, calls)
+    }
+
+    #[tokio::test]
+    async fn lazy_reader_reports_hints_and_batches_by_underlying_capability() {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let (reader, opens, calls) = lazy_batch_reader(data.clone(), 4, 64, 2, 8);
+        assert_eq!(reader.max_batched_ranges(), 4);
+        assert_eq!(reader.max_batched_read_bytes(), 64);
+
+        assert!(reader.get_ranges_u64(vec![]).await.unwrap().is_empty());
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
+
+        let ranges: Vec<Range<u64>> = vec![0..4, 10..14, 20..22, 30..35];
+        let out = reader.get_ranges_u64(ranges.clone()).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.batches,
+            vec![vec![0..4, 10..14], vec![20..22, 30..35]]
+        );
+        assert!(calls.singles.is_empty());
+        assert!(calls.after_sync_batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lazy_reader_forwards_sync_miss_and_stats_batch_modes() {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let (reader, opens, calls) = lazy_batch_reader(data.clone(), 4, 64, 2, 8);
+        let ranges: Vec<Range<u64>> = vec![0..4, 10..14, 20..22, 30..35];
+
+        let out = reader
+            .get_ranges_after_sync_miss_u64(ranges.clone())
+            .await
+            .unwrap();
+        for (range, bytes) in ranges.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let stats = Arc::new(LazyCountingStats::default());
+        reader
+            .get_ranges_with_stats_u64(ranges.clone(), stats.clone())
+            .await
+            .unwrap();
+        let stats_after_miss = Arc::new(LazyCountingStats::default());
+        reader
+            .get_ranges_with_stats_after_sync_miss_u64(ranges, stats_after_miss.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(opens.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.0.load(Ordering::Relaxed), 2);
+        assert_eq!(stats_after_miss.0.load(Ordering::Relaxed), 2);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.after_sync_batches, vec![vec![0..4, 10..14]]);
+        assert_eq!(
+            calls.stats_batches,
+            vec![
+                vec![0..4, 10..14],
+                vec![20..22, 30..35],
+                vec![20..22, 30..35],
+            ]
+        );
+        assert_eq!(calls.stats_after_sync_batches, vec![vec![0..4, 10..14]]);
+        assert_eq!(calls.batches, vec![vec![20..22, 30..35]]);
+        assert!(calls.singles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lazy_reader_splits_when_underlying_only_supports_single_ranges() {
+        let data: Bytes = (0u8..32).collect::<Vec<_>>().into();
+        let (reader, opens, calls) = lazy_batch_reader(data.clone(), 4, u64::MAX, 1, u64::MAX);
+        let out = reader.get_ranges_u64(vec![0..4, 10..14]).await.unwrap();
+        assert_eq!(out, vec![data.slice(0..4), data.slice(10..14),]);
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.singles, vec![0..4, 10..14]);
+        assert!(calls.batches.is_empty());
     }
 }

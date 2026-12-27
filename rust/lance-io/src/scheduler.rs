@@ -23,12 +23,19 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::utils::parse::str_is_truthy;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::{Error, Result};
+use smallvec::{SmallVec, smallvec};
 
 use crate::storage::Storage;
 use crate::traits::Reader;
 use crate::utils::CachedFileSize;
 
 mod lite;
+
+/// Physical ranges carried by one I/O task. The inline element keeps the
+/// single-range path allocation-free.
+type RangeBatch = SmallVec<[Range<u64>; 1]>;
+/// Results returned by one I/O task.
+type ReadBatch = SmallVec<[Bytes; 1]>;
 
 // Don't log backpressure warnings until at least this many seconds have passed
 const BACKPRESSURE_MIN: u64 = 5;
@@ -789,9 +796,10 @@ impl<F: FnOnce(Response) + Send> Drop for MutableBatch<F> {
 
 struct DataChunk {
     task_idx: usize,
+    num_ranges: usize,
     num_bytes: u64,
     was_admitted: bool,
-    data: Result<Bytes>,
+    data: Result<ReadBatch>,
 }
 
 trait DataSink: Send {
@@ -802,13 +810,29 @@ impl<F: FnOnce(Response) + Send> DataSink for MutableBatch<F> {
     // Called by worker tasks to add data to the MutableBatch
     fn deliver_data(&mut self, data: DataChunk) {
         self.num_bytes += data.num_bytes;
-        self.num_delivered += 1;
         self.num_admitted += usize::from(data.was_admitted);
         match data.data {
             Ok(data_bytes) => {
-                self.data_buffers[data.task_idx] = data_bytes;
+                if data_bytes.len() != data.num_ranges
+                    || data.task_idx + data_bytes.len() > self.data_buffers.len()
+                {
+                    self.num_delivered += data.num_ranges;
+                    self.err.get_or_insert_with(|| {
+                        Error::internal(format!(
+                            "I/O batch delivered {} ranges for {} requested slots",
+                            data_bytes.len(),
+                            data.num_ranges
+                        ))
+                    });
+                    return;
+                }
+                self.num_delivered += data_bytes.len();
+                for (offset, bytes) in data_bytes.into_iter().enumerate() {
+                    self.data_buffers[data.task_idx + offset] = bytes;
+                }
             }
             Err(err) => {
+                self.num_delivered += data.num_ranges;
                 // This keeps the original error, if present
                 self.err.get_or_insert(err);
             }
@@ -818,8 +842,8 @@ impl<F: FnOnce(Response) + Send> DataSink for MutableBatch<F> {
 
 struct IoTask {
     reader: Arc<dyn Reader>,
-    to_read: Range<u64>,
-    when_done: Box<dyn FnOnce(Result<Bytes>, bool) + Send>,
+    to_read: RangeBatch,
+    when_done: Box<dyn FnOnce(Result<ReadBatch>, bool) + Send>,
     priority: u128,
     bypass_backpressure: bool,
     skip_sync_probe: bool,
@@ -857,6 +881,139 @@ fn validate_read_length(
     Ok(bytes)
 }
 
+fn validate_batch_read(
+    file_path: &Path,
+    requested_ranges: &[Range<u64>],
+    bytes: Vec<Bytes>,
+) -> Result<ReadBatch> {
+    if bytes.len() != requested_ranges.len() {
+        return Err(Error::io(format!(
+            "I/O request for file {file_path} returned {} ranges, expected {}",
+            bytes.len(),
+            requested_ranges.len()
+        )));
+    }
+    let mut out = ReadBatch::with_capacity(requested_ranges.len());
+    for (range, data) in requested_ranges.iter().zip(bytes) {
+        out.push(validate_read_length(file_path, range, data)?);
+    }
+    Ok(out)
+}
+
+fn group_ranges_for_reader(
+    reader: &dyn Reader,
+    ranges: Vec<Range<u64>>,
+    skip_sync_probe_idx: Option<usize>,
+) -> Vec<RangeBatch> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    if let Some(idx) = skip_sync_probe_idx {
+        debug_assert!(idx < ranges.len());
+    }
+    let max_ranges = reader.max_batched_ranges().max(1);
+    let max_bytes = reader.max_batched_read_bytes();
+    if max_ranges == 1 {
+        return ranges.into_iter().map(|range| smallvec![range]).collect();
+    }
+    let mut batches = Vec::new();
+    let mut current = RangeBatch::new();
+    let mut current_bytes = 0u64;
+    for (idx, range) in ranges.into_iter().enumerate() {
+        let len = range.end.saturating_sub(range.start);
+        let starts_skip = skip_sync_probe_idx == Some(idx);
+        if !current.is_empty()
+            && (starts_skip
+                || current.len() >= max_ranges
+                || current_bytes.saturating_add(len) > max_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        if len > max_bytes {
+            batches.push(smallvec![range]);
+            continue;
+        }
+        current.push(range);
+        current_bytes = current_bytes.saturating_add(len);
+        if current.len() >= max_ranges {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn start_read_batch(
+    reader: Arc<dyn Reader>,
+    ranges: RangeBatch,
+    extra_stats: Option<Arc<dyn IoStatsRecorder>>,
+    skip_sync_probe: bool,
+) -> BoxFuture<'static, Result<ReadBatch>> {
+    if ranges.is_empty() {
+        return futures::future::ready(Ok(ReadBatch::new())).boxed();
+    }
+    if ranges.iter().all(|range| range.start == range.end) {
+        return futures::future::ready(Ok(ReadBatch::from_iter(
+            ranges.iter().map(|_| Bytes::new()),
+        )))
+        .boxed();
+    }
+    IOPS_COUNTER.fetch_add(1, Ordering::Release);
+    let total_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+    if ranges.len() == 1 {
+        let range = ranges[0].clone();
+        let bytes_fut = match extra_stats {
+            Some(stats) if stats.records_cloud_reader_attempts() => {
+                if skip_sync_probe {
+                    reader.get_range_with_stats_after_sync_miss_u64(range.clone(), stats)
+                } else {
+                    reader.get_range_with_stats_u64(range.clone(), stats)
+                }
+            }
+            _ if skip_sync_probe => reader.get_range_after_sync_miss_u64(range.clone()),
+            _ => reader.get_range_u64(range.clone()),
+        };
+        let reader_for_validate = reader;
+        return bytes_fut
+            .inspect(move |_| {
+                BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+            })
+            .then(move |result| async move {
+                let bytes = result.map_err(Error::from).and_then(|bytes| {
+                    validate_read_length(reader_for_validate.path(), &range, bytes)
+                })?;
+                Ok(smallvec![bytes])
+            })
+            .boxed();
+    }
+    let requested_ranges: Vec<Range<u64>> = ranges.to_vec();
+    let bytes_fut = match extra_stats {
+        Some(stats) if stats.records_cloud_reader_attempts() => {
+            if skip_sync_probe {
+                reader.get_ranges_with_stats_after_sync_miss_u64(ranges.to_vec(), stats)
+            } else {
+                reader.get_ranges_with_stats_u64(ranges.to_vec(), stats)
+            }
+        }
+        _ if skip_sync_probe => reader.get_ranges_after_sync_miss_u64(ranges.to_vec()),
+        _ => reader.get_ranges_u64(ranges.to_vec()),
+    };
+    bytes_fut
+        .inspect(move |_| {
+            BYTES_READ_COUNTER.fetch_add(total_bytes, Ordering::Release);
+        })
+        .map(move |result| {
+            result
+                .map_err(Error::from)
+                .and_then(|bytes| validate_batch_read(reader.path(), &requested_ranges, bytes))
+        })
+        .boxed()
+}
+
 impl Eq for IoTask {}
 
 impl PartialEq for IoTask {
@@ -883,7 +1040,10 @@ impl Ord for IoTask {
 
 impl IoTask {
     fn num_bytes(&self) -> u64 {
-        self.to_read.end - self.to_read.start
+        self.to_read
+            .iter()
+            .map(|range| range.end - range.start)
+            .sum()
     }
     fn belongs_to(&self, request_cancellation: &Arc<RequestCancellation>) -> bool {
         Arc::ptr_eq(&self.request_cancellation, request_cancellation)
@@ -895,47 +1055,26 @@ impl IoTask {
 
     async fn read(
         reader: Arc<dyn Reader>,
-        to_read: Range<u64>,
+        to_read: RangeBatch,
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
         skip_sync_probe: bool,
-    ) -> Result<Bytes> {
-        if to_read.start == to_read.end {
-            Ok(Bytes::new())
-        } else {
-            let range = to_read.clone();
-            let bytes_fut = match extra_stats {
-                Some(stats) if stats.records_cloud_reader_attempts() => {
-                    if skip_sync_probe {
-                        reader.get_range_with_stats_after_sync_miss_u64(range, stats)
-                    } else {
-                        reader.get_range_with_stats_u64(range, stats)
-                    }
-                }
-                _ if skip_sync_probe => reader.get_range_after_sync_miss_u64(range),
-                _ => reader.get_range_u64(range),
-            };
-            IOPS_COUNTER.fetch_add(1, Ordering::Release);
-            let num_bytes = to_read.end - to_read.start;
-            bytes_fut
-                .inspect(move |_| {
-                    BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
-                })
-                .await
-                .map_err(Error::from)
-                .and_then(|bytes| validate_read_length(reader.path(), &to_read, bytes))
-        }
+    ) -> Result<ReadBatch> {
+        start_read_batch(reader, to_read, extra_stats, skip_sync_probe).await
     }
 
     async fn run(mut self) {
         let file_path = self.reader.path().as_ref();
         let num_bytes = self.num_bytes();
+        let request_count = self.to_read.len();
+        let range_start = self.to_read.first().map_or(0, |range| range.start);
+        let range_end = self.to_read.last().map_or(0, |range| range.end);
         let reader = self.reader.clone();
         let to_read = self.to_read.clone();
         let extra_stats = self.extra_stats.take();
         let skip_sync_probe = self.skip_sync_probe;
         let mut observation = self.observation.take();
         let read = async move {
-            if to_read.start != to_read.end
+            if to_read.iter().any(|range| range.start != range.end)
                 && let Some(observation) = observation.as_mut()
             {
                 observation.start();
@@ -960,9 +1099,9 @@ impl IoTask {
         tracing::trace!(
             file = file_path,
             bytes_read = num_bytes,
-            requests = 1,
-            range_start = self.to_read.start,
-            range_end = self.to_read.end,
+            requests = request_count,
+            range_start,
+            range_end,
             "File I/O completed"
         );
         (self.when_done)(bytes, true);
@@ -1296,6 +1435,7 @@ struct SubmitRequestOptions {
     extra_stats: Option<Arc<dyn IoStatsRecorder>>,
     skip_sync_probe_idx: Option<usize>,
     sync_reservation: Option<SyncReadReservation>,
+    batch_ranges: bool,
 }
 
 impl FromStr for SchedulerErrorMode {
@@ -1732,7 +1872,12 @@ impl ScanScheduler {
         io_queue: &Arc<IoQueue>,
         options: SubmitRequestOptions,
     ) -> CancelQueuedReadsOnDrop {
-        let num_iops = request.len() as u32;
+        let batches = if options.batch_ranges {
+            group_ranges_for_reader(reader.as_ref(), request, options.skip_sync_probe_idx)
+        } else {
+            request.into_iter().map(|range| smallvec![range]).collect()
+        };
+        let num_ranges: usize = batches.iter().map(|batch| batch.len()).sum();
         let request_cancellation = Arc::new(RequestCancellation::new(options.error_mode));
 
         let when_all_io_done = move |bytes_and_permits| {
@@ -1742,7 +1887,7 @@ impl ScanScheduler {
 
         let dest = Arc::new(Mutex::new(Box::new(MutableBatch::new(
             when_all_io_done,
-            num_iops,
+            num_ranges as u32,
             priority,
             options.bypass_backpressure,
             options.sync_reservation,
@@ -1750,7 +1895,11 @@ impl ScanScheduler {
         ))));
 
         let reader_path = Arc::new(reader.path().clone());
-        for (task_idx, iop) in request.into_iter().enumerate() {
+        let mut task_idx = 0usize;
+        for iop in batches {
+            let num_task_ranges = iop.len();
+            let task_start_idx = task_idx;
+            task_idx += num_task_ranges;
             let dest = dest.clone();
             let io_queue_clone = io_queue.clone();
             let task_cancellation = request_cancellation.clone();
@@ -1758,13 +1907,14 @@ impl ScanScheduler {
                 .is_fail_fast
                 .then(|| request_cancellation.clone());
             let callback_path = reader_path.clone();
-            let num_bytes = iop.end - iop.start;
+            let num_bytes = iop.iter().map(|range| range.end - range.start).sum();
+            let skip_sync_probe = options.skip_sync_probe_idx == Some(task_start_idx);
             let task = IoTask {
                 reader: reader.clone(),
                 to_read: iop,
                 priority,
                 bypass_backpressure: options.bypass_backpressure,
-                skip_sync_probe: options.skip_sync_probe_idx == Some(task_idx),
+                skip_sync_probe,
                 when_done: Box::new(move |data, was_admitted| {
                     let has_error = data.is_err();
                     let is_fail_fast = callback_cancellation.is_some();
@@ -1775,7 +1925,8 @@ impl ScanScheduler {
                         let mut dest = dest.lock().unwrap();
                         let chunk = DataChunk {
                             data,
-                            task_idx,
+                            task_idx: task_start_idx,
+                            num_ranges: num_task_ranges,
                             num_bytes: if was_admitted { num_bytes } else { 0 },
                             was_admitted,
                         };
@@ -1821,6 +1972,7 @@ impl ScanScheduler {
         extra_stats: Option<Arc<dyn IoStatsRecorder>>,
         skip_sync_probe_idx: Option<usize>,
         sync_reservation: Option<SyncReadReservation>,
+        batch_ranges: bool,
     ) -> (
         CancelQueuedReadsOnDrop,
         impl Future<Output = Result<Vec<Bytes>>> + Send + use<>,
@@ -1838,6 +1990,7 @@ impl ScanScheduler {
                 extra_stats,
                 skip_sync_probe_idx,
                 sync_reservation,
+                batch_ranges,
             },
         );
         let response = rx.map(|wrapped_rsp| {
@@ -1862,73 +2015,70 @@ impl ScanScheduler {
         sync_reservation: Option<SyncReadReservation>,
     ) -> impl Future<Output = Result<Vec<Bytes>>> + Send + use<> {
         let error_mode = self.error_mode;
+        let batches = group_ranges_for_reader(reader.as_ref(), request, skip_sync_probe_idx);
+        let total_ranges: usize = batches.iter().map(|batch| batch.len()).sum();
+        let mut offsets = Vec::with_capacity(batches.len());
+        let mut offset = 0usize;
+        for batch in &batches {
+            offsets.push(offset);
+            offset += batch.len();
+        }
         // It's important that we submit all requests _before_ we await anything
-        let maybe_tasks = request
+        let maybe_tasks = batches
             .into_iter()
             .enumerate()
-            .map(|(task_idx, task)| {
+            .map(|(batch_idx, batch)| {
                 let reader = reader.clone();
                 let queue = io_queue.clone();
-                let requested_range = task.clone();
                 let mut observation = ReadObservation::pending(extra_stats.as_ref());
                 let task_stats = extra_stats.clone();
-                let skip_sync_probe = skip_sync_probe_idx == Some(task_idx);
+                let skip_sync_probe = skip_sync_probe_idx == Some(offsets[batch_idx]);
+                let num_bytes: u64 = batch.iter().map(|range| range.end - range.start).sum();
                 let run_fn = Box::new(move || {
-                    if requested_range.start == requested_range.end {
-                        return futures::future::ready(Ok(Bytes::new())).boxed();
-                    }
-                    if let Some(observation) = observation.as_mut() {
+                    let has_data = batch.iter().any(|range| range.start != range.end);
+                    if has_data && let Some(observation) = observation.as_mut() {
                         observation.start();
                     }
                     // Lite is the io_uring path: constructing its reader future
                     // submits the read, so lifecycle and IOPS accounting begin at
                     // admission even if BestEffort polls the result later.
-                    IOPS_COUNTER.fetch_add(1, Ordering::Release);
-                    let num_bytes = requested_range.end - requested_range.start;
-                    let range = requested_range.clone();
-                    let bytes_fut = match task_stats {
-                        Some(stats) if stats.records_cloud_reader_attempts() => {
-                            if skip_sync_probe {
-                                reader.get_range_with_stats_after_sync_miss_u64(range, stats)
-                            } else {
-                                reader.get_range_with_stats_u64(range, stats)
-                            }
-                        }
-                        _ if skip_sync_probe => reader.get_range_after_sync_miss_u64(range),
-                        _ => reader.get_range_u64(range),
-                    }
-                    .inspect(move |_| {
-                        BYTES_READ_COUNTER.fetch_add(num_bytes, Ordering::Release);
-                    });
+                    let bytes_fut = start_read_batch(reader, batch, task_stats, skip_sync_probe);
                     async move {
                         let _observation_guard = observation;
-                        let bytes = bytes_fut.await.map_err(Error::from)?;
-                        validate_read_length(reader.path(), &requested_range, bytes)
+                        bytes_fut.await
                     }
                     .boxed()
                 });
-                queue.submit(task, priority, run_fn, bypass_backpressure)
+                queue.submit_batch(num_bytes, priority, run_fn, bypass_backpressure)
             })
             .collect::<Result<Vec<_>>>();
         match maybe_tasks {
             Ok(tasks) => async move {
                 let _sync_reservation = sync_reservation;
                 if error_mode == SchedulerErrorMode::BestEffort {
-                    let mut results = Vec::with_capacity(tasks.len());
+                    let mut results = Vec::with_capacity(total_ranges);
                     for task in tasks {
-                        results.push(task.await?);
+                        results.extend(task.await?);
                     }
                     return Ok(results);
                 }
 
-                let mut results = vec![Bytes::new(); tasks.len()];
+                let mut results = vec![Bytes::new(); total_ranges];
                 let mut pending_tasks: FuturesUnordered<_> = tasks
                     .into_iter()
                     .enumerate()
-                    .map(|(task_idx, task)| async move { (task_idx, task.await) })
+                    .map(|(batch_idx, task)| async move { (batch_idx, task.await) })
                     .collect();
-                while let Some((task_idx, result)) = pending_tasks.next().await {
-                    results[task_idx] = result?;
+                while let Some((batch_idx, result)) = pending_tasks.next().await {
+                    let batch = result?;
+                    let start = offsets[batch_idx];
+                    if start + batch.len() > results.len() {
+                        return Err(Error::internal(format!(
+                            "I/O batch returned {} ranges beyond request size {total_ranges}",
+                            batch.len()
+                        )));
+                    }
+                    results[start..start + batch.len()].clone_from_slice(&batch);
                 }
                 Ok(results)
             }
@@ -1959,6 +2109,7 @@ impl ScanScheduler {
                     extra_stats,
                     skip_sync_probe_idx,
                     sync_reservation,
+                    true,
                 );
                 Either::Left(async move {
                     let result = response.await;
@@ -2753,6 +2904,7 @@ impl FileScheduler {
                 scheduler.extra_stats.clone(),
                 None,
                 None,
+                false,
             );
             // The caller can prune queued reads while the detached driver
             // keeps the payload reservation until admitted reads settle.
@@ -3426,7 +3578,7 @@ mod tests {
                 get_range_count: Arc::new(AtomicU64::new(0)),
                 path: Path::parse("test").unwrap(),
             }),
-            to_read: 0..1,
+            to_read: smallvec![0..1],
             when_done: Box::new(|_, _| {}),
             priority,
             bypass_backpressure,
@@ -3455,7 +3607,7 @@ mod tests {
                 get_range_count: Arc::new(AtomicU64::new(0)),
                 path: Path::parse("test").unwrap(),
             }),
-            to_read: 0..1,
+            to_read: smallvec![0..1],
             when_done: Box::new(move |result, was_admitted| {
                 assert!(!was_admitted);
                 let error = result.unwrap_err();
@@ -7601,5 +7753,546 @@ mod tests {
         for (r, b) in req.iter().zip(&out) {
             assert_eq!(b.as_ref(), &combined[r.start as usize..r.end as usize]);
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct BatchTestCalls {
+        batches: Vec<Vec<Range<u64>>>,
+        after_sync_batches: Vec<Vec<Range<u64>>>,
+        stats_batches: Vec<Vec<Range<u64>>>,
+        stats_after_sync_batches: Vec<Vec<Range<u64>>>,
+        singles: Vec<Range<u64>>,
+        after_sync_singles: Vec<Range<u64>>,
+        stats_singles: Vec<Range<u64>>,
+        stats_after_sync_singles: Vec<Range<u64>>,
+    }
+
+    #[derive(Debug)]
+    struct BatchTestReader {
+        path: Path,
+        data: Bytes,
+        max_ranges: usize,
+        max_bytes: u64,
+        sync_hit_until: u64,
+        fail_range_start: Option<u64>,
+        calls: Mutex<BatchTestCalls>,
+    }
+
+    impl BatchTestReader {
+        fn new(data: Bytes, max_ranges: usize, max_bytes: u64) -> Self {
+            Self {
+                path: Path::from("batch-test"),
+                data,
+                max_ranges,
+                max_bytes,
+                sync_hit_until: 0,
+                fail_range_start: None,
+                calls: Mutex::new(BatchTestCalls::default()),
+            }
+        }
+
+        fn with_sync_hit_until(mut self, end: u64) -> Self {
+            self.sync_hit_until = end;
+            self
+        }
+
+        fn with_fail_range_start(mut self, start: u64) -> Self {
+            self.fail_range_start = Some(start);
+            self
+        }
+
+        fn slice(&self, range: &Range<u64>) -> StorageResult<Bytes> {
+            if range.start > range.end || range.end > self.data.len() as u64 {
+                return Err(StorageError::Generic {
+                    store: "BatchTestReader",
+                    source: format!("invalid range {range:?} for {} bytes", self.data.len()).into(),
+                });
+            }
+            Ok(self.data.slice(range.start as usize..range.end as usize))
+        }
+
+        fn slice_all(&self, ranges: &[Range<u64>]) -> StorageResult<Vec<Bytes>> {
+            ranges.iter().map(|range| self.slice(range)).collect()
+        }
+
+        fn batch_error(&self) -> StorageError {
+            StorageError::Generic {
+                store: "BatchTestReader",
+                source: Box::new(std::io::Error::other("injected batch failure")),
+            }
+        }
+
+        fn fail_if_requested(&self, ranges: &[Range<u64>]) -> StorageResult<()> {
+            if let Some(start) = self.fail_range_start
+                && ranges.iter().any(|range| range.start == start)
+            {
+                return Err(self.batch_error());
+            }
+            Ok(())
+        }
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for BatchTestReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for BatchTestReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn block_size(&self) -> usize {
+            0
+        }
+
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+
+        fn max_batched_ranges(&self) -> usize {
+            self.max_ranges
+        }
+
+        fn max_batched_read_bytes(&self) -> u64 {
+            self.max_bytes
+        }
+
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+
+        fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.calls.lock().unwrap().singles.push(range.clone());
+            let result = self
+                .fail_if_requested(std::slice::from_ref(&range))
+                .and_then(|_| self.slice(&range));
+            Box::pin(async move { result })
+        }
+
+        fn try_get_range_sync(&self, range: Range<u64>) -> Option<StorageResult<Bytes>> {
+            (range.end <= self.sync_hit_until).then(|| self.slice(&range))
+        }
+
+        fn get_range_after_sync_miss_u64(
+            &self,
+            range: Range<u64>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .after_sync_singles
+                .push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+
+        fn get_range_with_stats_u64(
+            &self,
+            range: Range<u64>,
+            _stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.calls.lock().unwrap().stats_singles.push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+
+        fn get_range_with_stats_after_sync_miss_u64(
+            &self,
+            range: Range<u64>,
+            _stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_after_sync_singles
+                .push(range.clone());
+            let result = self.slice(&range);
+            Box::pin(async move { result })
+        }
+
+        fn get_ranges_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls.lock().unwrap().batches.push(ranges.clone());
+            let result = self
+                .fail_if_requested(&ranges)
+                .and_then(|_| self.slice_all(&ranges));
+            Box::pin(async move { result })
+        }
+
+        fn get_ranges_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .after_sync_batches
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+
+        fn get_ranges_with_stats_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_batches
+                .push(ranges.clone());
+            stats.record_request(&ranges);
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+
+        fn get_ranges_with_stats_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, StorageResult<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_after_sync_batches
+                .push(ranges.clone());
+            stats.record_request(&ranges);
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    fn assert_batch_queues_balanced(scheduler: &ScanScheduler) {
+        assert_eq!(scheduler.reserved_bytes(), 0);
+        match &scheduler.io_queue {
+            IoQueueType::Standard(queue) => {
+                let state = queue.state.lock().unwrap();
+                assert_eq!(state.iops_avail, state.io_capacity);
+                assert_eq!(state.bytes_avail, state.io_buffer_size as i64);
+                assert!(state.priorities_in_flight.is_empty());
+            }
+            IoQueueType::Lite(queue) => {
+                let (bytes_available, max_bytes, priorities_in_flight) =
+                    queue.backpressure_counts();
+                assert_eq!(bytes_available, max_bytes);
+                assert_eq!(priorities_in_flight, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_grouping_respects_dual_thresholds_and_skip_index() {
+        let data = Bytes::from(vec![0u8; 128]);
+        let reader = BatchTestReader::new(data.clone(), 2, 10);
+        let groups = group_ranges_for_reader(
+            &reader,
+            vec![0..6, 10..15, 20..22, 30..33, 40..49, 50..55],
+            None,
+        );
+        let groups: Vec<Vec<Range<u64>>> =
+            groups.into_iter().map(|batch| batch.into_vec()).collect();
+        assert_eq!(
+            groups,
+            vec![
+                vec![0..6],
+                vec![10..15, 20..22],
+                vec![30..33],
+                vec![40..49],
+                vec![50..55],
+            ]
+        );
+
+        // A range wider than max_batched_read_bytes is always standalone.
+        let groups = group_ranges_for_reader(&reader, vec![0..15, 20..22, 30..35], None);
+        let groups: Vec<Vec<Range<u64>>> =
+            groups.into_iter().map(|batch| batch.into_vec()).collect();
+        assert_eq!(groups, vec![vec![0..15], vec![20..22, 30..35]]);
+
+        // The skipped sync-probe element starts its batch and may share it
+        // with following ranges, but never joins an earlier batch.
+        let reader = BatchTestReader::new(data.clone(), 2, 100);
+        let groups = group_ranges_for_reader(&reader, vec![0..1, 2..3, 4..5, 6..7, 8..9], Some(3));
+        let groups: Vec<Vec<Range<u64>>> =
+            groups.into_iter().map(|batch| batch.into_vec()).collect();
+        assert_eq!(groups, vec![vec![0..1, 2..3], vec![4..5], vec![6..7, 8..9]]);
+
+        let reader = BatchTestReader::new(data, 1, u64::MAX);
+        let groups = group_ranges_for_reader(&reader, vec![0..1, 2..3], Some(1));
+        let groups: Vec<Vec<Range<u64>>> =
+            groups.into_iter().map(|batch| batch.into_vec()).collect();
+        assert_eq!(groups, vec![vec![0..1], vec![2..3]]);
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn reader_batch_limits_group_physical_io(#[case] use_lite_scheduler: bool) {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data.clone(), 3, 10));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let lifecycle = Arc::new(ReadLifecycleStats::default());
+        let file = scheduler
+            .open_reader(reader.clone())
+            .with_block_size(0)
+            .with_io_stats(lifecycle.clone());
+        let request: Vec<Range<u64>> = vec![0..6, 10..16, 20..22, 30..35, 40..42];
+
+        let out = file.submit_request(request.clone(), 0).await.unwrap();
+        assert_eq!(out.len(), request.len());
+        for (range, bytes) in request.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        {
+            let calls = reader.calls.lock().unwrap();
+            // A single-range group keeps the single-range reader method.
+            assert_eq!(calls.singles, vec![0..6]);
+            assert_eq!(
+                calls.batches,
+                vec![vec![10..16, 20..22], vec![30..35, 40..42],]
+            );
+            assert!(calls.after_sync_batches.is_empty());
+            assert!(calls.stats_batches.is_empty());
+        }
+        let stats = scheduler.stats();
+        assert_eq!(stats.requests, 1);
+        assert_eq!(stats.iops, 5);
+        assert_eq!(stats.bytes_read, 21);
+        assert_eq!(lifecycle.started.load(Ordering::Relaxed), 3);
+        assert_eq!(lifecycle.completed.load(Ordering::Relaxed), 3);
+        assert_batch_queues_balanced(&scheduler);
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn single_range_capability_keeps_per_range_tasks(#[case] use_lite_scheduler: bool) {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data.clone(), 1, u64::MAX));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let lifecycle = Arc::new(ReadLifecycleStats::default());
+        let file = scheduler
+            .open_reader(reader.clone())
+            .with_block_size(0)
+            .with_io_stats(lifecycle.clone());
+        let request: Vec<Range<u64>> = vec![0..4, 10..14, 20..22];
+
+        let out = file.submit_request(request.clone(), 0).await.unwrap();
+        for (range, bytes) in request.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let mut singles = reader.calls.lock().unwrap().singles.clone();
+        singles.sort_by_key(|range| range.start);
+        assert_eq!(singles, request);
+        let calls = reader.calls.lock().unwrap();
+        assert!(calls.batches.is_empty());
+        assert!(calls.after_sync_batches.is_empty());
+        assert!(calls.stats_batches.is_empty());
+        assert_eq!(lifecycle.started.load(Ordering::Relaxed), 3);
+        assert_eq!(lifecycle.completed.load(Ordering::Relaxed), 3);
+        assert_eq!(scheduler.stats().iops, 3);
+        assert_batch_queues_balanced(&scheduler);
+    }
+
+    #[tokio::test]
+    async fn batch_stats_reader_uses_stats_methods_for_cloud_attempt_recorders() {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data.clone(), 2, 100));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let file = scheduler
+            .open_reader(reader.clone())
+            .with_block_size(0)
+            .with_io_stats(Arc::new(TransportCapabilityStats));
+        let request: Vec<Range<u64>> = vec![0..4, 10..14, 20..24];
+
+        let out = file.submit_request(request.clone(), 0).await.unwrap();
+        for (range, bytes) in request.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let calls = reader.calls.lock().unwrap();
+        assert_eq!(calls.stats_batches, vec![vec![0..4, 10..14]]);
+        assert_eq!(calls.stats_singles, vec![20..24]);
+        assert!(calls.batches.is_empty());
+        assert!(calls.singles.is_empty());
+        assert!(calls.after_sync_batches.is_empty());
+        assert!(calls.stats_after_sync_batches.is_empty());
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn failed_batch_fails_the_whole_request(#[case] use_lite_scheduler: bool) {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data, 2, 100).with_fail_range_start(10));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let file = scheduler.open_reader(reader.clone()).with_block_size(0);
+        let request: Vec<Range<u64>> = vec![0..8, 10..16, 20..28, 30..38];
+
+        let error = file.submit_request(request, 0).await.unwrap_err();
+        assert!(
+            error.to_string().contains("injected batch failure"),
+            "{error}"
+        );
+        let mut batches = reader.calls.lock().unwrap().batches.clone();
+        batches.sort_by_key(|batch| batch[0].start);
+        let mut expected: Vec<Vec<Range<u64>>> = vec![vec![0..8, 10..16], vec![20..28, 30..38]];
+        expected.sort_by_key(|batch| batch[0].start);
+        assert_eq!(batches, expected);
+        assert_batch_queues_balanced(&scheduler);
+    }
+
+    #[tokio::test]
+    async fn fail_fast_cancels_sibling_batches_after_batch_error() {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data, 2, 100).with_fail_range_start(10));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage_with_error_mode("fail_fast").await,
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let file = scheduler.open_reader(reader.clone()).with_block_size(0);
+        let request: Vec<Range<u64>> = vec![0..8, 10..16, 20..28, 30..38];
+
+        let error = file.submit_request(request, 0).await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error:?}");
+        assert_batch_queues_balanced(&scheduler);
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn sync_probe_prefix_submits_skip_range_first_in_batch(#[case] use_lite_scheduler: bool) {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data.clone(), 3, 100).with_sync_hit_until(14));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let file = scheduler.open_reader(reader.clone()).with_block_size(0);
+        let request: Vec<Range<u64>> = vec![0..4, 10..14, 20..24, 30..34, 40..44];
+
+        let out = match file.submit_request_or_sync(request.clone(), 0) {
+            SubmittedRequest::Ready(..) => {
+                panic!("the missed suffix must enter the async scheduler")
+            }
+            SubmittedRequest::Pending(fut) => fut.await.unwrap(),
+        };
+        assert_eq!(out.len(), request.len());
+        for (range, bytes) in request.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let calls = reader.calls.lock().unwrap();
+        assert_eq!(calls.after_sync_batches, vec![vec![20..24, 30..34, 40..44]]);
+        assert!(calls.batches.is_empty());
+        assert!(calls.after_sync_singles.is_empty());
+        assert!(calls.singles.is_empty());
+        assert_eq!(scheduler.stats().requests, 1);
+        assert_eq!(scheduler.stats().iops, 5);
+        assert_eq!(scheduler.stats().bytes_read, 20);
+        assert_batch_queues_balanced(&scheduler);
+    }
+
+    #[tokio::test]
+    async fn admitted_payload_reads_stay_unbatched() {
+        let data: Bytes = (0u8..64).collect::<Vec<_>>().into();
+        let reader = Arc::new(BatchTestReader::new(data.clone(), 4, 100));
+        let scheduler = ScanScheduler::new(
+            scheduler_test_storage(),
+            SchedulerConfig {
+                use_lite_scheduler: Some(false),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let budget = Arc::new(TestPayloadBudget {
+            limit: 1024,
+            used: Arc::new(AtomicU64::new(0)),
+        });
+        let file = scheduler
+            .open_reader(reader.clone())
+            .with_block_size(0)
+            .with_payload_read_budget(budget)
+            .unwrap();
+        let request: Vec<Range<u64>> = vec![0..4, 10..14];
+
+        let out = file.submit_request(request.clone(), 0).await.unwrap();
+        for (range, bytes) in request.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let mut singles = reader.calls.lock().unwrap().singles.clone();
+        singles.sort_by_key(|range| range.start);
+        assert_eq!(singles, request);
+        let calls = reader.calls.lock().unwrap();
+        assert!(calls.batches.is_empty());
+        assert!(calls.after_sync_batches.is_empty());
+        assert!(calls.stats_batches.is_empty());
+        assert!(calls.stats_after_sync_batches.is_empty());
+        assert_eq!(scheduler.stats().requests, 1);
+        assert_eq!(scheduler.stats().iops, 2);
+        assert_batch_queues_balanced(&scheduler);
     }
 }

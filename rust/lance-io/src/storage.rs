@@ -513,6 +513,8 @@ pub struct Storage {
     max_iop_size: u64,
     range_reader_factory: Option<Arc<dyn RangeReaderFactory>>,
     whole_page_reads: bool,
+    max_batched_ranges_hint: usize,
+    max_batched_read_bytes_hint: u64,
     has_backend_wrapper: bool,
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
@@ -561,6 +563,11 @@ impl std::fmt::Debug for Storage {
                 &self.range_reader_factory.is_some(),
             )
             .field("whole_page_reads", &self.whole_page_reads)
+            .field("max_batched_ranges_hint", &self.max_batched_ranges_hint)
+            .field(
+                "max_batched_read_bytes_hint",
+                &self.max_batched_read_bytes_hint,
+            )
             .field("has_backend_wrapper", &self.has_backend_wrapper)
             .field(
                 "use_constant_size_upload_parts",
@@ -1756,6 +1763,20 @@ impl Storage {
         self.is_direct_io() || self.whole_page_reads
     }
 
+    /// Static maximum batch size hinted to lazily opened readers.
+    ///
+    /// Readers that can report their own capability do so after opening; this
+    /// hint lets [`LazyReader`](crate::object_reader::LazyReader) tell the
+    /// scheduler before that point.
+    pub fn max_batched_ranges_hint(&self) -> usize {
+        self.max_batched_ranges_hint
+    }
+
+    /// Static maximum batch byte size hinted to lazily opened readers.
+    pub fn max_batched_read_bytes_hint(&self) -> u64 {
+        self.max_batched_read_bytes_hint
+    }
+
     /// Whether this object store prefers the lite scheduler.
     ///
     /// The lite scheduler is designed for backends like io_uring where
@@ -1809,6 +1830,20 @@ impl Storage {
     pub fn with_whole_page_reads_for_test(&self, whole_page_reads: bool) -> Self {
         let mut cloned = self.clone();
         cloned.whole_page_reads = whole_page_reads;
+        cloned
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_max_batched_ranges_for_test(&self, max_batched_ranges: usize) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_batched_ranges_hint = max_batched_ranges;
+        cloned
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_max_batched_read_bytes_for_test(&self, max_batched_read_bytes: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_batched_read_bytes_hint = max_batched_read_bytes;
         cloned
     }
 
@@ -7554,29 +7589,93 @@ mod pr1_tests {
         .with_is_remote(false)
         .with_max_iop_size(64 * 1024 * 1024)
         .with_whole_page_reads(true)
+        .with_max_batched_ranges_hint(8)
+        .with_max_batched_read_bytes_hint(64 * 1024)
         .with_prefers_lite_scheduler(true);
         assert!(!cfg.is_remote);
         assert!(!cfg.is_local);
         assert!(cfg.range_reader_factory.is_some());
         assert_eq!(cfg.max_iop_size, 64 * 1024 * 1024);
         assert!(cfg.whole_page_reads);
+        assert_eq!(cfg.max_batched_ranges_hint, 8);
+        assert_eq!(cfg.max_batched_read_bytes_hint, 64 * 1024);
         assert!(cfg.prefers_lite_scheduler);
 
-        let bad = providers::BackendConfig::new(
+        let store = crate::utils::testing::TestStorageProvider(cfg)
+            .build(Url::parse("test:///").unwrap(), &StorageParams::default());
+        assert_eq!(store.max_batched_ranges_hint(), 8);
+        assert_eq!(store.max_batched_read_bytes_hint(), 64 * 1024);
+
+        let test_store = Storage::memory()
+            .with_max_batched_ranges_for_test(4)
+            .with_max_batched_read_bytes_for_test(4096);
+        assert_eq!(test_store.max_batched_ranges_hint(), 4);
+        assert_eq!(test_store.max_batched_read_bytes_hint(), 4096);
+
+        for (bad, expected) in [
+            (
+                providers::BackendConfig::new(
+                    backend::object_store::from_object_store(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    )),
+                    "test",
+                )
+                .with_max_iop_size(0),
+                "max_iop_size",
+            ),
+            (
+                providers::BackendConfig::new(
+                    backend::object_store::from_object_store(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    )),
+                    "test",
+                )
+                .with_max_batched_ranges_hint(0),
+                "max_batched_ranges_hint",
+            ),
+            (
+                providers::BackendConfig::new(
+                    backend::object_store::from_object_store(Arc::new(
+                        object_store::memory::InMemory::new(),
+                    )),
+                    "test",
+                )
+                .with_max_batched_read_bytes_hint(0),
+                "max_batched_read_bytes_hint",
+            ),
+        ] {
+            let err = providers::StorageRegistry::assemble(
+                bad,
+                &StorageParams::default(),
+                "test",
+                SchedulerErrorMode::default(),
+            )
+            .expect_err("invalid configuration must fail");
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_replaced_backend_resets_batch_hints() {
+        use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
+
+        let params = StorageParams::default();
+        let url = Url::parse("factorytest:///").unwrap();
+        let mut config = providers::BackendConfig::new(
             backend::object_store::from_object_store(Arc::new(
                 object_store::memory::InMemory::new(),
             )),
-            "test",
+            "factorytest",
         )
-        .with_max_iop_size(0);
-        let err = providers::StorageRegistry::assemble(
-            bad,
-            &StorageParams::default(),
-            "test",
-            SchedulerErrorMode::default(),
-        )
-        .expect_err("zero max_iop_size must fail");
-        assert!(err.to_string().contains("max_iop_size"));
+        .with_max_batched_ranges_hint(8)
+        .with_max_batched_read_bytes_hint(4096);
+        config.backend = Arc::new(ProxyBackend::new(
+            config.backend.clone(),
+            Arc::new(Mutex::new(ProxyBackendPolicy::new())),
+        ));
+        let store = TestStorageProvider(config).build(url, &params);
+        assert_eq!(store.max_batched_ranges_hint(), 1);
+        assert_eq!(store.max_batched_read_bytes_hint(), u64::MAX);
     }
 
     #[tokio::test]

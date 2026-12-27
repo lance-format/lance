@@ -324,6 +324,143 @@ impl TailCachedRangeReader {
         }
         .boxed()
     }
+
+    fn plan_batch(&self, ranges: Vec<Range<u64>>) -> (Vec<TailBatchPiece>, Vec<Range<u64>>) {
+        let mut pieces = Vec::with_capacity(ranges.len());
+        let mut remote = Vec::new();
+        for range in ranges {
+            if range.start == range.end {
+                pieces.push(TailBatchPiece::Fixed(Bytes::new()));
+            } else if let Some(bytes) = self.slice_from_tail(&range) {
+                pieces.push(TailBatchPiece::Fixed(bytes));
+            } else if let Some((prefix_range, tail_suffix)) = self.split_overlapping_range(&range) {
+                remote.push(prefix_range);
+                pieces.push(TailBatchPiece::Split(tail_suffix));
+            } else {
+                remote.push(range);
+                pieces.push(TailBatchPiece::Remote);
+            }
+        }
+        (pieces, remote)
+    }
+
+    fn assemble_batch(
+        path: &Path,
+        pieces: Vec<TailBatchPiece>,
+        remote: Vec<Bytes>,
+    ) -> lance_io::storage::Result<Vec<Bytes>> {
+        let expected_remote = pieces
+            .iter()
+            .filter(|piece| !matches!(piece, TailBatchPiece::Fixed(_)))
+            .count();
+        if remote.len() != expected_remote {
+            return Err(lance_io::storage::Error::Generic {
+                store: "TailCachedRangeReader",
+                source: format!(
+                    "batched read for {path} returned {} remote ranges, expected {expected_remote}",
+                    remote.len()
+                )
+                .into(),
+            });
+        }
+        let mut remote = remote.into_iter();
+        let mut out = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            match piece {
+                TailBatchPiece::Fixed(bytes) => out.push(bytes),
+                TailBatchPiece::Remote => out.push(remote.next().unwrap()),
+                TailBatchPiece::Split(tail_suffix) => {
+                    let prefix = remote.next().unwrap();
+                    let mut combined = BytesMut::with_capacity(prefix.len() + tail_suffix.len());
+                    combined.extend_from_slice(&prefix);
+                    combined.extend_from_slice(&tail_suffix);
+                    out.push(combined.freeze());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+enum TailBatchPiece {
+    Fixed(Bytes),
+    Remote,
+    Split(Bytes),
+}
+
+fn split_remote_batches(
+    ranges: Vec<Range<u64>>,
+    max_ranges: usize,
+    max_bytes: u64,
+) -> Vec<Vec<Range<u64>>> {
+    let max_ranges = max_ranges.max(1);
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes = 0u64;
+    for range in ranges {
+        let len = range.end.saturating_sub(range.start);
+        if !current.is_empty()
+            && (current.len() >= max_ranges || current_bytes.saturating_add(len) > max_bytes)
+        {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+        if len > max_bytes {
+            batches.push(vec![range]);
+            continue;
+        }
+        current.push(range);
+        current_bytes = current_bytes.saturating_add(len);
+        if current.len() >= max_ranges {
+            batches.push(std::mem::take(&mut current));
+            current_bytes = 0;
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+fn fetch_tail_remote_batch(
+    inner: Arc<dyn Reader>,
+    batch: Vec<Range<u64>>,
+    stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+    if batch.len() == 1 {
+        let range = batch[0].clone();
+        let fut = match stats {
+            Some(stats) => inner.get_range_with_stats_u64(range, stats),
+            None => inner.get_range_u64(range),
+        };
+        async move { fut.await.map(|bytes| vec![bytes]) }.boxed()
+    } else if let Some(stats) = stats {
+        inner.get_ranges_with_stats_u64(batch, stats)
+    } else {
+        inner.get_ranges_u64(batch)
+    }
+}
+
+async fn fetch_tail_remote_batches(
+    inner: Arc<dyn Reader>,
+    batches: Vec<Vec<Range<u64>>>,
+    stats: Option<Arc<dyn IoStatsRecorder>>,
+) -> lance_io::storage::Result<Vec<Bytes>> {
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    if batches.len() == 1 {
+        return fetch_tail_remote_batch(inner, batches.into_iter().next().unwrap(), stats).await;
+    }
+    let parallelism = inner.io_parallelism().max(1);
+    let futures = batches
+        .into_iter()
+        .map(|batch| fetch_tail_remote_batch(inner.clone(), batch, stats.clone()));
+    let results: Vec<Vec<Bytes>> = futures::stream::iter(futures)
+        .buffered(parallelism)
+        .try_collect()
+        .await?;
+    Ok(results.into_iter().flatten().collect())
 }
 
 impl Reader for TailCachedRangeReader {
@@ -431,6 +568,74 @@ impl Reader for TailCachedRangeReader {
             );
         }
         self.inner.get_range_with_stats_u64(range, stats)
+    }
+
+    fn max_batched_ranges(&self) -> usize {
+        self.inner.max_batched_ranges()
+    }
+
+    fn max_batched_read_bytes(&self) -> u64 {
+        self.inner.max_batched_read_bytes()
+    }
+
+    fn get_ranges_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let (pieces, remote) = self.plan_batch(ranges);
+        let path = self.path().clone();
+        if remote.is_empty() {
+            return futures::future::ready(Self::assemble_batch(&path, pieces, Vec::new())).boxed();
+        }
+        let inner = self.inner.clone();
+        let batches = split_remote_batches(
+            remote,
+            inner.max_batched_ranges(),
+            inner.max_batched_read_bytes(),
+        );
+        Box::pin(async move {
+            let remote = fetch_tail_remote_batches(inner, batches, None).await?;
+            Self::assemble_batch(&path, pieces, remote)
+        })
+    }
+
+    fn get_ranges_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        // `try_get_range_sync` only serves the cached tail; everything else
+        // reaches the inner reader without a prior inner sync probe.
+        self.get_ranges_u64(ranges)
+    }
+
+    fn get_ranges_with_stats_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let (pieces, remote) = self.plan_batch(ranges);
+        let path = self.path().clone();
+        if remote.is_empty() {
+            return futures::future::ready(Self::assemble_batch(&path, pieces, Vec::new())).boxed();
+        }
+        let inner = self.inner.clone();
+        let batches = split_remote_batches(
+            remote,
+            inner.max_batched_ranges(),
+            inner.max_batched_read_bytes(),
+        );
+        Box::pin(async move {
+            let remote = fetch_tail_remote_batches(inner, batches, Some(stats)).await?;
+            Self::assemble_batch(&path, pieces, remote)
+        })
+    }
+
+    fn get_ranges_with_stats_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn IoStatsRecorder>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        self.get_ranges_with_stats_u64(ranges, stats)
     }
 }
 
@@ -1467,5 +1672,246 @@ pub(super) async fn vector_segment_contract(
         ContractProbe::NeedsFullOpen => open_vector_segment_contract_fallback(dataset, segment)
             .await
             .map(Some),
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct ProbeCalls {
+        batches: Vec<Vec<Range<u64>>>,
+        after_sync_batches: Vec<Vec<Range<u64>>>,
+        stats_batches: Vec<Vec<Range<u64>>>,
+        stats_after_sync_batches: Vec<Vec<Range<u64>>>,
+        singles: Vec<Range<u64>>,
+        stats_singles: Vec<Range<u64>>,
+    }
+
+    #[derive(Debug)]
+    struct ProbeBatchReader {
+        path: Path,
+        data: Bytes,
+        max_ranges: usize,
+        max_bytes: u64,
+        calls: Mutex<ProbeCalls>,
+    }
+
+    impl ProbeBatchReader {
+        fn slice_all(&self, ranges: &[Range<u64>]) -> lance_io::storage::Result<Vec<Bytes>> {
+            Ok(ranges
+                .iter()
+                .map(|range| self.data.slice(range.start as usize..range.end as usize))
+                .collect())
+        }
+    }
+
+    impl DeepSizeOf for ProbeBatchReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for ProbeBatchReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn max_batched_ranges(&self) -> usize {
+            self.max_ranges
+        }
+        fn max_batched_read_bytes(&self) -> u64 {
+            self.max_bytes
+        }
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+        fn get_range_u64(
+            &self,
+            range: Range<u64>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+            self.calls.lock().unwrap().singles.push(range.clone());
+            let bytes = self.data.slice(range.start as usize..range.end as usize);
+            Box::pin(async move { Ok(bytes) })
+        }
+        fn get_ranges_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.calls.lock().unwrap().batches.push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .after_sync_batches
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_range_with_stats_u64(
+            &self,
+            range: Range<u64>,
+            _stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+            self.calls.lock().unwrap().stats_singles.push(range.clone());
+            let bytes = self.data.slice(range.start as usize..range.end as usize);
+            Box::pin(async move { Ok(bytes) })
+        }
+        fn get_ranges_with_stats_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_batches
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_with_stats_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _stats: Arc<dyn IoStatsRecorder>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .stats_after_sync_batches
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopStats;
+
+    impl IoStatsRecorder for NoopStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {}
+    }
+
+    #[tokio::test]
+    async fn tail_cached_reader_batches_remote_ranges_and_uses_its_tail() {
+        let data: Bytes = (0u8..100).collect::<Vec<_>>().into();
+        let inner = Arc::new(ProbeBatchReader {
+            path: Path::from("tail-cached-batch"),
+            data: data.clone(),
+            max_ranges: 4,
+            max_bytes: 1024,
+            calls: Mutex::default(),
+        });
+        let reader = TailCachedRangeReader {
+            inner: inner.clone(),
+            file_len: 100,
+            tail_start: 80,
+            tail: data.slice(80..100),
+        };
+        assert_eq!(reader.max_batched_ranges(), 4);
+        assert_eq!(reader.max_batched_read_bytes(), 1024);
+
+        let ranges: Vec<Range<u64>> = vec![0..4, 5..5, 10..14, 80..84, 78..82, 90..95];
+        let out = reader.get_ranges_u64(ranges.clone()).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        assert_eq!(
+            inner.calls.lock().unwrap().batches,
+            vec![vec![0..4, 10..14, 78..80]]
+        );
+        assert!(inner.calls.lock().unwrap().singles.is_empty());
+
+        // A batch served entirely from the cached tail never reaches the inner reader.
+        let out = reader.get_ranges_u64(vec![85..90]).await.unwrap();
+        assert_eq!(out, vec![data.slice(85..90)]);
+        assert_eq!(inner.calls.lock().unwrap().batches.len(), 1);
+
+        let stats: Arc<dyn IoStatsRecorder> = Arc::new(NoopStats);
+        let out = reader
+            .get_ranges_with_stats_u64(vec![0..4, 90..95], stats)
+            .await
+            .unwrap();
+        assert_eq!(out, vec![data.slice(0..4), data.slice(90..95)]);
+        assert_eq!(inner.calls.lock().unwrap().stats_singles, vec![0..4]);
+        assert!(inner.calls.lock().unwrap().stats_batches.is_empty());
+
+        // The tail reader's sync probe only serves the cached tail, so the
+        // async fallback keeps using the inner reader's normal single method.
+        let out = reader
+            .get_ranges_after_sync_miss_u64(vec![1..3])
+            .await
+            .unwrap();
+        assert_eq!(out, vec![data.slice(1..3)]);
+        assert_eq!(inner.calls.lock().unwrap().singles, vec![1..3]);
+        assert!(inner.calls.lock().unwrap().after_sync_batches.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tail_cached_reader_splits_remote_ranges_to_inner_batch_limits() {
+        let data: Bytes = (0u8..100).collect::<Vec<_>>().into();
+        let inner = Arc::new(ProbeBatchReader {
+            path: Path::from("tail-cached-split"),
+            data: data.clone(),
+            max_ranges: 2,
+            max_bytes: 1024,
+            calls: Mutex::default(),
+        });
+        let reader = TailCachedRangeReader {
+            inner: inner.clone(),
+            file_len: 100,
+            tail_start: 80,
+            tail: data.slice(80..100),
+        };
+        let ranges: Vec<Range<u64>> = vec![0..4, 10..14, 20..24, 30..34, 40..44];
+        let out = reader.get_ranges_u64(ranges.clone()).await.unwrap();
+        assert_eq!(out.len(), ranges.len());
+        for (range, bytes) in ranges.iter().zip(&out) {
+            assert_eq!(
+                bytes.as_ref(),
+                &data[range.start as usize..range.end as usize]
+            );
+        }
+        let calls = inner.calls.lock().unwrap();
+        assert!(
+            calls.batches.iter().all(|batch| batch.len() <= 2),
+            "inner batches must respect max_batched_ranges: {:?}",
+            calls.batches
+        );
+        assert_eq!(
+            calls.batches,
+            vec![vec![0..4, 10..14], vec![20..24, 30..34]]
+        );
+        assert_eq!(calls.singles, vec![40..44]);
     }
 }
