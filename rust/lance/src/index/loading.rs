@@ -553,6 +553,11 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
     warn_about_indices_hidden_by_frag_reuse(manifest, indices);
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static STORED_LISTING_LOADS: std::cell::Cell<usize>;
+}
+
 /// Every index the manifest names, including any this build has no reader for.
 ///
 /// Separate from [`DatasetIndexExt::load_indices`] because the two answer
@@ -565,6 +570,9 @@ pub(crate) fn warn_about_unsupported_indices(manifest: &Manifest, indices: &[Ind
 /// reservation, replace and removal selection, explicit drop - answers that
 /// second question too: a name it cannot see is a name it will hand out twice.
 pub(crate) async fn load_all_indices(dataset: &Dataset) -> Result<Arc<Vec<IndexMetadata>>> {
+    #[cfg(test)]
+    let _ = STORED_LISTING_LOADS.try_with(|loads| loads.set(loads.get() + 1));
+
     if let Some(staged) = &dataset.staged_indices {
         return Ok(staged.metadata.clone());
     }

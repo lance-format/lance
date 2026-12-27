@@ -16,6 +16,7 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_derive::async_trait;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::MetricsCollector;
 use lance_index::scalar::{
     AnyQuery, CreatedIndex, ScalarIndex, SearchOptions, SearchResult, UpdateCriteria,
@@ -564,16 +565,36 @@ pub async fn open_scalar_index_segments(
         }
         _ => {
             let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
+            // The selected segments already have query-visible, verified coverage.
+            // Only the unfiltered listing can tell us whether this snapshot has
+            // a fragment reuse index. Check once, before opening the segments.
+            let stored = super::loading::load_all_indices(dataset).await?;
+            let has_fri = stored
+                .iter()
+                .any(|entry| entry.name == FRAG_REUSE_INDEX_NAME);
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
+                    let stored = &stored;
                     async move {
-                        Ok::<_, Error>((
-                            i,
-                            dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
-                        ))
+                        let resolved = if has_fri {
+                            super::frag_reuse::open_row_id_remapping_from_metadata(
+                                dataset,
+                                index,
+                                stored,
+                                None,
+                                super::frag_reuse::OpenPurpose::Query,
+                                metrics,
+                            )
+                            .await?
+                        } else {
+                            None
+                        };
+                        let opened = super::scalar::open_scalar_index_with_remapping(
+                            dataset, column, index, resolved, metrics,
+                        )
+                        .await?;
+                        Ok::<_, Error>((i, opened))
                     }
                 })
                 .try_collect()
@@ -1211,10 +1232,24 @@ mod tests {
         .unwrap();
         assert_eq!(scoped.calculate_included_frags().await.unwrap(), scope);
 
-        let logical =
-            open_named_scalar_index(&dataset, "value", "value_btree", &NoOpMetricsCollector)
+        // With a warm query listing, allow one stored listing load for
+        // remapping and one for coverage, independent of segment count.
+        let loads = &crate::index::loading::STORED_LISTING_LOADS;
+        let logical = loads
+            .scope(std::cell::Cell::new(0), async {
+                let index = open_named_scalar_index(
+                    &dataset,
+                    "value",
+                    "value_btree",
+                    &NoOpMetricsCollector,
+                )
                 .await
                 .unwrap();
+                let count = loads.with(std::cell::Cell::get);
+                assert!(count <= 2, "stored listing loaded {count} times");
+                index
+            })
+            .await;
         assert_eq!(logical.index_type(), IndexType::BTree);
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
