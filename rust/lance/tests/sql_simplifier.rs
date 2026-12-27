@@ -184,3 +184,15 @@ async fn test_sql_preserves_combined_in_lists() {
     let q_in_sc = "SELECT id FROM dataset WHERE false AND big IN (1, 2) AND big IN (3, CAST(COALESCE('abc', 'x') AS BIGINT))";
     assert!(ids(&ds, q_in_sc).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_sql_long_or_chain() {
+    let ds = test_dataset("memory://sqlwire_long_or").await;
+    let filter = (3..300)
+        .map(|id| format!("id = {id}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    // Overflows the stack without DataFusion's `recursive_protection` feature.
+    let sql = format!("SELECT COUNT(*) FROM dataset WHERE {filter}");
+    assert_eq!(col_i64(&ds, &sql, 0).await, [2]);
+}
