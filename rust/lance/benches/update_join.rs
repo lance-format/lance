@@ -89,6 +89,14 @@ struct Args {
     #[arg(long, default_value_t = 256)]
     execution_batch_size: usize,
 
+    /// Number of narrow-key sort partitions (1 is the serial baseline).
+    #[arg(long, default_value_t = 1)]
+    sort_partitions: usize,
+
+    /// Alternate serial and parallel runs in this process, reporting both as JSON.
+    #[arg(long)]
+    compare_sort_partitions: Option<usize>,
+
     /// Memory reserved for each external-sort merge.
     #[arg(long, default_value_t = 10)]
     sort_spill_reservation_mib: u64,
@@ -602,6 +610,8 @@ struct BenchmarkRecord {
     target_rhs_estimated_mib: Option<u64>,
     memory_pool_mib: u64,
     execution_batch_size: usize,
+    sort_partitions: usize,
+    effective_sort_partitions: usize,
     sort_spill_reservation_mib: u64,
     max_temp_gib: u64,
     max_hash_rows: Option<usize>,
@@ -772,7 +782,7 @@ async fn run_worker(args: &Args) -> BenchResult<BenchmarkRecord> {
                 .checked_mul(GIB)
                 .ok_or("max_temp_gib exceeds the representable byte count")?,
         ),
-        target_partition: Some(1),
+        target_partition: Some(args.sort_partitions),
         execution_stats_callback: Some(Arc::new(move |summary| {
             callback_metrics.lock().unwrap().record(summary);
         })),
@@ -836,6 +846,8 @@ async fn run_worker(args: &Args) -> BenchResult<BenchmarkRecord> {
         target_rhs_estimated_mib: scenario.target_rhs_estimated_mib(),
         memory_pool_mib: args.memory_pool_mib,
         execution_batch_size: args.execution_batch_size,
+        sort_partitions: args.sort_partitions,
+        effective_sort_partitions: metrics.count("update_join_sort_partitions"),
         sort_spill_reservation_mib: args.sort_spill_reservation_mib,
         max_temp_gib: args.max_temp_gib,
         max_hash_rows: args.max_hash_rows,
@@ -938,6 +950,9 @@ fn validate_threshold_overrides(args: &Args) -> BenchResult<()> {
 }
 
 fn validate_execution_overrides(args: &Args) -> BenchResult<()> {
+    if args.sort_partitions == 0 || args.compare_sort_partitions == Some(0) {
+        return Err("sort_partitions must be greater than zero".into());
+    }
     if args.execution_batch_size == 0 {
         return Err("execution_batch_size must be greater than zero".into());
     }
@@ -1118,6 +1133,8 @@ fn run_parent(args: &Args) -> BenchResult<()> {
                     .arg(args.memory_pool_mib.to_string())
                     .arg("--execution-batch-size")
                     .arg(args.execution_batch_size.to_string())
+                    .arg("--sort-partitions")
+                    .arg(args.sort_partitions.to_string())
                     .arg("--sort-spill-reservation-mib")
                     .arg(args.sort_spill_reservation_mib.to_string())
                     .arg("--max-temp-gib")
@@ -1156,7 +1173,26 @@ fn run_parent(args: &Args) -> BenchResult<()> {
 }
 
 fn main() -> BenchResult<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(partitions) = args.compare_sort_partitions {
+        validate_execution_overrides(&args)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+        for run in 0..args.warmups + args.repetitions {
+            args.warmup = run < args.warmups;
+            args.repetition = run.saturating_sub(args.warmups);
+            let order = if run % 2 == 0 {
+                [1, partitions]
+            } else {
+                [partitions, 1]
+            };
+            for count in order {
+                args.sort_partitions = count;
+                let record = runtime.block_on(run_worker(&args))?;
+                println!("{}", serde_json::to_string(&record)?);
+            }
+        }
+        return Ok(());
+    }
     if args.worker {
         let runtime = tokio::runtime::Runtime::new()?;
         let record = runtime.block_on(run_worker(&args))?;

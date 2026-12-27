@@ -45,6 +45,73 @@ fn stream_from_batches(schema: SchemaRef, batches: Vec<RecordBatch>) -> Sendable
     ))
 }
 
+#[rstest]
+#[case::empty(false)]
+#[case::spill(true)]
+#[tokio::test]
+async fn test_parallel_narrow_sort_preserves_global_order(#[case] spill: bool) {
+    let batch = record_batch!(("key", Int32, [Some(3), None, Some(1), Some(3)])).unwrap();
+    let schema = batch.schema();
+    let batches = if spill {
+        (0..64)
+            .map(|_| {
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(Int32Array::from_iter(
+                        [Some(3), None, Some(1), Some(3)]
+                            .into_iter()
+                            .cycle()
+                            .take(256),
+                    ))],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+    let mut outputs = Vec::new();
+    for partitions in [1, 4] {
+        let input = Arc::new(OneShotExec::new(stream_from_batches(
+            schema.clone(),
+            batches.clone(),
+        )));
+        let plan = sort_by_column(input, "key", 1024, partitions).unwrap();
+        assert_eq!(plan.properties().output_partitioning().partition_count(), 1);
+        let context = new_session_context(&LanceExecutionOptions {
+            use_spilling: true,
+            mem_pool_size: Some(64 * 1024),
+            batch_size: Some(16),
+            ..Default::default()
+        });
+        let mut state = context.state();
+        state
+            .config_mut()
+            .options_mut()
+            .execution
+            .sort_spill_reservation_bytes = 1024;
+        state.config_mut().options_mut().execution.batch_size =
+            ConfigNonZeroUsize::try_new(16).unwrap();
+        let mut output = plan.execute(0, state.task_ctx()).unwrap();
+        let mut keys = Vec::new();
+        while let Some(batch) = output.try_next().await.unwrap() {
+            keys.extend(batch["key"].as_primitive::<Int32Type>().iter());
+        }
+        assert_eq!(
+            keys.len(),
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+        );
+        assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]));
+        if spill {
+            let mut counts = ExecutionSummaryCounts::default();
+            collect_spill_metrics(plan.as_ref(), &mut counts, ExternalJoinKind::Update, "test");
+            assert!(counts.all_counts.get("spill_count").copied().unwrap_or(0) > 0);
+        }
+        outputs.push(keys);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
 fn options(max_hash_rows: usize, max_hash_bytes: usize) -> UpdateColumnsOptions {
     UpdateColumnsOptions {
         max_hash_rows,
@@ -199,16 +266,62 @@ fn test_external_input_batch_cap_tracks_pool_size() {
     assert_eq!(external_input_batch_cap(0), 1);
 }
 
+#[rstest]
+#[case::spilled_keys(4, 512, 10, true, 1)]
+#[case::in_memory(4, 512, 10, false, 4)]
+#[case::budget_cap(8, 240, 10, false, 6)]
+#[case::worker_cap(32, 2048, 10, false, 8)]
+#[case::serial_request(1, 512, 10, false, 1)]
+#[case::tiny_budget(4, 1, 10, false, 1)]
+fn test_narrow_sort_partitions(
+    #[case] requested: usize,
+    #[case] pool_size: usize,
+    #[case] reservation_bytes: usize,
+    #[case] requires_serial: bool,
+    #[case] expected: usize,
+) {
+    assert_eq!(
+        narrow_sort_partitions(
+            requested,
+            pool_size,
+            reservation_bytes,
+            requires_serial,
+            &DataType::UInt64
+        ),
+        expected
+    );
+}
+
+#[rstest]
+#[case::string(DataType::Utf8)]
+#[case::binary(DataType::LargeBinary)]
+#[case::wide_fixed_binary(DataType::FixedSizeBinary(1024 * 1024))]
+fn test_narrow_sort_variable_width_keys_stay_serial(#[case] key_type: DataType) {
+    assert_eq!(
+        narrow_sort_partitions(6, 256 * MIB, 10 * MIB, false, &key_type),
+        1
+    );
+}
+
 #[test]
 fn test_external_execution_defaults_and_explicit_pool() {
     const MIB: u64 = 1024 * 1024;
 
-    let defaults = UpdateColumnsOptions::from_public(
+    let defaults = UpdateColumnsOptions::from_public_with_cgroup_limit(
         UpdateJoinOptions::default().with_strategy(UpdateJoinStrategy::SortMerge),
+        None,
     );
     assert_eq!(defaults.execution_batch_size, 256);
     assert_eq!(defaults.execution_options.batch_size, Some(256));
-    assert_eq!(defaults.execution_options.mem_pool_size, Some(256 * MIB));
+    let expected = std::env::var("LANCE_MEM_POOL_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(256 * MIB);
+    assert_eq!(defaults.execution_options.mem_pool_size, Some(expected));
+    assert_eq!(
+        defaults.execution_options.target_partition,
+        Some(get_num_compute_intensive_cpus())
+    );
 
     let configured = UpdateColumnsOptions::from_public(
         UpdateJoinOptions::default()
@@ -216,6 +329,38 @@ fn test_external_execution_defaults_and_explicit_pool() {
             .with_external_memory_pool_bytes(384 * MIB),
     );
     assert_eq!(configured.execution_options.mem_pool_size, Some(384 * MIB));
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 * MIB as usize)))
+        .build_arc()
+        .unwrap();
+    let shared = UpdateColumnsOptions::from_public_with_cgroup_limit(
+        UpdateJoinOptions::default().with_runtime_env(runtime),
+        None,
+    );
+    assert_eq!(shared.execution_options.mem_pool_size, Some(64 * MIB));
+}
+
+#[rstest]
+#[case::small("8388608")]
+#[case::large("1073741824")]
+#[case::invalid("invalid")]
+fn test_external_pool_environment_override(#[case] value: &str) {
+    // A subprocess avoids changing the environment of concurrently running tests.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dataset::update_join::tests::test_external_execution_defaults_and_explicit_pool",
+        ])
+        .env("LANCE_MEM_POOL_SIZE", value)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "LANCE_MEM_POOL_SIZE={value}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
@@ -3265,18 +3410,19 @@ async fn test_cancelled_sort_merge_update_releases_spill() {
 }
 
 #[rstest]
-#[case::private_pool(UpdateJoinStrategy::SortMerge, 1, false)]
-#[case::shared_pool(UpdateJoinStrategy::SortMerge, 1, true)]
-#[case::hash_fallback(UpdateJoinStrategy::Auto, 16_384, true)]
+#[case::private_pool(UpdateJoinStrategy::SortMerge, 1, false, MIB)]
+#[case::shared_pool(UpdateJoinStrategy::SortMerge, 1, true, MIB)]
+#[case::hash_fallback(UpdateJoinStrategy::Auto, 16_384, true, MIB)]
+#[case::parallel_eligible_pool(UpdateJoinStrategy::SortMerge, 1, false, 256 * MIB)]
 #[tokio::test]
 async fn test_narrow_update_leaves_room_to_sort_wide_fragment_keys(
     #[case] strategy: UpdateJoinStrategy,
     #[case] update_rows: usize,
     #[case] use_caller_runtime: bool,
+    #[case] budget: usize,
 ) {
     // Force the fragment sort to spill while the join holds space for one distinct key.
     const WIDE_KEYS: u32 = 512;
-    const BUDGET: usize = MIB;
     let wide = (0..WIDE_KEYS).rev().map(|index| {
         let mut key = vec![b'y'; 3500];
         key[1..5].copy_from_slice(&index.to_be_bytes());
@@ -3295,14 +3441,15 @@ async fn test_narrow_update_leaves_room_to_sort_wide_fragment_keys(
     let dataset = runtime_test_dataset(batch(keys, 5)).await;
     let keys = LargeBinaryArray::from_iter_values(std::iter::repeat_n(b"z", update_rows));
     let update = batch(keys, 100);
-    let runtime = use_caller_runtime.then(|| bounded_runtime(BUDGET, AMPLE_DISK));
+    let runtime = use_caller_runtime.then(|| bounded_runtime(budget, AMPLE_DISK));
     let mut options = UpdateJoinOptions::default()
         .with_strategy(strategy)
-        .with_external_memory_pool_bytes(BUDGET as u64);
+        .with_external_memory_pool_bytes(budget as u64);
     if let Some(runtime) = &runtime {
         options = options.with_runtime_env(runtime.clone());
     }
     let mut options = UpdateColumnsOptions::from(options);
+    options.execution_options.target_partition = Some(6);
     let reported = Arc::new(Mutex::new(None));
     let metrics = reported.clone();
     options.execution_options.execution_stats_callback = Some(Arc::new(move |counts| {
@@ -3319,7 +3466,10 @@ async fn test_narrow_update_leaves_room_to_sort_wide_fragment_keys(
     .unwrap();
     let counts = reported.lock().unwrap().take().unwrap();
     assert_eq!(counts["input_rows"], WIDE_KEYS as usize + 2);
-    assert!(counts["update_join_join_pipeline_spilled_bytes"] > 0);
+    if budget == MIB {
+        assert!(counts["update_join_join_pipeline_spilled_bytes"] > 0);
+    }
+    assert_eq!(counts["update_join_sort_partitions"], 1);
     assert_eq!(
         result.matched_offsets.iter().collect::<Vec<_>>(),
         [WIDE_KEYS]

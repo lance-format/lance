@@ -1100,7 +1100,7 @@ async fn run_external_merge_inner(
     // Stage 3: Sort narrow RHS encoded keys & fail fast on duplicate keys (including NULLs).
     let narrow_right_source =
         Arc::new(OneShotExec::new(narrow_keys.into_stream()?)) as Arc<dyn ExecutionPlan>;
-    let sorted_right = sort_by_column(narrow_right_source, &key_row_name, input_batch_cap)?;
+    let sorted_right = sort_by_column(narrow_right_source, &key_row_name, input_batch_cap, 1)?;
     let sorted_right_stream = sorted_right.execute(0, task_context.clone())?;
     let validated_right = validate_unique_sorted_keys(
         sorted_right_stream,
@@ -1172,7 +1172,7 @@ async fn run_external_merge_inner(
     )
     .await?;
     let left_source = Arc::new(OneShotExec::new(left_stream)) as Arc<dyn ExecutionPlan>;
-    let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap)?;
+    let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap, 1)?;
     let validated_right_plan =
         Arc::new(OneShotExec::new(validated_right_stream)) as Arc<dyn ExecutionPlan>;
     let (_join, capped_patch_mappings) = build_patch_mapping_plan(
@@ -1192,8 +1192,12 @@ async fn run_external_merge_inner(
     .await?;
     let unsorted_patch_mappings =
         Arc::new(OneShotExec::new(unsorted_patch_mappings)) as Arc<dyn ExecutionPlan>;
-    let sorted_patch_mappings =
-        sort_by_column(unsorted_patch_mappings, &rhs_row_id_name, input_batch_cap)?;
+    let sorted_patch_mappings = sort_by_column(
+        unsorted_patch_mappings,
+        &rhs_row_id_name,
+        input_batch_cap,
+        1,
+    )?;
     let sorted_patch_mapping_stream = sorted_patch_mappings.execute(0, task_context.clone())?;
     let (sorted_patch_mapping_stream, patch_mapping_materialization_metrics) = materialize_stream(
         sorted_patch_mapping_stream,
@@ -1242,7 +1246,7 @@ async fn run_external_merge_inner(
     )?;
 
     let unsorted_patches = Arc::new(OneShotExec::new(patches)) as Arc<dyn ExecutionPlan>;
-    let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, wide_sort_output_budget)?;
+    let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, wide_sort_output_budget, 1)?;
     let patch_stream = sorted_patches.execute(0, wide_sort_task_context)?;
 
     // Stage 7: Linear multi-fragment streaming write sorted by ascending `fragment.id()`.

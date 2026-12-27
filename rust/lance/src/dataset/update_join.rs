@@ -54,6 +54,7 @@ use lance_core::datatypes::{
 };
 use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::utils::address::RowAddress;
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
     ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec,
@@ -156,10 +157,10 @@ impl UpdateColumnsOptions {
                 execution_options.mem_pool_size = Some(limit as u64);
             }
         }
-        let default_per_partition = cgroup_default_pool_size(cgroup_limit);
         let resolved_pool_size =
-            execution_options.mem_pool_size_with_default(default_per_partition);
+            execution_options.mem_pool_size_with_default(cgroup_default_pool_size(cgroup_limit));
         execution_options.mem_pool_size = Some(resolved_pool_size);
+        execution_options.target_partition = Some(get_num_compute_intensive_cpus());
 
         let max_hash_bytes = if options.has_explicit_hash_thresholds() {
             options.max_hash_bytes()
@@ -1324,7 +1325,7 @@ async fn run_external_update_inner(
         preparation_stats,
     } = options;
     execution_options.batch_size = Some(execution_batch_size);
-    execution_options.target_partition = Some(EXTERNAL_JOIN_PARTITIONS);
+
     let pool_size = usize::try_from(execution_options.mem_pool_size()).unwrap_or(usize::MAX);
     let sort_spill_reservation_bytes = sort_spill_reservation_bytes.unwrap_or_else(|| {
         MAX_SORT_MERGE_RESERVATION
@@ -1404,11 +1405,29 @@ async fn run_external_update_inner(
     )
     .await?;
 
+    let has_spilled_narrow_keys = narrow_metrics
+        .clone_inner()
+        .spill_count()
+        .is_some_and(|count| count > 0);
+    let sort_partitions = narrow_sort_partitions(
+        execution_options
+            .target_partition
+            .unwrap_or_else(get_num_compute_intensive_cpus),
+        pool_size,
+        sort_spill_reservation_bytes,
+        sync_dirty || has_spilled_narrow_keys,
+        right_schema.field(right_key_index).data_type(),
+    );
     let narrow_right = narrow_keys.into_stream()?;
 
     // Stage 3: Sort narrow RHS encoded keys & deduplicate.
     let right_source = Arc::new(OneShotExec::new(narrow_right)) as Arc<dyn ExecutionPlan>;
-    let sorted_right = sort_by_column(right_source, &key_row_name, input_batch_cap)?;
+    let sorted_right = sort_by_column(
+        right_source,
+        &key_row_name,
+        input_batch_cap,
+        sort_partitions,
+    )?;
     let sorted_right_stream = sorted_right.execute(0, task_context.clone())?;
     let deduplicated_right = deduplicate_sorted_stream(sorted_right_stream, &key_row_name)?;
     // The join can hold a batch and its lookahead even after deduplication.
@@ -1439,7 +1458,7 @@ async fn run_external_update_inner(
     )
     .await?;
     let left_source = Arc::new(OneShotExec::new(left_stream)) as Arc<dyn ExecutionPlan>;
-    let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap)?;
+    let sorted_left = sort_by_column(left_source, &key_row_name, input_batch_cap, sort_partitions)?;
 
     let (join_left, join_right, join_context, join_reservation) = match &materialization_reservation
     {
@@ -1498,8 +1517,12 @@ async fn run_external_update_inner(
     drop(join_reservation);
     let unsorted_patch_mappings =
         Arc::new(OneShotExec::new(unsorted_patch_mappings)) as Arc<dyn ExecutionPlan>;
-    let sorted_patch_mappings =
-        sort_by_column(unsorted_patch_mappings, &rhs_row_id_name, input_batch_cap)?;
+    let sorted_patch_mappings = sort_by_column(
+        unsorted_patch_mappings,
+        &rhs_row_id_name,
+        input_batch_cap,
+        sort_partitions,
+    )?;
     let sorted_patch_mapping_stream = sorted_patch_mappings.execute(0, task_context.clone())?;
     let (sorted_patch_mapping_stream, patch_mapping_materialization_metrics) = materialize_stage(
         sorted_patch_mapping_stream,
@@ -1545,7 +1568,9 @@ async fn run_external_update_inner(
     )?;
 
     let unsorted_patches = Arc::new(OneShotExec::new(patches)) as Arc<dyn ExecutionPlan>;
-    let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, input_batch_cap)?;
+    // Wide payloads can exceed a partition's share even for one row. Keep this
+    // sort serial; only the narrow keys and address mappings are repartitioned.
+    let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, input_batch_cap, 1)?;
     let patch_stream = sorted_patches.execute(0, wide_sort_task_context)?;
 
     // Stage 7: Bounded LHS Updater + streaming SortedPatchCursor merge.
@@ -1660,6 +1685,9 @@ async fn run_external_update_inner(
     if let Some(callback) = execution_options.execution_stats_callback.as_ref() {
         let mut counts = ExecutionSummaryCounts::default();
         record_strategy_selection(&mut counts, "sort_merge", preparation_stats);
+        counts
+            .all_counts
+            .insert("update_join_sort_partitions".to_string(), sort_partitions);
         // Report both halves of the RHS split under the same materialization stage.
         collect_metric_set(
             &narrow_metrics,
@@ -1890,6 +1918,32 @@ async fn scan_left_encoded_keys(
         key_row_name,
         ArrowField::new(ROW_ADDR, DataType::UInt64, true),
     ))
+}
+
+fn narrow_sort_partitions(
+    requested: usize,
+    pool_size: usize,
+    reservation_bytes: usize,
+    requires_serial: bool,
+    key_type: &DataType,
+) -> usize {
+    // RepartitionExec coalesces by row count before charging its channels. Only
+    // scalar fixed-width keys have bounded encoded widths on both sides;
+    // validate_key_types rejects mismatched LHS and RHS types before execution.
+    // Variable-width and potentially wide nested/binary keys stay serial.
+    if !key_type.is_primitive() && key_type != &DataType::Boolean {
+        return 1;
+    }
+    // Spilled narrow keys indicate memory pressure before sorting starts. Parallel
+    // sorters would reserve more merge space and can cause additional spill passes.
+    // The dirty-page-cache path also uses an isolated current-thread runtime.
+    if requires_serial {
+        return 1;
+    }
+    // Leave room for inputs, repartition queues, and the globally ordered merge.
+    requested
+        .min(pool_size / reservation_bytes.saturating_mul(4).max(1))
+        .clamp(1, 8)
 }
 
 fn record_strategy_selection(

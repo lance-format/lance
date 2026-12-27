@@ -13,11 +13,13 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder, TaskContext};
-use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
 use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{ExecutionPlan, Partitioning};
 use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::joins::SortMergeJoinExec;
@@ -199,8 +201,12 @@ pub(in crate::dataset) fn sort_by_column(
     input: Arc<dyn ExecutionPlan>,
     column_name: &str,
     input_batch_cap: usize,
+    partitions: usize,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let capped = Arc::new(HardCapBatchSizeExec::new(input, input_batch_cap));
+    let capped = Arc::new(HardCapBatchSizeExec::new(
+        input,
+        (input_batch_cap / partitions).max(1),
+    ));
     let column_index = capped.schema().index_of(column_name)?;
     let sort_expression = PhysicalSortExpr {
         expr: Arc::new(Column::new(column_name, column_index)),
@@ -209,7 +215,28 @@ pub(in crate::dataset) fn sort_by_column(
             nulls_first: true,
         },
     };
-    Ok(Arc::new(SortExec::new([sort_expression].into(), capped)))
+    if partitions == 1 {
+        return Ok(Arc::new(SortExec::new([sort_expression].into(), capped)));
+    }
+    let repartition = Arc::new(RepartitionExec::try_new(
+        capped,
+        Partitioning::RoundRobinBatch(partitions),
+    )?);
+    // Repartitioning coalesces its input again; restore the per-sorter byte cap
+    // before those batches reserve memory in the shared spill pool.
+    let repartition = Arc::new(HardCapBatchSizeExec::new(
+        repartition,
+        (input_batch_cap / partitions).max(1),
+    ));
+    let sorted = Arc::new(
+        SortExec::new([sort_expression.clone()].into(), repartition)
+            .with_preserve_partitioning(true),
+    );
+    let merged = Arc::new(SortPreservingMergeExec::new(
+        [sort_expression].into(),
+        sorted,
+    ));
+    Ok(Arc::new(HardCapBatchSizeExec::new(merged, input_batch_cap)))
 }
 
 /// Builds the inner `SortMergeJoinExec` -> `(ROW_ADDR, rhs_row_id)` projection -> by-value
