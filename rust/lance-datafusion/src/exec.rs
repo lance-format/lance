@@ -1425,6 +1425,29 @@ mod tests {
     }
 
     #[test]
+    fn resolved_task_context_preserves_session_extension_identity() {
+        // Read budgets can use a session extension to identify one logical query.
+        let identity = Arc::new(RequiredExtension);
+        let config = SessionConfig::new().with_extension(Arc::clone(&identity));
+        let session = SessionContext::new_with_config(config);
+        let original_batch_size = session.copied_config().batch_size();
+
+        for batch_size in [None, Some(17)] {
+            let options = LanceExecutionOptions {
+                batch_size,
+                ..Default::default()
+            };
+            let task = get_task_context_for_resolved_plan(&session, &options).unwrap();
+            let inherited = task
+                .session_config()
+                .get_extension::<RequiredExtension>()
+                .unwrap();
+            assert!(Arc::ptr_eq(&identity, &inherited));
+        }
+        assert_eq!(session.copied_config().batch_size(), original_batch_size);
+    }
+
+    #[test]
     fn test_task_context_per_execution() {
         let default_options = LanceExecutionOptions::default();
         let session_ctx = get_session_context(&default_options);
