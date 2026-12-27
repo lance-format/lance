@@ -146,6 +146,8 @@ pub mod json;
 #[cfg(any(test, feature = "test-oracle"))]
 pub mod oracle;
 pub mod parser;
+pub(crate) mod remap_budget;
+
 pub mod query;
 #[doc(hidden)]
 pub use fuzzy::select_fuzzy_terms;
@@ -1271,6 +1273,22 @@ impl InvertedIndexPlugin {
             .with_store_and_cache(index_store, remapping, Some(segment_cache))
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
+}
+
+/// Scope an uncached scalar-index load to physical FTS remap. Dictionary
+/// reservations can fail while other partitions are decoding, so retry once
+/// with serialized dictionary opens before treating a refusal as terminal.
+#[doc(hidden)]
+pub async fn open_with_fts_remap_budget<T, F, Fut>(open: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let constrained = lance_core::memory::constrained_cgroup_limit_bytes(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+    .is_some();
+    remap_budget::open(open, constrained).await
 }
 
 #[async_trait]

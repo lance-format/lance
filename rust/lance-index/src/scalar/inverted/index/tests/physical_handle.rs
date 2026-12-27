@@ -191,6 +191,37 @@ async fn search_term(index: &InvertedIndex, term: &str) -> Vec<u64> {
     rows
 }
 
+#[tokio::test]
+async fn test_verified_fts_remap_open_uses_direct_dictionary_admission() -> Result<()> {
+    let directory = TempObjDir::default();
+    let cache = LanceCache::no_cache();
+    let store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        directory.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_v2_fts_docs(&store, &[("alpha common", 10), ("beta", 11)]).await;
+
+    for batch in [false, true] {
+        let open = || {
+            let loader = if batch {
+                InvertedIndex::load_with_remapping(store.clone(), None, &cache)
+            } else {
+                InvertedIndex::load(store.clone(), None, &cache)
+            };
+            loader
+                .in_domain_of_version(crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+                .with_physical_cache()
+                .into_future()
+        };
+        assert!(open().await?.physical_handle_ref().is_some());
+        let remap = crate::scalar::inverted::open_with_fts_remap_budget(open).await?;
+        assert!(remap.physical_handle_ref().is_none());
+        assert_eq!(search_term(&remap, "alpha").await, vec![10]);
+    }
+    Ok(())
+}
+
 /// R5 Fix 1: Any `InvertedIndex` opened against an unverified `LanceIndexStore`
 /// OR a custom `IndexStore` (including direct-load closures like `query.rs:403`)
 /// must bypass `ScalarIndexCacheKey` publication completely and drop all weak

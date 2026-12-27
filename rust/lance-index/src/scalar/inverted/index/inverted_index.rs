@@ -5,6 +5,7 @@ use super::token_set::DictionaryOpenBudget;
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::{DocumentRemapping, PartitionDocumentsSharedState};
+use crate::scalar::inverted::remap_budget;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 use crate::scalar::lance_format::{
     PhysicalStoreIdentity, admitted_index_path_len, index_payload_budget, physical_store_identity,
@@ -1355,9 +1356,20 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
-        let inverted_list = invert_list_fut.await??;
-        let docs = docs_fut.await??;
+        let ((tokenizer_config, tokens), inverted_list, docs) = if remap_budget::active() {
+            let (tokens, inverted_list, docs) = tokio::join!(tokens_fut, invert_list_fut, docs_fut);
+            (
+                tokens?.map_err(remap_budget::terminal)?,
+                inverted_list??,
+                docs??,
+            )
+        } else {
+            (
+                tokens_fut.await??,
+                invert_list_fut.await??,
+                docs_fut.await??,
+            )
+        };
 
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
@@ -1451,9 +1463,20 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
-        let inverted_list = invert_list_fut.await??;
-        let docs = docs_fut.await??;
+        let ((tokenizer_config, tokens), inverted_list, docs) = if remap_budget::active() {
+            let (tokens, inverted_list, docs) = tokio::join!(tokens_fut, invert_list_fut, docs_fut);
+            (
+                tokens?.map_err(remap_budget::terminal)?,
+                inverted_list??,
+                docs??,
+            )
+        } else {
+            (
+                tokens_fut.await??,
+                invert_list_fut.await??,
+                docs_fut.await??,
+            )
+        };
 
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
@@ -1757,7 +1780,7 @@ impl InvertedIndex {
             }
             all_sizes_known = found == partitions.len();
             if total_known_token_bytes > budget_bytes {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::terminal_refusal(format!(
                     "FTS index open dictionaries require at least {total_known_token_bytes} bytes \
                      across {} partitions, exceeding strict dictionary budget of \
                      {budget_bytes} bytes",
@@ -1768,7 +1791,8 @@ impl InvertedIndex {
         // Load partitions sequentially under constrained cgroups, when any
         // token file size is unknown, or when concurrent transient decode
         // spikes could exceed the budget.
-        let concurrency = if constrained_cgroup
+        let concurrency = if remap_budget::serial_open()
+            || constrained_cgroup
             || !all_sizes_known
             || (partitions.len() > 1 && total_known_token_bytes.saturating_mul(2) > budget_bytes)
         {
@@ -1776,7 +1800,7 @@ impl InvertedIndex {
         } else {
             store.io_parallelism().max(1)
         };
-        Ok(concurrency)
+        Ok(concurrency.min(partitions.len().max(1)))
     }
 
     #[cfg(test)]
@@ -2177,6 +2201,9 @@ impl InvertedIndex {
         if is_batch_entry {
             lance_index_core::remapping::check_batch_remapping_entry()?;
         }
+        // Remap uses the direct loader's strict reservations for dictionaries
+        // and posting validation. Serving can reuse physical cache handles.
+        let use_physical_cache = use_physical_cache && !remap_budget::active();
         let admitted = index_payload_budget(store.as_ref()).is_some();
         let identities_are_row_addresses =
             results_are_row_addresses || (row_ids_are_addresses && remapping.is_none());
@@ -2432,6 +2459,9 @@ impl InvertedIndex {
                     }
                     None => store.io_parallelism(),
                 };
+                if let Some((budget, _)) = &dict_budget {
+                    budget.set_parallel_open(load_concurrency);
+                }
                 let budget_arc = dict_budget.as_ref().map(|(b, _)| b.clone());
 
                 let format = token_set_format;
