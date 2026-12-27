@@ -2341,22 +2341,33 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    // On Windows, opening a file that another handle is deleting fails with
-    // "access denied" instead of "not found" until the delete completes.
+    let result = read().await;
     #[cfg(windows)]
-    let mut retries = 0;
-    loop {
-        match read().await {
-            Ok(contents) => return Ok(Some(contents)),
-            Err(Error::NotFound { .. }) => return Ok(None),
-            #[cfg(windows)]
-            Err(error) if retries < 10 && is_access_denied(&error) => {
-                retries += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            Err(error) => return Err(error),
-        }
+    let result = retry_delete_pending(result, &read).await;
+    match result {
+        Ok(contents) => Ok(Some(contents)),
+        Err(Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
     }
+}
+
+/// On Windows, opening a file that another handle is deleting fails with
+/// "access denied" instead of "not found" until the delete completes.
+#[cfg(windows)]
+async fn retry_delete_pending<T, F, Fut>(mut result: Result<T>, read: &F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for _ in 0..10 {
+        match &result {
+            Err(error) if is_access_denied(error) => {}
+            _ => break,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        result = read().await;
+    }
+    result
 }
 
 #[cfg(windows)]
