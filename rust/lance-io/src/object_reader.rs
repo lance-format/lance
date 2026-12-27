@@ -1426,13 +1426,14 @@ mod tests {
             .await
             .unwrap();
 
-        let requests = backend.request_options.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].head);
-        assert_eq!(requests[1].range, Some(0..4));
-        assert!(requests[1].if_match.is_none());
-        assert!(requests[1].version.is_none());
-        drop(requests);
+        {
+            let requests = backend.request_options.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].head);
+            assert_eq!(requests[1].range, Some(0..4));
+            assert!(requests[1].if_match.is_none());
+            assert!(requests[1].version.is_none());
+        }
         assert_eq!(target.read_one_all(&path).await.unwrap().as_ref(), b"data");
     }
 
