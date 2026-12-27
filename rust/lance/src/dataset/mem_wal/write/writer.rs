@@ -61,8 +61,8 @@ use crate::dataset::mem_wal::wal::pipeline::{
 };
 use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, FIRST_WAL_ENTRY_POSITION, FenceSentinelResult, TriggerIndexApply,
-    TriggerWalFlush, WalAppender, WalFlushFailure, WalFlushResult, WalFlushSource, WalFlusher,
-    WalOnlyState, WalRetryConfig, WriterCursors,
+    TriggerWalFlush, VerifiedReplayPrefetch, WalAppender, WalFlushFailure, WalFlushResult,
+    WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
 };
 
 /// Result of a write operation.
@@ -1070,6 +1070,11 @@ impl Drop for ShardWriter {
     }
 }
 
+struct DatasetWriterStartup {
+    dataset: Dataset,
+    replay_prefetch: Option<VerifiedReplayPrefetch>,
+}
+
 impl ShardWriter {
     /// Open or create a ShardWriter.
     ///
@@ -1107,6 +1112,7 @@ impl ShardWriter {
         dataset: &Dataset,
         mut config: ShardWriterConfig,
         index_specs: Vec<MemIndexSpec>,
+        replay_prefetch: Option<VerifiedReplayPrefetch>,
     ) -> Result<Self> {
         // Derived generations use the same storage identity and store registry.
         config.store_params = dataset.store_params().cloned();
@@ -1122,7 +1128,10 @@ impl ShardWriter {
             config,
             Arc::new(arrow_schema_with_field_ids(dataset.schema())),
             index_specs,
-            Some(dataset.clone()),
+            Some(DatasetWriterStartup {
+                dataset: dataset.clone(),
+                replay_prefetch,
+            }),
         ));
         open.await
     }
@@ -1135,8 +1144,11 @@ impl ShardWriter {
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
-        base_dataset: Option<Dataset>,
+        startup: Option<DatasetWriterStartup>,
     ) -> Result<Self> {
+        let (base_dataset, replay_prefetch) = startup.map_or((None, None), |startup| {
+            (Some(startup.dataset), startup.replay_prefetch)
+        });
         // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
         // handler gives up on an invalid value for good; refuse the writer
         // before it claims the shard or accepts a single put instead. A
@@ -1205,10 +1217,10 @@ impl ShardWriter {
             },
         ));
 
-        // Fence the predecessor before replay (see `write_fence_sentinel_with_tail`).
+        // Fence the predecessor before replay.
         // Epoch 1 is a fresh shard with no predecessor to fence.
         let fence_result = if epoch >= 2 {
-            Some(wal_appender.write_fence_sentinel_with_tail().await?)
+            Some(wal_appender.write_startup_fence_sentinel().await?)
         } else {
             None
         };
@@ -1363,6 +1375,7 @@ impl ShardWriter {
             manifest,
             &manifest_store,
             fence_position,
+            replay_prefetch,
             manifest.current_generation,
             make_bound_memtable,
             &schema.pk_columns,

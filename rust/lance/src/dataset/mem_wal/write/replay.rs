@@ -26,7 +26,9 @@ use crate::dataset::mem_wal::memtable::batch_store::{BatchStore, StoredBatch};
 use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
 use crate::dataset::mem_wal::memtable::{MemTable, pk_bloom_filter_bytes};
 use crate::dataset::mem_wal::scanner::{InMemoryMemTableRef, InMemoryMemTables};
-use crate::dataset::mem_wal::wal::{BoundaryEpochAnchor, WalFlusher, WalReplayReader, WalTailer};
+use crate::dataset::mem_wal::wal::{
+    BoundaryEpochAnchor, VerifiedReplayPrefetch, WalFlusher, WalReplayReader, WalTailer,
+};
 
 /// Replay WAL entries written after the last successfully-flushed SSTable
 /// into the freshly-built MemTable. Updates any in-memory indexes attached to
@@ -81,6 +83,7 @@ pub(super) async fn replay_memtable_from_wal(
     manifest: &ShardManifest,
     manifest_store: &ShardManifestStore,
     fence_position: Option<u64>,
+    replay_prefetch: Option<VerifiedReplayPrefetch>,
     base_generation: u64,
     mut make_memtable: impl FnMut(u64, usize) -> Result<MemTable>,
     // Conforming a replayed entry needs these: a primary key the entry does not
@@ -113,7 +116,13 @@ pub(super) async fn replay_memtable_from_wal(
     let mut max_seen_epoch: u64 = 0;
 
     let used_prefetch = AtomicBool::new(false);
-    let mut reader = WalReplayReader::new(&tailer, start_position, fence_position, &used_prefetch);
+    let mut reader = WalReplayReader::with_verified_prefetch(
+        &tailer,
+        start_position,
+        fence_position,
+        &used_prefetch,
+        replay_prefetch,
+    );
     let mut position = start_position;
     let mut last_valid_wal_position = manifest.replay_after_wal_entry_position;
 
@@ -161,6 +170,7 @@ pub(super) async fn replay_memtable_from_wal(
                 // marker, so their acknowledged writes are preserved verbatim.
                 if entry.pipelined {
                     if !boundary_anchor_loaded {
+                        reader.shed_followers_for_frontier();
                         boundary_anchor_loaded = true;
                         let boundary_pos = manifest.replay_after_wal_entry_position;
                         let anchor_epoch = read_replay_boundary_epoch(
@@ -238,6 +248,7 @@ pub(super) async fn replay_memtable_from_wal(
                         }
                         let global_end = active.batch_store().global_end();
                         wal_flusher.advance_durable(global_end);
+                        reader.shed_followers_for_frontier();
                         flush_replayed_memtable(
                             flusher,
                             &active,
@@ -287,6 +298,7 @@ pub(super) async fn replay_memtable_from_wal(
                         && is_at_flush_threshold
                         && next_generation_position.is_some_and(|next| next <= position)
                     {
+                        reader.shed_followers_for_frontier();
                         next_generation_position = find_next_generation_position(
                             &tailer,
                             position,
@@ -343,6 +355,7 @@ pub(super) async fn replay_memtable_from_wal(
                         // so the flush's `all_flushed_to_wal` precondition holds and
                         // no WAL re-append is attempted.
                         wal_flusher.advance_durable(global_end);
+                        reader.shed_followers_for_frontier();
                         flush_replayed_memtable(
                             flusher,
                             &active,
@@ -379,6 +392,13 @@ pub(super) async fn replay_memtable_from_wal(
         }
     }
     drop(reader);
+    tracing::debug!(
+        %shard_id,
+        prefetch_attempted = used_prefetch.load(Ordering::Relaxed),
+        start_position,
+        next_position = position,
+        "finished WAL replay reads"
+    );
 
     index_replayed_batches(&active).await?;
 

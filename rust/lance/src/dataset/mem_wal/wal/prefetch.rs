@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use futures::stream::StreamExt;
 use lance_core::{Error, Result};
 use lance_io::storage::strong_etag;
-use lance_io::storage::{GetOptions, Path};
+use lance_io::storage::{BackendIdentity, GetOptions, Path, Storage};
 use lance_io::traits::ByteStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
@@ -26,12 +26,33 @@ use super::{WalReadEntry, WalTailer, wal_entry_filename};
 
 const PREFETCH_WIDTH: usize = 4;
 const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_BUDGETED_PREFIX_BYTES: u64 = 1024 * 1024;
 
 // Across all opens, admit one window. Each slot retains at most one prefix
 // (16 MiB). Bounded oversized entries (<= 64 MiB) fetch their ETag-pinned tail
 // while driving the remaining <= 3 prefix slots; giant entries (> 64 MiB) drop
-// the window first to bound peak memory and enter exponential cooldown.
+// queued prefixes first and keep admission until the active read completes.
 static PREFETCH_SLOTS: Semaphore = Semaphore::const_new(PREFETCH_WIDTH);
+
+pub(in crate::dataset::mem_wal) struct VerifiedReplayPrefetch {
+    backend: BackendIdentity,
+    max_bytes: usize,
+}
+
+impl VerifiedReplayPrefetch {
+    pub(in crate::dataset::mem_wal) fn new(storage: &Storage, max_bytes: usize) -> Self {
+        Self {
+            backend: storage.backend_identity(),
+            max_bytes,
+        }
+    }
+
+    fn prefix_bytes(&self) -> u64 {
+        // Reserve two prefix lengths per slot for the response and collector.
+        // Keep the other half for the frontier's tail and decode workspace.
+        (self.max_bytes / (4 * PREFETCH_WIDTH)) as u64
+    }
+}
 
 enum PrefetchedEntry {
     Complete(Bytes),
@@ -72,10 +93,11 @@ impl<'a> PrefetchWindow<'a> {
         fence_position: Option<u64>,
         max_entry_bytes: u64,
         used_prefetch: &'a AtomicBool,
+        verified: Option<&VerifiedReplayPrefetch>,
     ) -> Option<Self> {
         let end = fence_position
             .filter(|&end| end.saturating_sub(start) >= PREFETCH_WIDTH as u64)
-            .filter(|_| can_prefetch(tailer))?;
+            .filter(|_| can_prefetch(tailer, verified))?;
         let slots = PREFETCH_SLOTS
             .try_acquire_many(PREFETCH_WIDTH as u32)
             .ok()?;
@@ -104,6 +126,11 @@ impl<'a> PrefetchWindow<'a> {
             .boxed();
             self.slots.push_back(Slot::Pending(future));
         }
+    }
+
+    fn discard_followers(&mut self) {
+        self.slots.clear();
+        self.next_to_start = self.next_to_yield;
     }
 
     fn poll_pending(&mut self, cx: &mut Context<'_>) {
@@ -180,6 +207,7 @@ pub(in crate::dataset::mem_wal) struct WalReplayReader<'a> {
     used_prefetch: &'a AtomicBool,
     window: Option<PrefetchWindow<'a>>,
     giant_cooldown: GiantCooldown,
+    verified: Option<VerifiedReplayPrefetch>,
 }
 
 impl<'a> WalReplayReader<'a> {
@@ -189,15 +217,30 @@ impl<'a> WalReplayReader<'a> {
         fence_position: Option<u64>,
         used_prefetch: &'a AtomicBool,
     ) -> Self {
-        Self::with_max_entry_bytes(
+        Self::with_verified_prefetch(tailer, start, fence_position, used_prefetch, None)
+    }
+
+    pub(in crate::dataset::mem_wal) fn with_verified_prefetch(
+        tailer: &'a WalTailer,
+        start: u64,
+        fence_position: Option<u64>,
+        used_prefetch: &'a AtomicBool,
+        verified: Option<VerifiedReplayPrefetch>,
+    ) -> Self {
+        let prefix_bytes = verified.as_ref().map_or(MAX_ENTRY_BYTES, |config| {
+            config.prefix_bytes().min(MAX_ENTRY_BYTES)
+        });
+        Self::open(
             tailer,
             start,
             fence_position,
             used_prefetch,
-            MAX_ENTRY_BYTES,
+            prefix_bytes,
+            verified,
         )
     }
 
+    #[cfg(test)]
     fn with_max_entry_bytes(
         tailer: &'a WalTailer,
         start: u64,
@@ -205,12 +248,31 @@ impl<'a> WalReplayReader<'a> {
         used_prefetch: &'a AtomicBool,
         max_entry_bytes: u64,
     ) -> Self {
+        Self::open(
+            tailer,
+            start,
+            fence_position,
+            used_prefetch,
+            max_entry_bytes,
+            None,
+        )
+    }
+
+    fn open(
+        tailer: &'a WalTailer,
+        start: u64,
+        fence_position: Option<u64>,
+        used_prefetch: &'a AtomicBool,
+        max_entry_bytes: u64,
+        verified: Option<VerifiedReplayPrefetch>,
+    ) -> Self {
         let window = PrefetchWindow::open(
             tailer,
             start,
             fence_position,
             max_entry_bytes,
             used_prefetch,
+            verified.as_ref(),
         );
         Self {
             tailer,
@@ -219,6 +281,7 @@ impl<'a> WalReplayReader<'a> {
             used_prefetch,
             window,
             giant_cooldown: GiantCooldown::default(),
+            verified,
         }
     }
 
@@ -229,6 +292,25 @@ impl<'a> WalReplayReader<'a> {
     fn disable_prefetch(&mut self) {
         self.window = None;
         self.giant_cooldown.disable();
+    }
+
+    pub(in crate::dataset::mem_wal) fn shed_followers_for_frontier(&mut self) {
+        if self.verified.is_some()
+            && let Some(window) = self.window.as_mut()
+        {
+            window.discard_followers();
+        }
+    }
+
+    async fn read_serial_after_prefetch(&mut self, position: u64) -> Result<Option<WalReadEntry>> {
+        // Keep process admission through the serial read, without its queued buffers.
+        let mut window = self.window.take();
+        if let Some(window) = window.as_mut() {
+            window.discard_followers();
+        }
+        self.giant_cooldown.disable();
+        tracing::debug!(position, shard = %self.tailer.shard_id, "WAL prefetch fell back to a point read");
+        self.tailer.read_entry(position).await
     }
 
     pub(in crate::dataset::mem_wal) async fn read_entry(
@@ -243,6 +325,7 @@ impl<'a> WalReplayReader<'a> {
                     self.fence_position,
                     self.max_entry_bytes,
                     self.used_prefetch,
+                    self.verified.as_ref(),
                 ) {
                     self.window = Some(window);
                     self.giant_cooldown.active = false;
@@ -270,15 +353,19 @@ impl<'a> WalReplayReader<'a> {
 
         if let Some(window) = &mut self.window {
             if window.next_to_yield != position {
-                self.disable_prefetch();
-                return self.tailer.read_entry(position).await;
+                return self.read_serial_after_prefetch(position).await;
             }
             let Some(prefetched) = window.next().await else {
-                self.disable_prefetch();
-                return self.tailer.read_entry(position).await;
+                return self.read_serial_after_prefetch(position).await;
             };
             match prefetched {
                 PrefetchedEntry::Complete(bytes) => {
+                    if let Some(config) = &self.verified
+                        && !bounded_ipc(Cursor::new(&bytes), bytes.len(), config.max_bytes / 2)
+                    {
+                        drop(bytes);
+                        return self.read_serial_after_prefetch(position).await;
+                    }
                     return self
                         .tailer
                         .decode_entry(position, Cursor::new(bytes))
@@ -291,11 +378,25 @@ impl<'a> WalReplayReader<'a> {
                     etag,
                 } => {
                     let is_giant = total_size > self.max_retained_window_entry_bytes();
-                    if is_giant {
-                        // Drop queued speculative prefixes before allocating a giant tail,
-                        // then require a streak of non-giant entries before reopening.
-                        self.window = None;
+                    let mut giant_window = if is_giant {
                         self.giant_cooldown.record_giant_drop();
+                        self.window.take()
+                    } else {
+                        None
+                    };
+                    if let Some(window) = giant_window.as_mut() {
+                        window.discard_followers();
+                    }
+                    if self.verified.is_some() {
+                        if is_giant {
+                            drop(prefix);
+                            tracing::debug!(position, shard = %self.tailer.shard_id, "WAL replay entered serial giant-entry cooldown");
+                            return self.tailer.read_entry(position).await;
+                        }
+                        // A bounded tail and decode get the frontier's workspace.
+                        if let Some(window) = self.window.as_mut() {
+                            window.discard_followers();
+                        }
                     }
                     let tail_fut = read_oversized_tail(
                         self.tailer,
@@ -311,6 +412,16 @@ impl<'a> WalReplayReader<'a> {
                     };
                     match outcome {
                         TailOutcome::Read(Ok(tail)) => {
+                            if let Some(config) = &self.verified
+                                && !bounded_ipc(
+                                    Cursor::new(&prefix).chain(Cursor::new(&tail)),
+                                    prefix.len() + tail.len(),
+                                    config.max_bytes / 2,
+                                )
+                            {
+                                drop((prefix, tail));
+                                return self.read_serial_after_prefetch(position).await;
+                            }
                             return self
                                 .tailer
                                 .decode_entry(
@@ -326,8 +437,7 @@ impl<'a> WalReplayReader<'a> {
                         }
                         TailOutcome::Defer => {
                             drop(prefix);
-                            self.disable_prefetch();
-                            return self.tailer.read_entry(position).await;
+                            return self.read_serial_after_prefetch(position).await;
                         }
                     }
                 }
@@ -338,8 +448,7 @@ impl<'a> WalReplayReader<'a> {
                 PrefetchedEntry::Defer => {
                     // Metadata/range misses and non-206 responses only guide speculation.
                     // The point read below decides whether the ordered WAL has ended.
-                    self.disable_prefetch();
-                    return self.tailer.read_entry(position).await;
+                    return self.read_serial_after_prefetch(position).await;
                 }
             }
         }
@@ -360,15 +469,114 @@ where
     .await
 }
 
-fn can_prefetch(tailer: &WalTailer) -> bool {
+fn can_prefetch(tailer: &WalTailer, verified: Option<&VerifiedReplayPrefetch>) -> bool {
     let store = &tailer.storage;
     // The lazy listing is only available for a current native S3 Standard
     // backend. Check that capability without polling the stream. A wrapper
     // can preserve native pagination while implementing its own HEAD/GET.
-    Arc::ptr_eq(store, &store.for_external_blobs())
+    let eligible = match verified {
+        Some(config) => {
+            config.prefix_bytes() >= MIN_BUDGETED_PREFIX_BYTES
+                && config.backend.ptr_eq(&store.backend_identity())
+        }
+        None => Arc::ptr_eq(store, &store.for_external_blobs()),
+    };
+    eligible
         && store
             .try_list_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
             .is_some()
+}
+
+// Uncompressed IPC has no expansion from decoding compressed buffers. Keep
+// compressed and unrecognized histories on the existing serial path, without
+// holding queued prefixes while their decoder allocates.
+fn bounded_ipc(mut reader: impl Read, mut remaining: usize, frontier_bytes: usize) -> bool {
+    fn read_length(reader: &mut impl Read, remaining: &mut usize) -> Option<usize> {
+        let mut word = [0; 4];
+        *remaining = remaining.checked_sub(word.len())?;
+        reader.read_exact(&mut word).ok()?;
+        Some(u32::from_le_bytes(word) as usize)
+    }
+
+    let mut metadata = Vec::new();
+    let mut logical_bytes = remaining;
+    while remaining > 0 {
+        let Some(mut metadata_len) = read_length(&mut reader, &mut remaining) else {
+            return false;
+        };
+        if metadata_len == u32::MAX as usize {
+            let Some(length) = read_length(&mut reader, &mut remaining) else {
+                return false;
+            };
+            metadata_len = length;
+        }
+        if metadata_len == 0 {
+            return remaining == 0;
+        }
+        let Some(after_metadata) = remaining.checked_sub(metadata_len) else {
+            return false;
+        };
+        metadata.resize(metadata_len, 0);
+        if reader.read_exact(&mut metadata).is_err() {
+            return false;
+        }
+        let Ok(message) = arrow_ipc::root_as_message(&metadata) else {
+            return false;
+        };
+        let Ok(body_len) = usize::try_from(message.bodyLength()) else {
+            return false;
+        };
+        let Some(after_body) = after_metadata.checked_sub(body_len) else {
+            return false;
+        };
+        let batch = message.header_as_record_batch().or_else(|| {
+            message
+                .header_as_dictionary_batch()
+                .and_then(|dictionary| dictionary.data())
+        });
+        if let Some(batch) = batch {
+            if batch.compression().is_some()
+                || batch.buffers().is_some_and(|buffers| {
+                    buffers.iter().any(|buffer| {
+                        let (Ok(start), Ok(len)) = (
+                            usize::try_from(buffer.offset()),
+                            usize::try_from(buffer.length()),
+                        ) else {
+                            return true;
+                        };
+                        start.checked_add(len).is_none_or(|end| end > body_len)
+                    })
+                })
+            {
+                return false;
+            }
+            // Limit logical expansion as well as raw buffer lengths. Compact
+            // null, dictionary and run-end encodings can have many more
+            // logical values than their encoded body length suggests.
+            if let Some(nodes) = batch.nodes() {
+                for node in nodes {
+                    let Ok(len) = usize::try_from(node.length()) else {
+                        return false;
+                    };
+                    logical_bytes = logical_bytes
+                        .saturating_add(len.saturating_mul(std::mem::size_of::<u64>()));
+                }
+            }
+            if logical_bytes > frontier_bytes {
+                return false;
+            }
+        } else if message.header_as_schema().is_none() {
+            return false;
+        }
+        if !matches!(
+            std::io::copy(&mut (&mut reader).take(body_len as u64), &mut std::io::sink()),
+            Ok(n) if n == body_len as u64
+        ) {
+            return false;
+        }
+        remaining = after_body;
+    }
+    true
 }
 
 async fn prefetch_entry(
@@ -402,7 +610,11 @@ async fn prefetch_entry(
         return PrefetchedEntry::Defer;
     }
 
-    match collect_entry(body, expected_len, &path, tailer.shard_id).await {
+    let result = collect_entry(body, expected_len, &path, tailer.shard_id).await;
+    if result.is_ok() {
+        tracing::trace!(position, bytes = expected_len, shard = %tailer.shard_id, "WAL replay prefix received");
+    }
+    match result {
         Ok(bytes) if size <= max_entry_bytes => PrefetchedEntry::Complete(bytes),
         Ok(prefix) => PrefetchedEntry::Oversized {
             prefix,

@@ -236,7 +236,7 @@ mod s3 {
         .await
         .unwrap();
         let tailer = WalTailer::new(store, base, "", shard_id);
-        assert!(can_prefetch(&tailer));
+        assert!(can_prefetch(&tailer, None));
         tailer
     }
 
@@ -681,6 +681,58 @@ mod s3 {
             .await
             .unwrap();
         assert_eq!(listed, expected);
+    }
+
+    #[tokio::test]
+    #[serial(wal_prefetch)]
+    async fn verified_backend_enables_wrapped_native_replay() {
+        use lance_io::storage::{BackendWrapper, StorageBackend};
+
+        #[derive(Debug)]
+        struct Passthrough;
+
+        impl BackendWrapper for Passthrough {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                original
+            }
+        }
+
+        let mut wal = MockWal::new().await;
+        let mut storage = wal.tailer.storage.as_ref().clone();
+        storage.apply_wrapper(&Passthrough);
+        wal.tailer.storage = Arc::new(storage);
+        let allowance = 16 * MIN_BUDGETED_PREFIX_BYTES as usize;
+        let verified = VerifiedReplayPrefetch::new(&wal.tailer.storage, allowance);
+        let wrong_store = MockWal::new().await;
+        let wrong = VerifiedReplayPrefetch::new(&wrong_store.tailer.storage, allowance);
+        assert!(!can_prefetch(&wal.tailer, None));
+        assert!(!can_prefetch(&wal.tailer, Some(&wrong)));
+        assert!(can_prefetch(&wal.tailer, Some(&verified)));
+        for position in 1..5 {
+            wal.get_range_prefix(
+                position,
+                entry(position),
+                MIN_BUDGETED_PREFIX_BYTES,
+                Duration::ZERO,
+            )
+            .await;
+        }
+        let used = AtomicBool::new(false);
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&wal.tailer, 1, Some(5), &used, Some(verified));
+        for position in 1..5 {
+            assert_eq!(
+                id(&reader.read_entry(position).await.unwrap().unwrap()),
+                position as i32
+            );
+        }
+        assert!(used.load(Ordering::Relaxed));
+        assert_eq!(wal.range_requests().await, 4);
+        assert_eq!(wal.head_requests().await, 0);
     }
 
     #[tokio::test]
@@ -1164,8 +1216,8 @@ mod s3 {
         assert_eq!(id(&reader.read_entry(1).await.unwrap().unwrap()), 1);
         assert_eq!(
             observed_permits.load(Ordering::SeqCst),
-            PREFETCH_WIDTH,
-            "window permits must be released BEFORE fetching a giant tail"
+            0,
+            "process admission must stay held while fetching a giant tail"
         );
         assert!(reader.window.is_none());
 

@@ -7,6 +7,7 @@
 //! WAL files use bit-reversed naming to distribute files evenly across S3 keyspace.
 
 use std::io::Cursor;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::MutexGuard as StdMutexGuard;
@@ -38,7 +39,7 @@ use super::index::IndexStore;
 use super::memtable::batch_store::{BatchStore, StoredBatch};
 
 mod prefetch;
-pub(super) use prefetch::WalReplayReader;
+pub(super) use prefetch::{VerifiedReplayPrefetch, WalReplayReader};
 
 pub(super) mod pipeline;
 
@@ -1260,6 +1261,8 @@ pub(super) enum BoundaryEpochAnchor {
 const MAX_APPEND_CREATE_CONFLICTS: usize = 1024;
 const APPEND_CONFLICT_REFRESH_INTERVAL: usize = 16;
 const MAX_CURSOR_PROBE: u64 = 4096;
+// Apart from the hint itself, try at most three point probes on startup.
+const MAX_STARTUP_CURSOR_PROBE: u64 = 3;
 
 /// Retry policy for transient WAL persistence failures before the writer
 /// self-fences. On a non-conflict object-store error the appender retries the
@@ -1767,6 +1770,22 @@ impl WalAppender {
         Ok(self.write_fence_sentinel_with_tail().await?.fence_position)
     }
 
+    pub(super) async fn write_startup_fence_sentinel(&self) -> Result<FenceSentinelResult> {
+        // Use the cheap hint for shallow tails. For a deep native S3 tail,
+        // listing the directory avoids a round trip for each existing entry.
+        let max_probe_distance = if self
+            .storage
+            .try_list_with_first_page_limit(self.wal_dir.clone(), NonZeroUsize::MIN)
+            .is_some()
+        {
+            MAX_STARTUP_CURSOR_PROBE
+        } else {
+            MAX_CURSOR_PROBE
+        };
+        self.write_fence_sentinel_with_probe_limit(max_probe_distance)
+            .await
+    }
+
     /// Drop a data-less primary sentinel at the first empty WAL gap `p_fence`
     /// (verifying fencing via uncached manifest refresh before every PUT), and
     /// if any pre-existing post-gap orphans already sit in
@@ -1775,13 +1794,23 @@ impl WalAppender {
     /// past the highest existing entry. On the normal path with no post-gap
     /// orphans, performs zero extra PUTs (`tail_position == fence_position`).
     pub(super) async fn write_fence_sentinel_with_tail(&self) -> Result<FenceSentinelResult> {
+        self.write_fence_sentinel_with_probe_limit(MAX_CURSOR_PROBE)
+            .await
+    }
+
+    async fn write_fence_sentinel_with_probe_limit(
+        &self,
+        max_probe_distance: u64,
+    ) -> Result<FenceSentinelResult> {
         let sentinel = Bytes::from(serialize_fence_sentinel(self.writer_epoch)?);
         let mut next_pos = self.next_entry_position.lock().await;
         let position_overflow =
             || Error::io(format!("WAL position overflow for shard {}", self.shard_id));
 
         let (mut pos, mut existing_positions) = match *next_pos {
-            WalAppendPosition::Undiscovered => self.discover_fence_position().await?,
+            WalAppendPosition::Undiscovered => {
+                self.discover_fence_position(max_probe_distance).await?
+            }
             WalAppendPosition::Next(p) => (p, None),
             WalAppendPosition::Unconfirmed(p) => {
                 self.manifest_store
@@ -1812,7 +1841,8 @@ impl WalAppender {
                             self.shard_id, conflicts
                         )));
                     }
-                    let (discovered, listed) = self.discover_fence_position().await?;
+                    let (discovered, listed) =
+                        self.discover_fence_position(max_probe_distance).await?;
                     pos = discovered;
                     existing_positions = listed;
                 }
@@ -1929,6 +1959,7 @@ impl WalAppender {
     /// aborting immediately if a higher epoch already claimed the shard.
     async fn discover_fence_position(
         &self,
+        max_probe_distance: u64,
     ) -> Result<(u64, Option<std::collections::HashSet<u64>>)> {
         let manifest = self.manifest_store.refresh_latest().await?;
         let start_position = if let Some(m) = manifest.as_ref() {
@@ -1942,9 +1973,14 @@ impl WalAppender {
                 .wal_entry_position_last_seen
                 .max(m.replay_after_wal_entry_position);
             if hint > 0
-                && let Some(first_gap) =
-                    probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint)
-                        .await?
+                && let Some(first_gap) = probe_forward_from(
+                    self.storage.as_ref(),
+                    &self.wal_dir,
+                    self.shard_id,
+                    hint,
+                    max_probe_distance,
+                )
+                .await?
             {
                 return Ok((first_gap, None));
             }
@@ -1975,7 +2011,7 @@ impl WalAppender {
     /// a subsequent `ShardWriter` takeover would otherwise truncate at the hole).
     /// On a normal gap-free WAL, performs zero extra PUTs.
     async fn discover_next_position(&self) -> Result<u64> {
-        let (first_gap, existing) = self.discover_fence_position().await?;
+        let (first_gap, existing) = self.discover_fence_position(MAX_CURSOR_PROBE).await?;
         let Some(highest) = self
             .find_highest_post_gap_entry(first_gap, existing.as_ref())
             .await?
@@ -2215,7 +2251,14 @@ impl WalTailer {
     }
 
     async fn probe_forward(&self, hint: u64) -> Result<Option<u64>> {
-        probe_forward_from(self.storage.as_ref(), &self.wal_dir, self.shard_id, hint).await
+        probe_forward_from(
+            self.storage.as_ref(),
+            &self.wal_dir,
+            self.shard_id,
+            hint,
+            MAX_CURSOR_PROBE,
+        )
+        .await
     }
 }
 
@@ -2611,12 +2654,13 @@ async fn atomic_put(
 }
 
 /// Probe forward from a hint position to find the next unwritten position.
-/// Returns `None` if the hint position itself doesn't exist (stale hint).
+/// Returns `None` if the hint is stale or no gap was found within the probe limit.
 async fn probe_forward_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     hint: u64,
+    max_probe_distance: u64,
 ) -> Result<Option<u64>> {
     let path = wal_dir.clone().join(wal_entry_filename(hint));
     match storage.stat(&path).await {
@@ -2629,11 +2673,13 @@ async fn probe_forward_from(
             )));
         }
     }
-    let mut pos = hint + 1;
-    while pos - hint <= MAX_CURSOR_PROBE {
+    for offset in 1..=max_probe_distance {
+        let pos = hint
+            .checked_add(offset)
+            .ok_or_else(|| Error::io(format!("WAL position overflow for shard {shard_id}")))?;
         let p = wal_dir.clone().join(wal_entry_filename(pos));
         match storage.stat(&p).await {
-            Ok(_) => pos += 1,
+            Ok(_) => {}
             Err(lance_io::storage::Error::NotFound { .. }) => return Ok(Some(pos)),
             Err(e) => {
                 return Err(Error::io(format!(
@@ -2647,13 +2693,14 @@ async fn probe_forward_from(
 }
 
 /// Scan `wal_dir` and return the smallest missing WAL position `>= start_position`
-/// together with the full set of existing WAL positions observed.
+/// together with the observed positions at or above the replay floor.
 async fn scan_first_gap_from(
     storage: &Storage,
     wal_dir: &Path,
     shard_id: Uuid,
     start_position: u64,
 ) -> Result<(u64, std::collections::HashSet<u64>)> {
+    let floor = start_position.max(FIRST_WAL_ENTRY_POSITION);
     let mut existing = std::collections::HashSet::new();
     let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
@@ -2665,12 +2712,13 @@ async fn scan_first_gap_from(
         })?;
         if let Some(filename) = meta.location.filename()
             && let Some(position) = parse_bit_reversed_filename(filename)
+            && position >= floor
         {
             existing.insert(position);
         }
     }
 
-    let mut pos = start_position.max(FIRST_WAL_ENTRY_POSITION);
+    let mut pos = floor;
     while existing.contains(&pos) {
         pos = pos
             .checked_add(1)
@@ -2737,6 +2785,37 @@ mod tests {
         let uri = format!("file://{}", temp_dir.path().display());
         let (store, path) = Storage::from_uri(&uri).await.unwrap();
         (store, path, temp_dir)
+    }
+
+    #[tokio::test]
+    async fn startup_probe_limit_preserves_gap_and_post_gap_positions() {
+        let store = Storage::memory();
+        let dir = Path::from("wal");
+        for position in [1, 2, 8, 9, 10, 11, 13, 16] {
+            store
+                .put_payload(
+                    &dir.clone().join(wal_entry_filename(position)),
+                    Bytes::new().into(),
+                )
+                .await
+                .unwrap();
+        }
+        let shard = Uuid::nil();
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 8, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            probe_forward_from(&store, &dir, shard, 9, MAX_STARTUP_CURSOR_PROBE)
+                .await
+                .unwrap(),
+            Some(12)
+        );
+        let (gap, positions) = scan_first_gap_from(&store, &dir, shard, 8).await.unwrap();
+        assert_eq!(gap, 12);
+        assert_eq!(positions, [8, 9, 10, 11, 13, 16].into_iter().collect());
     }
 
     fn create_test_schema() -> Arc<Schema> {
