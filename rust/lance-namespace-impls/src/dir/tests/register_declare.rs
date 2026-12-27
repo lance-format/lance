@@ -1988,7 +1988,7 @@ fn root_location(dir: &std::path::Path, as_uri: bool) -> String {
 
 /// A root table lives at `{name}.lance`, so a name that is not one path segment
 /// must be refused before it can reach another table's directory or leave the root.
-/// URI delimiters are literal characters in that segment in both modes.
+/// Only manifest-backed namespaces accept literal URI delimiters.
 #[rstest]
 #[tokio::test]
 async fn test_root_table_name_must_be_one_path_segment(
@@ -2019,7 +2019,7 @@ async fn test_root_table_name_must_be_one_path_segment(
         .unwrap();
     create_scalar_table(&namespace, "v").await;
     let mut expected_tables = vec!["v.lance".to_string()];
-    if name.contains(['?', '#', '%']) {
+    if manifest_enabled && name.contains(['?', '#', '%']) {
         let location = if cfg!(windows) && name.contains('?') {
             // Windows cannot create a directory containing a literal question mark.
             namespace.table_full_uri(name).unwrap()
@@ -2050,6 +2050,38 @@ async fn test_root_table_name_must_be_one_path_segment(
     expected_tables.sort();
     assert_eq!(tables, expected_tables);
     assert_eq!(open_dataset(&namespace, "v").await.version().version, 1);
+}
+
+#[rstest]
+#[case::fragment("t#x", "t%23x")]
+#[cfg_attr(unix, case::query("t?x", "t%3Fx"))]
+#[case::percent("t%x", "t%25x")]
+#[tokio::test]
+async fn test_drop_preserves_distinct_table_markers(#[case] name: &str, #[case] other: &str) {
+    let temp = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&namespace, other).await;
+    let marker = temp.join(format!("{other}.lance/.lance-deregistered"));
+    std::fs::write(&marker, b"").unwrap();
+
+    // A directory-only record under a manifest-backed root exercises the
+    // fallback drop path, including legacy marker cleanup.
+    std::fs::create_dir(temp.join(format!("{name}.lance"))).unwrap();
+    std::fs::write(temp.join(format!("{name}.lance/.lance-reserved")), b"").unwrap();
+    let status = namespace.check_table_status(name).await.unwrap();
+    assert!(status.has_reserved_file && !status.is_deregistered);
+    namespace
+        .drop_table(DropTableRequest {
+            id: Some(vec![name.into()]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(marker.exists());
+    assert!(!temp.join(format!("{name}.lance")).exists());
 }
 
 async fn assert_refused(namespace: &DirectoryNamespace, name: &str) {

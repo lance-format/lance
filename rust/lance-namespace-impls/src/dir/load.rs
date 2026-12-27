@@ -78,7 +78,7 @@ impl DirectoryNamespace {
             return Err(self.child_namespace_requires_manifest_error());
         }
 
-        let table_name = Self::table_name_from_id(&request.id)?;
+        let table_name = self.table_name_from_id(&request.id)?;
         let table_id = Self::format_table_id_from_request(&request.id);
         if !self.table_discovery_mode.has_directory_listing() {
             return Err(NamespaceError::TableNotFound { message: table_id }.into());

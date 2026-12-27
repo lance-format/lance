@@ -295,7 +295,7 @@ impl DirectoryNamespace {
     }
 
     /// Extract table name from table ID
-    pub(super) fn table_name_from_id(id: &Option<Vec<String>>) -> Result<String> {
+    pub(super) fn table_name_from_id(&self, id: &Option<Vec<String>>) -> Result<String> {
         let id = id.as_ref().ok_or_else(|| {
             lance_core::Error::from(NamespaceError::InvalidInput {
                 message: "Directory namespace table ID cannot be empty".to_string(),
@@ -313,6 +313,15 @@ impl DirectoryNamespace {
         }
 
         manifest::root_table_dir_name(&id[0])?;
+        if !self.table_discovery_mode.has_manifest() && id[0].contains(['?', '#', '%']) {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "A directory-listed table name must not contain '?', '#' or '%', got {:?}",
+                    id[0]
+                ),
+            }
+            .into());
+        }
         Ok(id[0].clone())
     }
 
@@ -527,7 +536,7 @@ impl DirectoryNamespace {
             return Ok(None);
         }
         // The manifest accepts names that no listed directory can have.
-        let Ok(table_name) = Self::table_name_from_id(id) else {
+        let Ok(table_name) = self.table_name_from_id(id) else {
             return Ok(None);
         };
         let status = self.check_table_status(&table_name).await?;
@@ -886,6 +895,11 @@ impl DirectoryNamespace {
     /// `base_path`, which percent-encodes characters such as `[` (`t%5B1%5D.lance`
     /// for `t[1]`), while the table's data was written under the raw name.
     pub(super) fn legacy_marker_dir(&self, table_name: &str) -> Option<Path> {
+        // Directory-only operations rejected these names. In a manifest-backed
+        // namespace the encoded spelling can name a separate literal table.
+        if self.table_discovery_mode.has_manifest() && table_name.contains(['?', '#', '%']) {
+            return None;
+        }
         let legacy = self
             .base_path
             .clone()
