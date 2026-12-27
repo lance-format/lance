@@ -1575,4 +1575,154 @@ mod s3 {
         drop(reader);
         assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
     }
+
+    #[tokio::test]
+    async fn startup_discovery_retained_history_stays_bounded_by_live_tail() {
+        use crate::dataset::mem_wal::wal::{
+            DiscoveryMode, MAX_CURSOR_PROBE, MAX_STARTUP_LIST_ENTRIES, discover_gap_from_hint,
+            probe_forward_from,
+        };
+
+        let tail_len = 10u64;
+        let mut observed_capped_lists = Vec::new();
+        for history in [500u64, 10_000u64, 100_000u64] {
+            let wal = MockWal::new().await;
+            let dir = &wal.tailer.wal_dir;
+            let keys: std::collections::HashSet<_> =
+                (history..=history + tail_len).map(|p| wal.key(p)).collect();
+            Mock::given(method("HEAD"))
+                .respond_with(move |request: &Request| {
+                    if keys.contains(request.url.path()) {
+                        metadata(200, ETAG).insert_header("content-length", "1")
+                    } else {
+                        ResponseTemplate::new(404)
+                    }
+                })
+                .mount(&wal.server)
+                .await;
+
+            let mut all_keys: Vec<_> = (1..=history + tail_len)
+                .map(|p| dir.clone().join(wal_entry_filename(p)).to_string())
+                .collect();
+            all_keys.sort_unstable();
+            let page_count = all_keys.len().div_ceil(1000);
+            let pages: Vec<_> = all_keys
+                .chunks(1000)
+                .enumerate()
+                .map(|(i, keys)| {
+                    let mut xml = format!(
+                        "<ListBucketResult><IsTruncated>{}</IsTruncated>",
+                        i + 1 < page_count
+                    );
+                    if i + 1 < page_count {
+                        xml.push_str(&format!(
+                            "<NextContinuationToken>{}</NextContinuationToken>",
+                            i + 1
+                        ));
+                    }
+                    for key in keys {
+                        xml.push_str(&format!(
+                            "<Contents><Key>{key}</Key><LastModified>2026-12-01T00:00:00Z</LastModified><ETag>{ETAG}</ETag><Size>1</Size></Contents>"
+                        ));
+                    }
+                    xml.push_str("</ListBucketResult>");
+                    xml
+                })
+                .collect();
+            Mock::given(method("GET"))
+                .and(query_param("list-type", "2"))
+                .and(query_param("prefix", format!("{dir}/")))
+                .respond_with(move |request: &Request| {
+                    let page = request
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "continuation-token")
+                        .map_or(0, |(_, v)| v.parse::<usize>().unwrap());
+                    ResponseTemplate::new(200).set_body_raw(pages[page].clone(), "application/xml")
+                })
+                .mount(&wal.server)
+                .await;
+
+            let store = wal.tailer.storage.as_ref();
+            let shard = wal.tailer.shard_id;
+            assert_eq!(
+                probe_forward_from(store, dir, shard, history, MAX_CURSOR_PROBE)
+                    .await
+                    .unwrap(),
+                Some(history + tail_len + 1)
+            );
+            let baseline_heads = wal.head_requests().await;
+            assert_eq!(baseline_heads, (tail_len + 2) as usize);
+
+            let (gap, listed, list_capped) = discover_gap_from_hint(
+                store,
+                dir,
+                shard,
+                history,
+                history + 1,
+                DiscoveryMode::StartupCappedList {
+                    max_list_entries: MAX_STARTUP_LIST_ENTRIES,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(gap, history + tail_len + 1);
+
+            let requests = wal.requests().await;
+            let list_requests = requests
+                .iter()
+                .filter(|r| {
+                    r.url
+                        .query_pairs()
+                        .any(|(k, v)| k == "list-type" && v == "2")
+                })
+                .count();
+            let startup_heads = wal.head_requests().await - baseline_heads;
+            if (history + tail_len) as usize <= MAX_STARTUP_LIST_ENTRIES {
+                assert_eq!(listed.unwrap().len(), tail_len as usize);
+                assert!(!list_capped);
+                assert_eq!(list_requests, 1);
+                assert_eq!(startup_heads, 4);
+            } else {
+                assert!(listed.is_none());
+                assert!(list_capped);
+                assert!(
+                    list_requests <= 3,
+                    "expected O(1) capped LIST requests over {history} retained entries, got {list_requests}"
+                );
+                assert_eq!(startup_heads, baseline_heads);
+                observed_capped_lists.push(list_requests);
+
+                // Conflict retry after hitting the cap uses probing only (0 extra LISTs).
+                let (retry_gap, retry_listed, retry_capped) = discover_gap_from_hint(
+                    store,
+                    dir,
+                    shard,
+                    history,
+                    history + 1,
+                    DiscoveryMode::StartupProbingOnly,
+                )
+                .await
+                .unwrap();
+                assert_eq!(retry_gap, history + tail_len + 1);
+                assert!(retry_listed.is_none());
+                assert!(!retry_capped);
+                let retry_list_requests = wal
+                    .requests()
+                    .await
+                    .iter()
+                    .filter(|r| {
+                        r.url
+                            .query_pairs()
+                            .any(|(k, v)| k == "list-type" && v == "2")
+                    })
+                    .count();
+                assert_eq!(retry_list_requests, list_requests);
+            }
+        }
+        assert_eq!(
+            observed_capped_lists[0], observed_capped_lists[1],
+            "LIST cost must remain constant as retained pre-watermark history grows 10x"
+        );
+    }
 }
