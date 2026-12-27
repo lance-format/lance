@@ -1271,7 +1271,9 @@ public class ScanOptions {
      *
      * <p>{@link SearchIndexPolicy#REQUIRE_FULL} fails planning if any selected fragment is
      * unindexed or stale index rows need replay. It does not make approximate vector search exact.
-     * Full-text statistics and vocabulary expansion use only the selected index domain. Fast
+     * Full-text statistics and vocabulary expansion use only the selected index domain, which can
+     * change full-text {@code _score} values and ranking relative to AUTO and its corpus-aware
+     * statistics. Do not reuse score thresholds or cached rankings across the two policies. Fast
      * search, pagination, query filters, deleted-row inclusion and vector search with index use
      * disabled are incompatible with this mode.
      */

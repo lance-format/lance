@@ -1812,9 +1812,13 @@ class ScannerBuilder:
         make approximate vector search exact.
 
         Full-text statistics and vocabulary expansion use only the selected
-        index domain. ``fast_search``, pagination, query filters, deleted-row
-        inclusion, and vector search with ``use_index=False`` are incompatible
-        with ``"require_full"``.
+        index domain, which can change ``_score`` values and ranking compared
+        with ``"auto"`` and its corpus-aware statistics. Do not reuse score
+        thresholds or cached rankings across the two policies.
+
+        ``fast_search``, pagination, query filters, deleted-row inclusion, and
+        vector search with ``use_index=False`` are incompatible with
+        ``"require_full"``.
         """
         self._search_index_policy = policy
         return self

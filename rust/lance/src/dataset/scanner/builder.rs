@@ -906,7 +906,10 @@ impl Scanner {
     /// unless the selected fragments are fully covered without replaying stale
     /// overlay rows. Full coverage does not make an approximate vector search exact.
     /// Full-text statistics and expanded vocabularies use only the selected index
-    /// domain, avoiding reads from unindexed fragments outside that domain.
+    /// domain, avoiding reads from unindexed fragments outside that domain. This
+    /// can change full-text `_score` values and ranking relative to [`SearchIndexPolicy::Auto`],
+    /// which uses corpus-aware statistics; score thresholds and cached rankings
+    /// must not be reused across the two policies.
     ///
     /// [`Self::fast_search`], pagination, hybrid query filters and explicitly
     /// disabling index use are incompatible with this policy.
