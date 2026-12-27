@@ -3,6 +3,7 @@
 
 
 import lance
+import pyarrow as pa
 import pytest
 from ci_benchmarks.datasets import get_dataset_uri, is_on_google
 from ci_benchmarks.utils import wipe_os_cache
@@ -229,3 +230,93 @@ def test_io_mem_basic_btree_search(io_mem_benchmark, filt: str | None, payload: 
         )
 
     io_mem_benchmark(bench, ds)
+
+
+@pytest.fixture(scope="module", params=[1, 8, 32, 64], ids=lambda n: f"{n}-segments")
+def segmented_uri(request, tmp_path_factory):
+    """Keep the rows and 64 data fragments fixed as index fan-out changes."""
+    segments = request.param
+    uri = str(tmp_path_factory.mktemp("scalar") / "segments.lance")
+    rows = range(65536)
+    # Each label occurs 16 times in both columns. Only the number of
+    # segments sharing a label changes. Interleave the unique B-tree keys
+    # so each segment spans most of the key range.
+    table = pa.table(
+        {
+            "key": [(i * 40503) % len(rows) for i in rows],
+            "local": [[f"tag{i // 16}"] for i in rows],
+            "spread": [[f"tag{i % 4096}"] for i in rows],
+        }
+    )
+    ds = lance.write_dataset(
+        table,
+        uri,
+        max_rows_per_file=1024,
+        max_rows_per_group=1024,
+        enable_stable_row_ids=True,
+    )
+    fragments = [f.fragment_id for f in ds.get_fragments()]
+    assert len(fragments) == 64
+    step = len(fragments) // segments
+    indices = [
+        ds.create_index_uncommitted(
+            column,
+            "BTREE" if column == "key" else "LABEL_LIST",
+            name=f"{column}_idx",
+            fragment_ids=fragments[i : i + step],
+        )
+        for column in table.column_names
+        for i in range(0, len(fragments), step)
+    ]
+    ds = lance.LanceDataset.commit(
+        ds, lance.Transaction(ds.version, lance.LanceOperation.CreateIndex(indices, []))
+    )
+    assert {idx.name: len(idx.segments) for idx in ds.describe_indices()} == {
+        f"{col}_idx": segments for col in table.column_names
+    }
+    return uri
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(("key = 1234", 1), id="btree-eq"),
+        pytest.param(("key IN (1234, 9876, 23456, 54321)", 4), id="btree-in"),
+        pytest.param(("array_has_any(local, ['tag1234'])", 16), id="label-local"),
+        pytest.param(("array_has_any(spread, ['tag1234'])", 16), id="label-spread"),
+    ],
+)
+def segment_query(request, segmented_uri):
+    filt, expected = request.param
+    ds = lance.dataset(segmented_uri)
+    scan = ds.scanner(columns=[], filter=filt, with_row_id=True)
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert scan.to_table().num_rows == expected
+    return filt
+
+
+@pytest.mark.parametrize("cache_mb", [1, 64])
+def test_segmented_search(benchmark, segmented_uri, segment_query, cache_mb):
+    ds = lance.dataset(
+        segmented_uri, session=lance.Session(index_cache_size_bytes=cache_mb << 20)
+    )
+
+    def search():
+        return ds.to_table(columns=[], filter=segment_query, with_row_id=True)
+
+    benchmark.pedantic(search, warmup_rounds=3, rounds=10, iterations=1)
+
+
+@pytest.mark.io_memory_benchmark()
+@pytest.mark.parametrize("warmup", [False, True], ids=["cold", "repeat"])
+def test_io_mem_segmented_search(
+    io_mem_benchmark, segmented_uri, segment_query, warmup
+):
+    # Compare first and repeated reads under the same small cache budget.
+    ds = lance.dataset(
+        segmented_uri, session=lance.Session(index_cache_size_bytes=1 << 20)
+    )
+
+    def search(dataset):
+        return dataset.to_table(columns=[], filter=segment_query, with_row_id=True)
+
+    io_mem_benchmark(search, ds, warmup=warmup)
