@@ -2317,7 +2317,20 @@ impl Transaction {
         }
 
         if let Operation::ReserveFragments { num_fragments } = self.operation {
-            manifest.max_fragment_id = Some(manifest.max_fragment_id.unwrap_or(0) + num_fragments);
+            let current = manifest.max_fragment_id.unwrap_or(0);
+            // u32::MAX is RowAddress::TOMBSTONE_FRAG, so no reservation may reach it.
+            manifest.max_fragment_id = Some(
+                current
+                    .checked_add(num_fragments)
+                    .filter(|max| *max < u32::MAX)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Cannot reserve {num_fragments} fragment ids above {current}: \
+                             fragment ids end at {}",
+                            u32::MAX - 1
+                        ))
+                    })?,
+            );
         }
 
         manifest.transaction_file =
@@ -3052,6 +3065,34 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("nested_idx"));
         assert!(error.to_string().contains("unknown fragment coverage"));
+    }
+
+    #[rstest]
+    #[case::first(None, 4, Some(4))]
+    #[case::up_to_the_last_id(Some(u32::MAX - 3), 2, Some(u32::MAX - 1))]
+    #[case::onto_the_tombstone_id(Some(u32::MAX - 3), 3, None)]
+    #[case::overflow(Some(7), u32::MAX, None)]
+    fn reserve_fragments_stops_below_the_tombstone_id(
+        #[case] max_fragment_id: Option<u32>,
+        #[case] num_fragments: u32,
+        #[case] expected: Option<u32>,
+    ) {
+        let mut manifest = sample_manifest();
+        manifest.max_fragment_id = max_fragment_id;
+        let result = Transaction::new(
+            manifest.version,
+            Operation::ReserveFragments { num_fragments },
+            None,
+        )
+        .build_manifest(Some(&manifest), Vec::new(), "txn", &default_build_config());
+        match expected {
+            Some(max) => assert_eq!(result.unwrap().0.max_fragment_id, Some(max)),
+            None => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(error.to_string().contains("Cannot reserve"), "{error}");
+            }
+        }
     }
 
     /// Only an operation that writes the opt-in key activates minor-version
