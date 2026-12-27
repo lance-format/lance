@@ -2833,7 +2833,10 @@ mod tests {
         );
         let (gap, positions) = scan_first_gap_from(&store, &dir, shard, 8).await.unwrap();
         assert_eq!(gap, 12);
-        assert_eq!(positions, [8, 9, 10, 11, 13, 16].into_iter().collect());
+        assert_eq!(
+            positions,
+            std::collections::HashSet::from([8, 9, 10, 11, 13, 16])
+        );
     }
 
     fn create_test_schema() -> Arc<Schema> {
