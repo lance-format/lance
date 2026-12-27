@@ -90,8 +90,14 @@ pub struct CloudObjectReader {
     io_parallelism: usize,
     download_retry_count: usize,
     observe_transport: bool,
-    expected_generation: Option<(Arc<str>, u64)>,
+    expected_generation: Option<(ReadGeneration, u64)>,
     limit_range_body: bool,
+}
+
+#[derive(Debug)]
+enum ReadGeneration {
+    ETag(Arc<str>),
+    Version(Arc<str>),
 }
 
 impl DeepSizeOf for CloudObjectReader {
@@ -156,7 +162,12 @@ impl CloudObjectReader {
     }
 
     pub(crate) fn with_expected_generation(mut self, etag: &str, size: u64) -> Self {
-        self.expected_generation = Some((etag.into(), size));
+        self.expected_generation = Some((ReadGeneration::ETag(etag.into()), size));
+        self
+    }
+
+    pub(crate) fn with_expected_version(mut self, version: &str, size: u64) -> Self {
+        self.expected_generation = Some((ReadGeneration::Version(version.into()), size));
         self
     }
 
@@ -177,8 +188,11 @@ impl CloudObjectReader {
             range: Some(range.clone()),
             ..Default::default()
         };
-        if let Some((etag, _)) = &self.expected_generation {
-            options.if_match = Some(etag.to_string());
+        if let Some((generation, _)) = &self.expected_generation {
+            match generation {
+                ReadGeneration::ETag(etag) => options.if_match = Some(etag.to_string()),
+                ReadGeneration::Version(version) => options.version = Some(version.to_string()),
+            }
             options.extensions.insert(SnapshotGet);
         }
         let get_request = Arc::new(GetRequest {
@@ -316,20 +330,22 @@ async fn do_get_with_outer_retry<E: From<StorageError> + From<Error>>(
             do_with_retry_observed(move || get_request_clone.get_range(), stats.as_ref()).await
         }
         .map_err(E::from)?;
-        if let Some((size, range)) = &expected_range
-            && (get_result.meta.e_tag != get_request.options.if_match
-                || get_result.meta.size != *size
-                || &get_result.range != range
-                || get_result
-                    .extensions
-                    .get::<ConditionalGetSupport>()
-                    .is_some_and(|support| !support.has_if_match))
-        {
-            return Err(StorageError::Precondition {
-                path: get_request.path().to_string(),
-                source: "could not establish the object generation for this range".into(),
+        if let Some((size, range)) = &expected_range {
+            let support = get_result.extensions.get::<ConditionalGetSupport>();
+            let matches_generation = if get_request.options.version.is_some() {
+                get_result.meta.version == get_request.options.version
+                    && support.is_none_or(|support| support.has_version)
+            } else {
+                get_result.meta.e_tag == get_request.options.if_match
+                    && support.is_none_or(|support| support.has_if_match)
+            };
+            if !matches_generation || get_result.meta.size != *size || &get_result.range != range {
+                return Err(StorageError::Precondition {
+                    path: get_request.path().to_string(),
+                    source: "could not establish the object generation for this range".into(),
+                }
+                .into());
             }
-            .into());
         }
         let (mut body, body_bytes) = match &expected_body {
             Some(expected_body) => {
@@ -1385,6 +1401,45 @@ mod tests {
         assert!(matches!(error, StorageError::Generic { .. }));
         assert!(error.to_string().contains("single buffer"), "{error}");
         assert_eq!(store.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_copy_reader_checks_range_before_collecting_body() {
+        let source = Arc::new(PartialBodyStore {
+            metadata_size: 16,
+            returned_range: Some(0..16),
+            body: vec![Bytes::from_static(b"0123456789abcdef")],
+            ..Default::default()
+        });
+        let reader = reader(source.clone(), 0).with_range_body_limit(true);
+        let error = reader.get_range_u64(0..4).await.unwrap_err();
+        assert!(error.to_string().contains("returned range"));
+        assert_eq!(source.body_polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn admitted_copy_reader_rejects_excess_body_and_different_version() {
+        let oversized = stream_response(0..4, vec![Ok(Bytes::from_static(b"abcde"))]);
+        let source = streaming_store(vec![oversized]);
+        let admitted = reader(source, 0).with_range_body_limit(true);
+        let error = admitted.get_range_u64(0..4).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds expected 4 bytes"));
+
+        let mut changed = stream_response(0..4, vec![Ok(Bytes::from_static(b"new!"))]).unwrap();
+        changed.meta.size = 16;
+        changed.meta.version = Some("changed-version".to_owned());
+        changed.extensions.insert(ConditionalGetSupport {
+            has_if_match: false,
+            has_version: true,
+        });
+        let source = streaming_store(vec![Ok(changed)]);
+        let admitted = reader(source.clone(), 0)
+            .with_range_body_limit(true)
+            .with_expected_version("original-version", 16);
+        let error = admitted.get_range_u64(0..4).await.unwrap_err();
+        assert!(matches!(error, StorageError::Precondition { .. }));
+        let requests = source.request_options.lock().unwrap();
+        assert_eq!(requests[0].version.as_deref(), Some("original-version"));
     }
 
     #[rstest]

@@ -25,7 +25,7 @@ use crate::scalar::inverted::DEFAULT_BLOCK_SIZE;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::{InvertedIndex, InvertedPartition};
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
-use crate::scalar::lance_format::LanceIndexStore;
+use crate::scalar::lance_format::{LanceIndexStore, is_upload_cap_backpressure};
 use crate::scalar::registry::VALUE_COLUMN_NAME;
 use crate::scalar::{IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter};
 
@@ -2836,7 +2836,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         )
         .await
         .expect_err("remote doc rewrite with >= 5 MiB covering payload must fail under 4 MiB");
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     let dest_files = mem_dest_store.list_files_with_sizes().await?;
     assert!(
         !dest_files.iter().any(|f| f.path == doc_path),
@@ -2909,7 +2909,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         .expect_err(
             "public remap appending >= 5 MiB destination covering payload must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     let dest_covering_files = dest_with_covering.list_files_with_sizes().await?;
     assert!(
         !dest_covering_files.iter().any(|f| f.path == doc_path),
@@ -2962,7 +2962,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         .expect_err(
             "partial-delete remote remap carrying >= 5 MiB covering payload must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         mem_partial_dest.list_files_with_sizes().await?.is_empty(),
         "rejected partial-delete covering remap must not have written any destination file"
@@ -2998,7 +2998,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         .expect_err(
             "partial-delete public remap appending >= 5 MiB covering payload must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         dest_partial_with_covering
             .list_files_with_sizes()
@@ -3116,7 +3116,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         )
         .await
         .expect_err("skewed 90% deletion leaving >= 5 MiB covering payload must fail under 4 MiB");
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         skewed_dest_store.list_files_with_sizes().await?.is_empty(),
         "rejected skewed-deletion covering remap must not have written any destination file"
@@ -3170,7 +3170,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         .expect_err(
             "filtered rewrite appending >= 5 MiB destination covering must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         filter_dest_store.list_files_with_sizes().await?.is_empty(),
         "rejected filtered rewrite must not have written any destination file"
@@ -3184,11 +3184,40 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
 ///   4 MiB budget instead of being falsely rejected.
 /// - The exact same > 5 MiB posting file copied on a remote/streaming store
 ///   (`Storage::memory()`, `ObjectWriter` multipart upload) must return
-///   `Error::Backpressure` before copying when the streaming copy bound
+///   `Error::Index` before copying when the streaming copy bound
 ///   exceeds the strict memory budget.
 #[tokio::test]
 async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_strict_budget()
 -> Result<()> {
+    assert_large_copy_remap_budget(false).await
+}
+
+#[tokio::test]
+async fn test_remap_copy_only_charges_custom_cloud_copy_fallback() -> Result<()> {
+    const CHILD_ENV: &str = "LANCE_TEST_CUSTOM_REMAP_COPY_LIMIT";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return assert_large_copy_remap_budget(true).await;
+    }
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("LANCE_IO_SERVER_SIDE_COPY_ENABLED", "true")
+        .output()?;
+    assert!(
+        child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+        "custom backend child failed: {}
+{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    Ok(())
+}
+
+async fn assert_large_copy_remap_budget(custom_copy_limit: bool) -> Result<()> {
     let local_src_dir = TempDir::default();
     let local_src_store = Arc::new(LanceIndexStore::new(
         Arc::new(Storage::local()),
@@ -3197,7 +3226,7 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
     ));
 
     let num_docs = 4_096u32;
-    let num_tokens = 200u32;
+    let num_tokens = if custom_copy_limit { 2_048u32 } else { 200u32 };
     let build_params = InvertedIndexParams::default()
         .with_position(true)
         .stem(false)
@@ -3255,10 +3284,10 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
         .find(|f| f.path == posting_path)
         .map(|f| f.size_bytes)
         .expect("part_0_invert.lance must exist");
+    let minimum_posting_size = if custom_copy_limit { 60 << 20 } else { 5 << 20 };
     assert!(
-        on_disk_posting_bytes >= (5 << 20),
-        "test fixture must produce a >= 5 MiB posting file to exercise multipart copy accounting, \
-         got {on_disk_posting_bytes} bytes"
+        on_disk_posting_bytes >= minimum_posting_size,
+        "test fixture needs {minimum_posting_size} posting bytes, got {on_disk_posting_bytes}"
     );
 
     let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(identity_mapping);
@@ -3297,7 +3326,41 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
     // Stage the exact same index files into an in-memory (remote/streaming)
     // `Storage::memory()` store so copy uses `copy_via_stream_inner` +
     // `ObjectWriter`.
-    let mem_obj = Arc::new(Storage::memory());
+    let mem_obj = if custom_copy_limit {
+        use lance_io::storage::providers::memory::MemoryStoreProvider;
+        use lance_io::storage::{BackendConfig, StorageParams, StorageProvider, StorageRegistry};
+
+        #[derive(Debug)]
+        struct LimitedCloudProvider;
+
+        #[async_trait]
+        impl StorageProvider for LimitedCloudProvider {
+            async fn new_backend(
+                &self,
+                base_path: url::Url,
+                params: &StorageParams,
+            ) -> Result<BackendConfig> {
+                let mut backend = MemoryStoreProvider.new_backend(base_path, params).await?;
+                backend.scheme = "s3".to_string();
+                backend.is_local = false;
+                backend.is_remote = true;
+                backend.max_single_copy_size = Some(32 << 20);
+                Ok(backend)
+            }
+        }
+
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert("s3", Arc::new(LimitedCloudProvider));
+        Storage::from_uri_and_params(
+            registry,
+            "s3://fts-copy-custom-cap/",
+            &StorageParams::default(),
+        )
+        .await?
+        .0
+    } else {
+        Arc::new(Storage::memory())
+    };
     let mem_src_store = Arc::new(LanceIndexStore::new(
         mem_obj.clone(),
         lance_io::storage::Path::from("large_copy_mem_src"),
@@ -3311,7 +3374,7 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
 
     // Subcase B & C: remote streaming copy exceeds strict 4 MiB and 10 MiB
     // budgets (posting file >= 5 MiB requires >= 15 MiB for read + 2x5 MiB
-    // multipart upload buffers) and must fail with Backpressure before copying.
+    // multipart upload buffers) and must fail before copying.
     for budget_mb in [4u64, 10u64] {
         let mem_dest_store = Arc::new(LanceIndexStore::new(
             mem_obj.clone(),
@@ -3338,8 +3401,12 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
                  rejected under strict {budget_mb} MiB budget"
             ));
         assert!(
-            matches!(err, Error::Backpressure { .. }),
-            "expected Backpressure under {budget_mb} MiB budget, got {err:?}"
+            matches!(err, Error::Index { .. }),
+            "expected terminal index error under {budget_mb} MiB budget, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("streaming file copy"),
+            "got {err:?}"
         );
         let dest_files = mem_dest_store.list_files_with_sizes().await?;
         assert!(
@@ -3362,10 +3429,7 @@ async fn test_remap_copy_only_large_file_native_local_succeeds_remote_rejects_st
 ///   cloud copies always charge the streaming bound.
 #[tokio::test]
 async fn test_index_file_copy_memory_bound_cloud_cgroup_and_server_side_copy() -> Result<()> {
-    use crate::scalar::lance_format::{
-        effective_object_writer_upload_parallelism_for,
-        index_file_copy_memory_bound_bytes_with_policy,
-    };
+    use crate::scalar::lance_format::index_file_copy_memory_bound_bytes_with_policy;
     use lance_io::storage::providers::BackendConfig;
     use lance_io::storage::providers::memory::MemoryStoreProvider;
     use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
@@ -3380,10 +3444,12 @@ async fn test_index_file_copy_memory_bound_cloud_cgroup_and_server_side_copy() -
             base_path: url::Url,
             params: &StorageParams,
         ) -> Result<BackendConfig> {
+            let custom_copy_limit = base_path.host_str() == Some("fts-copy-bound-b");
             let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
             config.scheme = "s3".to_string();
             config.is_local = false;
             config.is_remote = true;
+            config.max_single_copy_size = Some(if custom_copy_limit { 32 << 20 } else { 5 << 30 });
             config.io_parallelism = 64;
             Ok(config)
         }
@@ -3425,27 +3491,32 @@ async fn test_index_file_copy_memory_bound_cloud_cgroup_and_server_side_copy() -
         Arc::new(LanceCache::no_cache()),
     );
 
+    assert_eq!(
+        index_file_copy_memory_bound_bytes_with_policy(&dest_b, &dest_b, Some(32 << 20), 2, true),
+        0
+    );
+    assert!(
+        index_file_copy_memory_bound_bytes_with_policy(
+            &dest_b,
+            &dest_b,
+            Some((32 << 20) + 1),
+            2,
+            true
+        ) > (4 << 20)
+    );
+    assert!(
+        index_file_copy_memory_bound_bytes_with_policy(&dest_b, &dest_b, Some(60 << 20), 2, true)
+            > (4 << 20)
+    );
+
     let initial_part = lance_io::object_writer::initial_upload_size();
     let max_parallel = lance_io::object_writer::max_upload_parallelism();
 
     // 256 MiB cgroup shrinks default 10 in-flight parts down to 2 (15 MiB total);
     // explicit LANCE_UPLOAD_CONCURRENCY or >= 2 GiB / uncapped hosts keep full parallelism.
     if initial_part == (5 << 20) && max_parallel == 10 {
-        let cgroup_256m_parallel =
-            effective_object_writer_upload_parallelism_for(10, false, Some(256 << 20), 5 << 20);
-        assert_eq!(cgroup_256m_parallel, 2);
-        assert_eq!(
-            effective_object_writer_upload_parallelism_for(10, true, Some(256 << 20), 5 << 20),
-            10
-        );
-        assert_eq!(
-            effective_object_writer_upload_parallelism_for(10, false, Some(2 << 30), 5 << 20),
-            10
-        );
-        assert_eq!(
-            effective_object_writer_upload_parallelism_for(10, false, None, 5 << 20),
-            10
-        );
+        // The writer-policy tests cover resolution of this two-part limit.
+        let cgroup_256m_parallel = 2;
 
         // 60 MiB cloud copy in a 256 MiB cgroup: 32 MiB reads + 15 MiB upload = 47 MiB <= 64 MiB.
         let cgroup_60m_bound = index_file_copy_memory_bound_bytes_with_policy(
@@ -3823,7 +3894,7 @@ async fn test_strict_budget_rejects_cross_file_version_positional_expansion_on_r
         .remap(&partial_map, src_store.clone(), dest_v20.as_ref())
         .await
         .expect_err("V2.2 -> V2.0 non-local remap must fail closed under strict 4 MiB budget");
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         dest_v20.list_files_with_sizes().await?.is_empty(),
         "rejected cross-version remap must not write any destination files"
@@ -4018,7 +4089,7 @@ async fn test_strict_budget_rejects_same_version_constant_covering_expansion_on_
         .expect_err(
             "same-version carried variable-width covering rewrite on memory dest must fail closed under strict 4 MiB budget",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(
         dest_v22.list_files_with_sizes().await?.is_empty(),
         "rejected carried covering remap must not write any destination files"
@@ -4137,7 +4208,7 @@ async fn test_strict_budget_rejects_same_version_constant_positional_expansion_o
         .expect_err(
             "same-version constant-encoded positional expansion on memory dest must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert!(dest_remap.list_files_with_sizes().await?.is_empty());
 
     // Filtered rewrite (`stream_filter_rewrite_to_with_budget`) must also reject.
@@ -4627,7 +4698,7 @@ async fn test_remap_rejects_destination_attached_variable_width_covering_under_s
         .expect_err(
             "strict remap with destination-attached variable-width covering must fail closed",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
     assert_eq!(
         append_calls.load(Ordering::SeqCst),
         0,
@@ -4667,7 +4738,6 @@ async fn test_remap_rejects_destination_attached_variable_width_covering_under_s
 #[tokio::test]
 async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     use crate::scalar::lance_format::{
-        effective_object_writer_upload_parallelism_for,
         index_file_copy_memory_bound_bytes_with_policy, opened_index_file_metadata,
         opened_index_file_uncompressed_bound_bytes,
     };
@@ -4733,12 +4803,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     // Independently compute the tier-0 growing-part multipart ceiling:
     // `initial_upload_size() * (effective_parallelism + 1)`.
     let initial_part = lance_io::object_writer::initial_upload_size();
-    let effective_parallelism = effective_object_writer_upload_parallelism_for(
-        lance_io::object_writer::max_upload_parallelism(),
-        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
-        lance_core::memory::cgroup_memory_limit_bytes(),
-        initial_part,
-    );
+    let effective_parallelism = lance_io::object_writer::resolved_upload_parallelism() as u64;
     let independent_cloud_ceiling =
         usize::try_from((initial_part as u64).saturating_mul(effective_parallelism + 1))
             .expect("independent cloud ceiling fits usize");
@@ -5149,7 +5214,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         .expect_err(
             "cloud remap must still fail closed when strict budget < working set + upload cap",
         );
-    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
 
     // Growing-part + runtime upload-cap checks (supporting >50 GiB expansion
     // up to 2.5 TB without S3's 10,000-part constant-part limit, and accounting
@@ -5774,8 +5839,8 @@ async fn test_remap_v22_420k_docs_exclusive_runtime_upload_cap_strict_16mib() ->
         .await
         .expect_err("runtime upload cap must reject 420k docs when actual upload exceeds remaining headroom");
     assert!(
-        matches!(tight_err, Error::Backpressure { .. }),
-        "expected Error::Backpressure from runtime enforcement, got {tight_err:?}"
+        matches!(tight_err, Error::Index { .. }),
+        "expected Error::terminal index error from runtime enforcement, got {tight_err:?}"
     );
     let tight_files = tight_dest.list_files_with_sizes().await?;
     assert!(

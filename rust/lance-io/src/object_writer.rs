@@ -522,17 +522,22 @@ fn effective_upload_parallelism(
     configured.min(in_flight)
 }
 
+/// Upload parallelism used by ObjectWriter and callers admitting its buffers.
+#[doc(hidden)]
+pub fn resolved_upload_parallelism() -> usize {
+    effective_upload_parallelism(
+        max_upload_parallelism(),
+        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        initial_upload_size(),
+    )
+}
+
 impl ObjectWriter {
     /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
     /// an upload buffer or issuing any requests.
     pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
-        let parallelism = effective_upload_parallelism(
-            max_upload_parallelism(),
-            std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
-            lance_core::memory::cgroup_memory_limit_bytes(),
-            initial_upload_size(),
-        );
-        Self::with_upload_parallelism(storage, path, parallelism)
+        Self::with_upload_parallelism(storage, path, resolved_upload_parallelism())
     }
 
     fn with_upload_parallelism(

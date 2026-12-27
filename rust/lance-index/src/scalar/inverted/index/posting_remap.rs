@@ -9,6 +9,7 @@
 //! zero-delete posting and position blocks verbatim, and enforces deadlock-free
 //! byte-budgeted oversized serialization (`oversized_gate`).
 
+use crate::scalar::inverted::remap_budget;
 use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
@@ -2001,7 +2002,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
             let _stage1_oversized_guard = if chunk.is_oversized_stage1 {
                 if chunk.est_stage1_bytes > config.available_budget_bytes {
                     if config.strict_memory_limit {
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::refusal(format!(
                             "FTS remap oversized Stage 1 token {tok_start} requires ~{} bytes, \
                              exceeding available memory budget {} bytes",
                             chunk.est_stage1_bytes, config.available_budget_bytes
@@ -2607,7 +2608,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 {
                                     return Ok(StreamRemapOutcome::NeedsSmallerReadChunk);
                                 }
-                                return Err(Error::backpressure(format!(
+                                return Err(remap_budget::refusal(format!(
                                     "FTS remap oversized token {token_id} requires {total_oversized_bytes} bytes \
                                      (workspace={singleton_workspace_bytes}, stage1_resident={stage1_resident_bytes}), \
                                      exceeding available memory budget {} bytes",

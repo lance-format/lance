@@ -2819,6 +2819,118 @@ impl Storage {
             && self.can_server_side_copy_to(destination_store)
     }
 
+    /// Whether an admitted bulk copy can use the provider's single-request copy.
+    #[doc(hidden)]
+    pub fn bulk_copy_uses_native_copy(
+        &self,
+        destination_store: &Self,
+        source_size: u64,
+        enabled: Option<bool>,
+    ) -> bool {
+        enabled.unwrap_or_else(|| parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false))
+            && self.can_server_side_copy_to(destination_store)
+            && Self::fits_native_copy(source_size, destination_store.max_single_copy_size)
+    }
+
+    fn fits_native_copy(source_size: u64, limit: Option<u64>) -> bool {
+        limit.is_none_or(|limit| source_size <= limit)
+    }
+
+    /// Copy an immutable index file using the size used for memory admission.
+    /// The fallback reads bounded ranges instead of consuming a provider stream.
+    #[doc(hidden)]
+    pub async fn copy_admitted_index_file(
+        &self,
+        source_path: &Path,
+        destination_store: &Self,
+        destination_path: &Path,
+        expected_size: Option<u64>,
+    ) -> Result<WriteResult> {
+        self.copy_admitted_index_file_inner(
+            source_path,
+            destination_store,
+            destination_path,
+            expected_size,
+            parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false),
+            None,
+        )
+        .await
+    }
+
+    async fn copy_admitted_index_file_inner(
+        &self,
+        source_path: &Path,
+        destination_store: &Self,
+        destination_path: &Path,
+        expected_size: Option<u64>,
+        native_copy_enabled: bool,
+        observer: Option<&dyn CopyObserver>,
+    ) -> Result<WriteResult> {
+        let diagnostics = CopyDiagnostics(
+            observer
+                .and_then(|observer| observer.operation_observer(source_path, destination_path)),
+        );
+        if self.has_direct_local_paths()
+            && destination_store.has_direct_local_paths()
+            && !destination_store.local_fsync
+        {
+            return self
+                .copy_via_stream_inner(
+                    source_path,
+                    destination_store,
+                    destination_path,
+                    observer,
+                    &diagnostics,
+                    None,
+                )
+                .await;
+        }
+
+        let meta = diagnostics
+            .run(CopyOperation::SourceMetadata, self.stat(source_path))
+            .await?;
+        if expected_size != Some(meta.size) {
+            return Err(copy_error(format!(
+                "admitted copy source size changed for {source_path}: expected {expected_size:?}, found {}",
+                meta.size
+            )));
+        }
+        if !self.bulk_copy_uses_native_copy(destination_store, meta.size, Some(native_copy_enabled))
+        {
+            return self
+                .copy_via_stream_inner(
+                    source_path,
+                    destination_store,
+                    destination_path,
+                    observer,
+                    &diagnostics,
+                    Some(&meta),
+                )
+                .await;
+        }
+
+        let result_size = crate::traits::checked_usize(meta.size)?;
+        if let Some(observer) = observer {
+            observer.observe(destination_path, meta.size, CopyEvent::Transferring(0));
+        }
+        diagnostics
+            .run(
+                CopyOperation::NativeCopy,
+                destination_store.inner.copy(source_path, destination_path),
+            )
+            .await?;
+        destination_store
+            .finish_bulk_native_copy(
+                source_path,
+                destination_path,
+                meta.size,
+                result_size,
+                observer,
+                &diagnostics,
+            )
+            .await
+    }
+
     async fn copy_bulk_with_server_side_copy(
         &self,
         source_path: &Path,
@@ -2839,6 +2951,7 @@ impl Storage {
                     destination_path,
                     observer,
                     &diagnostics,
+                    None,
                 )
                 .await;
         }
@@ -2867,13 +2980,34 @@ impl Storage {
                 &diagnostics,
             )
             .await?;
+        destination_store
+            .finish_bulk_native_copy(
+                source_path,
+                destination_path,
+                source_size,
+                result_size,
+                observer,
+                &diagnostics,
+            )
+            .await
+    }
+
+    async fn finish_bulk_native_copy(
+        &self,
+        source_path: &Path,
+        destination_path: &Path,
+        source_size: u64,
+        result_size: usize,
+        observer: Option<&dyn CopyObserver>,
+        diagnostics: &CopyDiagnostics,
+    ) -> Result<WriteResult> {
         if let Some(observer) = observer {
             observer.observe(destination_path, source_size, CopyEvent::Validating);
         }
         let destination_size = diagnostics
             .run(
                 CopyOperation::DestinationMetadata,
-                destination_store.size(destination_path),
+                self.size(destination_path),
             )
             .await?;
         if destination_size != source_size {
@@ -2937,6 +3071,7 @@ impl Storage {
             destination_path,
             None,
             &CopyDiagnostics::default(),
+            None,
         )
         .await
     }
@@ -3005,6 +3140,7 @@ impl Storage {
         destination_path: &Path,
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
+        admitted_source: Option<&ObjectMeta>,
     ) -> Result<WriteResult> {
         let started_at = Instant::now();
         let report = |size: usize, event| {
@@ -3094,17 +3230,50 @@ impl Storage {
             });
         }
 
-        let reader = self.open(source_path).await.map_err(|source| {
-            stream_copy_error("source open", source_path, destination_path, source)
-        })?;
-        let source_size = diagnostics
-            .run(CopyOperation::SourceMetadata, async {
-                crate::traits::checked_usize(reader.size_u64().await?)
-            })
-            .await
-            .map_err(|source| {
-                stream_copy_error("source metadata", source_path, destination_path, source)
+        let (reader, source_size) = if let Some(meta) = admitted_source {
+            let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
+                self.open_admitted_range_reader(source_path, Some(meta.size))
+                    .await?
+            } else {
+                let reader = CloudObjectReader::new_with_size_u64(
+                    self.inner.clone(),
+                    source_path.clone(),
+                    self.block_size,
+                    Some(meta.size),
+                    self.download_retry_count,
+                )?
+                .with_transport_stats(self.is_cloud())
+                .with_range_body_limit(true)
+                .with_io_parallelism(self.io_parallelism());
+                let reader =
+                    if let Some(etag) = meta.e_tag.as_deref().filter(|etag| strong_etag(etag)) {
+                        reader.with_expected_generation(etag, meta.size)
+                    } else if let Some(version) = meta
+                        .version
+                        .as_deref()
+                        .filter(|version| !version.is_empty())
+                    {
+                        reader.with_expected_version(version, meta.size)
+                    } else {
+                        reader
+                    };
+                Box::new(reader)
+            };
+            (reader, crate::traits::checked_usize(meta.size)?)
+        } else {
+            let reader = self.open(source_path).await.map_err(|source| {
+                stream_copy_error("source open", source_path, destination_path, source)
             })?;
+            let source_size = diagnostics
+                .run(CopyOperation::SourceMetadata, async {
+                    crate::traits::checked_usize(reader.size_u64().await?)
+                })
+                .await
+                .map_err(|source| {
+                    stream_copy_error("source metadata", source_path, destination_path, source)
+                })?;
+            (reader, source_size)
+        };
         Span::current().record("source_size", source_size as u64);
 
         report(source_size, CopyEvent::Transferring(0));
@@ -3310,7 +3479,7 @@ impl Storage {
             let size = diagnostics
                 .run(CopyOperation::SourceMetadata, reader.size_u64())
                 .await?;
-            if size > max_single_copy {
+            if !Self::fits_native_copy(size, Some(max_single_copy)) {
                 crate::traits::checked_usize(size)?;
                 let mut writer = self.create_with_diagnostics(to, diagnostics).await?;
                 copy_reader_with_progress(
@@ -6294,7 +6463,7 @@ mod tests {
         assert_eq!(result.size, contents.len());
         assert_eq!(
             store.read_one_all(&destination).await.unwrap().as_ref(),
-            contents
+            contents.as_slice()
         );
     }
 
@@ -6606,6 +6775,87 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             contents
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admitted_index_copy_uses_backend_limit_and_rechecks_size() {
+        let observations = Arc::new(MultipartObservations::default());
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".to_string();
+        store.is_remote = true;
+        store.max_single_copy_size = Some(32 << 20);
+        store.max_iop_size = 4 << 20;
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner: memory_backend(),
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+        let source = Path::from("admitted-source.bin");
+        let destination = Path::from("admitted-destination.bin");
+        let contents = vec![0x5a; (32 << 20) + 1];
+        store
+            .put(&source, &contents[..contents.len() - 1])
+            .await
+            .unwrap();
+        let events = CopyEvents::default();
+        store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some((32 << 20) as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.0.lock().unwrap().last().unwrap().2,
+            CopyEvent::Complete
+        );
+
+        store.put(&source, &contents).await.unwrap();
+        let rejected = Path::from("admitted-size-changed.bin");
+        let events = CopyEvents::default();
+        let err = store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &rejected,
+                Some((32 << 20) as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("source size changed"));
+        assert!(events.0.lock().unwrap().is_empty());
+        assert!(!store.exists(&rejected).await.unwrap());
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+
+        let events = CopyEvents::default();
+        store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(contents.len() as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.0.lock().unwrap().last().unwrap().2,
+            CopyEvent::Complete
+        );
+        assert_eq!(
+            store.read_one_all(&destination).await.unwrap().as_ref(),
+            contents.as_slice()
         );
     }
 

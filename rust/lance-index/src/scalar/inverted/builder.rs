@@ -19,8 +19,8 @@ use crate::scalar::lance_format::{
     index_file_copy_uses_native_local_copy, index_file_rewrite_may_expand_encoding,
     index_file_write_upload_bound_bytes, index_file_write_uses_growing_cloud_parts,
     index_file_write_uses_local_writer, index_store_enforces_runtime_upload_cap,
-    index_store_with_upload_memory_cap, is_upload_cap_backpressure,
-    lance_file_framing_overhead_bytes, next_growing_cloud_upload_cap, opened_index_file_version,
+    index_store_with_upload_memory_cap, lance_file_framing_overhead_bytes,
+    next_growing_cloud_upload_cap, opened_index_file_version,
     select_rewrite_upload_store_and_bound, select_unknown_size_upload_store_and_bound,
 };
 #[cfg(test)]

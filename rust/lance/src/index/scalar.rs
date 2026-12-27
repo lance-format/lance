@@ -1504,29 +1504,43 @@ pub(crate) async fn open_scalar_index_without_cache_admission(
     let index_version = u32::try_from(index.index_version).unwrap_or(0);
     let no_cache = lance_core::cache::LanceCache::no_cache();
 
-    let opened = match batch_remapping {
-        Some(remapping) => {
-            plugin
-                .load_index_with_remapping(
-                    index_store,
-                    &index_details,
-                    index_version,
-                    Some(remapping),
-                    &no_cache,
-                )
-                .await?
+    let open = || {
+        let index_store = index_store.clone();
+        let batch_remapping = batch_remapping.clone();
+        let frag_reuse_index = frag_reuse_index.clone();
+        let index_details = &index_details;
+        let no_cache = &no_cache;
+        async move {
+            match batch_remapping {
+                Some(remapping) => {
+                    plugin
+                        .load_index_with_remapping(
+                            index_store,
+                            index_details,
+                            index_version,
+                            Some(remapping),
+                            no_cache,
+                        )
+                        .await
+                }
+                None => {
+                    plugin
+                        .load_index(
+                            index_store,
+                            index_details,
+                            index_version,
+                            frag_reuse_index,
+                            no_cache,
+                        )
+                        .await
+                }
+            }
         }
-        None => {
-            plugin
-                .load_index(
-                    index_store,
-                    &index_details,
-                    index_version,
-                    frag_reuse_index,
-                    &no_cache,
-                )
-                .await?
-        }
+    };
+    let opened = if index_details.type_url.rsplit('.').next() == Some("InvertedIndexDetails") {
+        lance_index::scalar::inverted::open_with_fts_remap_budget(open).await?
+    } else {
+        open().await?
     };
 
     tracing::info!(

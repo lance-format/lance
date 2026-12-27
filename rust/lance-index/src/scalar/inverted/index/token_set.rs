@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::scalar::inverted::remap_budget;
 use std::borrow::Cow;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -298,7 +299,7 @@ impl DictionaryOpenBudget {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(bytes);
         if next > self.limit_bytes {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS index open dictionary allocation requires ~{next} bytes \
                  (resident={}, incoming={bytes}), exceeding strict dictionary budget \
                  of {} bytes",
@@ -329,7 +330,7 @@ impl DictionaryOpenReservation {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(delta);
         if next > self.budget.limit_bytes {
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS index open decoded dictionary batch requires ~{next} bytes \
                  (reserved={}, delta={delta}), exceeding strict dictionary budget \
                  of {} bytes",
@@ -355,7 +356,7 @@ impl DictionaryOpenReservation {
         if next > self.budget.limit_bytes {
             *accounted = base;
             self.reserved = 0;
-            return Err(Error::backpressure(format!(
+            return Err(remap_budget::refusal(format!(
                 "FTS index open resident dictionaries require {next} bytes \
                  (prior={base}, current={actual_resident_bytes}), exceeding strict \
                  dictionary budget of {} bytes",
@@ -430,7 +431,7 @@ impl std::io::Write for BoundedFstWriter {
 fn map_fst_build_error(context: &str, err: fst::Error) -> Error {
     match err {
         fst::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::OutOfMemory => {
-            Error::backpressure(io_err.to_string())
+            remap_budget::refusal(io_err.to_string())
         }
         other => Error::index(format!("{context}: {other}")),
     }
@@ -473,7 +474,7 @@ impl TokenSet {
         } else if let Some(Some(bound)) = uncompressed_bound {
             file_bytes.map_or(bound, |f| f.max(bound))
         } else {
-            return Err(Error::backpressure(
+            return Err(remap_budget::refusal(
                 "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
             ));
         };
@@ -539,7 +540,7 @@ impl TokenSet {
         let reader = store.open_index_file(token_path).await?;
         if let Some(budget) = index_payload_budget(store) {
             if format != TokenSetFormat::Fst || reader.num_rows() != 1 {
-                return Err(Error::backpressure(
+                return Err(remap_budget::refusal(
                     "the admitted dictionary must use the one-row FST layout",
                 ));
             }
@@ -590,7 +591,7 @@ impl TokenSet {
                 } else if let Some(Some(bound)) = meta_uncompressed {
                     file_bytes.map_or(bound, |f| f.max(bound))
                 } else {
-                    return Err(Error::backpressure(
+                    return Err(remap_budget::refusal(
                         "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
                     ));
                 };
@@ -691,7 +692,7 @@ impl TokenSet {
                     (std::mem::size_of::<AdmittedTokenMap>() + 2 * std::mem::size_of::<usize>())
                         as u64,
                 )
-                .ok_or_else(|| Error::backpressure("FST dictionary allocation bound overflow"))?;
+                .ok_or_else(|| remap_budget::refusal("FST dictionary allocation bound overflow"))?;
             budget.reserve(bytes)
         };
         let (map, reservation) = if let Some(value) = reader
@@ -986,7 +987,7 @@ impl TokenSet {
             return Self::empty_batch(format);
         }
         if let Some(0) = max_output_bytes {
-            return Err(Error::backpressure(
+            return Err(remap_budget::refusal(
                 "remapped token batch has zero remaining strict memory budget",
             ));
         }
@@ -1001,7 +1002,7 @@ impl TokenSet {
                         if let Some(limit) = max_output_bytes
                             && bytes.len() > limit
                         {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "remapped FST output ({} bytes) exceeds strict memory budget ({limit} bytes)",
                                 bytes.len()
                             )));
@@ -1096,7 +1097,7 @@ impl TokenSet {
                     if let Some(limit) = max_output_bytes
                         && fixed_overhead > limit
                     {
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::refusal(format!(
                             "remapped Arrow token batch overhead ({fixed_overhead} bytes) exceeds strict memory budget ({limit} bytes)"
                         )));
                     }
@@ -1133,7 +1134,7 @@ impl TokenSet {
                             if let Some(limit) = max_output_bytes
                                 && retained_bytes > limit
                             {
-                                return Err(Error::backpressure(format!(
+                                return Err(remap_budget::refusal(format!(
                                     "remapped Arrow token batch ({retained_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
                                 )));
                             }
@@ -1220,7 +1221,7 @@ impl TokenSet {
                         if let Some(limit) = max_output_bytes
                             && arrow_bytes > limit
                         {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "remapped Arrow token batch ({arrow_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
                             )));
                         }

@@ -5,6 +5,7 @@ use super::token_set::DictionaryOpenBudget;
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
+use crate::scalar::inverted::remap_budget;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 use crate::scalar::lance_format::{admitted_index_path_len, index_payload_budget};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
@@ -1291,7 +1292,7 @@ impl InvertedIndex {
             }
             all_sizes_known = found == partitions.len();
             if total_known_token_bytes > budget_bytes {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS index open dictionaries require at least {total_known_token_bytes} bytes \
                      across {} partitions, exceeding strict dictionary budget of \
                      {budget_bytes} bytes",
@@ -1302,7 +1303,8 @@ impl InvertedIndex {
         // Load partitions sequentially under constrained cgroups, when any
         // token file size is unknown, or when concurrent transient decode
         // spikes could exceed the budget.
-        let concurrency = if constrained_cgroup
+        let concurrency = if remap_budget::serial_open()
+            || constrained_cgroup
             || !all_sizes_known
             || (partitions.len() > 1 && total_known_token_bytes.saturating_mul(2) > budget_bytes)
         {
