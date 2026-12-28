@@ -12,8 +12,13 @@
 //! 2,000) and `DHP_BENCH_STRING_LEN` (default 180,000, matching the
 //! originally reported workload).
 //!
+//! `lance_core::memory::advise_huge_pages` is opt-in (see
+//! `LANCE_DECODE_HUGE_PAGES` in `lance-core/src/memory/mod.rs`): run once
+//! without it set for the baseline, and once with it set to compare.
+//!
 //! ```
 //! cargo bench --bench decode_huge_pages
+//! LANCE_DECODE_HUGE_PAGES=1 cargo bench --bench decode_huge_pages
 //! ```
 
 #![allow(clippy::print_stdout)]

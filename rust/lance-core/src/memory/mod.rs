@@ -175,20 +175,46 @@ pub fn trim_glibc_heap() {
 /// them risks nudging unrelated heap metadata that shares their first page.
 const HUGE_PAGE_ADVISE_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 
+/// Environment variable that enables [`advise_huge_pages`]'s `MADV_HUGEPAGE`
+/// hint for large decode buffers. Takes a boolean such as `1`/`0` or
+/// `true`/`false`, in any case; unset, empty, or unparseable means off.
+///
+/// Off by default: when the kernel doesn't already have a huge page on
+/// hand, `MADV_HUGEPAGE` can make it attempt synchronous compaction to
+/// produce one, which on a fragmented or memory-pressured host costs far
+/// more than the first-touch faults it saves. Enable this only after
+/// confirming that cost is acceptable on the target host -- for example,
+/// huge pages are pre-reserved there, or `defrag` is not set to
+/// `always`/`madvise` in `/sys/kernel/mm/transparent_hugepage/defrag`.
+pub const HUGE_PAGE_ADVISE_ENV_VAR: &str = "LANCE_DECODE_HUGE_PAGES";
+
+/// Read once per process: later changes to [`HUGE_PAGE_ADVISE_ENV_VAR`] have
+/// no effect. This matches [`OBSERVE_ENV_VAR`](super::OBSERVE_ENV_VAR)'s
+/// pattern of a process-lifetime environment read, here for a setting that
+/// is cheap to check on every call this crate makes on a hot decode path.
+static HUGE_PAGE_ADVISE_ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var(HUGE_PAGE_ADVISE_ENV_VAR)
+        .ok()
+        .and_then(|value| crate::utils::parse::str_to_bool(value.trim()))
+        .unwrap_or(false)
+});
+
 /// Best-effort request that the kernel back a large, freshly reserved
-/// buffer's future page faults with transparent huge pages, on Linux.
+/// buffer's future page faults with transparent huge pages, on Linux, when
+/// opted in via [`HUGE_PAGE_ADVISE_ENV_VAR`].
 ///
 /// A fresh allocation's first-touch page faults are a real cost: each 4 KiB
 /// page is its own fault, and decoding a large column into a buffer reserved
 /// just for that batch can spend as much CPU faulting pages as it spends
 /// decompressing. Advising `MADV_HUGEPAGE` over the allocation lets the
 /// kernel back those faults with 2 MiB pages instead, cutting the fault
-/// count by roughly three orders of magnitude when transparent huge pages
-/// are enabled in `madvise` mode, the Linux default.
+/// count by roughly three orders of magnitude when a huge page is already
+/// available. When one isn't, the kernel can instead spend far longer
+/// synchronously compacting memory to produce one -- which is why this is
+/// opt-in rather than automatic.
 ///
-/// This is advisory only. On kernels or configurations without transparent
-/// huge pages it costs one syscall and changes nothing; outside Linux, or
-/// below [`HUGE_PAGE_ADVISE_THRESHOLD_BYTES`], it does nothing at all.
+/// Outside Linux, below [`HUGE_PAGE_ADVISE_THRESHOLD_BYTES`], or without the
+/// environment variable set, this does nothing at all.
 ///
 /// Call this right after reserving capacity and before writing into it: the
 /// advice governs future page faults, not pages the caller already touched.
@@ -196,6 +222,9 @@ const HUGE_PAGE_ADVISE_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
 pub fn advise_huge_pages(buf: &Vec<u8>) {
     #[cfg(target_os = "linux")]
     {
+        if !*HUGE_PAGE_ADVISE_ENABLED {
+            return;
+        }
         let len = buf.capacity();
         if len < HUGE_PAGE_ADVISE_THRESHOLD_BYTES {
             return;
@@ -261,8 +290,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, HUGE_PAGE_ADVISE_THRESHOLD_BYTES,
-        advise_huge_pages, constrained_cgroup_limit_bytes,
+        CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, HUGE_PAGE_ADVISE_ENV_VAR,
+        HUGE_PAGE_ADVISE_THRESHOLD_BYTES, advise_huge_pages, constrained_cgroup_limit_bytes,
     };
 
     #[rstest]
@@ -310,47 +339,97 @@ mod tests {
         advise_huge_pages(&buf);
     }
 
+    #[cfg(target_os = "linux")]
+    fn anon_huge_pages_kb() -> Option<u64> {
+        let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+        rollup.lines().find_map(|line| {
+            line.strip_prefix("AnonHugePages:")?
+                .trim()
+                .trim_end_matches(" kB")
+                .trim()
+                .parse()
+                .ok()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn transparent_huge_pages_available() -> bool {
+        std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            .map(|contents| contents.contains("[madvise]") || contents.contains("[always]"))
+            .unwrap_or(false)
+    }
+
+    /// Allocates a large buffer, advises it, and touches every page so a
+    /// huge page would actually have to be faulted in, not just offered.
+    #[cfg(target_os = "linux")]
+    fn touch_advised_buffer() -> Option<u64> {
+        let size = HUGE_PAGE_ADVISE_THRESHOLD_BYTES * 8;
+        let mut buf: Vec<u8> = Vec::with_capacity(size);
+        advise_huge_pages(&buf);
+        buf.resize(size, 0xAB);
+        let mut touched = 0u64;
+        for chunk in buf.chunks(4096) {
+            touched += chunk[0] as u64;
+        }
+        std::hint::black_box(touched);
+        anon_huge_pages_kb()
+    }
+
+    /// Without [`HUGE_PAGE_ADVISE_ENV_VAR`] set, advising must stay off even
+    /// for a buffer well above the threshold: this is the opt-in requirement
+    /// itself, not just the alignment it depends on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_advise_huge_pages_is_disabled_by_default() {
+        assert!(
+            std::env::var_os(HUGE_PAGE_ADVISE_ENV_VAR).is_none(),
+            "this test needs {HUGE_PAGE_ADVISE_ENV_VAR} unset"
+        );
+        if let Some(anon_huge_kb) = touch_advised_buffer() {
+            assert_eq!(
+                anon_huge_kb, 0,
+                "advising must stay off without {HUGE_PAGE_ADVISE_ENV_VAR}"
+            );
+        }
+    }
+
     /// A `Vec`'s allocator only guarantees word alignment, not page
     /// alignment, so an unaligned `madvise` call fails with `EINVAL` and
     /// silently advises nothing. This is a regression test for exactly that:
     /// it reads back from `/proc` whether the kernel actually backed the
     /// buffer with a transparent huge page, which only happens if the call
     /// was aligned correctly and actually took effect.
+    ///
+    /// The flag is read once per process, so exercising the enabled path
+    /// needs a child process set up with it, the same pattern this crate's
+    /// `OBSERVE_ENV_VAR` tests use in `memory::observer::tests`.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_advise_huge_pages_actually_backs_buffer_with_huge_pages() {
-        fn anon_huge_pages_kb() -> Option<u64> {
-            let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
-            rollup.lines().find_map(|line| {
-                line.strip_prefix("AnonHugePages:")?
-                    .trim()
-                    .trim_end_matches(" kB")
-                    .trim()
-                    .parse()
-                    .ok()
-            })
-        }
-        fn transparent_huge_pages_available() -> bool {
-            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
-                .map(|contents| contents.contains("[madvise]") || contents.contains("[always]"))
-                .unwrap_or(false)
-        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "memory::tests::test_advise_huge_pages_actually_backs_buffer_with_huge_pages_child",
+            ])
+            .env(HUGE_PAGE_ADVISE_ENV_VAR, "1")
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"),
+            "the child test did not run or did not pass: {output:?}"
+        );
+    }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_advise_huge_pages_actually_backs_buffer_with_huge_pages_child() {
+        if std::env::var_os(HUGE_PAGE_ADVISE_ENV_VAR).is_none() {
+            return;
+        }
         if !transparent_huge_pages_available() {
             return;
         }
-        let size = HUGE_PAGE_ADVISE_THRESHOLD_BYTES * 8;
-        let mut buf: Vec<u8> = Vec::with_capacity(size);
-        advise_huge_pages(&buf);
-        buf.resize(size, 0xAB);
-        // Touch every page: a huge page is only allocated on fault, not on
-        // the advice call itself.
-        let mut touched = 0u64;
-        for chunk in buf.chunks(4096) {
-            touched += chunk[0] as u64;
-        }
-        std::hint::black_box(touched);
-        let Some(anon_huge_kb) = anon_huge_pages_kb() else {
+        let Some(anon_huge_kb) = touch_advised_buffer() else {
             return;
         };
         assert!(
