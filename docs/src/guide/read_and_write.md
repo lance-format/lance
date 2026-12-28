@@ -1451,34 +1451,45 @@ Lance internally stores data in Arrow format. The mapping from SQL types to Arro
 #### PyArrow expression filters
 
 In Python, `to_table`, `count_rows`, and `delete` accept a PyArrow expression.
-Lance evaluates it after conversion to Substrait. The following filters can
-match different rows than `pyarrow.Table.filter`. Both examples use a dataset
-`ds` of tasks with an ID, a floating-point score, an urgency flag, and an age
-in days.
+Lance evaluates it after conversion to Substrait. This can change which
+rows match compared with `pyarrow.Table.filter`. In the following examples,
+task 1 has a NaN score and an unknown urgency flag.
+
+```python
+import lance
+import pyarrow as pa
+import pyarrow.compute as pc
+
+tasks = pa.table({
+    "id": range(6),
+    "score": [0.0, float("nan"), 2.0, None, 3.0, 1.0],
+    "urgent": [True, None, False, True, False, None],
+    "days": [1, 8, 7, 2, 8, 0],
+})
+ds = lance.write_dataset(tasks, "memory://")
+```
 
 **NaN comparisons.** Lance orders NaN above all numbers and treats it as
 equal to itself. PyArrow evaluates `NaN > 1.0` and `NaN == NaN` as false.
 To select scores above 1.0 and exclude NaN, test for NaN explicitly.
 
 ```python
-import pyarrow.compute as pc
-
 score = pc.field("score")
 above = ~score.is_nan() & (score > 1.0)
-ds.to_table(filter=above)
+assert ds.to_table(columns=["id"], filter=above)["id"].to_pylist() == [2, 4]
 ```
 
 **Null conditions.** When the condition is null, PyArrow's `if_else`
 returns null and the filter drops the row. Lance evaluates the expression
-as SQL `CASE` and takes the else branch. For example, an eight-day-old task
-with unknown urgency would match the seven-day threshold. To exclude tasks
-with unknown urgency, require a valid condition.
+as SQL `CASE` and takes the else branch. Task 1 is eight days old, so it
+would match the seven-day threshold. To exclude tasks with unknown urgency,
+require a valid condition.
 
 ```python
 urgent = pc.field("urgent")
 days = pc.field("days")
 overdue = urgent.is_valid() & pc.if_else(urgent, days > 1, days > 7)
-ds.to_table(columns=["id"], filter=overdue)
+assert ds.to_table(columns=["id"], filter=overdue)["id"].to_pylist() == [3, 4]
 ```
 
 Before calling `ds.delete(overdue)`, check the matching IDs with the same
