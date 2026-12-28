@@ -275,7 +275,12 @@ def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
                     f"both normalize to {normalized_key!r}"
                 )
             key_origins[normalized_key] = key
-            normalized[normalized_key] = _enum_values(item, preserve_tuples)
+            # Numeric model fields need no normalization. Enum subclasses still do.
+            normalized[normalized_key] = (
+                item
+                if type(item) is int or type(item) is float
+                else _enum_values(item, preserve_tuples)
+            )
         return normalized
     if isinstance(value, tuple):
         if not value or (

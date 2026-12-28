@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::scalar::inverted::remap_budget;
 use std::borrow::Cow;
 use std::future::Future;
 use std::hash::BuildHasher;
@@ -271,6 +272,8 @@ pub(in crate::scalar::inverted) fn fst_builder_workspace_bytes(
 /// decoding cannot OOM before remap/merge admission begins.
 pub(in crate::scalar::inverted) struct DictionaryOpenBudget {
     limit_bytes: usize,
+    remap: bool,
+    parallel_open: AtomicBool,
     accounted_bytes: std::sync::Mutex<usize>,
 }
 
@@ -283,12 +286,24 @@ impl DictionaryOpenBudget {
     pub(in crate::scalar::inverted) fn new(limit_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes,
+            remap: remap_budget::active(),
+            parallel_open: AtomicBool::new(false),
             accounted_bytes: std::sync::Mutex::new(0),
         })
     }
 
     pub(super) fn limit_bytes(&self) -> usize {
         self.limit_bytes
+    }
+
+    pub(super) fn set_parallel_open(&self, concurrency: usize) {
+        self.parallel_open.store(concurrency > 1, Ordering::Relaxed);
+    }
+
+    fn refusal(&self, message: impl Into<String>, individual_bytes: Option<usize>) -> Error {
+        let serial_open_retry = self.parallel_open.load(Ordering::Relaxed)
+            && individual_bytes.is_some_and(|bytes| bytes <= self.limit_bytes);
+        remap_budget::scoped_refusal(message, self.remap, serial_open_retry)
     }
 
     pub(super) fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<DictionaryOpenReservation> {
@@ -298,12 +313,15 @@ impl DictionaryOpenBudget {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(bytes);
         if next > self.limit_bytes {
-            return Err(Error::backpressure(format!(
-                "FTS index open dictionary allocation requires ~{next} bytes \
+            return Err(self.refusal(
+                format!(
+                    "FTS index open dictionary allocation requires ~{next} bytes \
                  (resident={}, incoming={bytes}), exceeding strict dictionary budget \
                  of {} bytes",
-                *accounted, self.limit_bytes
-            )));
+                    *accounted, self.limit_bytes
+                ),
+                Some(bytes),
+            ));
         }
         *accounted = next;
         Ok(DictionaryOpenReservation {
@@ -329,12 +347,15 @@ impl DictionaryOpenReservation {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(delta);
         if next > self.budget.limit_bytes {
-            return Err(Error::backpressure(format!(
-                "FTS index open decoded dictionary batch requires ~{next} bytes \
-                 (reserved={}, delta={delta}), exceeding strict dictionary budget \
-                 of {} bytes",
-                *accounted, self.budget.limit_bytes
-            )));
+            return Err(self.budget.refusal(
+                format!(
+                    "FTS index open decoded dictionary batch requires ~{next} bytes \
+                     (reserved={}, delta={delta}), exceeding strict dictionary budget \
+                     of {} bytes",
+                    *accounted, self.budget.limit_bytes
+                ),
+                Some(target_bytes),
+            ));
         }
         *accounted = next;
         self.reserved = target_bytes;
@@ -355,12 +376,15 @@ impl DictionaryOpenReservation {
         if next > self.budget.limit_bytes {
             *accounted = base;
             self.reserved = 0;
-            return Err(Error::backpressure(format!(
-                "FTS index open resident dictionaries require {next} bytes \
+            return Err(self.budget.refusal(
+                format!(
+                    "FTS index open resident dictionaries require {next} bytes \
                  (prior={base}, current={actual_resident_bytes}), exceeding strict \
                  dictionary budget of {} bytes",
-                self.budget.limit_bytes
-            )));
+                    self.budget.limit_bytes
+                ),
+                Some(actual_resident_bytes),
+            ));
         }
         *accounted = next;
         self.reserved = 0;
@@ -430,7 +454,7 @@ impl std::io::Write for BoundedFstWriter {
 fn map_fst_build_error(context: &str, err: fst::Error) -> Error {
     match err {
         fst::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::OutOfMemory => {
-            Error::backpressure(io_err.to_string())
+            remap_budget::refusal(io_err.to_string())
         }
         other => Error::index(format!("{context}: {other}")),
     }
@@ -473,8 +497,9 @@ impl TokenSet {
         } else if let Some(Some(bound)) = uncompressed_bound {
             file_bytes.map_or(bound, |f| f.max(bound))
         } else {
-            return Err(Error::backpressure(
+            return Err(budget.refusal(
                 "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+                None,
             ));
         };
         let est_uncompressed_usize = usize::try_from(est_uncompressed).unwrap_or(usize::MAX);
@@ -539,7 +564,7 @@ impl TokenSet {
         let reader = store.open_index_file(token_path).await?;
         if let Some(budget) = index_payload_budget(store) {
             if format != TokenSetFormat::Fst || reader.num_rows() != 1 {
-                return Err(Error::backpressure(
+                return Err(remap_budget::refusal(
                     "the admitted dictionary must use the one-row FST layout",
                 ));
             }
@@ -590,8 +615,9 @@ impl TokenSet {
                 } else if let Some(Some(bound)) = meta_uncompressed {
                     file_bytes.map_or(bound, |f| f.max(bound))
                 } else {
-                    return Err(Error::backpressure(
+                    return Err(budget.refusal(
                         "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+                        None,
                     ));
                 };
                 let preflight_usize = usize::try_from(preflight_base).unwrap_or(usize::MAX);
@@ -691,7 +717,7 @@ impl TokenSet {
                     (std::mem::size_of::<AdmittedTokenMap>() + 2 * std::mem::size_of::<usize>())
                         as u64,
                 )
-                .ok_or_else(|| Error::backpressure("FST dictionary allocation bound overflow"))?;
+                .ok_or_else(|| remap_budget::refusal("FST dictionary allocation bound overflow"))?;
             budget.reserve(bytes)
         };
         let (map, reservation) = if let Some(value) = reader
@@ -986,7 +1012,7 @@ impl TokenSet {
             return Self::empty_batch(format);
         }
         if let Some(0) = max_output_bytes {
-            return Err(Error::backpressure(
+            return Err(remap_budget::refusal(
                 "remapped token batch has zero remaining strict memory budget",
             ));
         }
@@ -1001,7 +1027,7 @@ impl TokenSet {
                         if let Some(limit) = max_output_bytes
                             && bytes.len() > limit
                         {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "remapped FST output ({} bytes) exceeds strict memory budget ({limit} bytes)",
                                 bytes.len()
                             )));
@@ -1096,7 +1122,7 @@ impl TokenSet {
                     if let Some(limit) = max_output_bytes
                         && fixed_overhead > limit
                     {
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::refusal(format!(
                             "remapped Arrow token batch overhead ({fixed_overhead} bytes) exceeds strict memory budget ({limit} bytes)"
                         )));
                     }
@@ -1133,7 +1159,7 @@ impl TokenSet {
                             if let Some(limit) = max_output_bytes
                                 && retained_bytes > limit
                             {
-                                return Err(Error::backpressure(format!(
+                                return Err(remap_budget::refusal(format!(
                                     "remapped Arrow token batch ({retained_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
                                 )));
                             }
@@ -1220,7 +1246,7 @@ impl TokenSet {
                         if let Some(limit) = max_output_bytes
                             && arrow_bytes > limit
                         {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "remapped Arrow token batch ({arrow_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
                             )));
                         }
@@ -1604,7 +1630,9 @@ where
         is_cancelled: is_cancelled.clone(),
         result,
     };
+    let started_work = remap_budget::dictionary_work().await;
     let worker = lance_core::utils::tokio::spawn(async move {
+        let _started_work = started_work;
         let has_started_read = AtomicBool::new(false);
         let load = cache.load_without_admission_with_key(key, estimated_bytes, || async {
             if is_cancelled.load(Ordering::Acquire) {
@@ -1698,6 +1726,38 @@ mod tests {
 
     use super::*;
     use crate::scalar::lance_format::LanceIndexStore;
+
+    #[tokio::test]
+    async fn dictionary_retry_requires_parallel_contention_and_an_individually_fitting_load() {
+        let budget = remap_budget::ACTIVE
+            .scope(false, async { DictionaryOpenBudget::new(8) })
+            .await;
+        let _other_dictionary = budget.try_reserve(6).unwrap();
+        let err = budget.try_reserve(4).err().unwrap();
+        assert!(!remap_budget::can_retry_serial_open(&err));
+
+        budget.set_parallel_open(2);
+        let err = budget.try_reserve(4).err().unwrap();
+        assert!(remap_budget::can_retry_serial_open(&err));
+        let err = budget.try_reserve(9).err().unwrap();
+        assert!(!remap_budget::can_retry_serial_open(&err));
+    }
+
+    #[tokio::test]
+    async fn dictionary_reservation_keeps_remap_origin_in_worker() {
+        let budget = remap_budget::ACTIVE
+            .scope(false, async { DictionaryOpenBudget::new(8) })
+            .await;
+        let err = tokio::spawn(async move {
+            assert!(!remap_budget::active());
+            let mut reservation = budget.try_reserve(4).unwrap();
+            reservation.expand_to(16).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(remap_budget::is_refusal(&err));
+        assert!(matches!(remap_budget::terminal(err), Error::Index { .. }));
+    }
 
     #[derive(Debug, Default)]
     struct DictionarySourceCache {

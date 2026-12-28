@@ -215,6 +215,26 @@ fn workload_identity_credential_provider(
     ))))
 }
 
+fn snapshot_gcs_options(
+    storage_options: &StorageOptions,
+) -> Result<HashMap<GoogleConfigKey, String>> {
+    let mut gcs_options = storage_options.as_gcs_options();
+    // Read any configured service-account file once so `files_store`,
+    // `directory_store`, and `gcs_physical_store_id` all observe one immutable
+    // snapshot (preventing TOCTOU if the credential file is atomically replaced).
+    if !gcs_options.contains_key(&GoogleConfigKey::ServiceAccountKey)
+        && let Some(path) = gcs_options.remove(&GoogleConfigKey::ServiceAccount)
+    {
+        let key_json = std::fs::read_to_string(&path).map_err(|source| {
+            Error::io(format!(
+                "Unable to open GCS service account file from {path}: {source}"
+            ))
+        })?;
+        gcs_options.insert(GoogleConfigKey::ServiceAccountKey, key_json);
+    }
+    Ok(gcs_options)
+}
+
 impl GcsStoreProvider {
     async fn build_opendal_gcs_store(
         &self,
@@ -251,6 +271,7 @@ impl GcsStoreProvider {
         &self,
         base_path: &Url,
         storage_options: &StorageOptions,
+        gcs_options: &HashMap<GoogleConfigKey, String>,
         accessor: Option<Arc<StorageOptionsAccessor>>,
         throttle_state: Option<&AimdThrottleState>,
         transport: Transport,
@@ -267,8 +288,8 @@ impl GcsStoreProvider {
             .with_url(base_path.as_ref())
             .with_retry(retry_config)
             .with_client_options(client_options.object_requests.clone());
-        for (key, value) in storage_options.as_gcs_options() {
-            builder = builder.with_config(key, value);
+        for (key, value) in gcs_options {
+            builder = builder.with_config(*key, value.as_str());
         }
 
         if let Some(credentials) =
@@ -349,7 +370,7 @@ impl StorageProvider for GcsStoreProvider {
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (backend, directory_backend) = if use_opendal {
+        let (backend, directory_backend, physical_store_id) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_gcs_store(&base_path, &storage_options)
@@ -362,23 +383,30 @@ impl StorageProvider for GcsStoreProvider {
                 store.directory_view(),
             )
                 as Arc<dyn OSObjectStore>);
-            (backend, dir)
+            (backend, dir, None)
         } else {
+            let gcs_options = snapshot_gcs_options(&storage_options)?;
             let (store, directory_store) = self
                 .build_google_cloud_store(
                     &base_path,
                     &storage_options,
+                    &gcs_options,
                     accessor,
                     throttle_state.as_ref(),
                     Transport::new(params.http_client_wrapper.as_ref()),
                 )
                 .await?;
+            let physical_store_id = crate::storage::physical_id::gcs_physical_store_id(
+                base_path.host_str().unwrap_or_default(),
+                &gcs_options,
+                &storage_options.0,
+            );
             let backend = crate::storage::backend::object_store::from_object_store_with_pagination(
                 store.clone() as Arc<dyn OSObjectStore>,
                 store as Arc<dyn PaginatedListStore>,
             );
             let dir = crate::storage::backend::object_store::from_object_store(directory_store);
-            (backend, dir)
+            (backend, dir, physical_store_id)
         };
 
         let directory_backend = crate::storage::throttle::with_backend_throttling(
@@ -406,6 +434,10 @@ impl StorageProvider for GcsStoreProvider {
             });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
+        backend_config.physical_store_id = physical_store_id;
+        backend_config.physical_store_provenance = Some(
+            super::BuiltinPhysicalProviderKind::Physical(super::BuiltinPhysicalStoreKind::Gcp),
+        );
         Ok(backend_config)
     }
 }
@@ -912,10 +944,12 @@ mod tests {
             Arc::new(AuthorizedUserGcsMock { keys: keys.clone() });
 
         // Build from explicit options so the fixture always selects the upstream ADC provider.
+        let gcs_options = snapshot_gcs_options(&storage_options).unwrap();
         let (_, directory_store) = GcsStoreProvider
             .build_google_cloud_store(
                 &Url::parse("gs://bucket").unwrap(),
                 &storage_options,
+                &gcs_options,
                 None,
                 None,
                 Transport::new(Some(&connector)),

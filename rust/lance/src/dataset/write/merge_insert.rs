@@ -505,6 +505,8 @@ pub(in crate::dataset) struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
+    // Allow IndexJoin for eligible indexed merges. Independent of legacy index probes.
+    use_index_join: bool,
     // How the merged rows are written to disk. Default is `Auto`, which today
     // always rewrites whole rows.
     write_mode: MergeInsertWriteMode,
@@ -635,6 +637,11 @@ pub struct MergeInsertJob {
     // Active only during a committed attempt when `overlap_data_manifest_write`
     // is enabled and the merge is eligible for deferred single-PUT uploads.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    // The lookup index on a single merge key, loaded by routing only for a
+    // merge it may send to the index join, and handed to the index join rule
+    // so both decide from the same state. Cleared when a retry replaces the dataset.
+    key_lookup_index:
+        tokio::sync::OnceCell<Option<Arc<crate::datafusion::lookup_index::LookupIndex>>>,
 }
 
 /// Build a merge insert operation.
@@ -1212,7 +1219,8 @@ pub struct MergeInsertAnalysis {
     pub merge_write_duration: Option<Duration>,
     /// Rows emitted by join nodes before merge actions; not distinct target addresses.
     pub joined_rows: Option<usize>,
-    /// Distinct mapped target addresses emitted by the index probe (an upper bound on matches).
+    /// Distinct target addresses from the index probe, excluding uncovered rows.
+    /// Multiple source rows can match a single address.
     pub mapped_target_rows: Option<usize>,
 }
 
@@ -1235,6 +1243,8 @@ pub enum MergeInsertJoinStrategy {
     Hash(PartitionMode),
     /// Merge of sorted inputs, which can spill while sorting.
     SortMerge,
+    /// Scalar index lookups with an in-memory map for uncovered rows.
+    Index,
 }
 
 /// A join in the analyzed physical plan, identified without parsing formatted text.
@@ -1257,6 +1267,9 @@ fn collect_merge_joins(plan: &dyn ExecutionPlan) -> Vec<MergeInsertJoin> {
                 MergeInsertJoinStrategy::Hash(*join.partition_mode()),
                 *join.join_type(),
             ))
+        } else if let Some(join) = plan.downcast_ref::<crate::io::exec::index_join::IndexJoinExec>()
+        {
+            Some((MergeInsertJoinStrategy::Index, join.join_type()))
         } else {
             plan.downcast_ref::<SortMergeJoinExec>()
                 .map(|join| (MergeInsertJoinStrategy::SortMerge, join.join_type()))

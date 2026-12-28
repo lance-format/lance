@@ -320,6 +320,118 @@ impl AccumulationQueue {
         }
     }
 
+    pub(crate) fn cache_bytes(&self) -> u64 {
+        self.cache_bytes
+    }
+
+    pub(crate) fn buffered_arrays(&self) -> &[ArrayRef] {
+        &self.buffered_arrays
+    }
+
+    pub(crate) fn buffered_arrays_capacity(&self) -> usize {
+        self.buffered_arrays.capacity()
+    }
+
+    pub(crate) fn buffered_row_number(&self) -> u64 {
+        self.row_number
+    }
+
+    pub(crate) fn buffered_num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buffered_arrays = Vec::new();
+        self.current_bytes = 0;
+        self.row_number = u64::MAX;
+        self.num_rows = 0;
+    }
+
+    /// Predicts whether inserting `array` would push buffered raw bytes past
+    /// half of `cache_bytes`, leaving at least half of the column cache as
+    /// headroom for bounded streaming dictionary activation.
+    pub(crate) fn would_exceed_half_cache(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> bool {
+        let half_cache = self.cache_bytes / 2;
+        let extra_bytes = if self.buffered_arrays.is_empty() {
+            standalone_extra_bytes
+        } else {
+            coalesce_extra_bytes
+        };
+        let array_bytes = if self.keep_original_array {
+            array.get_array_memory_size() as u64
+        } else {
+            flat_copy_sizes(array.as_ref())
+                .map(|(_, compacted_bytes)| compacted_bytes as u64)
+                .unwrap_or_else(|| array.get_array_memory_size() as u64)
+        };
+        self.current_bytes
+            .saturating_add(array_bytes)
+            .saturating_add(extra_bytes)
+            > half_cache
+    }
+
+    /// Predicts whether inserting `array` would flush the currently buffered
+    /// arrays as a separate page before processing `array`.
+    pub(crate) fn would_flush_buffered_before_insert(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        page_boundary: bool,
+    ) -> bool {
+        if self.buffered_arrays.is_empty() {
+            return false;
+        }
+        if !page_boundary && self.keep_original_array && coalesce_extra_bytes == 0 {
+            return false;
+        }
+        let required_bytes = flat_copy_sizes(array.as_ref())
+            .map(|(_, compacted_bytes)| compacted_bytes as u64)
+            .unwrap_or_else(|| array.get_array_memory_size() as u64)
+            .saturating_add(coalesce_extra_bytes);
+        if page_boundary {
+            self.current_bytes.saturating_add(required_bytes) > self.cache_bytes
+        } else {
+            required_bytes > self.remaining_bytes()
+        }
+    }
+
+    /// Predicts whether inserting `array` via `insert_with_pages_and_extra_bytes`
+    /// would flush at least one page, without mutating the queue.
+    pub(crate) fn would_flush(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> bool {
+        let array_mem = array.get_array_memory_size() as u64;
+        let compacted_bytes = flat_copy_sizes(array.as_ref())
+            .map(|(_, compacted)| compacted as u64)
+            .unwrap_or(array_mem);
+        let stored_bytes = if self.keep_original_array {
+            array_mem
+        } else {
+            compacted_bytes
+        };
+        if !self.buffered_arrays.is_empty() {
+            if (!self.keep_original_array || coalesce_extra_bytes > 0)
+                && compacted_bytes.saturating_add(coalesce_extra_bytes) > self.remaining_bytes()
+            {
+                return true;
+            }
+            self.current_bytes
+                .saturating_add(stored_bytes)
+                .saturating_add(coalesce_extra_bytes)
+                > self.cache_bytes
+        } else {
+            stored_bytes.saturating_add(standalone_extra_bytes) > self.cache_bytes
+        }
+    }
+
     fn remaining_bytes(&self) -> u64 {
         self.cache_bytes.saturating_sub(self.current_bytes)
     }
@@ -582,5 +694,41 @@ mod tests {
             let tail = queue.flush().unwrap();
             assert_eq!((tail.1, tail.2), (1, 1));
         }
+    }
+
+    #[test]
+    fn test_would_flush_matches_compacted_slice_sizing() {
+        // Parent holds 128 KiB of strings (> 64 KiB cache), while each 4-row slice
+        // compacts to < 1 KiB. In copy mode (`keep_original_array = false`),
+        // `would_flush` and `would_exceed_half_cache` must predict based on the
+        // compacted slice rather than the parent buffer size.
+        let parent: ArrayRef = Arc::new(StringArray::from_iter_values((0..4096).map(|_| {
+            "0123456789abcdef0123456789abcdef" // 32 B * 4096 = 128 KiB
+        })));
+        assert!(parent.get_array_memory_size() > 64 * 1024);
+
+        let mut copy_queue = AccumulationQueue::new(64 * 1024, 0, false);
+        for i in 0..16 {
+            let slice = parent.slice(i * 4, 4);
+            assert!(
+                !copy_queue.would_flush(&slice, 0, 0),
+                "compacted narrow slice must not spuriously trigger would_flush"
+            );
+            assert!(
+                !copy_queue.would_exceed_half_cache(&slice, 0, 0),
+                "compacted narrow slice must not spuriously trigger would_exceed_half_cache"
+            );
+            assert!(
+                copy_queue
+                    .insert_with_pages_and_extra_bytes(slice, (i * 4) as u64, 4, 0, 0)
+                    .is_empty()
+            );
+        }
+
+        // In keep_original_array mode, the parent buffer is retained directly,
+        // so `would_flush` must report true.
+        let keep_queue = AccumulationQueue::new(64 * 1024, 0, true);
+        let slice = parent.slice(0, 4);
+        assert!(keep_queue.would_flush(&slice, 0, 0));
     }
 }

@@ -6,6 +6,72 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Int32Array, StructArray, record_batch};
 use lance_core::utils::address::RowAddress;
 
+/// Check the physical rewrite and both lookup paths with competing key names.
+#[rstest::rstest]
+#[case::upsert(r#"customer""id"#, r#"customer"id"#, true, JoinType::Left)]
+#[case::update_only("`a-b`", "a-b", false, JoinType::Inner)]
+#[tokio::test]
+async fn test_index_join_route_rewrite(
+    #[case] key: &str,
+    #[case] other: &str,
+    #[case] insert: bool,
+    #[case] expected: JoinType,
+) {
+    let target = record_batch!((key, Int64, [1]), (other, Int64, [10])).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    for name in [key, other] {
+        ds.create_index(
+            &[&format_field_path(&[name])],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let tail = record_batch!((key, Int64, [2]), (other, Int64, [11])).unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec![key.into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(if insert {
+            WhenNotMatched::InsertAll
+        } else {
+            WhenNotMatched::DoNothing
+        })
+        .try_build()
+        .unwrap();
+    // Only the requested key matches.
+    let source = record_batch!((key, Int64, [1, 2]), (other, Int64, [20, 21])).unwrap();
+    let route = job.plan_route(&source.schema()).await.unwrap().unwrap();
+    assert!(matches!(
+        route.join_strategy,
+        PlanJoinStrategy::Index { .. }
+    ));
+    assert_eq!(route.join_type, expected);
+
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+    assert_eq!(report.joins.len(), 1);
+    assert_eq!(
+        report.joins[0].strategy,
+        crate::dataset::MergeInsertJoinStrategy::Index,
+        "{}",
+        report.execution.plan
+    );
+    assert_eq!(report.joins[0].join_type, expected);
+    let stats = report.stats.unwrap();
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 0));
+}
+
 #[tokio::test]
 async fn test_stable_row_order_releases_staged_inserts() {
     let scope = Arc::new(analysis::AnalysisScope::new("memory://"));
@@ -418,6 +484,10 @@ async fn test_concurrent_insert_same_new_key(
             .unwrap()
     };
 
+    // A full-schema single-key merge joins through the index on the v2 plan;
+    // composite keys and partial sources keep the legacy indexed path.
+    let uses_v2_plan = |uses_index: bool| !uses_index || (!is_composite && !is_partial);
+
     // Both jobs read the same version, making the conflict deterministic.
     let b1 = build_job(first_uses_index, 0);
     let b2 = build_job(second_uses_index, conflict_retries);
@@ -426,14 +496,14 @@ async fn test_concurrent_insert_same_new_key(
             .await
             .unwrap()
             .is_some(),
-        !first_uses_index,
+        uses_v2_plan(first_uses_index),
     );
     assert_eq!(
         b2.plan_route(source_batch(2).schema().as_ref())
             .await
             .unwrap()
             .is_some(),
-        !second_uses_index,
+        uses_v2_plan(second_uses_index),
     );
     let (_, stats) = b1.execute_batches(vec![source_batch(1)]).await.unwrap();
     assert_eq!(stats.num_inserted_rows, 1);

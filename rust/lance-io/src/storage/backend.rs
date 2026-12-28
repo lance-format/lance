@@ -67,6 +67,17 @@ pub trait BackendWrapper: std::fmt::Debug + Send + Sync {
         wrapped
     }
 
+    /// Whether this wrapper preserves the underlying physical object mapping
+    /// across `wrap`, `wrap_directory_removal`, and `wrap_external_blob`
+    /// (no path rewriting, prefixing, endpoint redirection, or byte substitution —
+    /// e.g. pure metrics, tracing, or request-counting wrappers).
+    ///
+    /// Defaults to `false` (conservative): applying a wrapper that returns
+    /// `false` clears [`Storage::physical_store_id`](crate::storage::Storage::physical_store_id).
+    fn preserves_physical_store_identity(&self) -> bool {
+        false
+    }
+
     /// Apply a wrapper to the regular and external views of one physical store.
     /// Shared inputs are wrapped once.
     #[doc(hidden)]

@@ -1628,7 +1628,9 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
+    use crate::index::{
+        DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment, MergeIndexSegmentsOptions,
+    };
     use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
     use crate::utils::test::{
@@ -1657,7 +1659,10 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
-    use lance_io::storage::BackendWrapper;
+    use lance_io::storage::{
+        BackendWrapper, CopyEvent, CopyObserver, Path,
+        copy_diagnostics::{CopyOperation, CopyOperationEvent, CopyOperationObserver},
+    };
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -5880,37 +5885,90 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_merge_existing_index_segments_supports_fts_segments() {
-        let tmpdir = TempStrDir::default();
-        let dataset_uri = format!("file://{}", tmpdir.as_str());
+    #[derive(Debug, Default)]
+    struct MergeProgress {
+        block_after_partition: Option<tokio::sync::Notify>,
+        transferred: std::sync::Mutex<HashSet<Path>>,
+        validated: Arc<std::sync::Mutex<HashSet<Path>>>,
+    }
 
-        let batches = RecordBatchIterator::new(
-            vec![
-                Ok(create_text_batch(0, 10)),
-                Ok(create_text_batch(10, 20)),
-                Ok(create_text_batch(20, 30)),
-            ],
-            create_text_batch(0, 1).schema(),
-        );
+    impl CopyObserver for MergeProgress {
+        fn observe(&self, destination: &Path, total: u64, event: CopyEvent) {
+            if total > 0 && event == CopyEvent::Transferring(total) {
+                self.transferred.lock().unwrap().insert(destination.clone());
+            }
+        }
+
+        fn operation_observer(
+            &self,
+            _: &Path,
+            destination: &Path,
+        ) -> Option<CopyOperationObserver> {
+            let validated = self.validated.clone();
+            let destination = destination.clone();
+            Some(Arc::new(move |observation| {
+                if matches!(observation.operation, CopyOperation::DestinationMetadata)
+                    && matches!(
+                        observation.event,
+                        CopyOperationEvent::Returned { success: true }
+                    )
+                {
+                    validated.lock().unwrap().insert(destination.clone());
+                }
+            }))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexBuildProgress for MergeProgress {
+        fn copy_observer(&self) -> Option<&dyn CopyObserver> {
+            Some(self)
+        }
+
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, _: u64) -> Result<()> {
+            if stage == "merge_fts_partitions"
+                && let Some(entered) = &self.block_after_partition
+            {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn staged_fts_segments(text: &str) -> (Dataset, Vec<IndexMetadata>) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, [text, "other", "another", text])
+        )
+        .unwrap();
+        let batches = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let mut dataset = Dataset::write(
             batches,
-            &dataset_uri,
+            // In-memory storage streams copies and reports accepted bytes.
+            "memory://",
             Some(WriteParams {
-                max_rows_per_file: 10,
-                max_rows_per_group: 5,
-                mode: WriteMode::Overwrite,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
 
-        let params = InvertedIndexParams::default();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .memory_limit_mb(64);
         let mut input_segments = Vec::new();
-        let mut expected_fragments = roaring::RoaringBitmap::new();
         for fragment in dataset.get_fragments() {
-            expected_fragments.insert(fragment.id() as u32);
             let segment =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("text_idx".to_string())
@@ -5921,10 +5979,79 @@ mod tests {
             input_segments.push(segment);
         }
 
+        (dataset, input_segments)
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_cancellation() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let blocked = Arc::new(MergeProgress {
+            block_after_partition: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&blocked);
+        {
+            let options = MergeIndexSegmentsOptions::default().with_progress(blocked.clone());
+            let mut merge =
+                dataset.merge_existing_index_segments_with_options(input_segments, &options);
+            tokio::select! {
+                result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+                _ = blocked.block_after_partition.as_ref().unwrap().notified() => {}
+            }
+            assert!(futures::poll!(&mut merge).is_pending());
+        }
+        drop(blocked);
+        assert!(
+            weak.upgrade().is_none(),
+            "cancelled merge retained its callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_callback_error() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let failure =
+            MergeIndexSegmentsOptions::default().with_progress(Arc::new(FailAfterStage {
+                stage: "merge_fts_partitions",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        let error = dataset
+            .merge_existing_index_segments_with_options(input_segments, &failure)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_existing_index_segments_supports_fts_segments() {
+        // Build with a larger budget, then merge unchanged partitions above
+        // the 1 MiB rewrite threshold. Isolate the process-wide setting.
+        if crate::utils::test::rerun_in_child_process(&[("LANCE_FTS_PARTITION_SIZE", Some("1"))]) {
+            return;
+        }
+        let mut text = String::from("document");
+        for i in 0..16_384 {
+            text.push_str(&format!(" term{i}"));
+        }
+        let (mut dataset, input_segments) = staged_fts_segments(&text).await;
+        let expected_fragments = RoaringBitmap::from_iter(0..2);
+        let progress = Arc::new(MergeProgress::default());
+        let options = MergeIndexSegmentsOptions::default().with_progress(progress.clone());
         let merged = dataset
-            .merge_existing_index_segments(input_segments)
+            .merge_existing_index_segments_with_options(input_segments, &options)
             .await
             .unwrap();
+        {
+            let transferred = progress.transferred.lock().unwrap();
+            assert!(transferred.len() > 1);
+            assert_eq!(*transferred, *progress.validated.lock().unwrap());
+        }
         assert_eq!(
             merged
                 .fragment_bitmap
@@ -5956,7 +6083,9 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        assert_eq!(results.num_rows(), 20);
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4]);
     }
 
     #[tokio::test]

@@ -49,6 +49,23 @@ To recover, upgrade the writers, then rebuild the index with its original option
     or `source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)`, respectively.
     The update condition is evaluated only after selecting the first row.
 
+* Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
+  merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
+  an `Index` arm. Python callers that validate the `strategy` field in
+  `analyze_plan_report()` should accept `"index"` with `partition_mode` set to `None`.
+
+  **Known limitation for partially indexed tables.** IndexJoin builds an in-memory
+  map of unindexed rows and rows whose indexed keys are stale. The 50 MiB
+  planning threshold applies to the estimated size. When the key width is
+  unknown, Lance assumes 256 bytes per variable-width key. Long keys can push
+  the actual map above the estimate. The map cannot spill, so a merge that
+  previously succeeded can exhaust a bounded pool or consume excessive memory
+  with an unbounded pool.
+
+  Run `optimize_indices` to improve index coverage, or retry the merge with
+  `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
+  the legacy index probe available.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
