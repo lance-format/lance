@@ -104,6 +104,39 @@ fn tagged_history_allows_row_mutations(#[case] kind: &str) {
     assert_eq!(carried.index_version, fri.index_version);
 }
 
+#[test]
+fn overwrite_assigns_fresh_ids_above_the_watermark() {
+    let mut parent = make_stable_row_id_manifest(vec![]);
+    parent.writer_feature_flags |= FLAG_STABLE_ROW_IDS;
+    parent.max_fragment_id = Some(8);
+    let tx = Transaction::new(
+        parent.version,
+        Operation::Overwrite {
+            fragments: vec![
+                Fragment::new(99).with_physical_rows(2),
+                Fragment::new(0).with_physical_rows(3),
+            ],
+            schema: parent.schema.clone(),
+            config_upsert_values: Some(
+                [(RANGE_SEGMENTS_CONFIG_KEY.to_owned(), "true".to_owned())].into(),
+            ),
+            initial_bases: None,
+        },
+        None,
+    );
+    let (result, _) = tx
+        .build_manifest(Some(&parent), vec![], "", &default_build_config())
+        .unwrap();
+    assert_eq!((result.fragments[0].id, result.fragments[1].id), (9, 10));
+    assert_eq!(result.max_fragment_id, Some(10));
+    assert_eq!(result.next_row_id, parent.next_row_id + 5);
+    assert_eq!(created_at_versions(&result, 9), vec![result.version; 2]);
+    assert_eq!(
+        last_updated_at_versions(&result, 10),
+        vec![result.version; 3]
+    );
+}
+
 /// An overwrite replaces every fragment and drops every index, the tagged
 /// entry included; the sticky flag keeps the tagged record form.
 #[test]
