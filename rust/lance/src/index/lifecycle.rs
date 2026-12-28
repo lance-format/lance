@@ -99,6 +99,12 @@ use crate::session::index_caches::{
 };
 use crate::{Dataset, Error, Result};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static QUERY_LISTING_DERIVED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    pub(crate) static QUERY_LISTING_LOAD_PENDING: Arc<tokio::sync::Notify>;
+}
+
 pub(super) async fn build_index_metadata_from_segments(
     dataset: &Dataset,
     index_name: &str,
@@ -301,6 +307,44 @@ pub(super) async fn build_index_metadata_from_segments(
 }
 
 impl Dataset {
+    /// Provide a complete named-branch listing for synchronous vector selection.
+    pub(crate) async fn resident_vector_planning_indices(
+        &self,
+    ) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
+        if self.manifest.branch.is_none() || self.staged_indices.is_some() {
+            return Ok(None);
+        }
+        let Some((cache, key)) = self.query_listing_cache() else {
+            return Ok(None);
+        };
+        let Some(listing) = cache.get_resident_with_key(&key).await else {
+            return Ok(None);
+        };
+        if listing.retry_derivation {
+            return Ok(None);
+        }
+        // Validate after the probe. A loader may have started under an old
+        // branch generation, and the cache lookup itself can suspend.
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
+        Ok(Some(listing.indices.clone()))
+    }
+
+    pub(crate) async fn index_segments_by_name_from_listing(
+        &self,
+        indices: &[IndexMetadata],
+        name: &str,
+    ) -> Result<Vec<IndexMetadata>> {
+        let mut segments: Vec<_> = indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_coverage(&mut segments).await?;
+        Ok(segments)
+    }
+
     pub(super) fn query_listing_cache(
         &self,
     ) -> Option<(Cow<'_, LanceCache>, QueryIndexListingKey<'_>)> {
@@ -2456,15 +2500,9 @@ impl DatasetIndexExt for Dataset {
     }
 
     async fn load_indices_by_name(&self, name: &str) -> Result<Vec<IndexMetadata>> {
-        let mut segments: Vec<_> = self
-            .load_indices()
-            .await?
-            .iter()
-            .filter(|idx| idx.name == name)
-            .cloned()
-            .collect();
-        self.verify_fts_coverage(&mut segments).await?;
-        Ok(segments)
+        let indices = self.load_indices().await?;
+        self.index_segments_by_name_from_listing(&indices, name)
+            .await
     }
 
     async fn load_indices(&self) -> Result<Arc<Vec<IndexMetadata>>> {
@@ -2480,6 +2518,11 @@ impl DatasetIndexExt for Dataset {
                 .iter()
                 .any(|idx| needs_vector_details_inference(idx, self.schema()));
             let listing = self.derive_index_listing(indices).await?;
+            #[cfg(test)]
+            if let Ok((derived, resume)) = QUERY_LISTING_DERIVED.try_with(Clone::clone) {
+                derived.notify_one();
+                resume.notified().await;
+            }
             Ok(QueryIndexListing {
                 indices: listing.indices,
                 retry_derivation: retry_inference || !listing.unverifiable.is_empty(),
@@ -2488,9 +2531,23 @@ impl DatasetIndexExt for Dataset {
         let Some((cache, derived_key)) = self.query_listing_cache() else {
             return Ok(derive().await?.indices);
         };
-        let (listing, was_cached) = cache
-            .get_or_insert_with_key_hit(derived_key, derive)
-            .await?;
+        let load = cache.get_or_insert_with_key_hit(derived_key, derive);
+        #[cfg(test)]
+        let load = async {
+            if let Ok(waiting) = QUERY_LISTING_LOAD_PENDING.try_with(Clone::clone) {
+                let mut load = std::pin::pin!(load);
+                return std::future::poll_fn(|cx| {
+                    let result = std::future::Future::poll(load.as_mut(), cx);
+                    if result.is_pending() {
+                        waiting.notify_one();
+                    }
+                    result
+                })
+                .await;
+            }
+            load.await
+        };
+        let (listing, was_cached) = load.await?;
         if was_cached && listing.retry_derivation {
             let refreshed = Arc::new(derive().await?);
             cache.insert_with_key(&derived_key, refreshed.clone()).await;

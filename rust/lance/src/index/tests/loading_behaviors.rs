@@ -290,6 +290,118 @@ async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() 
 }
 
 #[tokio::test]
+async fn test_resident_vector_listing_validates_named_branch_after_cache_probe() {
+    let dir = TempStrDir::default();
+    let data = gen_batch()
+        .col("value", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(8), BatchCount::from(1));
+    let mut root = Dataset::write(data, dir.as_str(), None).await.unwrap();
+    root.create_index(
+        &["value"],
+        IndexType::BTree,
+        Some("value_idx".into()),
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let version = root.version_id();
+    let branch = root.create_branch("dev", version, None).await.unwrap();
+
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let cache = branch
+        .table_state
+        .index_listing_cache(&branch.manifest, &branch.index_cache)
+        .unwrap();
+    let key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: branch.version_id(),
+        store_identity: &branch.table_state.storage.store_prefix,
+        e_tag: branch.table_state.manifest_location.e_tag.as_deref(),
+    });
+
+    let (started, loading) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let load = cache.get_or_insert_with_key(key, || async move {
+        started.send(()).unwrap();
+        resume.await.unwrap();
+        Err(Error::io("injected query listing failure"))
+    });
+    let probe = async {
+        loading.await.unwrap();
+        let listing = branch.resident_vector_planning_indices().await.unwrap();
+        assert!(
+            listing.is_none(),
+            "the probe must not join an in-flight load"
+        );
+        release.send(()).unwrap();
+    };
+    let (load_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(load, probe)
+    })
+    .await
+    .expect("the resident probe must complete before the loader is released");
+    assert!(load_result.is_err());
+
+    let listing = branch.load_indices().await.unwrap();
+    let resident = branch
+        .resident_vector_planning_indices()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&resident, &listing));
+    assert_eq!(resident.len(), 1);
+
+    let mut no_etag = branch.clone();
+    no_etag.table_state.manifest_location.e_tag = None;
+    assert!(
+        no_etag
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    cache
+        .insert_with_key(
+            &key,
+            Arc::new(QueryIndexListing {
+                indices: listing.clone(),
+                retry_derivation: true,
+            }),
+        )
+        .await;
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    branch.load_indices().await.unwrap();
+    assert!(
+        branch
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    root.delete_branch("dev").await.unwrap();
+    let fresh = root.create_branch("dev", version, None).await.unwrap();
+
+    let err = branch.resident_vector_planning_indices().await.unwrap_err();
+    assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+    assert!(err.to_string().contains("deleted and recreated"), "{err}");
+    assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, listing[0].uuid);
+}
+
+#[tokio::test]
 async fn test_load_indices_singleflights_concurrent_cache_misses() {
     let session = Arc::new(Session::default());
     let write_params = WriteParams {

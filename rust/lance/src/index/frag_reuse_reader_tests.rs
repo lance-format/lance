@@ -50,6 +50,148 @@ use std::ops::Not;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn named_fast_search_rechecks_branch_after_cold_fri_derivation() {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::index::lifecycle::{QUERY_LISTING_DERIVED, QUERY_LISTING_LOAD_PENDING};
+    use lance_core::utils::tempfile::TempStrDir;
+    use tokio::sync::Notify;
+
+    let dir = TempStrDir::default();
+    let vectors = arrow_array::FixedSizeListArray::from_iter_primitive::<
+        arrow_array::types::Float32Type,
+        _,
+        _,
+    >((0..8).map(|row| Some([Some(row as f32)])), 1);
+    let batch = RecordBatch::try_from_iter([
+        (
+            "i",
+            Arc::new(arrow_array::Int32Array::from_iter_values(0..8)) as arrow_array::ArrayRef,
+        ),
+        ("vector", Arc::new(vectors) as arrow_array::ArrayRef),
+    ])
+    .unwrap();
+    let mut root = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    root.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &crate::index::vector::VectorIndexParams::ivf_flat(
+            1,
+            lance_linalg::distance::MetricType::L2,
+        ),
+        false,
+    )
+    .await
+    .unwrap();
+    let (transition, destinations) = prepare(&root).await;
+    let inline = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    };
+    let fri = install(&mut root, inline.encode_to_vec(), destinations, false).await;
+    let stored = crate::index::loading::load_all_indices(&root)
+        .await
+        .unwrap();
+    assert!(stored.iter().any(|index| index.uuid == fri.uuid));
+    persist_fixture(&mut root, stored.as_ref().clone()).await;
+
+    let version = root.version_id();
+    let branch = root.create_branch("dev", version, None).await.unwrap();
+    let read = DatasetBuilder::from_uri(branch.uri())
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    assert!(
+        read.resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let query_fragments = read.fragment_bitmap().as_ref().clone();
+    let scan = || {
+        let mut scan = read.scan();
+        scan.nearest("vector", &arrow_array::Float32Array::from(vec![0.0]), 2)
+            .unwrap()
+            .fast_search()
+            .nprobes(1);
+        scan
+    };
+    let owner_scan = scan();
+    let waiter_scan = scan();
+    let derived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let waiting = Arc::new(Notify::new());
+
+    let owner =
+        QUERY_LISTING_DERIVED.scope((derived.clone(), release.clone()), owner_scan.create_plan());
+    let waiter = async {
+        derived.notified().await;
+        QUERY_LISTING_LOAD_PENDING
+            .scope(waiting.clone(), waiter_scan.create_plan())
+            .await
+    };
+    let replace = async {
+        waiting.notified().await;
+        root.delete_branch("dev").await.unwrap();
+        root.create_branch("dev", version, None).await.unwrap();
+        release.notify_one();
+    };
+    // Keep the successful FRI derivation in flight until the second scanner
+    // passes its initial guard and waits on the same listing cache key.
+    let (owner, waiter, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(owner, waiter, replace)
+    })
+    .await
+    .expect("both scanners must join the listing load across branch replacement");
+
+    for error in [owner.unwrap_err(), waiter.unwrap_err()] {
+        assert!(
+            error
+                .to_string()
+                .contains("branch dev was deleted and recreated"),
+            "{error}"
+        );
+    }
+
+    // The cold load published the derived coverage. The next lookup rejected
+    // the old generation before either fast search could return a plan.
+    let cache = read
+        .table_state
+        .index_listing_cache(&read.manifest, &read.index_cache)
+        .unwrap();
+    let key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: read.version_id(),
+        store_identity: &read.table_state.storage.store_prefix,
+        e_tag: read.table_state.manifest_location.e_tag.as_deref(),
+    });
+    let listing = cache.get_resident_with_key(&key).await.unwrap();
+    let vectors = listing
+        .indices
+        .iter()
+        .find(|index| index.name == "vectors")
+        .unwrap();
+    assert_eq!(vectors.fragment_bitmap.as_ref(), Some(&query_fragments));
+
+    let fresh = root.checkout_branch("dev").await.unwrap();
+    let mut scan = fresh.scan();
+    scan.nearest("vector", &arrow_array::Float32Array::from(vec![0.0]), 2)
+        .unwrap()
+        .fast_search()
+        .nprobes(1);
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
+}
+
 /// Merge all source fragments (with no deletions) into one ordered destination.
 async fn merge_fragments(
     dataset: &Dataset,
