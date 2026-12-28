@@ -7,8 +7,9 @@ use std::time::Instant;
 use std::{cmp::Reverse, pin::Pin};
 
 use super::IVFIndex;
-use crate::dataset::ROW_ID;
-use crate::index::vector::pq::PQIndex;
+use crate::dataset::{Dataset, ROW_ID};
+use crate::index::DatasetIndexExt;
+use crate::index::vector::{open_index_file, pq::PQIndex};
 use arrow_array::{
     Array, FixedSizeListArray, PrimitiveArray, RecordBatch, UInt32Array,
     cast::AsArray,
@@ -18,14 +19,40 @@ use futures::stream::Peekable;
 use futures::{Stream, StreamExt};
 use lance_arrow::*;
 use lance_core::Error;
+use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::pq::storage::transpose;
 use lance_index::vector::{PART_ID_COLUMN, PQ_CODE_COLUMN};
-use lance_io::traits::Writer;
+use lance_io::traits::{Reader, Writer};
 use tokio::io::AsyncWriteExt;
+use uuid::Uuid;
 
 use crate::Result;
+
+/// Open the legacy index file that a remap reads from.
+///
+/// A branch or shallow clone inherits the old index from another base, so it is
+/// read from there; the remapped file belongs to `dataset` itself.
+pub(super) async fn open_index_to_remap(
+    dataset: &Dataset,
+    old_uuid: &Uuid,
+) -> Result<Arc<dyn Reader>> {
+    let old_metadata = dataset.load_index(old_uuid).await?;
+    let (storage, indices_dir) = match &old_metadata {
+        Some(index) => (
+            dataset.storage_for_index(index).await?,
+            dataset.indice_files_dir(index)?,
+        ),
+        None => (dataset.table_state.storage.clone(), dataset.indices_dir()),
+    };
+    let path = indices_dir.join(old_uuid.to_string()).join(INDEX_FILE_NAME);
+    let file_sizes = old_metadata
+        .map(|index| index.file_size_map())
+        .unwrap_or_default();
+    let reader = open_index_file(storage.as_ref(), &path, INDEX_FILE_NAME, &file_sizes).await?;
+    Ok(reader.into())
+}
 
 async fn write_primitive_values<T: ArrowPrimitiveType>(
     writer: &mut dyn Writer,

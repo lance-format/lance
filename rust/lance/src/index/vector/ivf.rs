@@ -20,9 +20,7 @@ use super::{
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
-use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
 use crate::{
     dataset::Dataset,
@@ -2574,28 +2572,7 @@ pub(crate) async fn remap_index_file(
         .join(new_uuid.to_string())
         .join(INDEX_FILE_NAME);
 
-    // A branch or shallow clone inherits the old index from another base, so
-    // read it from there; the remapped file belongs to this dataset.
-    let old_metadata = dataset.load_index(old_uuid).await?;
-    let (old_storage, old_dir) = match &old_metadata {
-        Some(index) => (
-            dataset.storage_for_index(index).await?,
-            dataset.indice_files_dir(index)?,
-        ),
-        None => (dataset.table_state.storage.clone(), dataset.indices_dir()),
-    };
-    let old_path = old_dir.join(old_uuid.to_string()).join(INDEX_FILE_NAME);
-    let file_sizes = old_metadata
-        .map(|index| index.file_size_map())
-        .unwrap_or_default();
-    let reader: Arc<dyn Reader> = open_index_file(
-        old_storage.as_ref(),
-        &old_path,
-        INDEX_FILE_NAME,
-        &file_sizes,
-    )
-    .await?
-    .into();
+    let reader = io::open_index_to_remap(dataset, old_uuid).await?;
     let mut writer = storage.create(&new_path).await?;
 
     let tasks = generate_remap_tasks(&index.ivf.offsets, &index.ivf.lengths)?;
