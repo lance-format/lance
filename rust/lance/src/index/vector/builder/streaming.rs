@@ -5368,4 +5368,87 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("returned 0 results"));
     }
+
+    /// A streamed partition reads the same index file as the ordinary
+    /// partitions loaded alongside it. Loads admitted after it must keep running
+    /// while `merge_partitions` streams it; a paused load holding a page-reader
+    /// lock would block the streamed read forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_remap_streamed_partition_with_concurrent_loads_completes() {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let dim = 16usize;
+        let num_rows = 4096usize;
+        let mut rng = StdRng::seed_from_u64(42);
+        let values =
+            Float32Array::from_iter_values((0..num_rows * dim).map(|_| rng.random::<f32>()));
+        let vectors = FixedSizeListArray::try_new_from_values(values, dim as i32).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            vectors.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap();
+        let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), uri, None)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &VectorIndexParams::with_ivf_flat_params(DistanceType::L2, IvfBuildParams::new(16)),
+                true,
+            )
+            .await
+            .unwrap();
+        let idx_meta = dataset.load_indices().await.unwrap()[0].clone();
+        let opened = dataset
+            .open_vector_index("vec", &idx_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        // Stream one partition that is larger than both neighbours, so the
+        // partition before it is still loading when its result arrives and the
+        // partitions after it are already loading when it is written.
+        let sizes = (0..opened.ivf_model().num_partitions())
+            .map(|pid| opened.partition_size(pid))
+            .collect::<Vec<_>>();
+        let streamed_pid = (1..sizes.len() - 1)
+            .find(|&pid| sizes[pid] > sizes[pid - 1].max(sizes[pid + 1]))
+            .expect("some interior partition is larger than both neighbours");
+        let row_bytes = estimate_schema_row_bytes(
+            &opened
+                .as_any()
+                .downcast_ref::<IVFIndex<FlatIndex, FlatQuantizer>>()
+                .unwrap()
+                .storage()
+                .schema(),
+        );
+        let threshold_bytes = sizes[streamed_pid - 1].max(sizes[streamed_pid + 1]) * row_bytes;
+
+        let streamed_count = Arc::new(AtomicUsize::new(0));
+        let out_dir = dataset.indices_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut remapper = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_remapper(
+            dataset.clone(),
+            "vec".to_string(),
+            out_dir,
+            opened,
+        )
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            Box::pin(remapper.remap_with_stream_threshold(
+                RowAddrTranslator::sync(RowAddrRemap::empty()),
+                None,
+                Some(threshold_bytes),
+                Some(Arc::clone(&streamed_count)),
+            )),
+        )
+        .await
+        .expect("remap hung while streaming a partition")
+        .unwrap();
+        assert!(streamed_count.load(Ordering::SeqCst) >= 1);
+        assert!(streamed_count.load(Ordering::SeqCst) < sizes.len());
+    }
 }
