@@ -142,6 +142,11 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// (requiring residual evaluation), while standalone `IS NULL` (and ZoneMap
 /// `IS NOT NULL`) without residual conjuncts stay exact when the index stores
 /// a null bitmap.
+/// Fm supports exact positive `contains` for nonempty patterns without NUL or
+/// ASCII space. Space-containing patterns return conservative candidates because
+/// indexing replaces NUL with space. Empty/NUL patterns and negation require
+/// residual evaluation. Segments needing unsupported tagged fragment-reuse
+/// translation are excluded by the existing query-visible segment planner.
 /// Floating-point key and list-item predicates use the shared planner's
 /// normalization before index planning, including comparisons involving signed
 /// zeros and NaNs.
@@ -304,12 +309,13 @@ pub async fn evaluate_assigned_scalar_filter(
             BuiltinIndexType::LabelList,
             BuiltinIndexType::ZoneMap,
             BuiltinIndexType::BloomFilter,
+            BuiltinIndexType::Fm,
         ]
         .iter()
         .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and Fm",
                 plugin.name()
             )));
         }
@@ -326,6 +332,7 @@ pub async fn evaluate_assigned_scalar_filter(
         }
         if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str())
             || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::BloomFilter.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::Fm.as_str())
         {
             allow_conservative = true;
         }

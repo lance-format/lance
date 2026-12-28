@@ -377,7 +377,7 @@ async fn assigned_scalar_rejects_other_families(
     assert!(
         error
             .to_string()
-            .contains("only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter"),
+            .contains("only B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and Fm"),
         "{error}"
     );
 }
@@ -2597,6 +2597,485 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
     assert_eq!(oracle.len(), 1);
     assert!(oracle.iter().all(|a| candidates.contains(a)));
     assert!(candidates.len() < 4);
+}
+
+async fn assigned_fm_fixture(stable_row_ids: bool, large_utf8: bool) -> Arc<Dataset> {
+    let values = vec![
+        Some("alpha"),
+        Some("xalpha"),
+        None,
+        Some(""),
+        Some("a b"),
+        Some("a\0b"),
+        Some("日本語"),
+        Some("aaaa"),
+    ];
+    let batch = if large_utf8 {
+        record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("value", LargeUtf8, values)
+        )
+    } else {
+        record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("value", Utf8, values)
+        )
+    }
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::Fm, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[rstest]
+#[case::substring("contains(value, 'alpha')", &[0, 1])]
+#[case::short("contains(value, 'al')", &[0, 1])]
+#[case::single_character("contains(value, 'a')", &[0, 1, 4, 5, 7])]
+#[case::unicode("contains(value, '日本')", &[6])]
+#[case::case_sensitive("contains(value, 'ALPHA')", &[])]
+#[case::absent("contains(value, 'zzz')", &[])]
+#[case::repeated("contains(value, 'aaa')", &[7])]
+#[case::or("contains(value, 'alpha') OR contains(value, 'aaa')", &[0, 1, 7])]
+#[tokio::test]
+async fn assigned_fm_exact_predicates(
+    #[case] sql: &str,
+    #[case] expected_ids: &[i32],
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] large_utf8: bool,
+) {
+    let ds = assigned_fm_fixture(stable_row_ids, large_utf8).await;
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    assert_eq!(segments.len(), 4);
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), oracle, "{sql}");
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), oracle, "{sql}");
+    let mut scan = ds.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .use_scalar_index(false);
+    let expected = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        expected["id"].as_primitive::<Int32Type>().values().as_ref(),
+        expected_ids
+    );
+    if !oracle.is_empty() {
+        let projection = ds
+            .empty_projection()
+            .union_column("id", OnMissing::Error)
+            .unwrap();
+        let materialized = take_physical(
+            &ds,
+            TakeSelection::RowAddresses(&oracle),
+            &projection,
+            false,
+            TakeOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&materialized["id"], &expected["id"]);
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[case::space("contains(value, 'a b')")]
+#[case::absent_space("contains(value, 'z z')")]
+#[case::residual("contains(value, 'alpha') AND id = 1")]
+#[case::mixed_or("contains(value, 'alpha') OR contains(value, 'a b')")]
+#[tokio::test]
+async fn assigned_fm_conservative_bounds(
+    #[case] sql: &str,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let ds = assigned_fm_fixture(stable_row_ids, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(covered, scope);
+    assert!(!bounds.is_exact(), "{sql}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    let lower = assigned_mask_addresses(&ds, &bounds.lower);
+    let upper = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(lower.iter().all(|a| oracle.contains(a)), "{sql}");
+    assert!(oracle.iter().all(|a| upper.contains(a)), "{sql}");
+    if sql == "contains(value, 'a b')" {
+        let false_positive = oracle_addresses(&ds, "id = 5").await;
+        assert_eq!(oracle.len(), 1);
+        assert_eq!(upper.len(), 2);
+        assert!(upper.contains(&false_positive[0]));
+        assert!(!oracle.contains(&false_positive[0]));
+    }
+    if sql == "contains(value, 'z z')" {
+        assert!(oracle.is_empty());
+        assert!(lower.is_empty());
+        assert!(upper.is_empty());
+        // Empty candidates still require a residual; the round trip below
+        // must preserve the nonexact classification asserted above.
+    }
+    if sql == "contains(value, 'alpha') OR contains(value, 'a b')" {
+        let guaranteed = oracle_addresses(&ds, "contains(value, 'alpha')").await;
+        assert!(!guaranteed.is_empty());
+        assert!(guaranteed.iter().all(|address| lower.contains(address)));
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[case::empty("contains(value, '')")]
+#[case::nul("contains(value, 'a\0b')")]
+#[case::null_pattern("contains(value, NULL)")]
+#[case::not("NOT contains(value, 'alpha')")]
+#[case::equality("value = 'alpha'")]
+#[case::is_null("value IS NULL")]
+#[case::is_not_null("value IS NOT NULL")]
+#[case::regex("regexp_like(value, '^alpha[0-9]?$')")]
+#[case::unindexed_or("contains(value, 'alpha') OR id = 6")]
+#[tokio::test]
+async fn assigned_fm_unsupported_predicates(#[case] sql: &str) {
+    let ds = assigned_fm_fixture(false, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(oracle.iter().all(|a| result.0.upper.selected(*a)), "{sql}");
+    if sql.starts_with("NOT ") {
+        let null = oracle_addresses(&ds, "id = 2").await;
+        assert!(!oracle.contains(&null[0]));
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_fm_scope_deletion_and_assignment(#[values(false, true)] stable_row_ids: bool) {
+    let pinned = assigned_fm_fixture(stable_row_ids, false).await;
+    let segments = pinned.load_indices_by_name("value_idx").await.unwrap();
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let scope = pinned.fragment_bitmap().as_ref().clone();
+    for sql in ["contains(value, 'alpha')", "contains(value, 'zzz')"] {
+        let expr = parse_assigned_expr(&pinned, sql);
+        for assignment in [&assigned[..1], &assigned[1..]] {
+            let result = evaluate_assigned_scalar_filter(
+                &pinned,
+                "value_idx",
+                &expr,
+                &scope,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_assigned_unknown(&pinned, &scope, &result);
+        }
+        // Segment ownership and output scope are independent. A worker can
+        // evaluate exactly only where its complete contributor set covers scope.
+        for segment in segments.iter() {
+            let worker_scope = segment.fragment_bitmap.as_ref().unwrap();
+            let (bounds, covered) = evaluate_assigned_scalar_filter(
+                &pinned,
+                "value_idx",
+                &expr,
+                worker_scope,
+                &[segment.uuid],
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(bounds.is_exact());
+            assert_eq!(&covered, worker_scope);
+            let oracle = oracle_addresses(&pinned, sql)
+                .await
+                .into_iter()
+                .filter(|a| worker_scope.contains(RowAddress::from(*a).fragment_id()))
+                .collect::<Vec<_>>();
+            assert_eq!(assigned_mask_addresses(&pinned, &bounds.upper), oracle);
+        }
+    }
+    let expr = parse_assigned_expr(&pinned, "contains(value, 'alpha')");
+    for invalid in [vec![assigned[0], assigned[0]], vec![Uuid::new_v4()]] {
+        let error = evaluate_assigned_scalar_filter(
+            &pinned,
+            "value_idx",
+            &expr,
+            &RoaringBitmap::new(),
+            &invalid,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("duplicate UUID")
+                || error.to_string().contains("not committed under"),
+            "{error}"
+        );
+    }
+    let error = evaluate_assigned_scalar_filter(
+        &pinned,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([u32::MAX]),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("unknown fragment ID"), "{error}");
+
+    let deleted = oracle_addresses(&pinned, "id = 1").await;
+    let mut ds = pinned.as_ref().clone();
+    ds.delete("id = 1").await.unwrap();
+    let ds = Arc::new(ds);
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope);
+    let oracle = oracle_addresses(&ds, "contains(value, 'alpha')").await;
+    assert_eq!(oracle.len(), 1);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), oracle);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), oracle);
+    assert!(!bounds.upper.selected(deleted[0]));
+    let pinned_result =
+        evaluate_assigned_scalar_filter(&pinned, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert_eq!(
+        assigned_mask_addresses(&pinned, &pinned_result.0.lower).len(),
+        2
+    );
+
+    let mut replacement = ds.as_ref().clone();
+    replacement
+        .create_index(
+            &["value"],
+            IndexType::Fm,
+            Some("value_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+            true,
+        )
+        .await
+        .unwrap();
+    let replacement = Arc::new(replacement);
+    let error = evaluate_assigned_scalar_filter(
+        &replacement,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::new(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("not committed under"), "{error}");
+}
+
+#[tokio::test]
+async fn assigned_fm_does_not_read_unassigned_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let batch = record_batch!(("value", Utf8, ["alpha", "beta"])).unwrap();
+    let mut ds = Dataset::write(batch_reader(batch.clone()), uri, None)
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    ds.create_index(
+        &["value"],
+        IndexType::Fm,
+        Some("value_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(batch_reader(batch), None).await.unwrap();
+    let uncommitted = ds
+        .create_index_builder(&["value"], IndexType::Fm, &params)
+        .name("value_idx".into())
+        .replace(true)
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let first = ds.load_indices_by_name("value_idx").await.unwrap()[0].clone();
+    // Commit both contributors explicitly, keeping their independent files.
+    let new_uuid = uncommitted.uuid;
+    ds.commit_existing_index_segments("value_idx", "value", vec![first.clone(), uncommitted])
+        .await
+        .unwrap();
+    let indices = ds.load_indices_by_name("value_idx").await.unwrap();
+    assert!(indices.iter().any(|s| s.uuid == first.uuid));
+    assert_eq!(indices.len(), 2);
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(new_uuid.to_string()))
+        .await
+        .unwrap();
+    let ds = Arc::new(Dataset::open(uri).await.unwrap());
+    let expr = parse_assigned_expr(&ds, "contains(value, 'alpha')");
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([0]),
+        &[first.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, RoaringBitmap::from_iter([0]));
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), vec![0]);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), vec![0]);
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([1]),
+        &[new_uuid],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        "{error}"
+    );
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("not found")
+            || message.contains("notfound")
+            || message.contains("no such file"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::negative(-1)]
+#[case::future(11)]
+#[tokio::test]
+async fn assigned_fm_rejects_unsupported_versions(
+    #[case] version: i32,
+    #[values(false, true)] empty_scope: bool,
+) {
+    let ds = assigned_fm_fixture(false, false).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = version;
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let error = evaluate_assigned_scalar_filter(
+        &mutated,
+        "value_idx",
+        &parse_assigned_expr(&mutated, "contains(value, 'alpha')"),
+        &scope,
+        &[],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("unsupported format version"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

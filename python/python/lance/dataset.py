@@ -1649,7 +1649,7 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, or BloomFilter
+            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, or Fm
             index. B-tree, Bitmap, and LabelList require a complete exact native
             index plan; LabelList requires format version 1 or newer and
             supports exact membership predicates (such as ``array_has``,
@@ -1657,8 +1657,15 @@ class LanceDataset(pa.dataset.Dataset):
             ZoneMap and BloomFilter return conservative ``AtMost`` candidate
             bounds (requiring residual evaluation) for pruning predicates and
             mixed conjuncts, and exact bounds for standalone ``IS NULL`` (plus
-            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Other
-            families remain unsupported.
+            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Fm can
+            return exact positive ``contains`` bounds with complete contributor
+            coverage and a nonempty pattern without NUL or ASCII space. Patterns
+            with spaces return candidates requiring residual evaluation. Empty/NUL
+            patterns and negation remain unknown. Fm stores physical addresses
+            even with stable row IDs. Segments needing tagged fragment-reuse
+            translation are excluded; insufficient query-visible coverage stays
+            unknown, or the call fails if no named query-visible index remains.
+            Other families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity

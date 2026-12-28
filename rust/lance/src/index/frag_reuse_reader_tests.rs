@@ -3814,6 +3814,255 @@ async fn resolver_dispatch_v0_uses_the_compact_handle() {
 }
 
 #[tokio::test]
+async fn assigned_fm_tagged_translation_is_excluded() {
+    let batch = arrow_array::record_batch!(
+        ("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (
+            "text",
+            Utf8,
+            [
+                "row0", "row1", "row2", "row3", "row4", "row5", "row6", "row7"
+            ]
+        )
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source_scope = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(source_scope.len(), 2);
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let mut staged = Vec::new();
+    for fragment in source_scope.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(stored[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (transition, mut destinations) = prepare(&dataset).await;
+    let rewritten: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    let appended =
+        arrow_array::record_batch!(("i", Int32, [8]), ("text", Utf8, ["extra8"])).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let untouched = dataset
+        .fragments()
+        .iter()
+        .max_by_key(|f| f.id)
+        .unwrap()
+        .clone();
+    let identity = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
+        .name("text_idx".into())
+        .replace(true)
+        .fragments(vec![untouched.id as u32])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    destinations.push(untouched.clone());
+    install(
+        &mut dataset,
+        InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec(),
+        destinations,
+        false,
+    )
+    .await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    // Each destination really contains rows from both original segment scopes.
+    for fragment in dataset
+        .fragments()
+        .iter()
+        .filter(|f| rewritten.contains(f.id as u32))
+    {
+        let mut scan = dataset.scan();
+        scan.with_fragments(vec![fragment.clone()])
+            .project(&["i"])
+            .unwrap();
+        let rows = scan.try_into_batch().await.unwrap();
+        let sources: RoaringBitmap = rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .map(|i| (*i / 4) as u32)
+            .collect();
+        assert_eq!(sources.len(), 2);
+    }
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(
+        dataset.schema(),
+    )));
+    assert!(
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let dataset = Arc::new(dataset);
+    for sql in ["contains(text, 'row')", "contains(text, 'missing')"] {
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+            // Unsupported translated segments are absent from the query-visible
+            // roster. Even all original UUIDs cannot establish an exact empty answer.
+            let error = evaluate_assigned_scalar_filter(
+                &dataset,
+                "text_idx",
+                &expr,
+                &rewritten,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("not committed"), "{error}");
+        }
+    }
+    let mut dataset = dataset.as_ref().clone();
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices.push(identity.clone());
+    persist_fixture(&mut dataset, indices).await;
+    let dataset = Arc::new(dataset);
+    let usable =
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap();
+    assert_eq!(usable.len(), 1);
+    assert_eq!(usable[0].uuid, identity.uuid);
+    let scope = RoaringBitmap::from_iter([untouched.id as u32]);
+    let expr = planner
+        .optimize_expr(planner.parse_filter("contains(text, 'extra')").unwrap())
+        .unwrap();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&dataset, "text_idx", &expr, &scope, &[identity.uuid], &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope);
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    let address = u64::from(RowAddress::new_from_parts(untouched.id as u32, 0));
+    assert!(bounds.lower.selected(address) && bounds.upper.selected(address));
+    let mut scan = dataset.scan();
+    scan.filter("contains(text, 'extra')")
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        oracle["i"].as_primitive::<Int32Type>().values().as_ref(),
+        &[8]
+    );
+    assert_eq!(
+        oracle[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[address]
+    );
+    for fragment in dataset.fragments().iter() {
+        for offset in 0..fragment.physical_rows.unwrap() as u32 {
+            let candidate = u64::from(RowAddress::new_from_parts(fragment.id as u32, offset));
+            assert_eq!(bounds.lower.selected(candidate), candidate == address);
+            assert_eq!(bounds.upper.selected(candidate), candidate == address);
+        }
+    }
+    let absent_sql = "contains(text, 'missing')";
+    let absent_expr = planner
+        .optimize_expr(planner.parse_filter(absent_sql).unwrap())
+        .unwrap();
+    let mut absent_scan = dataset.scan();
+    absent_scan
+        .with_fragments(vec![untouched.clone()])
+        .filter(absent_sql)
+        .unwrap()
+        .use_scalar_index(false);
+    assert_eq!(absent_scan.try_into_batch().await.unwrap().num_rows(), 0);
+    let (empty, covered) = evaluate_assigned_scalar_filter(
+        &dataset,
+        "text_idx",
+        &absent_expr,
+        &scope,
+        &[identity.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    // Exact bounds and complete evaluation coverage require no residual.
+    assert!(empty.is_exact());
+    assert_eq!(covered, scope);
+    assert_eq!(empty.domain, MaskDomain::RowAddress);
+    assert_eq!(empty.lower, RowAddrMask::allow_nothing());
+    assert_eq!(empty.upper, RowAddrMask::allow_nothing());
+    for expr in [&expr, &absent_expr] {
+        let (unknown, covered) = evaluate_assigned_scalar_filter(
+            &dataset,
+            "text_idx",
+            expr,
+            dataset.fragment_bitmap(),
+            &[identity.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!unknown.is_exact());
+        assert!(covered.is_empty());
+        assert_eq!(unknown.domain, MaskDomain::RowAddress);
+        assert_eq!(unknown.lower, RowAddrMask::allow_nothing());
+        for fragment in dataset.fragments().iter() {
+            for offset in 0..fragment.physical_rows.unwrap() as u32 {
+                let address = u64::from(RowAddress::new_from_parts(fragment.id as u32, offset));
+                assert!(!unknown.lower.selected(address));
+                assert!(unknown.upper.selected(address));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn legacy_api_plugin_keeps_untouched_segments_available() {
     use crate::index::frag_reuse::{ResolvedRemapping, open_row_id_remapping};
     use lance_index::scalar::BuiltinIndexType;

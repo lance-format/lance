@@ -672,7 +672,7 @@ def test_assigned_scalar_unadmitted_family(tmp_path, family):
     ds.create_scalar_index("value", family, name="value_idx")
     with pytest.raises(
         NotImplementedError,
-        match="B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
+        match="B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and Fm",
     ):
         _assigned_scalar(ds, "value = 'alpha'")
 
@@ -819,6 +819,130 @@ def test_assigned_bloomfilter_pruning_and_nulls(tmp_path):
         ),
     ):
         assert result.requires_residual and not result.evaluated_fragments
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_assigned_fm_contains_bounds_and_snapshot(tmp_path, stable):
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "value": [
+                    "alpha",
+                    "xalpha",
+                    None,
+                    "",
+                    "a b",
+                    "a\x00b",
+                    "日本語",
+                    "aaaa",
+                ],
+            }
+        ),
+        tmp_path,
+        max_rows_per_file=2,
+        enable_stable_row_ids=stable,
+    )
+    ds = _commit_segmented_scalar_index(ds, "value", "value_idx", "FM")
+    for sql, ids in [
+        ("contains(value, 'alpha')", [0, 1]),
+        ("contains(value, 'a')", [0, 1, 4, 5, 7]),
+        ("contains(value, '日本')", [6]),
+        ("contains(value, 'ALPHA')", []),
+        ("contains(value, 'zzz')", []),
+    ]:
+        result = _assigned_scalar(ds, sql)
+        assert result.bounds_are_exact and not result.requires_residual
+        assert result.scope_fragments == result.evaluated_fragments == ds.fragment_ids()
+        assert result.snapshot_identity == ds.snapshot_identity
+        addresses = _assigned_addresses(result)
+        assert addresses == _assigned_oracle(ds, sql)
+        assert (
+            ds.take_row_addrs(addresses, columns=["id"], missing_row_policy="error")[
+                "id"
+            ].to_pylist()
+            == ids
+        )
+        batch = result.to_arrow()
+        assert batch["mask_domain"].to_pylist() == [1, 1]
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, batch.schema) as writer:
+            writer.write_batch(batch)
+        assert (
+            pa.ipc.open_stream(sink.getvalue())
+            .read_next_batch()
+            .equals(batch, check_metadata=True)
+        )
+
+    pruned = _assigned_scalar(ds, "contains(value, 'a b')")
+    assert pruned.requires_residual and not pruned.bounds_are_exact
+    assert pruned.evaluated_fragments == ds.fragment_ids()
+    with pytest.raises(ValueError, match="exact"):
+        pruned.iter_row_addresses()
+    raw = pruned.to_arrow()["upper"][1].as_py()
+    (entries,) = struct.unpack_from("<I", raw)
+    offset = 4
+    candidates = []
+    for _ in range(entries):
+        fragment_id, size = struct.unpack_from("<II", raw, offset)
+        offset += 8
+        rows = (
+            Bitmap._from_bytes(raw[offset : offset + size])
+            if size
+            else range(ds.get_fragment(fragment_id).count_rows())
+        )
+        candidates.extend((fragment_id << 32) | row for row in rows)
+        offset += size
+    assert offset == len(raw)
+    assert sorted(candidates) == _assigned_oracle(ds, "id IN (4, 5)")
+    assert _assigned_oracle(ds, "contains(value, 'a b')") == _assigned_oracle(
+        ds, "id = 4"
+    )
+    assert ds.take_row_addrs(candidates, columns=["id"], missing_row_policy="error")[
+        "id"
+    ].to_pylist() == [4, 5]
+
+    segments = next(d for d in ds.describe_indices() if d.name == "value_idx").segments
+    for sql in [
+        "contains(value, '')",
+        "contains(value, 'a\x00b')",
+        "NOT contains(value, 'alpha')",
+        "value IS NULL",
+    ]:
+        unknown = _assigned_scalar(ds, sql)
+        assert unknown.requires_residual and not unknown.bounds_are_exact
+        assert not unknown.evaluated_fragments
+    for sql in ["contains(value, 'alpha')", "contains(value, 'zzz')"]:
+        unknown = _assigned_scalar(ds, sql, assigned_segments=[segments[0].uuid])
+        assert unknown.requires_residual and not unknown.evaluated_fragments
+    with pytest.raises(ValueError, match="duplicate UUID"):
+        _assigned_scalar(
+            ds, "contains(value, 'alpha')", assigned_segments=[segments[0].uuid] * 2
+        )
+    with pytest.raises(ValueError, match="not committed under"):
+        _assigned_scalar(
+            ds, "contains(value, 'alpha')", assigned_segments=[str(uuid.uuid4())]
+        )
+
+    pinned = lance.dataset(tmp_path, version=ds.version)
+    old_identity = ds.snapshot_identity
+    old_addresses = _assigned_addresses(
+        _assigned_scalar(pinned, "contains(value, 'alpha')")
+    )
+    ds.delete("id = 1")
+    assert ds.snapshot_identity != old_identity
+    with pytest.raises(ValueError, match="expected_snapshot_identity mismatch"):
+        _assigned_scalar(
+            ds, "contains(value, 'alpha')", expected_snapshot_identity=old_identity
+        )
+    current = _assigned_scalar(ds, "contains(value, 'alpha')")
+    assert current.bounds_are_exact and not current.requires_residual
+    assert ds.take_row_addrs(
+        _assigned_addresses(current), columns=["id"], missing_row_policy="error"
+    )["id"].to_pylist() == [0]
+    assert pinned.take_row_addrs(
+        old_addresses, columns=["id"], missing_row_policy="error"
+    )["id"].to_pylist() == [0, 1]
 
 
 @pytest.mark.parametrize("stable", [False, True])

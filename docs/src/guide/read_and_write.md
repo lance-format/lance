@@ -2285,7 +2285,7 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter. B-tree,
+families are B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, and Fm. B-tree,
 Bitmap, and LabelList require a complete exact native index plan; ZoneMap and
 BloomFilter return conservative pruning bounds (and exact standalone `IS NULL`,
 plus ZoneMap `IS NOT NULL`, when a null bitmap is stored). Segment assignment
@@ -2426,6 +2426,50 @@ rows to filter out false positives. Unsupported predicates (such as ranges on
 BloomFilter, disjunctions with unindexed filters, and `NOT` over non-exact
 predicates) return conservative unknown bounds (`evaluated_fragments` empty).
 Other conservative scalar families remain unsupported by this operation.
+
+Fm uses the same checked API for positive `contains` on text columns, including
+one-character and Unicode patterns. A nonempty pattern without NUL or ASCII space
+returns exact live matches when contributor coverage is complete. A pattern with
+spaces returns conservative candidates: indexing replaces NUL with space, so the
+original predicate must be rechecked. Empty/NUL patterns, negation, and unsupported
+predicate forms retain unknown bounds. An absent safe pattern can return exact
+empty; incomplete assignments cannot use that absence as a proof.
+
+Fm results use physical row addresses even on stable-row-ID datasets. Fm cannot
+translate postings through tagged fragment-reuse transitions. Translated segments
+are excluded by the existing query planner; insufficient requested coverage stays
+unknown, or the call fails if no named query-visible index remains. Untouched
+identity segments remain usable within their own fully covered scope.
+
+```python
+import tempfile
+import lance
+import pyarrow as pa
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3], "text": ["alpha", "xalpha", None, "a b"]}),
+        uri, max_rows_per_file=2,
+    )
+    ds.create_scalar_index("text", "FM", name="text_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    description = next(d for d in pinned.describe_indices() if d.name == "text_idx")
+    result = pinned.evaluate_assigned_scalar_filter(
+        "contains(text, 'alpha')", index_name="text_idx",
+        expected_snapshot_identity=pinned.snapshot_identity,
+        scope_fragments=pinned.fragment_ids(),
+        assigned_segments=[s.uuid for s in description.segments],
+    )
+    assert result.bounds_are_exact and not result.requires_residual
+    ids = [
+        row_id
+        for addresses in result.iter_row_addresses()
+        for row_id in pinned.take_row_addrs(
+            addresses, columns=["id"], missing_row_policy="error"
+        )["id"].to_pylist()
+    ]
+    assert ids == [0, 1]
+```
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW
