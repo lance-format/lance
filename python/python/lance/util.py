@@ -63,7 +63,8 @@ def _take_batches(
     """
     try:
         return [take(rows)]
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
+        # The error type depends on `missing_row_policy`.
         overflows = "Dictionary key bigger than the key type" in str(error)
         if not overflows or len(rows) < 2:
             raise

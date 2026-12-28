@@ -2688,7 +2688,9 @@ def test_take_more_dictionary_values_than_keys(
     for table in (
         dataset.take(to_rows(positions)),
         dataset.take_row_ids(to_rows(addresses)),
+        dataset.take_row_ids(to_rows(addresses), missing_row_policy="error"),
         dataset.take_row_addrs(to_rows(addresses)),
+        dataset.take_row_addrs(to_rows(addresses), missing_row_policy="error"),
     ):
         assert table.schema == dataset.schema
         assert table["id"].to_pylist() == positions
