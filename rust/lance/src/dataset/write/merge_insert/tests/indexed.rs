@@ -4893,6 +4893,49 @@ async fn test_index_join_with_paused_source_sharing_read_budget(#[case] as_provi
     assert_eq!(result.stats.num_updated_rows as usize, 4097 - consumed);
 }
 
+#[rstest::rstest]
+#[case::sentinel(MERGE_SOURCE_SENTINEL)]
+#[case::action(MERGE_ACTION_COLUMN)]
+#[tokio::test]
+async fn test_index_join_control_column_collision(
+    #[case] name: &str,
+    #[values(true, false)] as_key: bool,
+) -> Result<()> {
+    let target = record_batch!(("id", Int32, [1, 2]), (name, Boolean, [false, true]))?;
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await?;
+    let (key, action) = if as_key {
+        (name, WhenMatched::Delete)
+    } else {
+        ("id", WhenMatched::UpdateAll)
+    };
+    ds.create_index(
+        &[key],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await?;
+
+    // As a key, false must delete row 1. As payload, it must update row 2.
+    let source = record_batch!(("id", Int32, [2]), (name, Boolean, [false]))?;
+    let (merged, _) = MergeInsertBuilder::try_new(Arc::new(ds), vec![key.into()])?
+        .when_matched(action)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()?
+        .execute_batches(vec![source])
+        .await?;
+    let expected = if as_key {
+        record_batch!(("id", Int32, [2]), (name, Boolean, [true]))?
+    } else {
+        record_batch!(("id", Int32, [1, 2]), (name, Boolean, [false, false]))?
+    };
+    assert_eq!(sorted_rows(&merged, &["id"]).await, expected);
+    Ok(())
+}
+
 /// Why the index join cannot serve a merge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum IndexJoinDecline {

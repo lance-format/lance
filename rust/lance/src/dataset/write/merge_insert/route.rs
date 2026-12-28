@@ -24,8 +24,8 @@ use lance_table_runtime::blob::prepared_to_logical_blob_schema;
 use lance_table_runtime::write::blob_write_comparison_schemas;
 
 use super::{
-    MergeInsertParams, MergeInsertWriteMode, MergeInsertWriteStrategy, WhenMatched,
-    WhenNotMatchedBySource, check_source_schema,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteMode,
+    MergeInsertWriteStrategy, WhenMatched, WhenNotMatchedBySource, check_source_schema,
 };
 use crate::dataset::versions;
 
@@ -176,6 +176,10 @@ pub(super) fn may_join_index(
         && params.on.len() == 1
         && may_probe_index(params)
         && target.indexed_keys.contains(&params.on[0])
+        // The plan adds these columns with DataFrame::with_column, which replaces
+        // an existing key or payload of the same name. Keep the legacy probe.
+        && top_level(target.schema, MERGE_SOURCE_SENTINEL).is_none()
+        && top_level(target.schema, MERGE_ACTION_COLUMN).is_none()
         && !matches!(
             params.when_matched,
             WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
