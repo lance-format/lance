@@ -834,6 +834,58 @@ def test_pyarrow_filter_on_microsecond_time(tmp_path: Path, indexed: bool):
     assert ds.to_table()["id"].to_pylist() == [0, 1, 2]
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.if_else(pc.field("t") > time(9), False, True), id="condition"),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, time(12), time(8)) == time(8), id="literals"
+        ),
+        pytest.param(
+            pc.if_else(pc.field("s", "t") > time(9), False, True), id="struct_field"
+        ),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, pc.field("s"), pc.field("s")).is_valid(),
+            id="struct",
+        ),
+        pytest.param(
+            pc.if_else(pc.field("n") > 1, False, True) & (pc.field("id") >= 0)
+            | (pc.field("t") == time(12)),
+            id="beside_time",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_conditional_on_time(
+    tmp_path: Path, expr: pc.Expression, indexed: bool
+):
+    """`if_else` returns null for a null condition in PyArrow, and the else value in
+    Lance, so `delete` would remove rows that PyArrow leaves out."""
+    times = pa.array([time(8), time(12), None])
+    table = pa.table(
+        {
+            "id": range(3),
+            "n": pa.array([1, 2, None]),
+            "t": times,
+            "s": pa.StructArray.from_arrays([times], ["t"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    if indexed:
+        ds.create_scalar_index("t", "BTREE")
+    with pytest.raises(Exception, match="if_else and case_when"):
+        ds.delete(expr)
+    assert ds.to_table() == table
+
+    # The same rows can be selected without a conditional.
+    ds.delete(~(pc.field("t") > time(9)))
+    assert ds.to_table()["id"].to_pylist() == [1, 2]
+
+    # A time column does not affect a conditional on other columns.
+    condition = pc.case_when(pc.make_struct(pc.field("n") > 1), False, True)
+    assert ds.count_rows(filter=condition) == 1
+
+
 def test_duckdb_filter_on_time(tmp_path: Path):
     duckdb = pytest.importorskip("duckdb")
 

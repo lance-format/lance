@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_schema::{DataType, Schema as ArrowSchema, TimeUnit};
 use datafusion::{
     catalog::TableProvider,
     execution::SessionState,
@@ -1383,11 +1383,47 @@ async fn decode_filter(
     };
     let mut expr = consumer.consume_expression(expr, &input_schema).await?;
     if consumer.is_acero {
+        reject_conditional_on_microsecond_time(&expr, &input_schema)?;
         expr = restore_arrow_in_list_nulls(expr)?;
     }
     // Type-check against the input, as `from_substrait_extended_expr` does.
     expr.to_field(&input_schema)?;
     Ok(expr)
+}
+
+/// Reject a PyArrow filter that has both a conditional and a `time64[us]` value.
+///
+/// PyArrow's `if_else` returns null when its condition is null, but `case_when` takes the else
+/// branch, as SQL does. PyArrow writes both as the same expression, so evaluating an `if_else`
+/// as `CASE` can select, or delete, rows that PyArrow leaves out. Such filters on the other
+/// types were already accepted.
+fn reject_conditional_on_microsecond_time(
+    filter: &Expr,
+    schema: &DFSchema,
+) -> datafusion_common::Result<()> {
+    if filter.exists(|expr| Ok(matches!(expr, Expr::Case(_))))?
+        && filter.exists(|expr| Ok(holds_microsecond_time(&expr.get_type(schema)?)))?
+    {
+        return not_impl_err!(
+            "PyArrow if_else and case_when filters with time64[us] values are not supported: \
+             PyArrow's Substrait serializer does not record which rows a null condition \
+             selects. Combine comparisons with &, | and is_null(), or use a SQL filter"
+        );
+    }
+    Ok(())
+}
+
+fn holds_microsecond_time(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Time64(TimeUnit::Microsecond) => true,
+        DataType::List(field) | DataType::Map(field, _) => {
+            holds_microsecond_time(field.data_type())
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| holds_microsecond_time(field.data_type())),
+        _ => false,
+    }
 }
 
 /// Whether PyArrow (Acero) produced the message.
