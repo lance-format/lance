@@ -3787,10 +3787,17 @@ def test_pickle(tmp_path: Path):
     base_dir = tmp_path / "test"
     lance.write_dataset(table, base_dir)
 
-    dataset = lance.dataset(base_dir)
+    dataset = lance.dataset(base_dir, default_scan_options={"filter": "a < 5"})
     pickled = pickle.dumps(dataset)
     unpickled = pickle.loads(pickled)
     assert dataset.to_table() == unpickled.to_table()
+
+    # Older pickle payloads and custom serializers restore via __setstate__.
+    full_state = dataset.__getstate__()
+    for legacy_state in (full_state[:5], full_state[:6], full_state):
+        restored = lance.LanceDataset.__new__(lance.LanceDataset)
+        restored.__setstate__(legacy_state)
+        assert restored.to_table() == dataset.to_table()
 
 
 def test_nested_projection(tmp_path: Path):

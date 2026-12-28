@@ -2510,6 +2510,16 @@ def test_pickled_dataset_keeps_namespace_managed_versioning(tmp_path):
     assert latest.version == 2
     assert latest.count_rows() == 3
 
+    via_setstate = lance.LanceDataset.__new__(lance.LanceDataset)
+    via_setstate.__setstate__(latest.__getstate__())
+    assert via_setstate._table_id == table_id
+    assert via_setstate._namespace_client_managed_versioning is True
+    via_setstate.insert(pa.table({"a": [4]}))
+    assert _get_ops_metric(via_setstate._namespace_client, "create_table_version") >= 1
+    reopened = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert reopened.version == 3
+    assert reopened.count_rows() == 4
+
 
 def test_commit_keeps_namespace_connection(tmp_path):
     ns_client, table_id, ds = _open_managed_dataset(tmp_path)

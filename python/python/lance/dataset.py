@@ -557,33 +557,34 @@ class LanceDataset(pa.dataset.Dataset):
         )
 
     def __setstate__(self, state):
-        # Handle backwards compatibility - state may not have read_params or
-        # base_store_params.
+        # Handle backwards compatibility - state may omit read_params,
+        # base_store_params, or namespace fields.
         (
-            self._uri,
-            self._storage_options,
+            uri,
+            storage_options,
             version,
             manifest,
             default_scan_options,
-            *rest,  # Capture optional read_params and base_store_params.
+            *rest,
         ) = state
         read_params = rest[0] if rest else None
         base_store_params = rest[1] if len(rest) > 1 else None
-        self._ds = _Dataset(
-            self._uri,
+        namespace_client = rest[2] if len(rest) > 2 else None
+        table_id = rest[3] if len(rest) > 3 else None
+        namespace_client_managed_versioning = rest[4] if len(rest) > 4 else False
+        LanceDataset.__init__(
+            self,
+            uri,
             version,
-            storage_options=self._storage_options,
-            manifest=manifest,
+            storage_options=storage_options,
+            serialized_manifest=manifest,
             default_scan_options=default_scan_options,
             read_params=read_params,
             base_store_params=base_store_params,
+            namespace_client=namespace_client,
+            table_id=table_id,
+            namespace_client_managed_versioning=namespace_client_managed_versioning,
         )
-        self._default_scan_options = default_scan_options
-        self._read_params = read_params
-        self._base_store_params = base_store_params
-        self._namespace_client = None
-        self._table_id = None
-        self._namespace_client_managed_versioning = False
 
     def __copy__(self):
         ds = LanceDataset.__new__(LanceDataset)
