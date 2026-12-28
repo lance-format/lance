@@ -26,6 +26,7 @@ use lance_core::{Error, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
+use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, FtsStableRowIdResolver, Operator, Tokens,
 };
@@ -251,42 +252,89 @@ async fn legacy_row_id_index(dataset: &Dataset) -> Result<Arc<lance_table::rowid
         })
 }
 
-/// Open one FTS segment as an [`InvertedIndex`].
-///
-/// With `coverage` the segment may only report live rows currently stored in the fragments
-/// it covers (see [`open_fts_segments`]).
-pub(super) async fn open_fts_segment(
+/// Flat scans need the committed tokenizer, but never search this segment's postings.
+pub(super) async fn open_fts_tokenizer(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
-    coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
-) -> Result<Arc<InvertedIndex>> {
-    open_fts_segment_with_partitions(dataset, column, segment, None, coverage, metrics).await
+) -> Result<Box<dyn LanceTokenizer>> {
+    let index =
+        open_inverted_index_partitions(dataset, column, &segment.uuid, None, metrics).await?;
+    Ok(index.tokenizer())
 }
 
-async fn open_fts_segment_with_partitions(
-    dataset: &Dataset,
-    column: &str,
-    segment: &IndexMetadata,
-    partition_ids: Option<&[u64]>,
-    coverage: Option<(&SegmentCoverage, usize)>,
-    metrics: &dyn MetricsCollector,
-) -> Result<Arc<InvertedIndex>> {
-    let open =
-        open_inverted_index_partitions(dataset, column, &segment.uuid, partition_ids, metrics);
-    let allowed_rows = async {
-        match coverage {
-            Some((coverage, index)) => Ok(Some(coverage.allowed_row_mask(index).await?)),
-            None => Ok(None),
+/// One column's selected segments in the order used to resolve their coverage.
+pub(super) struct SearchSegments<'a> {
+    dataset: &'a Dataset,
+    column: &'a str,
+    segments: &'a [IndexMetadata],
+    // For a single segment the scan's union mask already covers just that segment.
+    coverage: Option<SegmentCoverage>,
+}
+
+impl<'a> SearchSegments<'a> {
+    pub(super) async fn resolve(
+        dataset: &'a Dataset,
+        column: &'a str,
+        segments: &'a [IndexMetadata],
+    ) -> Result<Self> {
+        // Without stable row ids even a segment with a row-id label stores addresses.
+        let domain = if fts_segments_are_address_domain(dataset, segments)? {
+            SegmentRowDomain::RowAddress
+        } else {
+            SegmentRowDomain::RowId
+        };
+        let refs = segments.iter().collect::<Vec<_>>();
+        let coverage = SegmentCoverage::resolve(dataset, &refs, domain).await?;
+        Ok(Self {
+            dataset,
+            column,
+            segments,
+            coverage,
+        })
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = SearchSegment<'_>> {
+        (0..self.segments.len()).map(|position| SearchSegment {
+            selection: self,
+            position,
+        })
+    }
+}
+
+/// Keep the segment and its mask paired even when a caller schedules opens out of order.
+pub(super) struct SearchSegment<'a> {
+    selection: &'a SearchSegments<'a>,
+    position: usize,
+}
+
+impl SearchSegment<'_> {
+    pub(super) async fn open(
+        self,
+        partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Arc<InvertedIndex>> {
+        let selection = self.selection;
+        let uuid = &selection.segments[self.position].uuid;
+        let partitions = partition_scopes
+            .and_then(|scopes| scopes.get(uuid))
+            .map(Vec::as_slice);
+        let open = open_inverted_index_partitions(
+            selection.dataset,
+            selection.column,
+            uuid,
+            partitions,
+            metrics,
+        );
+        if let Some(coverage) = &selection.coverage {
+            let (index, allowed) =
+                futures::try_join!(open, coverage.allowed_row_mask(self.position))?;
+            Ok(index.with_allowed_rows_shared(allowed))
+        } else {
+            open.await
         }
-    };
-    let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
-    let result = match allowed_rows {
-        Some(allowed_rows) => inverted.with_allowed_rows_shared(allowed_rows),
-        None => inverted,
-    };
-    Ok(result)
+    }
 }
 
 /// Open all committed FTS segments for a column.
@@ -307,22 +355,6 @@ pub async fn open_fts_segments(
     open_fts_segments_with_partitions(dataset, column, segments, None, metrics).await
 }
 
-/// Resolve per-segment row coverage for FTS segments in their shared identity domain.
-pub(super) async fn resolve_fts_segment_coverage(
-    dataset: &Dataset,
-    segments: &[IndexMetadata],
-) -> Result<Option<SegmentCoverage>> {
-    let segment_refs = segments.iter().collect::<Vec<_>>();
-    // Without stable row ids, even segments written with a row-id label store
-    // addresses. Restrict those hits to the fragments each segment still covers.
-    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
-        SegmentRowDomain::RowAddress
-    } else {
-        SegmentRowDomain::RowId
-    };
-    SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await
-}
-
 /// Like [`open_fts_segments`], optionally scoping individual segments to an
 /// explicit non-empty subset of physical postings-partition IDs.
 pub(super) async fn open_fts_segments_with_partitions(
@@ -332,14 +364,12 @@ pub(super) async fn open_fts_segments_with_partitions(
     partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
-    let coverage = resolve_fts_segment_coverage(dataset, segments).await?;
-    try_join_all(segments.iter().enumerate().map(|(index, segment)| {
-        let coverage = coverage.as_ref().map(|coverage| (coverage, index));
-        let part_ids = partition_scopes
-            .and_then(|scopes| scopes.get(&segment.uuid))
-            .map(Vec::as_slice);
-        open_fts_segment_with_partitions(dataset, column, segment, part_ids, coverage, metrics)
-    }))
+    let selected = SearchSegments::resolve(dataset, column, segments).await?;
+    try_join_all(
+        selected
+            .iter()
+            .map(|segment| segment.open(partition_scopes, metrics)),
+    )
     .await
 }
 

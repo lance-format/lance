@@ -52,7 +52,7 @@ use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::{
     TokenizedQuery, default_text_tokenizer, fmt_tokenized_query, record_tokenized_query,
 };
-use super::segments::{open_fts_segment, open_fts_segments};
+use super::segments::{open_fts_segments, open_fts_tokenizer};
 use super::selection::{FtsIndexMetrics, validate_index_name};
 
 /// How a flat Match filter obtains each document from its input rows.
@@ -294,15 +294,8 @@ impl FlatMatchFilterExec {
         if let Some(segments) =
             load_segments_with_index_name(dataset, column, document_granularity, index_name).await?
         {
-            let index_meta = segments.first().ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "FTS index for column {} has no segments",
-                    column
-                ))
-            })?;
-            return Ok(open_fts_segment(dataset, column, index_meta, None, metrics)
-                .await?
-                .tokenizer());
+            return Self::load_tokenizer_from_preset_segments(dataset, column, &segments, metrics)
+                .await;
         }
         match load_fts_tokenizer_params(dataset, column, document_granularity, index_name).await? {
             Some(params) => Ok(params.build()?),
@@ -319,9 +312,7 @@ impl FlatMatchFilterExec {
         let index_meta = segments.first().ok_or_else(|| {
             DataFusionError::Execution(format!("FTS index for column {} has no segments", column))
         })?;
-        Ok(open_fts_segment(dataset, column, index_meta, None, metrics)
-            .await?
-            .tokenizer())
+        Ok(open_fts_tokenizer(dataset, column, index_meta, metrics).await?)
     }
 
     pub fn new(

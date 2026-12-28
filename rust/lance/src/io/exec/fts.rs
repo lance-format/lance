@@ -128,6 +128,7 @@ mod tests {
     use lance_datagen::{BatchCount, ByteCount, RowCount};
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::optimize::OptimizeOptions;
+    use lance_index::prefilter::NoFilter;
     use lance_index::scalar::inverted::query::{
         BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
         Occur, Operator, PhraseQuery, Tokens, collect_query_tokens, try_collect_query_tokens,
@@ -161,7 +162,7 @@ mod tests {
     };
 
     use super::corpus::SharedFtsScorerProducer;
-    use super::segments::open_fts_segments;
+    use super::segments::{SearchSegments, open_fts_segments};
     use super::selection::FtsSegmentSelection;
     use super::{
         BoolSlot, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
@@ -239,6 +240,51 @@ mod tests {
         .unwrap();
         assert_eq!(committed.len(), fragment_ids.len());
         (Arc::new(dataset), committed, fragment_ids)
+    }
+
+    #[tokio::test]
+    async fn selected_fts_segments_keep_their_coverage_when_opened_out_of_order() {
+        let (dataset, mut segments, fragments) = create_segment_selection_fixture().await;
+        segments.remove(1);
+        let selected = SearchSegments::resolve(&dataset, "text", &segments)
+            .await
+            .unwrap();
+        let mut pending = selected.iter().collect::<Vec<_>>();
+        for metadata in segments.iter().rev() {
+            let index = pending
+                .pop()
+                .unwrap()
+                .open(None, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let owner = metadata.fragment_bitmap.as_ref().unwrap().min().unwrap();
+            let allowed = index.allowed_rows().unwrap();
+            for &id in &fragments {
+                let address = RowAddress::new_from_parts(id, 0);
+                assert_eq!(allowed.selected(address.into()), id == owner);
+            }
+
+            // Every segment contains "fox". A mask from another position would
+            // suppress both of this segment's postings.
+            let tokens = Tokens::new(vec!["fox".into()], index.tokenizer().doc_type());
+            let (mut rows, _) = index
+                .bm25_search(
+                    Arc::new(tokens),
+                    Arc::new(FtsSearchParams::default()),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap();
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                [0, 1].map(|offset| u64::from(RowAddress::new_from_parts(owner, offset)))
+            );
+        }
+        assert!(pending.is_empty());
     }
 
     #[rstest]
