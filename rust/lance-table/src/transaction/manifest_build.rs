@@ -647,6 +647,36 @@ impl Transaction {
         by_name
     }
 
+    /// Prepare the next segment list on this attempt's parent. Relisting a UUID
+    /// replaces that segment, while other segments of the same name survive.
+    fn prepare_create_index(
+        schema: &Schema,
+        mut indices: Vec<IndexMetadata>,
+        new_indices: &[IndexMetadata],
+        removed_indices: &[IndexMetadata],
+    ) -> Result<(Vec<IndexMetadata>, ChangedReferences)> {
+        Self::check_mem_wal_create_index(schema, &indices, new_indices, removed_indices)?;
+        let replaced: HashSet<_> = removed_indices
+            .iter()
+            .chain(new_indices)
+            .map(|index| index.uuid)
+            .collect();
+        indices.retain(|index| !replaced.contains(&index.uuid));
+        let mut references = ChangedReferences::default();
+        for segment in new_indices {
+            segment.validate_covering_fields()?;
+            references.index_segment(segment);
+        }
+        indices.extend_from_slice(new_indices);
+
+        // A format migration can change the result domain without changing
+        // the index type. Check retained siblings on every commit attempt.
+        let changed_names: HashSet<_> = new_indices.iter().map(|i| i.name.as_str()).collect();
+        Self::validate_index_segment_result_domains(&indices, |name| changed_names.contains(name))
+            .map_err(Error::invalid_input)?;
+        Ok((indices, references))
+    }
+
     /// Checks a `CreateIndex` writing the MemWAL index: a rewrite must keep the
     /// current `dir_id`; an initialization must find no MemWAL index.
     /// A concurrent projection may have removed a source since planning.
@@ -1337,49 +1367,14 @@ impl Transaction {
             Operation::CreateIndex {
                 new_indices,
                 removed_indices,
-                ..
             } => {
-                Self::check_mem_wal_create_index(
+                (final_indices, changed_clustering_references) = Self::prepare_create_index(
                     &schema,
-                    &final_indices,
+                    final_indices,
                     new_indices,
                     removed_indices,
                 )?;
                 final_fragments.extend(maybe_existing_fragments?.clone());
-                let removed_uuids = removed_indices
-                    .iter()
-                    .map(|old_index| old_index.uuid)
-                    .collect::<HashSet<_>>();
-                let new_uuids = new_indices
-                    .iter()
-                    .map(|new_index| new_index.uuid)
-                    .collect::<HashSet<_>>();
-                final_indices.retain(|existing_index| {
-                    !removed_uuids.contains(&existing_index.uuid)
-                        && !new_uuids.contains(&existing_index.uuid)
-                });
-                for new_index in new_indices {
-                    new_index.validate_covering_fields()?;
-                }
-                // Every entry is a segment this commit publishes, whether a new
-                // build, a delta, a merge or a remap carrying its source's
-                // label; each is checked against the definitions.
-                for segment in new_indices.iter() {
-                    changed_clustering_references.index_segment(segment);
-                }
-                final_indices.extend(new_indices.clone());
-
-                // Check the final set, including retained siblings, on every
-                // commit attempt. A format migration may change the result
-                // domain without changing the index type.
-                let changed_names = new_indices
-                    .iter()
-                    .map(|index| index.name.as_str())
-                    .collect::<HashSet<_>>();
-                Self::validate_index_segment_result_domains(&final_indices, |name| {
-                    changed_names.contains(name)
-                })
-                .map_err(Error::invalid_input)?;
             }
             Operation::ReserveFragments { .. } | Operation::UpdateConfig { .. } => {
                 final_fragments.extend(maybe_existing_fragments?.clone());
