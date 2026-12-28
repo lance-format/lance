@@ -2929,6 +2929,7 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
 
         let mut commit_builder = CommitBuilder::new(dataset)
             .with_skip_auto_cleanup(self.job.params.skip_auto_cleanup)
+            .with_base_store_params(self.job.write_params.base_store_params.clone())
             .with_inserted_row_count(data.uncommitted.stats.num_inserted_rows)
             .with_artifacts(data.artifacts)
             .with_pending_data_uploads(data.pending_data_uploads);
@@ -2944,7 +2945,7 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
-        self.job.dataset = dataset;
+        self.job.dataset = super::bind_merge_base_stores(dataset, &self.job.write_params);
     }
 }
 

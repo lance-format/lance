@@ -759,6 +759,7 @@ impl Dataset {
         store_params: Option<StorageParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.branch_store_params(store_params.as_ref())?;
         let reservation = self
             .table_view()
             .reserve_branch_from_ref(branch, version, metadata)
@@ -811,7 +812,9 @@ impl Dataset {
     ///
     /// The clone commits through this dataset's object store and commit handler, so any
     /// handle of the same dataset can complete the reservation. `store_params` defaults to
-    /// this dataset's store parameters. As with [`Self::create_branch`], a failed or
+    /// this dataset's store parameters. With a process-local AWS provider,
+    /// an override must preserve the held binding used by the store and
+    /// commit handler. As with [`Self::create_branch`], a failed or
     /// interrupted clone keeps the reservation because the clone may have succeeded.
     /// See [`Self::force_delete_branch`] for cleanup once the outcome is known.
     pub async fn complete_branch(
@@ -819,21 +822,16 @@ impl Dataset {
         reservation: BranchReservation,
         store_params: Option<StorageParams>,
     ) -> Result<Self> {
+        let store_params = self
+            .branch_store_params(store_params.as_ref())?
+            .cloned()
+            .unwrap_or_default();
         let branch_location = self
             .branch_location()
             .find_branch(Some(reservation.branch()))?;
 
         let mut branch_ds = CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
-            // Fall back to the dataset's own store params
-            .with_store_params(
-                store_params.unwrap_or(
-                    self.table_state
-                        .store_params
-                        .as_deref()
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-            )
+            .with_store_params(store_params)
             .with_base_store_params(self.table_state.base_store_params.as_deref().cloned())
             .with_storage(self.table_state.storage.clone())
             .with_source_store(self.table_state.storage.clone())
@@ -845,6 +843,29 @@ impl Dataset {
         branch_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
         Ok(branch_ds)
+    }
+
+    fn branch_store_params<'a>(
+        &'a self,
+        requested: Option<&'a StorageParams>,
+    ) -> Result<Option<&'a StorageParams>> {
+        let held = self.table_state.store_params.as_deref();
+        let Some(requested) = requested else {
+            return Ok(held);
+        };
+        if requested.has_local_aws_credentials()
+            || held.is_some_and(StorageParams::has_local_aws_credentials)
+        {
+            // Both the store and the s3+ddb coordinator are already open.
+            // Keep their actual parameters on the published branch handle.
+            return held
+                .filter(|held| Self::same_storage_binding(held, requested))
+                .map(Some)
+                .ok_or_else(|| Error::invalid_input(
+                    "Completing a branch must retain the held process-local AWS storage binding",
+                ));
+        }
+        Ok(Some(requested))
     }
 
     /// Deletes a branch and removes its directory when safe.
@@ -4111,18 +4132,8 @@ impl Dataset {
         if source_url.scheme() != "s3+ddb" && target_url.scheme() != "s3+ddb" {
             return Ok(());
         }
-        let same_params = source_params.is_some_and(|source| {
-            source == target_params
-                && match (
-                    &source.storage_options_accessor,
-                    &target_params.storage_options_accessor,
-                ) {
-                    (Some(left), Some(right)) if left.has_provider() || right.has_provider() => {
-                        Arc::ptr_eq(left, right)
-                    }
-                    _ => source.storage_options() == target_params.storage_options(),
-                }
-        });
+        let same_params =
+            source_params.is_some_and(|source| Self::same_storage_binding(source, target_params));
         if source_url.scheme() == target_url.scheme()
             && source_url.authority() == target_url.authority()
             && source_url.query() == target_url.query()
@@ -4133,6 +4144,19 @@ impl Dataset {
         Err(Error::invalid_input(
             "Cloning with a process-local AWS provider must retain the source DynamoDB commit binding",
         ))
+    }
+
+    fn same_storage_binding(held: &StorageParams, requested: &StorageParams) -> bool {
+        held == requested
+            && match (
+                &held.storage_options_accessor,
+                &requested.storage_options_accessor,
+            ) {
+                (Some(left), Some(right)) if left.has_provider() || right.has_provider() => {
+                    Arc::ptr_eq(left, right)
+                }
+                _ => held.storage_options() == requested.storage_options(),
+            }
     }
 
     async fn plan_deep_clone(&self, target_store: &Storage) -> Result<DeepClonePlan> {

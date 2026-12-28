@@ -320,6 +320,8 @@ impl MergeInsertBuilder {
     /// `allow_external_blob_outside_bases`, an external Blob URI the source
     /// supplies outside the dataset's registered bases is stored as an absolute
     /// reference instead of being refused.
+    /// Explicit per-URI base bindings apply to the merge and are retained
+    /// on the returned dataset when the job commits.
     ///
     /// The file version and the bases new files go to are set on this builder
     /// ([`Self::data_storage_version`], [`Self::target_bases`] and its
@@ -486,7 +488,7 @@ impl MergeInsertBuilder {
             new_session_context(&spill_execution_options)
         };
         Ok(MergeInsertJob {
-            dataset: self.dataset.clone(),
+            dataset: super::bind_merge_base_stores(self.dataset.clone(), &self.write_params),
             params,
             spill_session_context,
             spill_execution_options,

@@ -689,6 +689,25 @@ pub struct MergeInsertBuilder {
     runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
+/// Keep the same explicit base bindings for merge planning, reads and writes.
+fn bind_merge_base_stores(mut dataset: Arc<Dataset>, params: &WriteParams) -> Arc<Dataset> {
+    if let Some(overrides) = params
+        .base_store_params
+        .as_ref()
+        .filter(|map| !map.is_empty())
+    {
+        let state = &mut Arc::make_mut(&mut dataset).table_state;
+        let bindings = state.base_store_params.get_or_insert_with(Default::default);
+        Arc::make_mut(bindings).extend(
+            overrides
+                .iter()
+                .map(|(uri, params)| (uri.clone(), params.clone())),
+        );
+        state.clear_base_stores();
+    }
+    dataset
+}
+
 /// Resolve the merge insert target bases against the base paths registered in
 /// the dataset manifest. Returns `None` when no target bases were requested.
 /// Base id [`super::PRIMARY_BASE_ID`] and the dataset's URI refer to the

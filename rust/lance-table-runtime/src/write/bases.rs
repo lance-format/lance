@@ -316,7 +316,13 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
             ));
         }
         let mut ids: Vec<u32> = existing_base_paths
-            .map(|bases| bases.keys().copied().collect())
+            .map(|bases| {
+                bases
+                    .keys()
+                    .copied()
+                    .filter(|id| *id != PRIMARY_BASE_ID)
+                    .collect()
+            })
             .unwrap_or_default();
         // CREATE mode registers initial_bases in the same write; assign their
         // ids here (reserving explicit ids before automatic ones) so they join
