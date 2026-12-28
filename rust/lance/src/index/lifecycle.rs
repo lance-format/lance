@@ -317,28 +317,63 @@ pub(super) async fn build_index_metadata_from_segments(
 }
 
 impl Dataset {
+    async fn complete_resident_named_index_listing(&self) -> Option<Arc<Vec<IndexMetadata>>> {
+        if self.manifest.branch.is_none() || self.staged_indices.is_some() {
+            return None;
+        }
+        let (cache, key) = self.query_listing_cache()?;
+        let listing = cache.get_resident_with_key(&key).await?;
+        (!listing.retry_derivation).then(|| listing.indices.clone())
+    }
+
     /// Provide a complete named-branch listing for synchronous vector selection.
     pub(crate) async fn resident_vector_planning_indices(
         &self,
     ) -> Result<Option<Arc<Vec<IndexMetadata>>>> {
-        if self.manifest.branch.is_none() || self.staged_indices.is_some() {
-            return Ok(None);
-        }
-        let Some((cache, key)) = self.query_listing_cache() else {
+        let Some(indices) = self.complete_resident_named_index_listing().await else {
             return Ok(None);
         };
-        let Some(listing) = cache.get_resident_with_key(&key).await else {
-            return Ok(None);
-        };
-        if listing.retry_derivation {
-            return Ok(None);
-        }
         // Validate after the probe. A loader may have started under an old
         // branch generation, and the cache lookup itself can suspend.
         self.table_view()
             .ensure_branch_exists_for_index_read()
             .await?;
-        Ok(Some(listing.indices.clone()))
+        Ok(Some(indices))
+    }
+
+    /// Re-probe after a file-based metric open, which may have suspended or
+    /// refreshed the listing. Coverage reuse consumes only this guarded view.
+    pub(crate) async fn resident_vector_segments_for_coverage(
+        &self,
+        name: &str,
+    ) -> Result<Option<Vec<IndexMetadata>>> {
+        if self.manifest.uses_stable_row_ids() {
+            return Ok(None);
+        }
+        let Some(indices) = self.complete_resident_named_index_listing().await else {
+            return Ok(None);
+        };
+        if indices
+            .iter()
+            .any(|segment| segment.name == FRAG_REUSE_INDEX_NAME)
+        {
+            return Ok(None);
+        }
+        let segments: Vec<_> = indices
+            .iter()
+            .filter(|segment| segment.name == name)
+            .collect();
+        if segments.is_empty()
+            || !segments.iter().all(|segment| {
+                segment.index_details.is_some() && segment_has_vector_details(segment)
+            })
+        {
+            return Ok(None);
+        }
+        self.table_view()
+            .ensure_branch_exists_for_index_read()
+            .await?;
+        Ok(Some(segments.into_iter().cloned().collect()))
     }
 
     /// Resolve an automatic vector choice and indicate whether the unscoped

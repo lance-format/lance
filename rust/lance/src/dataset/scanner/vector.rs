@@ -366,7 +366,7 @@ impl Scanner {
                 // on it had exactly the requested metric (issue #9873).
                 let mut selected: Option<(&IndexMetadata, MetricType)> = None;
                 let mut saw_candidate = false;
-                let mut can_reuse_listing = can_reuse_listing;
+                let mut opened_metric = false;
                 for index in candidates {
                     saw_candidate = true;
                     // Resolve the metric from index metadata first (fast path for newer
@@ -378,7 +378,7 @@ impl Scanner {
                     } else {
                         // The open can suspend even when this index is later
                         // rejected. Use the guarded lookup after selection.
-                        can_reuse_listing = false;
+                        opened_metric = true;
                         self.dataset
                             .open_vector_index(
                                 q.column.as_str(),
@@ -406,18 +406,30 @@ impl Scanner {
                 match selected {
                     Some((index, index_metric)) => {
                         chosen_index_metric = Some(index_metric);
-                        chosen_index_segments = if can_reuse_listing {
+                        chosen_index_segments = if can_reuse_listing && !opened_metric {
                             self.dataset
                                 .index_segments_by_name_from_listing(&indices, &index.name)
                                 .await?
                         } else {
-                            let (segments, can_reuse_coverage) = self
-                                .dataset
-                                .vector_segments_for_planning(
-                                    &index.name,
-                                    self.fragments.is_none() && !self.fast_search,
-                                )
-                                .await?;
+                            let unscoped_coverage = self.fragments.is_none() && !self.fast_search;
+                            let resident_coverage = if opened_metric && unscoped_coverage {
+                                self.dataset
+                                    .resident_vector_segments_for_coverage(&index.name)
+                                    .await?
+                            } else {
+                                None
+                            };
+                            let (segments, can_reuse_coverage) = match resident_coverage {
+                                Some(segments) => (segments, true),
+                                None => {
+                                    self.dataset
+                                        .vector_segments_for_planning(
+                                            &index.name,
+                                            unscoped_coverage,
+                                        )
+                                        .await?
+                                }
+                            };
                             reuse_chosen_coverage = can_reuse_coverage;
                             segments
                         };

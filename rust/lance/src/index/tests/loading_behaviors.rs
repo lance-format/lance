@@ -455,6 +455,117 @@ async fn test_named_no_etag_vector_planning_reuses_unscoped_coverage() {
 }
 
 #[tokio::test]
+async fn test_named_resident_vector_coverage_after_metric_open() {
+    let dir = TempStrDir::default();
+    let rows = || {
+        gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_reader_rows(RowCount::from(16), BatchCount::from(1))
+    };
+    let mut root = Dataset::write(rows(), dir.as_str(), None).await.unwrap();
+    root.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    root.append(rows(), None).await.unwrap();
+    let version = root.version_id();
+    let branch = root.create_branch("dev", version, None).await.unwrap();
+
+    let listing = branch.load_indices().await.unwrap();
+    let index = branch
+        .open_vector_index("vector", &listing[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(index.metric_type(), MetricType::L2);
+
+    let segments = branch
+        .resident_vector_segments_for_coverage("vectors")
+        .await
+        .unwrap()
+        .unwrap();
+    let uncovered = branch.unindexed_fragments("vectors").await.unwrap();
+    assert_eq!(uncovered.len(), 1);
+    assert_eq!(
+        branch.unindexed_fragments_from_listing(&segments).unwrap(),
+        uncovered
+    );
+
+    root.delete_branch("dev").await.unwrap();
+    let fresh = root.create_branch("dev", version, None).await.unwrap();
+    let err = branch
+        .resident_vector_segments_for_coverage("vectors")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+    assert!(err.to_string().contains("deleted and recreated"), "{err}");
+
+    let cache = branch
+        .table_state
+        .index_listing_cache(&branch.manifest, &branch.index_cache)
+        .unwrap();
+    let key = QueryIndexListingKey(DerivedIndexListingKey {
+        version: branch.version_id(),
+        store_identity: &branch.table_state.storage.store_prefix,
+        e_tag: branch.table_state.manifest_location.e_tag.as_deref(),
+    });
+    // Unsupported shapes must take the normal fallback before validating the
+    // branch. This stale handle makes any premature validation observable.
+    for version in [0, 1] {
+        let mut fri_marker = listing[0].clone();
+        fri_marker.name = FRAG_REUSE_INDEX_NAME.into();
+        fri_marker.index_version = version;
+        cache
+            .insert_with_key(
+                &key,
+                Arc::new(QueryIndexListing {
+                    indices: Arc::new(vec![listing[0].clone(), fri_marker]),
+                    retry_derivation: false,
+                }),
+            )
+            .await;
+        assert!(
+            branch
+                .resident_vector_segments_for_coverage("vectors")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    for (name, retry_derivation) in [("missing", false), ("vectors", true)] {
+        cache
+            .insert_with_key(
+                &key,
+                Arc::new(QueryIndexListing {
+                    indices: listing.clone(),
+                    retry_derivation,
+                }),
+            )
+            .await;
+        assert!(
+            branch
+                .resident_vector_segments_for_coverage(name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    fresh.load_indices().await.unwrap();
+    assert!(
+        fresh
+            .resident_vector_segments_for_coverage("vectors")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn test_resident_vector_listing_validates_named_branch_after_cache_probe() {
     let dir = TempStrDir::default();
     let data = gen_batch()
