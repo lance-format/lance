@@ -951,6 +951,9 @@ class LanceFragment(pa.dataset.Fragment):
         key, so at most one null value is allowed. Duplicate right-side keys
         raise an error.
 
+        A table with a MemWAL refuses this method and raises ``ValueError``. See
+        :meth:`lance.LanceDataset.merge` for the ways to add the columns there.
+
         Parameters
         ----------
         data_obj: Reader-like

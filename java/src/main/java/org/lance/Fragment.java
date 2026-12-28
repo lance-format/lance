@@ -150,6 +150,13 @@ public class Fragment {
    * rows receive nulls and require nullable source value fields. Commit the returned fragment
    * metadata and schema to publish the new columns.
    *
+   * <p>A table with a MemWAL refuses this method with an {@link IllegalArgumentException}, because
+   * rows still in the WAL would read null for the new columns. Either add the columns as all nulls
+   * with {@link Dataset#addColumns(Schema)} and write the full rows with their values through
+   * {@link Dataset#memWalWriter}, or stop all writers, compact their SSTables into the table, drop
+   * the MemWAL with {@code dropIndex("__lance_mem_wal")}, merge, and call {@link
+   * Dataset#initializeMemWal} again. Dropping the MemWAL discards rows that were not compacted.
+   *
    * @param stream the input data stream
    * @param leftOn column name of current fragment to be joined on.
    * @param rightOn column name of new data to be joined on.

@@ -3626,6 +3626,17 @@ class LanceDataset(pa.dataset.Dataset):
         key, so at most one null value is allowed. Duplicate right-side keys
         raise an error.
 
+        A table with a MemWAL refuses this method and raises ``OSError``, because
+        rows still in the WAL would read null for the new columns. Use one of
+        these ways instead:
+
+        - Add the columns as all nulls with :meth:`add_columns`, then write the
+          full rows with their values through :meth:`mem_wal_writer`.
+        - Stop all writers and compact their SSTables into the table. Then drop
+          the MemWAL with ``drop_index("__lance_mem_wal")``, merge, and call
+          :meth:`initialize_mem_wal` again. Dropping the MemWAL discards rows
+          that were not compacted.
+
         Parameters
         ----------
         data_obj: Reader-like
