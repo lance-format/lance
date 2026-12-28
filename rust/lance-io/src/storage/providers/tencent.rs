@@ -151,24 +151,35 @@ impl StorageProvider for TencentStoreProvider {
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         let base_options = Self::base_cos_options(&base_path, &storage_options)?;
         let accessor = params.get_accessor();
-        let (inner, directory_store): (Arc<dyn OSObjectStore>, Arc<dyn OSObjectStore>) =
-            if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let dynamic = DynamicOpenDalStore::new(
-                    format!("cos:{base_path}"),
-                    base_options,
-                    accessor,
-                    Self::normalize_cos_config,
-                    Self::build_cos_store,
-                )
-                .with_protected_keys(["bucket", "root"]);
-                (
-                    Arc::new(dynamic.clone()),
-                    Arc::new(dynamic.with_directory_view()),
-                )
-            } else {
-                let store = Self::build_cos_store(Self::normalize_cos_config(&base_options)?)?;
-                (Arc::new(store.clone()), Arc::new(store.directory_view()))
-            };
+        let (inner, directory_store, physical_store_id): (
+            Arc<dyn OSObjectStore>,
+            Arc<dyn OSObjectStore>,
+            Option<crate::storage::PhysicalStoreId>,
+        ) = if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
+            let dynamic = DynamicOpenDalStore::new(
+                format!("cos:{base_path}"),
+                base_options,
+                accessor,
+                Self::normalize_cos_config,
+                Self::build_cos_store,
+            )
+            .with_protected_keys(["bucket", "root"]);
+            (
+                Arc::new(dynamic.clone()),
+                Arc::new(dynamic.with_directory_view()),
+                None,
+            )
+        } else {
+            let normalized = Self::normalize_cos_config(&base_options)?;
+            let physical_store_id =
+                crate::storage::physical_id::opendal_physical_store_id("cos", &normalized, false);
+            let store = Self::build_cos_store(normalized)?;
+            (
+                Arc::new(store.clone()),
+                Arc::new(store.directory_view()),
+                physical_store_id,
+            )
+        };
 
         let mut url = base_path;
         if !url.path().ends_with('/') {
@@ -191,6 +202,10 @@ impl StorageProvider for TencentStoreProvider {
         config.commit_handler_type = Some(CommitHandlerType::TencentCos);
         config.opendal_path_encoding = true;
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Tencent);
+        config.physical_store_id = physical_store_id;
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+            super::BuiltinPhysicalStoreKind::Tencent,
+        ));
         Ok(config)
     }
 }

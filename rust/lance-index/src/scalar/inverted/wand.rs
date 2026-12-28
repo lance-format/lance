@@ -756,10 +756,30 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// Configure exact `(score DESC, _rowaddr ASC)` search-after pagination,
     /// forcing [`CompetitiveFloorMode::Inclusive`] so equal-score ties are
     /// never pruned by WAND, MaxScore, or BulkConjunction kernels.
-    pub(crate) fn with_search_after(mut self, config: SearchAfterConfig<'a>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_search_after(self, config: SearchAfterConfig<'a>) -> Self {
+        self.with_search_after_monotonic(config, false)
+    }
+
+    /// Configure exact `(score DESC, rank_key ASC)` search, allowing local
+    /// [`CompetitiveFloorMode::Exclusive`] pruning when `monotonic_local_rank_key`
+    /// proves that ascending `doc_id` implies strictly increasing final rank key
+    /// within this partition. Cross-partition sibling floors remain
+    /// [`CompetitiveFloorMode::Inclusive`] via `update_threshold` and
+    /// `raise_to_shared_floor`.
+    pub(crate) fn with_search_after_monotonic(
+        mut self,
+        config: SearchAfterConfig<'a>,
+        monotonic_local_rank_key: bool,
+    ) -> Self {
+        let mode = if monotonic_local_rank_key {
+            CompetitiveFloorMode::Exclusive
+        } else {
+            CompetitiveFloorMode::Inclusive
+        };
         self.search_after = Some(config);
-        self.floor_mode = CompetitiveFloorMode::Inclusive;
-        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self.floor_mode = mode;
+        self.requested_floor_mode = mode;
         self
     }
 

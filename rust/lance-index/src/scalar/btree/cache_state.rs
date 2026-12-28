@@ -901,7 +901,8 @@ mod tests {
         let mut weak_metadata = Vec::new();
         let mut total_metadata_bytes = 0usize;
         for file in &page_files {
-            let metadata = metadata_cache
+            let metadata = store
+                .scoped_metadata_cache()
                 .get_with_key(&MetadataKey(Path::from(file.as_str())))
                 .await
                 .unwrap();
@@ -2247,8 +2248,9 @@ mod tests {
             false,
             wrapper_opens.clone(),
         );
+        let lookup_size = os.size(&dir.child("page_lookup.lance")).await.unwrap();
         let omitted_files: Arc<dyn IndexStore> = Arc::new(base.clone().with_file_sizes(
-            std::collections::HashMap::from([("page_lookup.lance".to_string(), 1024)]),
+            std::collections::HashMap::from([("page_lookup.lance".to_string(), lookup_size)]),
         ));
 
         for (label, store, cache) in [

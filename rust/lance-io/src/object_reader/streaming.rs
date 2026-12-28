@@ -18,8 +18,15 @@ use crate::storage::{SnapshotGet, strong_etag};
 use crate::traits::ByteStream;
 
 // One budget bounds the entire download, including requests to reopen a failed body.
-async fn request_with_retry(request: &GetRequest, retries: &mut usize) -> StorageResult<GetResult> {
+async fn request_with_retry(
+    request: &GetRequest,
+    retries: &mut usize,
+    exact: bool,
+) -> StorageResult<GetResult> {
     loop {
+        if exact {
+            tracing::debug!("requesting admitted copy range");
+        }
         match request
             .storage
             .get_opts(&request.path, request.options.clone())
@@ -52,7 +59,7 @@ pub(super) async fn get_stream(
         }
         _ => None,
     };
-    let download = open_download(request, retries).await?;
+    let download = open_download(request, retries, None).await?;
     let Some(end) = limit.filter(|end| *end < download.remaining.end) else {
         return Ok(download.into_stream());
     };
@@ -127,12 +134,30 @@ pub async fn read_stream_with_meta(
         path: path.clone(),
         options,
     };
-    let download = open_download(request, retries).await?;
+    let download = open_download(request, retries, None).await?;
     Ok((
         download.meta.clone(),
         download.remaining.clone(),
         download.into_stream(),
     ))
+}
+
+/// Stream one admitted immutable object's exact range. Resume only using the
+/// same usable condition selected from its independent HEAD.
+pub async fn read_exact_range_stream(
+    storage: Arc<dyn StorageBackend>,
+    path: &Path,
+    options: GetOptions,
+    size: u64,
+    retries: usize,
+) -> StorageResult<ByteStream> {
+    let request = GetRequest {
+        storage,
+        path: path.clone(),
+        options,
+    };
+    let download = open_download(request, retries, Some(size)).await?;
+    Ok(download.into_stream())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -216,8 +241,12 @@ fn get_result_into_stream(result: GetResult) -> ByteStream {
 async fn open_download(
     request: GetRequest,
     mut retries: usize,
+    exact_size: Option<u64>,
 ) -> StorageResult<StreamingDownload> {
-    let result = request_with_retry(&request, &mut retries).await?;
+    let result = request_with_retry(&request, &mut retries, exact_size.is_some()).await?;
+    if let Some(size) = exact_size {
+        validate_exact_response(&request, &result, size)?;
+    }
     if request.options.extensions.get::<SnapshotGet>().is_some()
         && result.extensions.get::<SnapshotGet>().is_none()
         && result
@@ -263,7 +292,38 @@ async fn open_download(
         conditions: result.extensions.get::<ConditionalGetSupport>().copied(),
         body: get_result_into_stream(result),
         retries,
+        exact_size,
     })
+}
+
+fn validate_exact_response(
+    request: &GetRequest,
+    result: &GetResult,
+    size: u64,
+) -> StorageResult<()> {
+    let support = result.extensions.get::<ConditionalGetSupport>();
+    let matches_etag = request.options.if_match.as_deref().is_none_or(|etag| {
+        strong_etag(etag)
+            && result.meta.e_tag.as_deref() == Some(etag)
+            && support.is_none_or(|cap| cap.has_if_match)
+    });
+    let matches_version = request.options.version.as_deref().is_none_or(|version| {
+        !version.is_empty()
+            && version != "null"
+            && result.meta.version.as_deref() == Some(version)
+            && support.is_none_or(|cap| cap.has_version)
+    });
+    if result.meta.size != size
+        || request.options.range.as_ref() != Some(&result.range)
+        || !matches_etag
+        || !matches_version
+    {
+        return Err(StorageError::Precondition {
+            path: request.path.to_string(),
+            source: "response does not match the admitted size, range or generation".into(),
+        });
+    }
+    Ok(())
 }
 
 struct StreamingDownload {
@@ -273,6 +333,7 @@ struct StreamingDownload {
     conditions: Option<ConditionalGetSupport>,
     body: ByteStream,
     retries: usize,
+    exact_size: Option<u64>,
 }
 
 impl StreamingDownload {
@@ -319,20 +380,22 @@ impl StreamingDownload {
             }
             // Prefer one supported guard: some adapters return versions in metadata
             // but cannot use them as request conditions (e.g. OpenDAL GCS).
-            self.request.options.if_match = self.meta.e_tag.clone().filter(|etag| {
-                self.conditions.is_none_or(|support| support.has_if_match)
-                    && (self
-                        .request
-                        .options
-                        .extensions
-                        .get::<SnapshotGet>()
-                        .is_none()
-                        || strong_etag(etag))
-            });
-            self.request.options.version = self.meta.version.clone().filter(|_| {
-                self.request.options.if_match.is_none()
-                    && self.conditions.is_none_or(|support| support.has_version)
-            });
+            if self.exact_size.is_none() {
+                self.request.options.if_match = self.meta.e_tag.clone().filter(|etag| {
+                    self.conditions.is_none_or(|support| support.has_if_match)
+                        && (self
+                            .request
+                            .options
+                            .extensions
+                            .get::<SnapshotGet>()
+                            .is_none()
+                            || strong_etag(etag))
+                });
+                self.request.options.version = self.meta.version.clone().filter(|_| {
+                    self.request.options.if_match.is_none()
+                        && self.conditions.is_none_or(|support| support.has_version)
+                });
+            }
             if self.request.options.if_match.is_none() && self.request.options.version.is_none() {
                 // Preserve the body failure when no condition can prevent mixing objects.
                 return Err(error);
@@ -348,11 +411,20 @@ impl StreamingDownload {
             );
             // Release the failed response before opening another connection.
             self.body = stream::empty().boxed();
-            let result = match request_with_retry(&self.request, &mut self.retries).await {
+            let result = match request_with_retry(
+                &self.request,
+                &mut self.retries,
+                self.exact_size.is_some(),
+            )
+            .await
+            {
                 // Custom stores may reject conditions without advertising capabilities.
                 Err(StorageError::NotSupported { .. }) => return Err(error),
                 result => result?,
             };
+            if let Some(size) = self.exact_size {
+                validate_exact_response(&self.request, &result, size)?;
+            }
             // Also verify metadata: custom stores may ignore conditional GET options.
             if result.meta.e_tag != self.meta.e_tag
                 || result.meta.version != self.meta.version

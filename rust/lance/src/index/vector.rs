@@ -254,8 +254,9 @@ pub(crate) async fn vector_segments_row_addr_to_row_id(
             .into_iter()
             .collect::<Vec<_>>(),
         None => dataset
-            .manifest
-            .fragments
+            .table_view()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect(),
@@ -6114,5 +6115,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 5, "Should return 5 nearest neighbors");
+    }
+
+    #[tokio::test]
+    async fn test_vector_segments_row_addr_to_row_id_after_manifest_replacement() {
+        use lance_core::utils::address::RowAddress;
+
+        let batch = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(8.into()))
+            .into_batch_rows(RowCount::from(16))
+            .unwrap();
+        let mut old_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        old_ds
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let mut segment = old_ds.load_indices().await.unwrap()[0].clone();
+        segment.index_version = lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32;
+        assert!(segment.results_are_row_addrs());
+        segment.fragment_bitmap = None;
+
+        let mut new_ds = old_ds.clone();
+        new_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 2);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale ({0}).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let to_row_id = vector_segments_row_addr_to_row_id(&old_ds, &[segment])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            to_row_id(u64::from(RowAddress::new_from_parts(1, 0))),
+            Some(16)
+        );
     }
 }

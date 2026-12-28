@@ -8,7 +8,7 @@ use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
-use lance_table::transaction::Operation;
+use lance_table::transaction::{Operation, Transaction};
 use roaring::RoaringBitmap;
 
 use crate::Table;
@@ -51,6 +51,12 @@ pub trait CommitIndexHook: Send + Sync {
     /// Recover fragment coverage from a user index's files.
     async fn recover_coverage(&self, table: &Table, index: &IndexMetadata)
     -> Result<RoaringBitmap>;
+
+    /// Called once per commit, before its first attempt, with the table at
+    /// the version the transaction read. Checks an attempt would otherwise
+    /// start from scratch can be begun here, outside the retry timeout and
+    /// the first-attempt time that sizes the retry backoff.
+    async fn prepare_new_segments(&self, _read: &Table, _transaction: &Transaction) {}
 
     /// Check the segments created by the operation against the candidate
     /// manifest, resolving newly added fields and bases through that manifest.

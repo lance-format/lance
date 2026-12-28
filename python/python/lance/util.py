@@ -313,6 +313,7 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
+    dataset = _whole_dataset(dataset)
     data = (
         dataset.to_table(columns=[column])
         if sample_size is None
@@ -324,8 +325,12 @@ def validate_vector_index(
     metric = _index_metric(dataset, column)
 
     for vec in vecs:
-        # Null and NaN vectors are not indexed, so they cannot be found.
-        if vec is None or np.isnan(vec).any():
+        # Cosine also excludes zero vectors because they have no direction.
+        if (
+            vec is None
+            or np.isnan(vec).any()
+            or (metric == "cosine" and not np.any(vec))
+        ):
             total -= 1
             continue
         nearest = {
