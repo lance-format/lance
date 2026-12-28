@@ -8121,3 +8121,359 @@ async fn test_bm25_search_prepared_after_piecewise_monotonic_preserves_cold_quer
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_piecewise_monotonic_sparse_remapped_live_docs()
+-> lance_core::Result<()> {
+    // Exercise sparse remapped `live_docs` (`live_docs.len() != projection.len()`)
+    // with deletions at run starts, run ends, interior slots, and an entire dead
+    // middle run (3 raw runs collapsing to 2 live runs).
+    use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
+
+    #[derive(Debug)]
+    struct BoundaryDeleteRemapper;
+
+    #[async_trait::async_trait]
+    impl BatchRowIdRemapper for BoundaryDeleteRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids
+                .iter()
+                .map(|&raw| {
+                    // Raw addresses:
+                    //   Run 0: 100 (del: leading), 110, 120 (del: interior), 130, 140 (del: run end)
+                    //   Run 1: 50, 60, 70 (all deleted -> entire middle run dead)
+                    //   Run 2: 20 (del: run start), 30, 115, 135, 200 (del: trailing)
+                    match raw {
+                        100 | 120 | 140 | 50 | 60 | 70 | 20 | 200 => None,
+                        other => Some(other + 1000),
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_cursor_pruning_sparse_remapped");
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
+
+    let rows: Vec<(&str, &str, u64)> = vec![
+        // Raw Run 0
+        ("alpha", "beta", 100),
+        ("alpha", "beta", 110),
+        ("alpha", "gamma", 120),
+        ("alpha", "beta", 130),
+        ("alpha", "beta", 140),
+        // Raw Run 1 (entirely deleted by remapper)
+        ("alpha", "beta", 50),
+        ("alpha", "beta", 60),
+        ("alpha", "beta", 70),
+        // Raw Run 2
+        ("alpha", "beta", 20),
+        ("alpha", "gamma", 30),
+        ("alpha", "beta", 115),
+        ("alpha", "beta", 135),
+        ("alpha", "beta", 200),
+    ];
+    write_pair_partition_with_position(&store, 0, &rows, true).await;
+    write_test_metadata(
+        &store,
+        vec![0],
+        InvertedIndexParams::default().with_position(true),
+    )
+    .await;
+
+    let remapper: Arc<dyn BatchRowIdRemapper> = Arc::new(BoundaryDeleteRemapper);
+    let index =
+        InvertedIndex::load_with_remapping(store, Some(remapper), &LanceCache::no_cache()).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let oracle_params = Arc::new(FtsSearchParams::new().with_limit(Some(64)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &oracle_params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let mut oracle = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            oracle_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    oracle.sort_by(|a, b| {
+        normalize_fts_score(b.1)
+            .total_cmp(&normalize_fts_score(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    // Live remapped addresses must be exactly [1030, 1110, 1115, 1130, 1135].
+    let mut oracle_addrs: Vec<u64> = oracle.iter().map(|&(a, _)| a).collect();
+    oracle_addrs.sort_unstable();
+    assert_eq!(oracle_addrs, vec![1030, 1110, 1115, 1130, 1135]);
+
+    // Paginate 2 rows at a time and verify exact parity + cached 2-run sparse decomposition.
+    let page_params = Arc::new(FtsSearchParams::new().with_limit(Some(2)));
+    let mut after = None;
+    let mut collected = Vec::new();
+    loop {
+        let page = index
+            .bm25_search_prepared_after_with_memory(
+                prepared.clone(),
+                page_params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                Some(pool.clone()),
+                FtsSearchMemory::for_pool(&pool),
+            )
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        collected.extend_from_slice(&page.rows);
+        let &(last_addr, last_score) = page.rows.last().unwrap();
+        let len = page.rows.len();
+        drop(page);
+        if len < 2 {
+            break;
+        }
+        after = Some(FtsSearchAfter::new(
+            normalize_fts_score(last_score),
+            last_addr,
+        ));
+    }
+    assert_eq!(collected, oracle);
+
+    let (proj, _) = index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .address_projection_for_search(None, None)
+        .await?;
+    assert_eq!(proj.live_len(), 5);
+    let runs = proj
+        .monotonic_row_address_runs()
+        .expect("sparse remapped 2 runs");
+    assert_eq!(runs.runs().len(), 2);
+    assert_eq!(runs.live_address_hull(), Some((1030, 1135)));
+    assert_eq!(runs.runs()[0].lower_bound(&proj, 1111), Some(3));
+    assert_eq!(runs.runs()[1].lower_bound(&proj, 1115), Some(10));
+    assert_eq!(runs.runs()[1].lower_bound(&proj, 1136), None);
+    assert_eq!(pool.reserved(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_piecewise_monotonic_exhausted_window_memory_budget()
+-> lance_core::Result<()> {
+    // Regression for Step 2A r1: an exhausted AND sub-window on a K=2
+    // piecewise-monotonic partition MUST reserve `window_postings` backing
+    // storage before allocation, refuse cleanly under a tight pool, and leave
+    // zero leaked reservations on both refusal and success.
+    use crate::scalar::inverted::query::FtsSearchAfter;
+    use datafusion_execution::memory_pool::TrackConsumersPool;
+    use std::num::NonZeroUsize;
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_cursor_pruning_exhausted_window_mem");
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
+
+    // Disjoint terms across 2 monotonic runs so every AND sub-window is exhausted
+    // (`window_empty == true`) and returns before WAND starts.
+    let rows: Vec<(&str, &str, u64)> = vec![
+        ("alpha", "gamma", 10),
+        ("alpha", "gamma", 20),
+        ("beta", "delta", 5),
+        ("beta", "delta", 15),
+    ];
+    write_pair_partition_with_position(&store, 0, &rows, true).await;
+    write_test_metadata(
+        &store,
+        vec![0],
+        InvertedIndexParams::default().with_position(true),
+    )
+    .await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(16 << 20)).await?;
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &params,
+            Operator::And,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let cursor = Some(FtsSearchAfter::new(10.0, 6));
+
+    // Warm the index and address projection once, then measure the exact peak
+    // reservation of the exhausted-window continuation query.
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool({})", self.inner)
+        }
+    }
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "PeakPool"
+        }
+        fn grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+        fn shrink(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+    }
+
+    let warm_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let warm_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(warm_pool.clone()),
+            FtsSearchMemory::for_pool(&warm_pool),
+        )
+        .await?;
+    assert!(warm_page.is_empty());
+    drop(warm_page);
+    assert_eq!(warm_pool.reserved(), 0);
+
+    // Measure exact peak on a warm exhausted-window query; peak MUST include
+    // `window_postings` (`2 * size_of::<PostingIterator>()`), succeed at exact
+    // `peak`, and refuse cleanly at `peak - 1` with zero leaked reservations.
+    let probe = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(64 << 20),
+        peak: AtomicUsize::new(0),
+    });
+    let probe_pool: Arc<dyn MemoryPool> = probe.clone();
+    let probe_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(probe_pool.clone()),
+            FtsSearchMemory::for_pool(&probe_pool),
+        )
+        .await?;
+    assert!(probe_page.is_empty());
+    drop(probe_page);
+    assert_eq!(probe_pool.reserved(), 0);
+
+    let peak = probe.peak.load(Ordering::Relaxed);
+    let min_window_postings_bytes =
+        2 * std::mem::size_of::<crate::scalar::inverted::wand::PostingIterator>();
+    assert!(
+        peak >= min_window_postings_bytes,
+        "expected exhausted sub-window peak ({peak}) to include window_postings ({min_window_postings_bytes} bytes)"
+    );
+
+    let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(peak));
+    let exact_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(exact_pool.clone()),
+            FtsSearchMemory::for_pool(&exact_pool),
+        )
+        .await?;
+    assert!(exact_page.is_empty());
+    drop(exact_page);
+    assert_eq!(exact_pool.reserved(), 0);
+
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        GreedyMemoryPool::new(peak - 1),
+        NonZeroUsize::new(8).unwrap(),
+    ));
+    let err = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            params.clone(),
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(tight_pool.clone()),
+            FtsSearchMemory::for_pool(&tight_pool),
+        )
+        .await
+        .expect_err("exhausted AND sub-window must refuse when pool is 1 byte below peak");
+    assert!(
+        err.to_string().contains("Resources exhausted")
+            || err.to_string().contains("Failed to allocate"),
+        "expected memory-budget refusal, got: {err}"
+    );
+    assert_eq!(tight_pool.reserved(), 0);
+
+    Ok(())
+}

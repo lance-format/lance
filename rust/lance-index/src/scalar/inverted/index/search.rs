@@ -2349,6 +2349,7 @@ impl InvertedIndex {
                                         drop(candidate_memory);
                                         if phase_limit == 0 || runs.runs().is_empty() {
                                             drop(postings);
+                                            drop(idf_by_position);
                                             drop(idf_memory);
                                             FtsSearchResults::with_capacity(0, memory.as_deref())?
                                         } else {
@@ -2446,6 +2447,19 @@ impl InvertedIndex {
                                                     if win_start >= win_end {
                                                         return Ok(());
                                                     }
+                                                    let window_postings_memory = memory
+                                                        .as_deref()
+                                                        .map(FtsSearchMemory::reservation);
+                                                    let postings_vec_bytes = seeds
+                                                        .len()
+                                                        .saturating_mul(std::mem::size_of::<
+                                                            PostingIterator,
+                                                        >(
+                                                        ));
+                                                    reserve_bytes(
+                                                        window_postings_memory.as_ref(),
+                                                        postings_vec_bytes,
+                                                    )?;
                                                     let mut window_postings =
                                                         Vec::with_capacity(seeds.len());
                                                     for seed in &seeds {
@@ -2471,8 +2485,28 @@ impl InvertedIndex {
                                                         }
                                                     };
                                                     if window_empty {
+                                                        drop(window_postings);
+                                                        drop(window_postings_memory);
                                                         return Ok(());
                                                     }
+                                                    // Cover the transient conversion overlap inside
+                                                    // `Wand::new`, where `window_postings` coexists
+                                                    // with newly boxed iterators and `head`/`lead`
+                                                    // buffers before `Wand::with_memory` runs.
+                                                    let wand_new_overlap_bytes = postings_vec_bytes
+                                                        .saturating_add(
+                                                            seeds
+                                                                .len()
+                                                                .next_power_of_two()
+                                                                .saturating_mul(
+                                                                    std::mem::size_of::<usize>()
+                                                                        * 4,
+                                                                ),
+                                                        );
+                                                    reserve_bytes(
+                                                        window_postings_memory.as_ref(),
+                                                        wand_new_overlap_bytes,
+                                                    )?;
                                                     let window_min_addr =
                                                         u32::try_from(win_start).ok().and_then(
                                                             |d| {
@@ -2515,6 +2549,7 @@ impl InvertedIndex {
                                                             memory.as_deref(),
                                                             window_candidate_memory.as_ref(),
                                                         )?;
+                                                    drop(window_postings_memory);
                                                     let window_scored =
                                                         rescore_candidates_slice_with_memory(
                                                             &idf_by_position,
@@ -2711,10 +2746,18 @@ impl InvertedIndex {
                                                 };
 
                                             // Phase A: docs with `_rowaddr > cursor.row_addr`
-                                            // across all monotonic runs.
+                                            // across all monotonic runs. Inline capacity equals
+                                            // `MAX_MONOTONIC_ADDRESS_RUNS` so it never spills to
+                                            // an unaccounted heap buffer.
                                             let next_after_cursor = cursor.row_addr.checked_add(1);
-                                            let mut split_by_run: SmallVec<[Option<u64>; 8]> =
-                                                SmallVec::with_capacity(runs.runs().len());
+                                            debug_assert!(
+                                                runs.runs().len()
+                                                    <= crate::scalar::inverted::documents::MAX_MONOTONIC_ADDRESS_RUNS
+                                            );
+                                            let mut split_by_run: SmallVec<
+                                                [Option<u64>;
+                                                    crate::scalar::inverted::documents::MAX_MONOTONIC_ADDRESS_RUNS],
+                                            > = SmallVec::new();
                                             for run in runs.runs() {
                                                 let split = next_after_cursor.and_then(|next| {
                                                     run.lower_bound(&address_projection, next)
@@ -2762,6 +2805,7 @@ impl InvertedIndex {
 
                                             drop(seeds);
                                             drop(seed_memory);
+                                            drop(idf_by_position);
                                             drop(idf_memory);
                                             let (merged_rows, merged_mem) =
                                                 merged_topk.into_parts();
