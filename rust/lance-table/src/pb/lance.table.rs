@@ -883,37 +883,6 @@ impl ::prost::Name for FragmentDomainRoot {
         "/lance.table.FragmentDomainRoot".into()
     }
 }
-/// Conservative range of stable row IDs introduced by a leaf or delta pack.
-///
-/// Covers the row ID sequence of every DataFragment stored or upserted there,
-/// including rows that are soft-deleted. The range may be wider than the actual
-/// IDs but must never exclude one.
-///
-/// An absent RowIdBounds means the range is unknown (including on tables without
-/// stable row IDs) and readers must not skip the leaf or pack. On tables with
-/// stable row IDs, a present RowIdBounds with neither field set means the leaf
-/// or pack introduces no row IDs (for example, a removal-only or deletion-only
-/// delta pack); on tables without stable row IDs, row_id_bounds is absent.
-/// Setting only one field is corrupt.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct RowIdBounds {
-    /// Inclusive lowest stable row ID.
-    #[prost(uint64, optional, tag = "1")]
-    pub min_row_id: ::core::option::Option<u64>,
-    /// Inclusive highest stable row ID. Must be >= min_row_id.
-    #[prost(uint64, optional, tag = "2")]
-    pub max_row_id: ::core::option::Option<u64>,
-}
-impl ::prost::Name for RowIdBounds {
-    const NAME: &'static str = "RowIdBounds";
-    const PACKAGE: &'static str = "lance.table";
-    fn full_name() -> ::prost::alloc::string::String {
-        "lance.table.RowIdBounds".into()
-    }
-    fn type_url() -> ::prost::alloc::string::String {
-        "/lance.table.RowIdBounds".into()
-    }
-}
 /// Reference to one external L2 fragment base pack (`_meta/sst/<id>.sst`).
 ///
 /// L2 fragment base packs omit the in-pack leaf directory (`directory_length = 0`
@@ -976,9 +945,6 @@ pub struct FragmentDeltaPackRef {
     /// Enables 1-RTT cold footer range reads.
     #[prost(uint32, tag = "6")]
     pub footer_size_bytes: u32,
-    /// Stable row IDs introduced by upserts in this pack. Absent means unknown.
-    #[prost(message, optional, tag = "7")]
-    pub row_id_bounds: ::core::option::Option<RowIdBounds>,
 }
 impl ::prost::Name for FragmentDeltaPackRef {
     const NAME: &'static str = "FragmentDeltaPackRef";
@@ -1015,9 +981,6 @@ pub struct FragmentLeafPointer {
     /// Exact sum of visible rows across all fragments in this leaf.
     #[prost(uint64, tag = "6")]
     pub leaf_visible_rows: u64,
-    /// Stable row IDs held by fragments in this leaf. Absent means unknown.
-    #[prost(message, optional, tag = "7")]
-    pub row_id_bounds: ::core::option::Option<RowIdBounds>,
 }
 impl ::prost::Name for FragmentLeafPointer {
     const NAME: &'static str = "FragmentLeafPointer";
@@ -1465,9 +1428,6 @@ pub struct FragmentDeltaLeafEntry {
     /// Signed net visible-row change summed across all actions in this leaf.
     #[prost(sint64, tag = "5")]
     pub visible_rows_delta: i64,
-    /// Stable row IDs introduced by upserts in this leaf. Absent means unknown.
-    #[prost(message, optional, tag = "6")]
-    pub row_id_bounds: ::core::option::Option<RowIdBounds>,
 }
 impl ::prost::Name for FragmentDeltaLeafEntry {
     const NAME: &'static str = "FragmentDeltaLeafEntry";

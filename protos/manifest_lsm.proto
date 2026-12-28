@@ -167,27 +167,6 @@ message FragmentDomainRoot {
   bytes live_fragment_ids = 6;
 }
 
-/* Conservative range of stable row IDs introduced by a leaf or delta pack.
- *
- * Covers the row ID sequence of every DataFragment stored or upserted there,
- * including rows that are soft-deleted. The range may be wider than the actual
- * IDs but must never exclude one.
- *
- * An absent RowIdBounds means the range is unknown (including on tables without
- * stable row IDs) and readers must not skip the leaf or pack. On tables with
- * stable row IDs, a present RowIdBounds with neither field set means the leaf
- * or pack introduces no row IDs (for example, a removal-only or deletion-only
- * delta pack); on tables without stable row IDs, row_id_bounds is absent.
- * Setting only one field is corrupt.
- */
-message RowIdBounds {
-  // Inclusive lowest stable row ID.
-  optional uint64 min_row_id = 1;
-
-  // Inclusive highest stable row ID. Must be >= min_row_id.
-  optional uint64 max_row_id = 2;
-}
-
 /* Reference to one external L2 fragment base pack (`_meta/sst/<id>.sst`).
  *
  * L2 fragment base packs omit the in-pack leaf directory (`directory_length = 0`
@@ -241,9 +220,6 @@ message FragmentDeltaPackRef {
    * Enables 1-RTT cold footer range reads.
    */
   uint32 footer_size_bytes = 6;
-
-  // Stable row IDs introduced by upserts in this pack. Absent means unknown.
-  RowIdBounds row_id_bounds = 7;
 }
 
 /* Entry in FragmentDomainRoot.l2_leaves pointing to one Arrow IPC leaf stream
@@ -270,9 +246,6 @@ message FragmentLeafPointer {
 
   // Exact sum of visible rows across all fragments in this leaf.
   uint64 leaf_visible_rows = 6;
-
-  // Stable row IDs held by fragments in this leaf. Absent means unknown.
-  RowIdBounds row_id_bounds = 7;
 }
 
 /* Metadata root for the index domain.
@@ -524,9 +497,6 @@ message FragmentDeltaLeafEntry {
 
   // Signed net visible-row change summed across all actions in this leaf.
   sint64 visible_rows_delta = 5;
-
-  // Stable row IDs introduced by upserts in this leaf. Absent means unknown.
-  RowIdBounds row_id_bounds = 6;
 }
 
 /* Leaf directory stored Zstandard-compressed inside index base and index delta
