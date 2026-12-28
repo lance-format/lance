@@ -5732,10 +5732,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, lance_core::Error::DatasetNotFound { .. }),
+            matches!(error, lance_core::Error::VersionNotFound { .. }),
             "unexpected missing-version error: {error:?}"
         );
-        assert!(error.to_string().contains("not found"));
+        assert!(error.to_string().contains("does not exist"));
 
         let reloaded_version = match access {
             ManifestAccess::Get => wrapper.get().await.unwrap().version().version,

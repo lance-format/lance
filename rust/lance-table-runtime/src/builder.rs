@@ -949,7 +949,12 @@ impl TableBuilder {
         } else {
             version_number
         };
-        let table = Self::load_by_uri_impl(
+        // Kept for the missing-version check below: whether the dataset exists
+        // at all is decided against its latest manifest.
+        let probe_storage = storage.clone();
+        let probe_base_path = base_path.clone();
+        let probe_commit_handler = commit_handler.clone();
+        let table = match Self::load_by_uri_impl(
             session,
             manifest,
             self.manifest_naming_scheme,
@@ -963,7 +968,38 @@ impl TableBuilder {
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
             self.allow_external_blob_outside_bases,
         )
-        .await?;
+        .await
+        {
+            Ok(table) => table,
+            // A version that is missing from a dataset that exists is a missing
+            // version, not a missing dataset. A caller that treats
+            // `DatasetNotFound` as "the dataset does not exist" (for example an
+            // open-or-create path) would otherwise report an existing dataset as
+            // absent. `DatasetNotFound` stays reserved for a dataset that is not
+            // there at all.
+            Err(e @ Error::DatasetNotFound { .. }) if version_number.is_some() => {
+                // The dataset exists when its latest manifest is located and
+                // present. A handler may report a location for a manifest that
+                // was never written, so the path is checked too.
+                let dataset_exists = match probe_commit_handler
+                    .resolve_latest_location(&probe_base_path, &probe_storage)
+                    .await
+                {
+                    Ok(latest) => probe_storage.exists(&latest.path).await.unwrap_or(false),
+                    Err(_) => false,
+                };
+                if dataset_exists {
+                    return Err(Error::VersionNotFound {
+                        message: format!(
+                            "version {} does not exist",
+                            Ref::Version(branch.clone(), version_number)
+                        ),
+                    });
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
 
         if managed_store_active {
             // The base path was qualified above, so the loaded manifest must
@@ -989,11 +1025,14 @@ impl TableBuilder {
                     .await;
             }
         }
-        if let Some(version_number) = version_number
-            && version_number != table.manifest.version
+        if let Some(version) = version_number
+            && version != table.manifest.version
         {
             return Err(Error::VersionNotFound {
-                message: format!("version {} not found", version_number),
+                message: format!(
+                    "version {} does not exist",
+                    Ref::Version(branch, Some(version))
+                ),
             });
         }
         Ok(table)

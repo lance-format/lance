@@ -499,7 +499,11 @@ pub(super) async fn validate_staged_coverage_record(
                 Some(read) => read.clone(),
                 None => match dataset.checkout_version(record.snapshot_version).await {
                     Ok(built) => built,
-                    Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
+                    Err(
+                        Error::DatasetNotFound { .. }
+                        | Error::NotFound { .. }
+                        | Error::VersionNotFound { .. },
+                    ) => {
                         return Ok(None);
                     }
                     Err(error) => return Err(error),

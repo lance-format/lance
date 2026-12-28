@@ -1551,7 +1551,11 @@ async fn unverified_coverage(
         Some(read) => Some(read.clone()),
         None => match dataset.checkout_version(segment.dataset_version).await {
             Ok(built) => Some(built),
-            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+            Err(
+                Error::DatasetNotFound { .. }
+                | Error::NotFound { .. }
+                | Error::VersionNotFound { .. },
+            ) => None,
             Err(error) => return Err(error),
         },
     };
@@ -2708,7 +2712,11 @@ pub(crate) async fn prune_stale_segment_coverage(
             Ok(historical) => historical,
             // Cleaned up: nothing the segments built there cover can be shown
             // unchanged, so they cover nothing and those rows are scanned.
-            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
+            Err(
+                Error::DatasetNotFound { .. }
+                | Error::NotFound { .. }
+                | Error::VersionNotFound { .. },
+            ) => {
                 for segment in segments
                     .iter_mut()
                     .filter(|segment| segment.dataset_version() == version)

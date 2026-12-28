@@ -7452,7 +7452,7 @@ async fn test_branch() {
         .load()
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::DatasetNotFound { .. }), "{err}");
+    assert!(matches!(err, Error::VersionNotFound { .. }), "{err}");
     assert!(err.to_string().contains("feature/nathan/branch3"), "{err}");
 
     // From the branch's own directory, an older version of that branch is checked out on it.
@@ -9017,4 +9017,56 @@ async fn test_restore_with_transaction_properties() {
     let txn2 = v2.read_transaction().await.unwrap().unwrap();
     assert_eq!(txn2.transaction_properties.as_deref(), Some(&props2));
     assert_eq!(v2.count_rows(None).await.unwrap(), 2);
+}
+
+/// Checking out a version that does not exist on a dataset that does is a missing version, not a
+/// missing dataset: a caller that treats `DatasetNotFound` as "the table does not exist" would
+/// report an existing table as absent (for example an open-or-create path taking the create
+/// branch). Other refs that resolve the same version already return `VersionNotFound`.
+#[tokio::test]
+async fn test_checkout_missing_version_is_version_not_found() {
+    let dir = TempDir::default();
+    let uri = dir.std_path().join("t");
+    let mut dataset = Dataset::write(id_rows(0, 2), uri.to_str().unwrap(), None)
+        .await
+        .unwrap();
+
+    let assert_version_not_found = |error: Error, expected_message: &str| match &error {
+        Error::VersionNotFound { message } => {
+            assert_eq!(message, expected_message, "{error}");
+        }
+        other => panic!("expected VersionNotFound, got {other:?}"),
+    };
+
+    let error = dataset.checkout_version(99).await.unwrap_err();
+    assert_version_not_found(error, "version main:99 does not exist");
+
+    let dataset = dataset.create_branch("exp", 1, None).await.unwrap();
+    let error = dataset.checkout_version(("exp", 99)).await.unwrap_err();
+    assert_version_not_found(error, "version exp:99 does not exist");
+
+    let error = DatasetBuilder::from_uri(uri.to_str().unwrap())
+        .with_version(99)
+        .load()
+        .await
+        .unwrap_err();
+    assert_version_not_found(error, "version main:99 does not exist");
+    let error = DatasetBuilder::from_uri(uri.to_str().unwrap())
+        .with_branch("exp", Some(99))
+        .load()
+        .await
+        .unwrap_err();
+    assert_version_not_found(error, "version exp:99 does not exist");
+
+    // The dataset itself not existing is still DatasetNotFound.
+    let missing_uri = dir.std_path().join("missing");
+    let error = DatasetBuilder::from_uri(missing_uri.to_str().unwrap())
+        .with_version(99)
+        .load()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::DatasetNotFound { .. }),
+        "with_version(99) on a missing dataset: {error}"
+    );
 }

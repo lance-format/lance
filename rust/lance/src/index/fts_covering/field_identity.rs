@@ -145,7 +145,13 @@ async fn verify_lineage(
     }
     let built = match dataset.checkout_version(source).await {
         Ok(snapshot) => snapshot,
-        Err(e) if e.is_not_found() || matches!(e, Error::DatasetNotFound { .. }) => {
+        Err(e)
+            if e.is_not_found()
+                || matches!(
+                    e,
+                    Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }
+                ) =>
+        {
             return Ok(FieldBinding::Unverified);
         }
         Err(e) => return Err(e),

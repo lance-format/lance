@@ -67,9 +67,9 @@ async fn identities(dataset: &Dataset) -> Result<BTreeMap<i32, (u64, u64)>> {
 
 async fn assert_removed_version(dataset: &Dataset, version: u64) {
     let error = dataset.checkout_version(version).await.unwrap_err();
-    let expected_path = format!("_versions/{version}.manifest");
+    let expected = format!("version main:{version} does not exist");
     assert!(
-        matches!(&error, Error::DatasetNotFound { path, .. } if path.ends_with(&expected_path)),
+        matches!(&error, Error::VersionNotFound { message } if message == &expected),
         "{error}"
     );
 }

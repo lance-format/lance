@@ -587,7 +587,7 @@ impl<'a> TableView<'a> {
             )
             .await?
         } else {
-            let (manifest, _) = Table::get_manifest_with_tail(
+            let loaded = Table::get_manifest_with_tail(
                 &self.state.storage,
                 &mut manifest_location,
                 &new_location.uri,
@@ -595,7 +595,24 @@ impl<'a> TableView<'a> {
                 None,
                 cleanup_observer.unwrap_or(|| {}),
             )
-            .await?;
+            .await;
+            // An explicit version that is not on disk is a missing version, not a
+            // missing dataset: a caller that treats `DatasetNotFound` as "the table
+            // does not exist" would otherwise report an existing table as absent (for
+            // example an open-or-create path taking the create branch). Other refs
+            // that resolve the same version already return `VersionNotFound`.
+            let loaded = match (loaded, version_number) {
+                (Err(Error::DatasetNotFound { .. }), Some(version)) => {
+                    return Err(Error::VersionNotFound {
+                        message: format!(
+                            "version {} does not exist",
+                            refs::Ref::Version(standardized_branch.clone(), Some(version))
+                        ),
+                    });
+                }
+                (loaded, _) => loaded,
+            };
+            let (manifest, _) = loaded?;
             (manifest, None)
         };
 
