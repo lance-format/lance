@@ -1324,7 +1324,13 @@ impl MergeInsertJob {
         let plan = planner
             .create_physical_plan(&logical_plan, &budget.session_ctx.state())
             .await?;
-        let plan = widen_join_dictionaries(plan)?;
+        // A V1 file stores keys into the one dictionary of its column, so the keys
+        // of the rows that the merge carries over must stay as they are.
+        let plan = if self.params.write_version(&self.dataset) == ConcreteFileVersion::V1 {
+            plan
+        } else {
+            widen_join_dictionaries(plan)?
+        };
 
         Ok(PlannedMerge {
             plan,

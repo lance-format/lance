@@ -2156,6 +2156,73 @@ async fn test_merge_insert_joins_more_dictionary_values_than_keys(
     assert_eq!(actual, expected);
 }
 
+/// A legacy file stores keys into the dictionary of its column. A merge whose
+/// source omits that column must write the keys of the updated rows as they are.
+#[tokio::test]
+async fn test_merge_insert_keeps_omitted_legacy_dictionary_values() {
+    let tag_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("tag", tag_type.clone(), true),
+        Field::new("score", DataType::Int32, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3])),
+            arrow_cast::cast(&StringArray::from(vec!["a", "b", "c"]), &tag_type).unwrap(),
+            Arc::new(Int32Array::from(vec![0, 0, 0])),
+        ],
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let source = record_batch!(("id", Int32, [2]), ("score", Int32, [1])).unwrap();
+    let (merged, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+
+    let batches = merged
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    for batch in batches {
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let tags = arrow_cast::cast(&batch["tag"], &DataType::Utf8).unwrap();
+        let scores = batch["score"].as_primitive::<Int32Type>();
+        for (row, tag) in tags.as_string::<i32>().iter().enumerate() {
+            actual.push((ids.value(row), tag.unwrap().to_string(), scores.value(row)));
+        }
+    }
+    actual.sort();
+    let expected = [(1, "a", 0), (2, "b", 1), (3, "c", 0)];
+    assert_eq!(
+        actual,
+        expected.map(|(id, tag, score)| (id, tag.to_string(), score))
+    );
+}
+
 /// The file options of `with_params` reach every path that writes new
 /// rows: with one row per file, three inserted rows make three fragments.
 #[rstest::rstest]
