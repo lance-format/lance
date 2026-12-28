@@ -22,8 +22,8 @@ import java.util.Optional;
 /**
  * Optional configuration for a {@link ShardWriter}.
  *
- * <p>Every value is optional; unset values fall back to the Lance default writer configuration. Use
- * the {@code with*} methods to build a configuration, then pass it to {@link
+ * <p>Unset values inherit the table defaults, then the Lance defaults. Tables initialized before
+ * writer defaults were applied keep the Lance defaults. Pass the configuration to {@link
  * org.lance.Dataset#memWalWriter} or {@link InitializeMemWalParams#withWriterConfigDefaults}.
  */
 public class ShardWriterConfig {
@@ -53,7 +53,10 @@ public class ShardWriterConfig {
     return this;
   }
 
-  /** Maximum interval between WAL flushes, in milliseconds. */
+  /**
+   * Maximum interval between WAL flushes, in milliseconds. Must be between 1 and 60000; opening the
+   * writer fails otherwise.
+   */
   public ShardWriterConfig withMaxWalFlushIntervalMs(long maxWalFlushIntervalMs) {
     Preconditions.checkArgument(
         maxWalFlushIntervalMs >= 0,

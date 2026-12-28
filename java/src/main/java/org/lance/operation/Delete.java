@@ -76,6 +76,11 @@ public class Delete implements Operation {
         && Objects.equals(predicate, that.predicate);
   }
 
+  @Override
+  public int hashCode() {
+    return Objects.hash(updatedFragments, deletedFragmentIds, predicate);
+  }
+
   public static class Builder {
     private List<FragmentMetadata> updatedFragments = Collections.emptyList();
     private List<Long> deletedFragmentIds = Collections.emptyList();

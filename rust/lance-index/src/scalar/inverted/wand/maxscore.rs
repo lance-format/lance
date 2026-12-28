@@ -137,25 +137,66 @@ pub(super) struct MaxScoreClause {
 /// Per-window score/frequency accumulator for the bulk MAXSCORE path. Slot i
 /// covers doc id `window_min + i`; `freqs` is laid out doc-major as `u16`
 /// (with `u16::MAX` spilling to `overflow_freqs`) to halve cache footprint on
-/// high-clause OR queries.
+/// high-clause OR queries. A per-slot `touched` bitmask records which clauses
+/// wrote to each slot in the current inner window so `clear_slot` never zeroes
+/// `freqs` and survivors iterate only touched clauses.
 struct WindowAccumulator {
     scores: Vec<f32>,
     freqs: Vec<u16>,
+    touched: Vec<u64>,
+    mask_words: usize,
     overflow_freqs: SmallVec<[(usize, u32); 4]>,
     words: Vec<u64>,
     num_clauses: usize,
     memory: Option<MemoryReservation>,
 }
 
+struct TouchedFreqIter<'a> {
+    acc: &'a WindowAccumulator,
+    start: usize,
+    mstart: usize,
+    word_idx: usize,
+    current_word: u64,
+}
+
+impl Iterator for TouchedFreqIter<'_> {
+    type Item = (usize, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.current_word != 0 {
+                let bit = self.current_word.trailing_zeros() as usize;
+                self.current_word &= self.current_word - 1;
+                let clause_idx = (self.word_idx << 6) | bit;
+                let freq = self.acc.read_freq(self.start + clause_idx);
+                if freq > 0 {
+                    return Some((clause_idx, freq));
+                }
+                continue;
+            }
+            self.word_idx += 1;
+            if self.word_idx >= self.acc.mask_words {
+                return None;
+            }
+            self.current_word = self.acc.touched[self.mstart + self.word_idx];
+        }
+    }
+}
+
 impl WindowAccumulator {
     fn new(num_clauses: usize, memory: Option<&FtsSearchMemory>) -> Result<Self> {
         let memory = memory.map(FtsSearchMemory::reservation);
-        let bytes = MAXSCORE_INNER_WINDOW * (size_of::<f32>() + num_clauses * size_of::<u16>())
+        let mask_words = num_clauses.div_ceil(64).max(1);
+        let bytes = MAXSCORE_INNER_WINDOW
+            * (size_of::<f32>() + num_clauses * size_of::<u16>() + mask_words * size_of::<u64>())
             + MAXSCORE_INNER_WINDOW / 64 * size_of::<u64>();
         reserve_bytes(memory.as_ref(), bytes)?;
         Ok(Self {
             scores: vec![0.0; MAXSCORE_INNER_WINDOW],
             freqs: vec![0; num_clauses * MAXSCORE_INNER_WINDOW],
+            touched: vec![0; MAXSCORE_INNER_WINDOW * mask_words],
+            mask_words,
             overflow_freqs: SmallVec::new(),
             words: vec![0; MAXSCORE_INNER_WINDOW / 64],
             num_clauses,
@@ -175,13 +216,17 @@ impl WindowAccumulator {
             reserve_smallvec(&mut self.overflow_freqs, 1, self.memory.as_ref())?;
             self.overflow_freqs.push((idx, freq));
         }
+        if self.mask_words == 1 {
+            self.touched[slot] |= 1u64 << clause_idx;
+        } else {
+            self.touched[slot * self.mask_words + (clause_idx >> 6)] |= 1u64 << (clause_idx & 63);
+        }
         self.words[slot >> 6] |= 1u64 << (slot & 63);
         Ok(())
     }
 
     #[inline]
-    fn clause_freq(&self, clause_idx: usize, slot: usize) -> u32 {
-        let idx = slot * self.num_clauses + clause_idx;
+    fn read_freq(&self, idx: usize) -> u32 {
         let freq = self.freqs[idx];
         if freq < u16::MAX {
             u32::from(freq)
@@ -195,12 +240,29 @@ impl WindowAccumulator {
     }
 
     #[inline]
+    fn iter_touched(&self, slot: usize) -> TouchedFreqIter<'_> {
+        let mstart = slot * self.mask_words;
+        TouchedFreqIter {
+            acc: self,
+            start: slot * self.num_clauses,
+            mstart,
+            word_idx: 0,
+            current_word: self.touched[mstart],
+        }
+    }
+
+    #[inline]
     fn clear_slot(&mut self, slot: usize) {
         self.scores[slot] = 0.0;
-        let start = slot * self.num_clauses;
-        let end = start + self.num_clauses;
-        self.freqs[start..end].fill(0);
+        if self.mask_words == 1 {
+            self.touched[slot] = 0;
+        } else {
+            let mstart = slot * self.mask_words;
+            self.touched[mstart..mstart + self.mask_words].fill(0);
+        }
         if !self.overflow_freqs.is_empty() {
+            let start = slot * self.num_clauses;
+            let end = start + self.num_clauses;
             self.overflow_freqs
                 .retain(|entry| entry.0 < start || entry.0 >= end);
         }
@@ -246,7 +308,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut soa_scratch = MaxScoreSoaScratch::new();
+        let mut soa_scratch = MaxScoreSoaScratch::with_query_terms(num_query_terms);
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         if let Some(scratch) = &self.scratch {
             scratch.shrink(head_bytes);
@@ -444,7 +506,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         essential_term,
                         essential_weight,
                         essential_window_bound,
-                        num_query_terms,
                         total_non_essential_bound,
                         total_sum_upper_bound_factor,
                         norm_k_ref,
@@ -469,6 +530,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let essential_term = posting.term_index();
                 let essential_weight = posting.query_weight;
                 let sole_query_clause = non_essential.is_empty();
+                let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
 
                 macro_rules! consider_candidate {
                     ($doc:expr, $freq:expr) => {{
@@ -504,9 +566,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 self.documents.document_key_for_doc_id(doc as u32)
                             {
                                 let mut total = score;
-                                let mut scores_by_query_rank = SmallVec::<[f32; 8]>::new();
                                 if !sole_query_clause {
-                                    scores_by_query_rank.resize(num_query_terms, 0.0);
+                                    scores_by_query_rank.fill(0.0);
                                     scores_by_query_rank[essential_query_rank] = score;
                                 }
                                 let mut rejected = false;
@@ -557,7 +618,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                         score
                                     } else {
                                         scores_by_query_rank
-                                            .into_iter()
+                                            .iter()
+                                            .copied()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
                                     if self.threshold <= 0.0
@@ -740,7 +802,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         essential_term,
                         essential_weight,
                         essential_window_bound,
-                        num_query_terms,
                         total_non_essential_bound,
                         total_sum_upper_bound_factor,
                         norm_k_ref,
@@ -779,6 +840,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
                 // Drain candidates in doc order, completing them with the
                 // non-essential clauses ordered by descending bound.
+                let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
                 for word_idx in 0..acc.words.len() {
                     let mut word = acc.words[word_idx];
                     if word == 0 {
@@ -820,9 +882,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let mut doc_length_cell: Option<u32> = None;
                         let needs_canonical_rescore =
                             first_essential != 0 || !clauses_in_query_order;
-                        let mut scores_by_query_rank = SmallVec::<[f32; 8]>::new();
                         if needs_canonical_rescore {
-                            scores_by_query_rank.resize(num_query_terms, 0.0);
+                            scores_by_query_rank.fill(0.0);
                         }
                         let mut rejected = false;
                         for i in (0..first_essential).rev() {
@@ -876,12 +937,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 // f32 fold. Avoid rescoring exhaustive hits.
                                 score
                             } else {
-                                for (i, clause) in clauses.iter().enumerate().skip(first_essential)
-                                {
-                                    let freq = acc.clause_freq(i, slot);
-                                    if freq == 0 {
-                                        continue;
-                                    }
+                                for (i, freq) in acc.iter_touched(slot) {
+                                    let clause = &clauses[i];
                                     let contribution = match norm_addend {
                                         Some(addend) => {
                                             clause.posting.query_weight
@@ -895,6 +952,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 }
                                 scores_by_query_rank
                                     .iter()
+                                    .copied()
                                     .fold(0.0_f32, |sum, contribution| sum + contribution)
                             };
                             if self.threshold > 0.0
@@ -903,22 +961,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 acc.clear_slot(slot);
                                 continue;
                             }
+                            let non_essential_freqs =
+                                clauses[..first_essential].iter().filter_map(|clause| {
+                                    clause.posting.doc().and_then(|d| {
+                                        (d.doc_id() == doc)
+                                            .then(|| (clause.posting.term_index(), d.frequency()))
+                                    })
+                                });
+                            let essential_freqs = acc
+                                .iter_touched(slot)
+                                .map(|(i, freq)| (clauses[i].posting.term_index(), freq));
                             if candidates.insert(
                                 ScoredDoc::new(document_key, score),
                                 doc_length,
                                 doc,
-                                clauses.iter().enumerate().filter_map(|(i, clause)| {
-                                    if i >= first_essential {
-                                        let freq = acc.clause_freq(i, slot);
-                                        (freq > 0).then(|| (clause.posting.term_index(), freq))
-                                    } else {
-                                        clause.posting.doc().and_then(|d| {
-                                            (d.doc_id() == doc).then(|| {
-                                                (clause.posting.term_index(), d.frequency())
-                                            })
-                                        })
-                                    }
-                                }),
+                                non_essential_freqs.chain(essential_freqs),
                             )? && let Some(kth) = candidates.kth_score_if_full()
                             {
                                 self.update_threshold(kth, params.wand_factor);
@@ -1005,7 +1062,28 @@ fn bulk_bm25_tf(
     }
 }
 
-/// Lucene `DocAndScoreAccBuffer`: SoA vectors reused across essential blocks.
+/// Sum 1..=3 `(query_rank, score)` pairs with distinct `query_rank`s in
+/// canonical ascending `query_rank` order, folding from `+0.0_f32` so the
+/// IEEE-754 result is bit-identical to zero-initializing a
+/// `num_query_terms`-wide buffer and folding left-to-right.
+#[inline]
+fn canonical_small_score_sum(terms: &mut [(usize, f32)]) -> f32 {
+    for i in 1..terms.len() {
+        let mut j = i;
+        while j > 0 && terms[j - 1].0 > terms[j].0 {
+            terms.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    debug_assert!(
+        terms.windows(2).all(|w| w[0].0 < w[1].0),
+        "canonical_small_score_sum requires distinct query_rank entries"
+    );
+    terms.iter().fold(0.0_f32, |sum, &(_, score)| sum + score)
+}
+
+/// Lucene `DocAndScoreAccBuffer`: SoA vectors reused across essential blocks,
+/// plus `scores_by_query_rank` reused by `maxscore_search` canonical rescoring.
 pub(super) struct MaxScoreSoaScratch {
     docs: Vec<u64>,
     ess_scores: Vec<f32>,
@@ -1016,6 +1094,7 @@ pub(super) struct MaxScoreSoaScratch {
     opt_s: [Vec<f32>; 2],
     opt_f: [Vec<u32>; 2],
     partial: Vec<f32>,
+    scores_by_query_rank: SmallVec<[f32; 16]>,
 }
 
 impl MaxScoreSoaScratch {
@@ -1030,9 +1109,14 @@ impl MaxScoreSoaScratch {
                 + self.opt_s.iter().map(Vec::capacity).sum::<usize>()
                 + self.opt_f.iter().map(Vec::capacity).sum::<usize>())
                 * size_of::<u32>()
+            + if self.scores_by_query_rank.spilled() {
+                self.scores_by_query_rank.capacity() * size_of::<f32>()
+            } else {
+                0
+            }
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn with_query_terms(num_query_terms: usize) -> Self {
         // One decompressed posting block is the largest chunk
         // `take_docs_one_block_upto` can hand over, so sizing to it keeps the
         // dense case off the allocator's path.
@@ -1052,6 +1136,7 @@ impl MaxScoreSoaScratch {
                 Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             ],
             partial: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
+            scores_by_query_rank: SmallVec::from_elem(0.0, num_query_terms),
         }
     }
 }
@@ -1081,6 +1166,9 @@ impl PostingIterator {
             }
             return;
         }
+        // Give each frequency slice the same extent as its doc IDs so
+        // the merge can check both arrays with a single index per side.
+        let out_freqs = &mut out_freqs[..docs.len()];
         let shift = match &self.list {
             PostingList::Compressed(list) => list.block_shift(),
             PostingList::Plain(_) => return,
@@ -1117,19 +1205,20 @@ impl PostingIterator {
                     let compressed = unsafe { &*self.ensure_compressed_block_ptr(list, block_idx) };
                     let mut j = self.index & mask;
                     let n = compressed.doc_ids.len();
+                    let freqs = &compressed.freqs[..n];
                     while i < docs.len() && j < n {
                         let block_doc = u64::from(compressed.doc_ids[j]);
                         if block_doc < docs[i] {
                             j += 1;
                         } else if block_doc == docs[i] {
-                            out_freqs[i] = compressed.freqs[j];
+                            out_freqs[i] = freqs[j];
                             i += 1;
                             j += 1;
                         } else {
                             i += 1;
                         }
                     }
-                    let stay = (j < n).then(|| (compressed.doc_ids[j], compressed.freqs[j]));
+                    let stay = (j < n).then(|| (compressed.doc_ids[j], freqs[j]));
                     (stay, j)
                 }
                 PostingList::Plain(_) => return,
@@ -1266,7 +1355,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         essential_term: u32,
         essential_weight: f32,
         essential_window_bound: f32,
-        num_query_terms: usize,
         total_non_essential_bound: f64,
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
@@ -1366,7 +1454,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 essential_term,
                 essential_weight,
                 essential_window_bound,
-                num_query_terms,
                 total_non_essential_bound,
                 total_sum_upper_bound_factor,
                 norm_k_ref,
@@ -1388,7 +1475,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         essential_term: u32,
         essential_weight: f32,
         essential_window_bound: f32,
-        num_query_terms: usize,
         total_non_essential_bound: f64,
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
@@ -1607,16 +1693,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
             for i in 0..scratch.docs.len() {
-                let mut by_rank = SmallVec::<[f32; 8]>::from_elem(0.0, num_query_terms);
-                by_rank[essential_query_rank] = scratch.ess_scores[i];
+                let mut active = [(essential_query_rank, scratch.ess_scores[i]); 3];
+                let mut active_len = 1usize;
                 for (o, &rank) in opt_rank.iter().enumerate() {
                     if scratch.opt_f[o][i] > 0 {
-                        by_rank[rank] = scratch.opt_s[o][i];
+                        active[active_len] = (rank, scratch.opt_s[o][i]);
+                        active_len += 1;
                     }
                 }
-                let canonical = by_rank
-                    .into_iter()
-                    .fold(0.0_f32, |sum, contribution| sum + contribution);
+                let canonical = canonical_small_score_sum(&mut active[..active_len]);
                 if (self.threshold > 0.0
                     && !self.floor_mode.accepts_score(canonical, self.threshold))
                     || candidates.rejects_score(canonical)
@@ -1658,15 +1743,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             };
             let canonical = if non_essential.is_empty() {
                 scratch.ess_scores[i]
+            } else if opt_freq > 0 {
+                let mut active = [
+                    (essential_query_rank, scratch.ess_scores[i]),
+                    (opt_rank, scratch.opt_scores[i]),
+                ];
+                canonical_small_score_sum(&mut active)
             } else {
-                let mut by_rank = SmallVec::<[f32; 8]>::from_elem(0.0, num_query_terms);
-                by_rank[essential_query_rank] = scratch.ess_scores[i];
-                if opt_freq > 0 {
-                    by_rank[opt_rank] = scratch.opt_scores[i];
-                }
-                by_rank
-                    .into_iter()
-                    .fold(0.0_f32, |sum, contribution| sum + contribution)
+                0.0_f32 + scratch.ess_scores[i]
             };
             if (self.threshold > 0.0 && !self.floor_mode.accepts_score(canonical, self.threshold))
                 || candidates.rejects_score(canonical)
@@ -1696,5 +1780,257 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expected_base_bytes(num_clauses: usize) -> usize {
+        let mask_words = num_clauses.div_ceil(64).max(1);
+        MAXSCORE_INNER_WINDOW
+            * (size_of::<f32>() + num_clauses * size_of::<u16>() + mask_words * size_of::<u64>())
+            + MAXSCORE_INNER_WINDOW / 64 * size_of::<u64>()
+    }
+
+    #[test]
+    fn test_window_accumulator_roundtrip_and_multi_window_reuse() {
+        for num_clauses in [1usize, 2, 4, 16, 64, 65, 130] {
+            let mut acc = WindowAccumulator::new(num_clauses, None).unwrap();
+
+            // Window 1: populate several slots including boundary clauses.
+            let slot_a = 0usize;
+            let slot_b = 63usize;
+            let slot_c = MAXSCORE_INNER_WINDOW - 1;
+            let mut expected_a = std::collections::BTreeMap::new();
+            acc.add(0, slot_a, 1.5, 1).unwrap();
+            expected_a.insert(0usize, 1u32);
+            if num_clauses > 1 {
+                let last = num_clauses - 1;
+                acc.add(last, slot_a, 2.25, 7).unwrap();
+                expected_a.insert(last, 7);
+            }
+            if num_clauses > 64 {
+                acc.add(63, slot_a, 0.5, 3).unwrap();
+                expected_a.insert(63, 3);
+                acc.add(64, slot_a, 0.75, 9).unwrap();
+                expected_a.insert(64, 9);
+            }
+            acc.add(0, slot_b, 4.0, 12).unwrap();
+            acc.add(num_clauses - 1, slot_c, 3.0, 5).unwrap();
+
+            assert_eq!(
+                acc.iter_touched(slot_a).collect::<Vec<_>>(),
+                expected_a.into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(acc.iter_touched(slot_b).collect::<Vec<_>>(), vec![(0, 12)]);
+            assert_eq!(
+                acc.iter_touched(slot_c).collect::<Vec<_>>(),
+                vec![(num_clauses - 1, 5)]
+            );
+
+            // Clear all touched slots without touching `freqs`.
+            acc.clear_slot(slot_a);
+            acc.clear_slot(slot_b);
+            acc.clear_slot(slot_c);
+            assert_eq!(acc.scores[slot_a], 0.0);
+            assert_eq!(acc.scores[slot_b], 0.0);
+            assert_eq!(acc.scores[slot_c], 0.0);
+            assert!(acc.iter_touched(slot_a).next().is_none());
+            assert!(acc.iter_touched(slot_b).next().is_none());
+            assert!(acc.iter_touched(slot_c).next().is_none());
+
+            // Window 2: reuse the same slots with a different clause subset.
+            // Stale `freqs` from Window 1 must never leak.
+            let reuse_clause = if num_clauses > 2 { 1 } else { 0 };
+            acc.add(reuse_clause, slot_a, 0.25, 42).unwrap();
+            assert_eq!(acc.scores[slot_a], 0.25);
+            assert_eq!(
+                acc.iter_touched(slot_a).collect::<Vec<_>>(),
+                vec![(reuse_clause, 42)]
+            );
+            acc.clear_slot(slot_a);
+            assert!(acc.iter_touched(slot_a).next().is_none());
+        }
+    }
+
+    #[test]
+    fn test_window_accumulator_overflow_freqs_and_isolation() {
+        let num_clauses = 70;
+        let mut acc = WindowAccumulator::new(num_clauses, None).unwrap();
+        let slot1 = 10;
+        let slot2 = 11;
+
+        let big1 = u32::from(u16::MAX);
+        let big2 = u32::from(u16::MAX) + 1234;
+        let big3 = 500_000;
+
+        acc.add(0, slot1, 1.0, big1).unwrap();
+        acc.add(69, slot1, 2.0, big2).unwrap();
+        acc.add(64, slot2, 3.0, big3).unwrap();
+        // Second overflow write for the same (clause, slot) returns the latest.
+        acc.add(69, slot1, 0.5, big2 + 5).unwrap();
+
+        assert_eq!(
+            acc.iter_touched(slot1).collect::<Vec<_>>(),
+            vec![(0, big1), (69, big2 + 5)]
+        );
+        assert_eq!(
+            acc.iter_touched(slot2).collect::<Vec<_>>(),
+            vec![(64, big3)]
+        );
+
+        // Clearing slot1 must drop slot1 overflows without touching slot2.
+        acc.clear_slot(slot1);
+        assert!(acc.iter_touched(slot1).next().is_none());
+        assert_eq!(
+            acc.iter_touched(slot2).collect::<Vec<_>>(),
+            vec![(64, big3)]
+        );
+
+        // Reusing slot1 with a normal freq must not see old overflow entries.
+        acc.add(0, slot1, 1.0, 2).unwrap();
+        assert_eq!(acc.iter_touched(slot1).collect::<Vec<_>>(), vec![(0, 2)]);
+
+        acc.clear_slot(slot2);
+        assert!(acc.overflow_freqs.is_empty());
+    }
+
+    #[test]
+    fn test_window_accumulator_zero_freq_is_skipped() {
+        let mut acc = WindowAccumulator::new(66, None).unwrap();
+        acc.add(1, 5, 1.0, 0).unwrap();
+        acc.add(65, 5, 2.0, 4).unwrap();
+        assert_eq!(acc.iter_touched(5).collect::<Vec<_>>(), vec![(65, 4)]);
+        acc.clear_slot(5);
+        assert!(acc.iter_touched(5).next().is_none());
+    }
+
+    #[test]
+    fn test_window_accumulator_memory_accounting() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use std::sync::Arc;
+
+        for num_clauses in [4usize, 64, 65] {
+            let expected = expected_base_bytes(num_clauses);
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(expected * 2));
+            let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+            {
+                let mut acc = WindowAccumulator::new(num_clauses, Some(&mem)).unwrap();
+                assert_eq!(pool.reserved(), expected);
+                // Force overflow_freqs to spill past inline capacity (4).
+                for c in 0..6.min(num_clauses) {
+                    acc.add(c, 0, 1.0, u32::from(u16::MAX) + c as u32).unwrap();
+                }
+                assert!(pool.reserved() >= expected);
+                acc.clear_slot(0);
+            }
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[test]
+    fn test_canonical_small_score_sum_bit_exact() {
+        let num_query_terms = 64usize;
+        let reference = |entries: &[(usize, f32)]| -> f32 {
+            let mut by_rank = vec![0.0_f32; num_query_terms];
+            for &(rank, score) in entries {
+                by_rank[rank] = score;
+            }
+            by_rank.into_iter().fold(0.0_f32, |sum, c| sum + c)
+        };
+
+        let subnormal = f32::from_bits(1);
+        let cases: &[&[(usize, f32)]] = &[
+            &[(0, -0.0_f32)],
+            &[(42, 1.25_f32)],
+            &[(15, subnormal)],
+            &[(50, 1.0e-7_f32), (3, 1.0_f32)],
+            &[(3, 1.0_f32), (50, 1.0e-7_f32)],
+            &[(10, -0.5_f32), (2, 1.25_f32), (31, -0.0_f32)],
+            &[(1, 1.0_f32), (5, -1.0_f32), (20, -0.0_f32)],
+            &[(63, subnormal), (17, -0.0_f32), (1, subnormal)],
+            &[(40, f32::INFINITY), (2, 1.0_f32), (19, -5.0_f32)],
+            &[(40, f32::NEG_INFINITY), (2, 1.0_f32)],
+        ];
+        for &case in cases {
+            let mut buf = case.to_vec();
+            let actual = canonical_small_score_sum(&mut buf);
+            let expected = reference(case);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "mismatch for case {case:?}: actual={actual} expected={expected}"
+            );
+        }
+
+        // NaN propagates as NaN.
+        let mut nan_case = vec![(20, 1.0_f32), (3, f32::NAN), (11, 2.0_f32)];
+        assert!(canonical_small_score_sum(&mut nan_case).is_nan());
+
+        // Genuinely non-associative triples across all 6 permutations:
+        // ((1e7 + 0.4) + 0.4) = 0x4b18_9680 != ((0.4 + 0.4) + 1e7) = 0x4b18_9681.
+        let perms = [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let low_rank_large = [(1, 1.0e7_f32), (17, 0.4_f32), (63, 0.4_f32)];
+        let high_rank_large = [(1, 0.4_f32), (17, 0.4_f32), (63, 1.0e7_f32)];
+        let expected_low = reference(&low_rank_large);
+        let expected_high = reference(&high_rank_large);
+        assert_ne!(expected_low.to_bits(), expected_high.to_bits());
+
+        let mut saw_unsorted_mismatch = false;
+        for base in [
+            low_rank_large,
+            high_rank_large,
+            [
+                (1, 0.002_972_301_6_f32),
+                (17, 0.001_982_450_7_f32),
+                (63, 0.001_882_293_f32),
+            ],
+            [
+                (1, 0.001_882_293_f32),
+                (17, 0.002_972_301_6_f32),
+                (63, 0.001_982_450_7_f32),
+            ],
+        ] {
+            let expected = reference(&base);
+            for p in perms {
+                let mut permuted = [base[p[0]], base[p[1]], base[p[2]]];
+                let unsorted = permuted.iter().fold(0.0_f32, |sum, &(_, s)| sum + s);
+                if unsorted.to_bits() != expected.to_bits() {
+                    saw_unsorted_mismatch = true;
+                }
+                let actual = canonical_small_score_sum(&mut permuted);
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        assert!(
+            saw_unsorted_mismatch,
+            "expected at least one out-of-order permutation to differ from canonical fold"
+        );
+    }
+
+    #[test]
+    fn test_maxscore_soa_scratch_retained_bytes_tracks_spill() {
+        let base = MaxScoreSoaScratch::with_query_terms(0).retained_bytes();
+        // Up to 16 query terms fit inline without heap allocation.
+        let inline_16 = MaxScoreSoaScratch::with_query_terms(16);
+        assert!(!inline_16.scores_by_query_rank.spilled());
+        assert_eq!(inline_16.retained_bytes(), base);
+
+        // Beyond 16 terms spills once and is reflected in retained_bytes().
+        let spilled_24 = MaxScoreSoaScratch::with_query_terms(24);
+        assert!(spilled_24.scores_by_query_rank.spilled());
+        assert_eq!(
+            spilled_24.retained_bytes(),
+            base + spilled_24.scores_by_query_rank.capacity() * size_of::<f32>()
+        );
     }
 }

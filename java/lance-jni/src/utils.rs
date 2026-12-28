@@ -14,7 +14,7 @@ use lance::dataset::optimize::{
 };
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::vector::{IndexFileVersion, StageParams, VectorIndexParams};
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexParams;
@@ -44,7 +44,7 @@ pub fn extract_storage_options(
 pub fn extract_base_store_params(
     env: &mut JNIEnv,
     base_store_params_obj: &JObject,
-) -> Result<HashMap<String, ObjectStoreParams>> {
+) -> Result<HashMap<String, StorageParams>> {
     if base_store_params_obj.is_null() {
         return Ok(HashMap::new());
     }
@@ -66,7 +66,7 @@ pub fn extract_base_store_params(
             let storage_options = extract_storage_options(env, &value)?;
             base_store_params.insert(
                 base_path,
-                ObjectStoreParams {
+                StorageParams {
                     storage_options_accessor: Some(Arc::new(
                         lance::io::StorageOptionsAccessor::with_static_options(storage_options),
                     )),
@@ -191,7 +191,7 @@ pub fn extract_write_params(
         ))
     };
 
-    write_params.store_params = Some(ObjectStoreParams {
+    write_params.store_params = Some(StorageParams {
         storage_options_accessor: accessor,
         ..Default::default()
     });
@@ -499,6 +499,12 @@ pub fn get_vector_index_params(
                 }
             }
 
+            crate::partition_artifact::apply_artifact_options(
+                env,
+                &ivf_params_obj,
+                &mut ivf_params,
+            )?;
+
             stages.push(StageParams::Ivf(ivf_params));
 
             // Parse HnswBuildParams
@@ -747,92 +753,5 @@ pub fn to_java_float_obj<'local>(
             &[JValue::Float(base_index as jfloat)],
         )?),
         None => Ok(JObject::null()),
-    }
-}
-
-pub fn to_java_double_obj<'local>(
-    env: &mut JNIEnv<'local>,
-    value: Option<f64>,
-) -> Result<JObject<'local>> {
-    match value {
-        Some(v) => Ok(env.new_object("java/lang/Double", "(D)V", &[JValue::Double(v)])?),
-        None => Ok(JObject::null()),
-    }
-}
-
-pub fn to_java_string_obj<'local>(
-    env: &mut JNIEnv<'local>,
-    value: Option<&str>,
-) -> Result<JObject<'local>> {
-    match value {
-        Some(v) => {
-            let jstr = env.new_string(v)?;
-            Ok(jstr.into())
-        }
-        None => Ok(JObject::null()),
-    }
-}
-
-/// Convert a DataFusion ScalarValue to a Java Comparable object.
-///
-/// Maps numeric types to their boxed Java equivalents (Long, Double)
-/// and string types to Java String. Null ScalarValues produce JObject::null().
-/// A type without a conversion, or a UInt64 above `i64::MAX`, is an error:
-/// null is reserved for a genuinely null value.
-///
-/// This is useful for exposing index statistics (e.g., zonemap min/max)
-/// to Java clients in a type-safe, Comparable-compatible way.
-pub fn scalar_value_to_java<'a>(
-    env: &mut JNIEnv<'a>,
-    value: &datafusion_common::ScalarValue,
-) -> Result<JObject<'a>> {
-    use datafusion_common::ScalarValue;
-
-    match value {
-        ScalarValue::Null => Ok(JObject::null()),
-
-        ScalarValue::Boolean(v) => to_java_boolean_obj(env, *v),
-
-        // Integer types → Java Long
-        ScalarValue::Int8(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::Int16(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::Int32(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::Int64(v) => to_java_long_obj(env, *v),
-        ScalarValue::UInt8(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::UInt16(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::UInt32(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::UInt64(v) => {
-            let v = v
-                .map(i64::try_from)
-                .transpose()
-                .map_err(|_| Error::runtime_error("UInt64 value exceeds Java long".to_string()))?;
-            to_java_long_obj(env, v)
-        }
-
-        // Float types → Java Double
-        ScalarValue::Float16(v) => to_java_double_obj(env, v.map(|x| f64::from(x.to_f32()))),
-        ScalarValue::Float32(v) => to_java_double_obj(env, v.map(|x| x as f64)),
-        ScalarValue::Float64(v) => to_java_double_obj(env, *v),
-
-        // String types → Java String
-        ScalarValue::Utf8(v) => to_java_string_obj(env, v.as_deref()),
-        ScalarValue::LargeUtf8(v) => to_java_string_obj(env, v.as_deref()),
-
-        // Date types → Java Long
-        ScalarValue::Date32(v) => to_java_long_obj(env, v.map(|x| x as i64)),
-        ScalarValue::Date64(v) => to_java_long_obj(env, *v),
-
-        // Timestamp types → Java Long
-        ScalarValue::TimestampSecond(v, _) => to_java_long_obj(env, *v),
-        ScalarValue::TimestampMillisecond(v, _) => to_java_long_obj(env, *v),
-        ScalarValue::TimestampMicrosecond(v, _) => to_java_long_obj(env, *v),
-        ScalarValue::TimestampNanosecond(v, _) => to_java_long_obj(env, *v),
-
-        // Null would be indistinguishable from an all-null zone; the caller
-        // must not hand this function a type it cannot represent.
-        other => Err(Error::runtime_error(format!(
-            "Unsupported ScalarValue type for Java conversion: {:?}",
-            other.data_type()
-        ))),
     }
 }

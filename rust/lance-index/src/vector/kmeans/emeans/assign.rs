@@ -22,8 +22,9 @@
 //! centering there, but a vector whose two best scores are within rounding of
 //! each other is likewise reassigned with the direct Dot kernel.
 
+use lance_linalg::distance::l2::F32L2Kernel;
 use lance_linalg::distance::{
-    dot::dot, dot_distance_batch_into, l2::L2, l2::l2_distance_batch_into,
+    DistanceFunc, dot::dot, dot_distance_batch_into, l2::L2, l2::l2_distance_batch_into,
 };
 use lance_linalg::kernels::{argmin_value_float, argmin_value_float_with_bias};
 use ndarray::linalg::general_mat_mul;
@@ -57,7 +58,11 @@ pub(in crate::vector::kmeans) trait NearestCentroid:
     /// the same centroids.
     type Prepared: Sync;
 
-    fn prepare_centroids(centroids: &[Self], dimension: usize) -> Self::Prepared;
+    fn prepare_centroids(
+        centroids: &[Self],
+        dimension: usize,
+        f32_l2: F32L2Kernel,
+    ) -> Self::Prepared;
 
     /// Vectors [`Self::assign_rows`] scores together against `k` centroids;
     /// fewer rows per call leave its kernels partly idle.
@@ -83,17 +88,18 @@ pub(in crate::vector::kmeans) trait NearestCentroid:
 impl NearestCentroid for half::f16 {
     type Prepared = ();
 
-    fn prepare_centroids(_centroids: &[Self], _dimension: usize) {}
+    fn prepare_centroids(_centroids: &[Self], _dimension: usize, _f32_l2: F32L2Kernel) {}
 }
 
 impl NearestCentroid for f64 {
     type Prepared = ();
 
-    fn prepare_centroids(_centroids: &[Self], _dimension: usize) {}
+    fn prepare_centroids(_centroids: &[Self], _dimension: usize, _f32_l2: F32L2Kernel) {}
 }
 
 /// Centroids relative to their mean, as the GEMM path scores them.
 pub(in crate::vector::kmeans) struct CenteredCentroids {
+    pair: DistanceFunc<f32>,
     center: Vec<f32>,
     centroids: Vec<f32>,
     /// The squared norm of every centered centroid.
@@ -105,7 +111,11 @@ pub(in crate::vector::kmeans) struct CenteredCentroids {
 impl NearestCentroid for f32 {
     type Prepared = CenteredCentroids;
 
-    fn prepare_centroids(centroids: &[Self], dimension: usize) -> CenteredCentroids {
+    fn prepare_centroids(
+        centroids: &[Self],
+        dimension: usize,
+        f32_l2: F32L2Kernel,
+    ) -> CenteredCentroids {
         let center = centroid_mean(centroids, dimension);
         let centroids: Vec<Self> = centroids
             .chunks_exact(dimension)
@@ -117,6 +127,7 @@ impl NearestCentroid for f32 {
             .collect();
         let max_norm = norms.iter().copied().fold(0.0, Self::max).sqrt();
         CenteredCentroids {
+            pair: f32_l2.pair(),
             center,
             centroids,
             norms,
@@ -315,7 +326,7 @@ fn assign_rows_gemm(
             });
             if let Some(centroid) = confident {
                 let chosen = &centroids[centroid as usize * dimension..][..dimension];
-                assignments.push(Some((centroid, f32::l2(original, chosen))));
+                assignments.push(Some((centroid, (centered.pair)(original, chosen))));
             } else {
                 distances.resize(centered.norms.len(), 0.0);
                 l2_distance_batch_into(original, centroids, dimension, &mut distances);
@@ -550,7 +561,7 @@ mod tests {
         let mut rows: Vec<usize> = (0..num_rows).collect();
         rows.shuffle(&mut rng);
 
-        let prepared = f32::prepare_centroids(&centroids, dimension);
+        let prepared = f32::prepare_centroids(&centroids, dimension, F32L2Kernel::Standard);
         let mut gemm = Vec::new();
         f32::assign_rows(&values, dimension, &centroids, &prepared, &rows, &mut gemm);
         let mut pairwise = Vec::new();
@@ -675,7 +686,7 @@ mod tests {
         let dimension = 4;
         let values = vec![1.0, 2.0, 3.0, 4.0, f32::NAN, 0.0, 0.0, 0.0];
         let centroids = vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0];
-        let prepared = f32::prepare_centroids(&centroids, dimension);
+        let prepared = f32::prepare_centroids(&centroids, dimension, F32L2Kernel::Standard);
         let mut assignments = Vec::new();
         f32::assign_rows(
             &values,
@@ -698,7 +709,7 @@ mod tests {
             .into_iter()
             .flat_map(|x| std::iter::repeat_n(x, dimension))
             .collect();
-        let prepared = f32::prepare_centroids(&centroids, dimension);
+        let prepared = f32::prepare_centroids(&centroids, dimension, F32L2Kernel::Standard);
         let mut assignments = Vec::new();
         f32::assign_rows(
             &values,

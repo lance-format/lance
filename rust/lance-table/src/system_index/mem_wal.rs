@@ -14,6 +14,7 @@
 //! - Update compacted SSTables (called during merge-insert commits)
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use lance_core::datatypes::{Field, Schema};
@@ -62,6 +63,23 @@ pub fn mem_wal_dir_name(dir_id: &str) -> String {
     }
 }
 
+/// Generate an eight-digit hexadecimal ID for a [MemWAL directory](mem_wal_dir_name).
+/// Callers must check for collisions and retry if the directory is already in use.
+///
+/// ```
+/// # use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
+/// let id = generate_mem_wal_dir_id("memory://table");
+/// assert_eq!(id.len(), 8);
+/// assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+/// ```
+pub fn generate_mem_wal_dir_id(base_uri: &str) -> String {
+    let random: u64 = rand::random();
+    let mut hasher = DefaultHasher::new();
+    random.hash(&mut hasher);
+    base_uri.hash(&mut hasher);
+    format!("{:08x}", hasher.finish() as u32)
+}
+
 /// Type alias for shard identifier (UUID v4).
 pub type ShardId = Uuid;
 
@@ -91,6 +109,14 @@ pub struct SsTable {
     /// [`Self::in_memory_bytes`], and is also `None` on a table with no primary
     /// key.
     pub primary_key_bytes: Option<u64>,
+    /// Earliest write wall-clock time covered by this SSTable, in UTC
+    /// milliseconds since the Unix epoch. `None` on legacy SSTables.
+    pub oldest_write_millis: Option<i64>,
+    /// Total payload size of out-of-line blob values (managed blobs or legacy
+    /// sidecars) referenced by this SSTable, summed over every row in
+    /// [`Self::physical_rows`]. `None` when the SSTable has no out-of-line
+    /// blobs or predates this field.
+    pub blob_bytes: Option<u64>,
 }
 
 impl SsTable {
@@ -102,6 +128,8 @@ impl SsTable {
             in_memory_bytes: None,
             physical_rows: None,
             primary_key_bytes: None,
+            oldest_write_millis: None,
+            blob_bytes: None,
         }
     }
 }
@@ -114,6 +142,8 @@ impl From<&SsTable> for pb::SsTable {
             in_memory_bytes: sstable.in_memory_bytes,
             physical_rows: sstable.physical_rows,
             primary_key_bytes: sstable.primary_key_bytes,
+            oldest_write_millis: sstable.oldest_write_millis,
+            blob_bytes: sstable.blob_bytes,
         }
     }
 }
@@ -126,6 +156,8 @@ impl From<pb::SsTable> for SsTable {
             in_memory_bytes: sstable.in_memory_bytes,
             physical_rows: sstable.physical_rows,
             primary_key_bytes: sstable.primary_key_bytes,
+            oldest_write_millis: sstable.oldest_write_millis,
+            blob_bytes: sstable.blob_bytes,
         }
     }
 }
@@ -471,9 +503,73 @@ pub struct MemWalIndexDetails {
 }
 
 impl MemWalIndexDetails {
+    /// A metadata rewrite can mint a new index UUID without changing routing.
+    pub(crate) fn preserves_sharding(&self, previous: &Self) -> bool {
+        self.dir_id == previous.dir_id
+            && self.num_shards == previous.num_shards
+            && self.sharding_specs == previous.sharding_specs
+    }
+
+    /// A new spec must resolve against the schema it lands on. For a retained
+    /// spec, a source already missing before the edit must not block unrelated edits.
+    pub(crate) fn check_sharding_sources(
+        &self,
+        before: Option<&Schema>,
+        after: &Schema,
+    ) -> Result<()> {
+        for spec in &self.sharding_specs {
+            for &id in spec.fields.iter().flat_map(|field| &field.source_ids) {
+                if after.field_by_id(id).is_some() {
+                    continue;
+                }
+                let Some(before) = before else {
+                    return Err(Error::invalid_input(format!(
+                        "MemWAL sharding spec {} references missing field id {id}",
+                        spec.spec_id
+                    )));
+                };
+                if before.field_by_id(id).is_none() {
+                    continue;
+                }
+                let path = before.field_path_minimal(id)?;
+                return Err(Error::invalid_input(format!(
+                    "cannot drop column '{path}' (field id {id}): MemWAL sharding spec {} depends on it",
+                    spec.spec_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether anything has been compacted; until then no index can be behind.
     pub fn tracks_coverage(&self) -> bool {
         !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
+    }
+
+    /// Keep configuration for a fresh MemWAL incarnation on a branch or clone,
+    /// clearing compaction progress, index catch-up, and snapshot fields.
+    ///
+    /// ```
+    /// # use lance_table::system_index::mem_wal::MemWalIndexDetails;
+    /// let source = MemWalIndexDetails {
+    ///     num_shards: 4,
+    ///     snapshot_ts_millis: 100,
+    ///     ..Default::default()
+    /// };
+    /// let branch = source.for_new_incarnation("a1b2c3d4".into());
+    /// assert_eq!(branch.num_shards, 4);
+    /// assert_eq!(branch.snapshot_ts_millis, 0);
+    /// ```
+    pub fn for_new_incarnation(self, dir_id: String) -> Self {
+        Self {
+            num_shards: self.num_shards,
+            sharding_specs: self.sharding_specs,
+            maintained_indexes: self.maintained_indexes,
+            maintain_all_indexes: self.maintain_all_indexes,
+            writer_config_defaults: self.writer_config_defaults,
+            dir_id,
+            ..Default::default()
+        }
     }
 }
 
@@ -589,18 +685,26 @@ pub fn open_mem_wal_index(index: IndexMetadata) -> Result<Arc<MemWalIndex>> {
 /// Rejects with [`Error::StaleMemWal`] unless `indices` carries the MemWAL
 /// `dir_id`. Runs at manifest build, so it also catches commits that never rebase.
 pub fn check_mem_wal_dir_id(indices: &[IndexMetadata], dir_id: &str) -> Result<()> {
+    load_mem_wal_for_dir(indices, dir_id).map(|_| ())
+}
+
+pub(crate) fn load_mem_wal_for_dir(
+    indices: &[IndexMetadata],
+    dir_id: &str,
+) -> Result<MemWalIndexDetails> {
     let Some(index) = indices.iter().find(|idx| idx.name == MEM_WAL_INDEX_NAME) else {
         return Err(Error::stale_mem_wal(format!(
             "the MemWAL `{dir_id}` this commit was built for was removed"
         )));
     };
-    let current = load_mem_wal_index_details(index.clone())?.dir_id;
-    if current != dir_id {
+    let current = load_mem_wal_index_details(index.clone())?;
+    if current.dir_id != dir_id {
         return Err(Error::stale_mem_wal(format!(
-            "the MemWAL `{dir_id}` this commit was built for was replaced by `{current}`"
+            "the MemWAL `{dir_id}` this commit was built for was replaced by `{}`",
+            current.dir_id
         )));
     }
-    Ok(())
+    Ok(current)
 }
 
 /// Update `compacted_sstables` in the MemWAL index.
@@ -821,13 +925,19 @@ pub fn check_schema_change(
     before: &Schema,
     after: &Schema,
 ) -> Result<()> {
-    if !indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME) {
+    let Some(index) = indices
+        .iter()
+        .find(|index| index.name == MEM_WAL_INDEX_NAME)
+    else {
+        return Ok(());
+    };
+    if before == after {
         return Ok(());
     }
-    match UnsupportedSchemaChange::between(before, after) {
-        Some(change) => Err(Error::invalid_input(change.message())),
-        None => Ok(()),
+    if let Some(change) = UnsupportedSchemaChange::between(before, after) {
+        return Err(Error::invalid_input(change.message()));
     }
+    load_mem_wal_index_details(index.clone())?.check_sharding_sources(Some(before), after)
 }
 
 #[cfg(test)]
@@ -845,16 +955,19 @@ mod tests {
             in_memory_bytes: None,
             physical_rows: None,
             primary_key_bytes: None,
+            oldest_write_millis: None,
+            blob_bytes: None,
         };
         let decoded = SsTable::from(legacy);
         assert_eq!(decoded.generation, 7);
         assert_eq!(decoded.in_memory_bytes, None);
         assert_eq!(decoded.physical_rows, None);
         assert_eq!(decoded.primary_key_bytes, None);
+        assert_eq!(decoded.oldest_write_millis, None);
+        assert_eq!(decoded.blob_bytes, None);
     }
 
-    /// All three survive the round trip, so a reader sees what the flush
-    /// measured rather than a default.
+    /// All recorded flush metadata fields survive the round trip.
     #[test]
     fn the_recorded_size_survives_the_round_trip() {
         let recorded = SsTable {
@@ -863,11 +976,15 @@ mod tests {
             in_memory_bytes: Some(4_096),
             physical_rows: Some(10),
             primary_key_bytes: Some(80),
+            oldest_write_millis: Some(1_700_000_000_123),
+            blob_bytes: Some(2_048),
         };
         let encoded = pb::SsTable::from(&recorded);
         assert_eq!(encoded.in_memory_bytes, Some(4_096));
         assert_eq!(encoded.physical_rows, Some(10));
         assert_eq!(encoded.primary_key_bytes, Some(80));
+        assert_eq!(encoded.oldest_write_millis, Some(1_700_000_000_123));
+        assert_eq!(encoded.blob_bytes, Some(2_048));
         assert_eq!(SsTable::from(encoded), recorded);
     }
 
@@ -908,5 +1025,58 @@ mod tests {
         };
         let decoded = MemWalIndexDetails::try_from(pb::MemWalIndexDetails::from(&details)).unwrap();
         assert_eq!(decoded.dir_id, "a1b2c3d4");
+    }
+
+    /// A new incarnation on a branch or clone keeps configuration and swaps in
+    /// the new `dir_id`, while clearing compaction, catch-up, and snapshot state.
+    #[test]
+    fn for_new_incarnation_keeps_config_and_clears_progress() {
+        let shard = Uuid::new_v4();
+        let spec = ShardingSpec {
+            spec_id: 1,
+            fields: vec![ShardingField {
+                field_id: "f1".to_string(),
+                source_ids: vec![0],
+                transform: Some("identity".to_string()),
+                expression: None,
+                result_type: "int32".to_string(),
+                parameters: HashMap::new(),
+            }],
+        };
+        let mut defaults = HashMap::new();
+        defaults.insert("custom_knob".to_string(), "custom_value".to_string());
+
+        let source = MemWalIndexDetails {
+            snapshot_ts_millis: 1_700_000_000_000,
+            num_shards: 4,
+            inline_snapshots: Some(vec![1, 2, 3]),
+            sharding_specs: vec![spec.clone()],
+            maintained_indexes: vec!["vec_idx".to_string()],
+            maintain_all_indexes: true,
+            compacted_sstables: vec![CompactedSsTable::new(shard, 5)],
+            index_catchup: vec![IndexCatchupProgress::new(
+                "vec_idx".to_string(),
+                vec![CompactedSsTable::new(shard, 3)],
+            )],
+            writer_config_defaults: defaults.clone(),
+            dir_id: "aaaaaaaa".to_string(),
+        };
+
+        let cloned = source.for_new_incarnation("bbbbbbbb".to_string());
+        assert_eq!(
+            cloned,
+            MemWalIndexDetails {
+                snapshot_ts_millis: 0,
+                num_shards: 4,
+                inline_snapshots: None,
+                sharding_specs: vec![spec],
+                maintained_indexes: vec!["vec_idx".to_string()],
+                maintain_all_indexes: true,
+                compacted_sstables: Vec::new(),
+                index_catchup: Vec::new(),
+                writer_config_defaults: defaults,
+                dir_id: "bbbbbbbb".to_string(),
+            }
+        );
     }
 }

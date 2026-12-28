@@ -1129,6 +1129,24 @@ impl MiniBlockDecompressor for IntegerMiniBlockDecompressor {
         Some(self.bits_per_value)
     }
 
+    fn single_fixed_value_bytes(&self) -> Option<usize> {
+        matches!(self.bits_per_value, 8 | 16 | 32 | 64)
+            .then_some((self.bits_per_value / 8) as usize)
+    }
+
+    fn single_fixed_is_random_access(&self, buffers: &[&[u8]]) -> bool {
+        // Delta chunks with non-zero residual width accumulate from index 0 per row,
+        // so multi-row takes should fall back to `decompress_range`.
+        let word_bytes = (self.bits_per_value / 8) as usize;
+        if buffers.len() != 1 || !(1..=8).contains(&word_bytes) || buffers[0].len() < word_bytes {
+            return true;
+        }
+        let control = read_word(&buffers[0][..word_bytes]);
+        let mode = control & 3;
+        let width = control >> 2;
+        !(mode == 1 && width > 0)
+    }
+
     fn decompress_single_fixed(
         &self,
         buffers: &[&[u8]],

@@ -17,7 +17,12 @@ use pyo3::{pyclass, pymethods};
 #[pyclass(get_all, skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct CleanupStats {
+    /// Estimated bytes removed. Unknown file sizes and shared pack ranges can
+    /// undercount the size of deleted objects.
     pub bytes_removed: u64,
+    /// True when `bytes_removed` may be a lower bound. The fast path derives
+    /// some sizes from managed blob extents instead of an object listing.
+    pub bytes_removed_is_estimate: bool,
     pub old_versions: u64,
     pub data_files_removed: u64,
     pub transaction_files_removed: u64,

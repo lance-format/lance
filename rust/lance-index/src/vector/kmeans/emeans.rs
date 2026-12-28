@@ -34,6 +34,7 @@ use arrow_array::{Array, FixedSizeListArray, PrimitiveArray, cast::AsArray};
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
 use lance_linalg::distance::DistanceType;
+use lance_linalg::distance::l2::F32L2Kernel;
 use num_traits::Float;
 use rand::prelude::*;
 use rand::seq::index::sample;
@@ -153,6 +154,15 @@ impl Default for EMeansParams {
 /// # }
 /// ```
 pub fn train_emeans(data: &FixedSizeListArray, k: usize, params: &EMeansParams) -> Result<KMeans> {
+    train_emeans_with_l2(data, k, params, F32L2Kernel::Standard)
+}
+
+pub(super) fn train_emeans_with_l2(
+    data: &FixedSizeListArray,
+    k: usize,
+    params: &EMeansParams,
+    f32_l2: F32L2Kernel,
+) -> Result<KMeans> {
     let n = data.len();
     let dimension = data.value_length() as usize;
     if k == 0 {
@@ -206,6 +216,7 @@ pub fn train_emeans(data: &FixedSizeListArray, k: usize, params: &EMeansParams) 
     };
 
     let trainer = Trainer {
+        f32_l2,
         dimension,
         k,
         batch_size,
@@ -254,6 +265,7 @@ fn step_at(peak: f64, t: usize, total: usize) -> f64 {
 }
 
 struct Trainer<'a> {
+    f32_l2: F32L2Kernel,
     dimension: usize,
     k: usize,
     batch_size: usize,
@@ -268,6 +280,7 @@ impl Trainer<'_> {
         PrimitiveArray<T>: From<Vec<T::Native>>,
     {
         let Self {
+            f32_l2,
             dimension,
             k,
             batch_size,
@@ -324,7 +337,7 @@ impl Trainer<'_> {
             drop(shuffle_busy);
             for batch in order[..rows].chunks(batch_size) {
                 let assign_phase = profile::phase(Phase::EMeansAssign);
-                let batch_stats = assign_batch(values, dimension, &centroids, k, batch);
+                let batch_stats = assign_batch(values, dimension, &centroids, k, batch, f32_l2);
                 drop(assign_phase);
 
                 let _update_phase = profile::phase(Phase::EMeansUpdate);
@@ -444,9 +457,10 @@ fn assign_batch<N: NearestCentroid>(
     centroids: &[N],
     k: usize,
     batch: &[usize],
+    f32_l2: F32L2Kernel,
 ) -> BatchStats {
     let prepare_busy = profile::work(Work::Assign);
-    let prepared = N::prepare_centroids(centroids, dimension);
+    let prepared = N::prepare_centroids(centroids, dimension, f32_l2);
     drop(prepare_busy);
     let assignments: Vec<Assignment> = batch
         .par_chunks(rows_per_task(
@@ -842,9 +856,12 @@ mod tests {
     }
 
     /// Every summation task adds exactly the vectors of its clusters, whatever
-    /// the split: the batch statistics match a sequential pass.
+    /// the split: the batch statistics match a sequential pass. The default PQ
+    /// codebook (256 codes, sub-dim 8, batch-law batch of 256) splits the
+    /// assignment pass into 8 tasks but sums in one.
     #[rstest]
     #[case::one_sum_task(256, 16, 8)]
+    #[case::pq_default_codebook(256, 256, 8)]
     #[case::one_cluster_per_task(256, 16, 1_024)]
     #[case::cluster_ranges(4_096, 1_000, 64)]
     fn test_assign_batch_matches_sequential_sums(
@@ -864,9 +881,16 @@ mod tests {
         batch.truncate(batch_len - 1);
         batch.push(0);
 
-        let stats = assign_batch(&values, dimension, &centroids, k, &batch);
+        let stats = assign_batch(
+            &values,
+            dimension,
+            &centroids,
+            k,
+            &batch,
+            F32L2Kernel::Standard,
+        );
 
-        let prepared = f32::prepare_centroids(&centroids, dimension);
+        let prepared = f32::prepare_centroids(&centroids, dimension, F32L2Kernel::Standard);
         let mut assignments = Vec::new();
         f32::assign_rows(
             &values,

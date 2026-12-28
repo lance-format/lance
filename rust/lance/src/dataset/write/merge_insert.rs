@@ -49,12 +49,10 @@ use inserted_rows::KeyExistenceFilter;
 use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::{
-    Dataset,
-    dataset::blob::BlobPayloadInventory,
-    dataset::rowids::inline_row_lineage_max_bytes,
-    dataset::transaction::{Transaction, UpdatedFragmentOffsets},
-    io::exec::Planner,
+    Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
+    dataset::transaction::Transaction, io::exec::Planner,
 };
 use arrow_array::{BooleanArray, RecordBatch};
 use arrow_schema::{ArrowError, DataType, Field, Schema};
@@ -81,7 +79,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::{BlobV2Layout, SchemaCompareOptions},
+    datatypes::SchemaCompareOptions,
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
@@ -89,10 +87,10 @@ use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::CompactedSsTable;
 use lance_select::RowAddrTreeMap;
+#[cfg(test)]
 use lance_table::format::Fragment;
-use lance_table_runtime::blob::blob_v2_layout;
+use lance_table_runtime::blob::{blob_v2_layout, prepared_to_logical_blob_schema};
 use lance_table_runtime::write::representation::TableRepresentation;
-use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
     collections::{HashMap, HashSet},
@@ -110,24 +108,27 @@ pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
-mod exec;
+pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod route;
 mod row_ids;
 mod update_fragments;
 
 /// Check a merge source against the target schema. As on append, a legacy
-/// blob input matches a Blob v2 target column; the writer converts it.
+/// blob input matches a Blob v2 target column, and a writer-prepared one is
+/// compared as the logical columns it writes; the writer converts both.
 fn check_source_schema(
     source: &lance_core::datatypes::Schema,
     target: &lance_core::datatypes::Schema,
     options: &SchemaCompareOptions,
     version: ConcreteFileVersion,
 ) -> Result<()> {
+    let source = prepared_to_logical_blob_schema(source)?;
     source.check_compatible(target, options).or_else(|err| {
         let (source, target) =
-            lance_table_runtime::write::blob_write_comparison_schemas(source, target, version)?;
+            lance_table_runtime::write::blob_write_comparison_schemas(&source, target, version)?;
         source.check_compatible(&target, options).map_err(|_| err)
     })
 }
@@ -140,14 +141,13 @@ pub(crate) fn canonical_source_schema(
     target: &Schema,
 ) -> std::result::Result<Schema, ArrowError> {
     fn canonical_field(source: &Field, target: &Field) -> std::result::Result<Field, ArrowError> {
+        // A blob carries what the writer needs beyond the target's columns: a
+        // prepared blob's reference, a logical blob's byte range.
+        if blob_v2_layout(source).is_some() {
+            return Ok(source.clone());
+        }
         let data_type = match (source.data_type(), target.data_type()) {
             (DataType::Struct(source_fields), DataType::Struct(target_fields)) => {
-                if blob_v2_layout(source) == Some(BlobV2Layout::Logical)
-                    && blob_v2_layout(target) == Some(BlobV2Layout::Logical)
-                {
-                    // The source may carry an external range absent from the target schema.
-                    return Ok(source.clone());
-                }
                 let fields = target_fields
                     .iter()
                     .map(|target_field| {
@@ -254,6 +254,18 @@ pub fn create_duplicate_row_error(
     ))))
 }
 
+/// Error for a source row that matched a target row under `WhenMatched::Fail`.
+fn create_matched_row_error(
+    batch: &RecordBatch,
+    row_idx: usize,
+    on_columns: &[String],
+) -> DataFusionError {
+    DataFusionError::Execution(format!(
+        "Merge insert failed: found matching row with key values: {}",
+        format_key_values_on_columns(batch, row_idx, on_columns)
+    ))
+}
+
 /// Tracks non-null join keys for source rows that will be inserted.
 ///
 /// NULL join keys are deliberately not tracked because merge insert uses SQL
@@ -331,8 +343,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
@@ -464,15 +476,15 @@ impl PartialOrd for PlanFileVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-struct MergeInsertParams {
+pub(in crate::dataset) struct MergeInsertParams {
     // The column(s) to join on
-    on: Vec<String>,
+    pub(in crate::dataset) on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not
-    delete_not_matched_by_source: WhenNotMatchedBySource,
+    pub(in crate::dataset) delete_not_matched_by_source: WhenNotMatchedBySource,
     conflict_retries: u32,
     // When the source is a one-shot stream and `conflict_retries > 0`, the source
     // is spilled (memory, then disk) so it can be replayed on each retry. Set to
@@ -512,7 +524,39 @@ struct MergeInsertParams {
     data_storage_version: Option<PlanFileVersion>,
 }
 
+/// Resolve a top-level column identifier (which may be a literal `field.name` containing dots or
+/// backticks, or a quoted `field_path`) to its field ID without dropping special characters.
+pub(in crate::dataset) fn resolve_top_level_field_id(
+    schema: &lance_core::datatypes::Schema,
+    name: &str,
+) -> Option<i32> {
+    schema
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .or_else(|| {
+            schema
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+        })
+        .map(|f| f.id)
+        .or_else(|| {
+            schema
+                .resolve_case_insensitive(name)
+                .and_then(|path| path.first().map(|f| f.id))
+        })
+}
+
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -523,11 +567,15 @@ impl MergeInsertParams {
     }
 
     /// Return ON field IDs only when they match the declared primary key.
-    fn primary_key_field_ids(&self, schema: &lance_core::datatypes::Schema) -> Option<Vec<i32>> {
+    pub(in crate::dataset) fn primary_key_field_ids(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+    ) -> Option<Vec<i32>> {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -537,7 +585,7 @@ impl MergeInsertParams {
         (!pk_field_ids.is_empty() && field_ids == pk_field_ids).then_some(field_ids)
     }
 
-    fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
+    pub(in crate::dataset) fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
         self.data_storage_version
             .map(|version| version.0)
             .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format())
@@ -558,30 +606,11 @@ impl MergeInsertParams {
     }
 }
 
-/// What [`MergeInsertJob::update_fragments`] wrote.
-#[derive(Debug)]
-pub(super) struct PatchedFragments {
-    /// Existing fragments with column patches or updated row-version metadata.
-    pub updated_fragments: Vec<Fragment>,
-    /// Fragments written for rows that carried no target address.
-    pub new_fragments: Vec<Fragment>,
-    /// Ids of the fields written, so the caller can prune indices covering them.
-    pub fields_modified: Vec<u32>,
-    /// Physical row offsets patched in each updated fragment.
-    ///
-    /// `update_fragments` stamps row-level version metadata with the version it
-    /// was given, which is only a guess: a compatible transaction can commit
-    /// first, making the real commit version later. Handing these offsets to
-    /// `Operation::Update`'s `updated_fragment_offsets` lets `build_manifest`
-    /// re-stamp exactly the patched rows with the version the commit actually
-    /// got. Empty when the dataset does not use stable row ids, since nothing
-    /// reads the metadata then.
-    pub matched_offsets: UpdatedFragmentOffsets,
-    /// Ids of the fragments whose rows were all moved to new fragments.
-    pub removed_fragment_ids: Vec<u64>,
-    /// Physical addresses of the rows moved to new fragments, or `None` when
-    /// columns were patched in place.
-    pub moved_rows: Option<RoaringTreemap>,
+/// Staged-transaction execution overrides for [`MergeInsertJob`].
+#[derive(Debug, Clone)]
+pub(in crate::dataset) struct StagedWriteContext {
+    pub(in crate::dataset) deletion_write_options: lance_table_runtime::write::DeletionWriteOptions,
+    pub(in crate::dataset) preserve_row_lineage_below: Option<u64>,
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
@@ -601,6 +630,11 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Overrides applied when running inside a StagedTransaction.
+    staged_context: Option<StagedWriteContext>,
+    // Active only during a committed attempt when `overlap_data_manifest_write`
+    // is enabled and the merge is eligible for deferred single-PUT uploads.
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
 }
 
 /// Build a merge insert operation.
@@ -666,10 +700,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
@@ -687,16 +718,11 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )
     .await
-}
-
-enum SchemaComparison {
-    FullCompatible,
-    Subschema,
 }
 
 /// Wrap a one-shot stream in a non-replayable [`StreamingTable`] provider.
@@ -705,6 +731,8 @@ enum SchemaComparison {
 /// underlying stream), so it must not be used where retries may re-scan it.
 fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
+    // Not a wrapper around the provider: planning tells sources apart by their provider type.
+    let stream = trim_source_dictionaries(stream);
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
@@ -1121,20 +1149,6 @@ impl MergeInsertBudget {
     }
 }
 
-/// The transaction a merge insert write node built during execution, if the
-/// node ran to completion.
-fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
-    if let Some(full_exec) = plan.downcast_ref::<exec::FullSchemaMergeInsertExec>() {
-        full_exec.transaction()
-    } else if let Some(in_place_exec) = plan.downcast_ref::<exec::InPlaceMergeInsertExec>() {
-        in_place_exec.transaction()
-    } else if let Some(delete_exec) = plan.downcast_ref::<exec::DeleteOnlyMergeInsertExec>() {
-        delete_exec.transaction()
-    } else {
-        None
-    }
-}
-
 /// The managed blob payloads a merge insert write node created.
 ///
 /// Only the full-schema node can create any. The in-place node refuses a source
@@ -1150,6 +1164,10 @@ fn created_blob_payloads(plan: &dyn ExecutionPlan) -> Option<&BlobPayloadInvento
 /// Join operators and stage times are available in `execution.operators`, with
 /// their identity, partition, and metric kind preserved. Index segment counts
 /// and logical rows read are absent unless their producers expose them there.
+///
+/// When a source build exhausts the memory pool and the merge retries with the
+/// target, the report describes only the retry. The failed attempt appears in
+/// no field except `replay_spills`, which covers the whole operation.
 #[derive(Clone, Debug)]
 pub struct MergeInsertAnalysis {
     /// Identifier shared with the analysis tracing span, never used as a process metric label.
@@ -1172,7 +1190,8 @@ pub struct MergeInsertAnalysis {
     pub subplans: Vec<MergeSubplan>,
     /// Operator spills across root and subplans, counted once per physical producer.
     pub operator_spills: MergeOperatorSpills,
-    /// Operation-owned replay traffic, including zero when all replay remains buffered.
+    /// Operation-owned replay traffic across every attempt, including zero when
+    /// all replay remains buffered.
     pub replay_spills: lance_datafusion::spill::ReplaySpillUsage,
     /// Scratch measurements, absent when this route uses no diagnostic scratch owner.
     /// Persistent row-lineage files and DataFusion/replay spills are not scratch files.
@@ -1198,7 +1217,7 @@ pub struct MergeInsertAnalysis {
 }
 
 /// Resolved physical write behavior, distinct from the caller's rewrite policy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MergeInsertWriteStrategy {
     /// Write whole rows, replacing matched rows or appending unmatched inserts.
     /// An insert-only merge also reports this strategy, even though it only appends.

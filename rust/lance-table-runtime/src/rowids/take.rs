@@ -274,7 +274,7 @@ async fn lookup_inline_row_id(
     }
     let mut live = None;
     let mut candidates =
-        futures::stream::iter(lookups).buffer_unordered(table.state.object_store.io_parallelism());
+        futures::stream::iter(lookups).buffer_unordered(table.state.storage.io_parallelism());
     while let Some(candidate) = candidates.try_next().await? {
         if let Some(address) = candidate
             && live.replace(address).is_some()
@@ -345,13 +345,13 @@ mod tests {
     use lance_core::datatypes::Schema;
     use lance_core::utils::deletion::DeletionVector;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_table::format::{
         DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta,
     };
     use lance_table::io::deletion::write_deletion_file;
     use lance_table::rowids::{RowIdSequence, write_row_ids};
-    use object_store::path::Path;
 
     #[tokio::test]
     async fn table_ignore_deletions_uses_declared_bitmap_bounds_for_overlap() {
@@ -362,7 +362,7 @@ mod tests {
         // matching `get_row_id_index_with_cache(..., false)`.
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let f0_file = write_file(
@@ -488,7 +488,7 @@ mod tests {
     async fn table_multi_id_take_preserves_missing_deletion_file_error_outside_candidates() {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let f0_file = write_file(
@@ -558,7 +558,7 @@ mod tests {
     {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let f0_file = write_file(
@@ -641,7 +641,7 @@ mod tests {
     async fn table_single_id_adjacent_wire_ranges_keep_fast_path_past_unrelated_missing_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let f0_file = write_file(
@@ -741,7 +741,7 @@ mod tests {
      {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let f0_file = write_file(
@@ -824,7 +824,7 @@ mod tests {
      {
         let dir = tempfile::tempdir().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let mut fragments = Vec::new();

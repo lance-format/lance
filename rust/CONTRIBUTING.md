@@ -34,7 +34,7 @@ cargo bench
 ```
 
 If you want detailed logging and full backtraces, set the following environment variables.
-More details can be found [here](../docs/src/guide/performance.md#logging).
+More details can be found [here](https://lance.org/guide/performance/#logging).
 
 ```bash
 LANCE_LOG=info RUST_BACKTRACE=FULL <cargo-commands>

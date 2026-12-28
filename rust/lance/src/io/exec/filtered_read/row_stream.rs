@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
-use arrow_schema::DataType;
+use arrow_schema::{ArrowError, DataType};
 
 use super::budgeted::PreparedRowBatch;
 use super::*;
@@ -639,36 +639,119 @@ impl RowStreamRead {
         let output_schema = read.output_schema.clone();
         let read_batches = read.collect_all(decode_parallelism).await?;
         drop(read);
-        let read_data = MaterializedBlobBatch::concat(&output_schema, read_batches)?;
-        let attached = self.attach_columns(batch, read_data)?;
+        let attached = self
+            .concat_read_batches(&output_schema, batch, read_batches)?
+            .into_iter()
+            .map(|(batch, read_data)| self.attach_columns(batch, read_data))
+            .collect::<DataFusionResult<Vec<_>>>()?;
         let batch_size_bytes = self
             .source
             .read_options
             .file_reader_options
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
-            let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
-                    output_schema,
-                    batch,
-                    &self.materialization_context,
-                    admission,
-                )
-                .await?,
-                MaterializedBlobBatch::with_reservation,
+        let results = if let Some(output_schema) = &self.source.materialization_output_schema {
+            // All pieces are one logical output, so they are admitted together.
+            // Waiting for a second admission while an earlier piece holds its
+            // reservation could stall the scan.
+            let mut batches = Vec::with_capacity(attached.len());
+            let mut reservations = Vec::new();
+            for piece in attached {
+                let (batch, piece_reservations) = piece.into_parts();
+                batches.push(batch);
+                reservations.push(piece_reservations);
+            }
+            crate::dataset::blob::materialize_blob_v2_binary_batches_with_admission(
+                &self.dataset,
+                output_schema,
+                batches,
+                &self.materialization_context,
+                admission,
             )
+            .await?
+            .into_iter()
+            .zip(reservations)
+            .map(|(materialized, piece_reservations)| {
+                piece_reservations
+                    .into_iter()
+                    .fold(materialized, MaterializedBlobBatch::with_reservation)
+            })
+            .collect()
         } else {
             drop(admission);
             attached
         };
-        if let Some(budget) = batch_size_bytes {
-            Ok(result.split_by_bytes((budget * 2) as usize)?)
-        } else {
-            Ok(vec![result])
+        let mut output = Vec::with_capacity(results.len());
+        for result in results {
+            if let Some(budget) = batch_size_bytes {
+                output.extend(result.split_by_bytes((budget * 2) as usize)?);
+            } else {
+                output.push(result);
+            }
         }
+        Ok(output)
+    }
+
+    /// Combines the batches read for the rows of `batch` and pairs them with those rows.
+    ///
+    /// The result usually has one entry. Rows from several data files can reference
+    /// more dictionary values than the key type addresses, and no single array holds
+    /// those. The rows are then halved, in order, until each part fits.
+    fn concat_read_batches(
+        &self,
+        schema: &SchemaRef,
+        batch: RecordBatch,
+        read_batches: Vec<MaterializedBlobBatch>,
+    ) -> DataFusionResult<Vec<(RecordBatch, MaterializedBlobBatch)>> {
+        let mut read = Vec::with_capacity(read_batches.len());
+        let mut reservations = Vec::new();
+        for read_batch in read_batches {
+            let (batch, batch_reservations) = read_batch.into_parts();
+            read.push(batch);
+            reservations.extend(batch_reservations);
+        }
+
+        let mut output = Vec::with_capacity(1);
+        let mut pending = vec![(batch, read)];
+        while let Some((rows, read)) = pending.pop() {
+            match arrow_select::concat::concat_batches(schema, &read) {
+                Ok(data) => {
+                    let data = reservations.iter().cloned().fold(
+                        MaterializedBlobBatch::unreserved(data),
+                        MaterializedBlobBatch::with_reservation,
+                    );
+                    output.push((rows, data));
+                }
+                Err(
+                    ArrowError::DictionaryKeyOverflowError | ArrowError::OffsetOverflowError(_),
+                ) if rows.num_rows() > 1 => {
+                    let middle = rows.num_rows() / 2;
+                    // The first half is pushed last so that it is handled first.
+                    for half in [
+                        rows.slice(middle, rows.num_rows() - middle),
+                        rows.slice(0, middle),
+                    ] {
+                        let keys: HashSet<u64> =
+                            self.key_array(&half, "input")?.iter().flatten().collect();
+                        let mut half_read = Vec::with_capacity(read.len());
+                        for part in &read {
+                            let is_needed: BooleanArray = self
+                                .key_array(part, "read")?
+                                .iter()
+                                .map(|key| Some(key.is_some_and(|key| keys.contains(&key))))
+                                .collect();
+                            let part = arrow::compute::filter_record_batch(part, &is_needed)?;
+                            if part.num_rows() > 0 {
+                                half_read.push(part);
+                            }
+                        }
+                        pending.push((half, half_read));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(output)
     }
 
     /// Reads a prepared batch under `unit_admission` (and optional parent
@@ -710,8 +793,19 @@ impl RowStreamRead {
             .map_err(DataFusionError::from)
             .try_concat()
             .await?;
-        let read_data = MaterializedBlobBatch::concat(&prepared.output_schema, read_batches)?;
-        self.attach_columns_stream(prepared.batch, read_data, prepared.max_multiplicity)
+        let pieces =
+            self.concat_read_batches(&prepared.output_schema, prepared.batch, read_batches)?;
+        let max_multiplicity = prepared.max_multiplicity;
+        Ok(futures::stream::iter(pieces.into_iter().map(Ok))
+            .and_then(move |(batch, read_data)| {
+                future::ready(self.clone().attach_columns_stream(
+                    batch,
+                    read_data,
+                    max_multiplicity,
+                ))
+            })
+            .try_flatten()
+            .boxed())
     }
 
     async fn finalize_attached_batch(
@@ -1181,6 +1275,7 @@ impl RowStreamRead {
         self: Arc<Self>,
         input: SendableRecordBatchStream,
         fixed_row_limit: Option<usize>,
+        target_partitions: Option<usize>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let batch_target_rows = self
             .source
@@ -1349,13 +1444,21 @@ impl RowStreamRead {
                         .flatten_unordered(active_batches)
                         .boxed()
                 } else {
+                    // A batch of nearby rows may need only one request, so a
+                    // fixed shallow window would leave the I/O pipe mostly idle
+                    let concurrent_batches =
+                        capped_cpu_pool_size(self.decode_parallelism(), target_partitions)
+                            .max(ROW_STREAM_CONCURRENT_BATCHES);
+                    // Scattered rows also fan out within each batch. Keep that
+                    // narrow, or the two would multiply into lock contention
+                    let decode_parallelism =
+                        self.decode_parallelism().min(ROW_STREAM_CONCURRENT_BATCHES);
                     batches
                         .enumerate()
                         .map(move |(batch_index, batch)| {
                             let batch = batch?;
                             let this = self.clone();
                             let admission = this.materialization_context.admission(None);
-                            let decode_parallelism = this.decode_parallelism();
                             DataFusionResult::Ok(
                                 // SpawnedTask aborts on drop: cancelling the query
                                 // cancels in-flight batches
@@ -1377,7 +1480,7 @@ impl RowStreamRead {
                             )
                         })
                         .boxed()
-                        .try_buffered(ROW_STREAM_CONCURRENT_BATCHES)
+                        .try_buffered(concurrent_batches)
                         .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
                         .try_flatten()
                         .boxed()

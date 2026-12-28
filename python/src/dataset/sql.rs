@@ -103,8 +103,16 @@ impl SqlQueryBuilder {
         let py = parameters.py();
         let pa = py.import("pyarrow")?;
         let array_factory = pa.getattr("array")?;
+        let list_scalar = pa.getattr("ListScalar")?;
         let to_scalar = |value: Bound<'_, PyAny>| -> PyResult<ScalarValue> {
-            let array = array_factory.call1((PyList::new(py, [value])?,))?;
+            // PyArrow's array inference asks null list scalars for their length.
+            let is_null_list = value.get_type().is_subclass(&list_scalar)?
+                && !value.getattr("is_valid")?.is_truthy()?;
+            let array = if is_null_list {
+                pa.call_method1("nulls", (1, value.getattr("type")?))?
+            } else {
+                array_factory.call1((PyList::new(py, [value])?,))?
+            };
             let array = make_array(ArrayData::from_pyarrow_bound(&array)?);
             ScalarValue::try_from_array(array.as_ref(), 0)
                 .map_err(|err| PyValueError::new_err(err.to_string()))

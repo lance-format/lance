@@ -4,9 +4,9 @@
 use std::{num::NonZero, sync::Arc};
 
 use arrow_array::record_batch;
-use lance_core::{Result, cache::LanceCache, datatypes::Schema, utils::address::RowAddress};
+use lance_core::{Error, Result, cache::LanceCache, datatypes::Schema, utils::address::RowAddress};
 use lance_file::{version::ConcreteFileVersion, versions};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::{
     feature_flags::apply_feature_flags,
     format::{
@@ -21,7 +21,7 @@ use lance_table_runtime::{
 
 async fn table_with_spilled_ids(tmp: &tempfile::TempDir) -> Result<Table> {
     let uri = tmp.path().to_str().unwrap();
-    let (store, root) = ObjectStore::from_uri(uri).await?;
+    let (store, root) = Storage::from_uri(uri).await?;
     let original = tmp.path().join("original");
     let version = ConcreteFileVersion::V2_1;
     let write = async |folder: &str, nested: bool, start: u64| -> Result<_> {
@@ -107,6 +107,44 @@ async fn spilled_sequences_follow_the_manifest_view(
     assert_eq!(rebuilt.get(0)?, None);
     let current = load_row_id_sequence(&view, &view.manifest.fragments[0]).await?;
     assert_eq!(current.iter().next(), Some(first));
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::major(u32::MAX, 1)]
+#[case::minor(2, u32::MAX)]
+#[tokio::test]
+async fn a_warm_sequence_still_checks_the_carrier_version(
+    #[case] major: u32,
+    #[case] minor: u32,
+) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let table = table_with_spilled_ids(&tmp).await?;
+    let mut view = table.manifest.as_ref().clone();
+    let file = &mut Arc::make_mut(&mut view.fragments)[0].files[0];
+    file.file_major_version = major;
+    file.file_minor_version = minor;
+    let view = table.with_manifest_view(Arc::new(view));
+    let uncached = LanceCache::no_cache();
+    let cold = get_row_id_index_with_cache(&view, true, &uncached)
+        .await
+        .unwrap_err();
+    let original = load_row_id_sequence(&table, &table.manifest.fragments[0]).await?;
+    assert_eq!(original.iter().next(), Some(0));
+
+    let expected = format!("Unknown Lance storage version: {major}.{minor}");
+    for error in [
+        cold,
+        get_row_id_index_with_cache(&view, true, &uncached)
+            .await
+            .unwrap_err(),
+        load_row_id_sequence(&view, &view.manifest.fragments[0])
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(&expected), "{error}");
+    }
     Ok(())
 }
 

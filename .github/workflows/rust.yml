@@ -95,7 +95,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Check documentation
@@ -110,7 +110,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Get features
@@ -229,7 +229,7 @@ jobs:
         run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Run base-branch fixtures against the upgraded dependencies
@@ -295,11 +295,11 @@ jobs:
         run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # nextest
         with:
           tool: nextest
       - name: Build tests
@@ -352,7 +352,7 @@ jobs:
         run: bash ci/install_mold.sh
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Build tests
@@ -387,7 +387,7 @@ jobs:
           rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # nextest
         with:
           tool: nextest
       - name: Build tests
@@ -417,7 +417,7 @@ jobs:
           Add-Content $env:GITHUB_PATH "C:\protoc\bin"
         shell: powershell
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # nextest
         with:
           tool: nextest
       - name: Build tests
@@ -435,7 +435,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # nextest
         with:
           tool: nextest
       - name: Build tests
@@ -485,7 +485,7 @@ jobs:
           path: ${{ runner.temp }}/lance-qemu/8.2.10/qemu-x86_64
           key: qemu-user-8.2.10-x86_64-linux-user-${{ runner.os }}-${{ runner.arch }}-v1
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       # Ordered before the QEMU build so a failure there cannot skip the native
@@ -570,7 +570,7 @@ jobs:
           submodules: true
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Install ${{ matrix.msrv }}

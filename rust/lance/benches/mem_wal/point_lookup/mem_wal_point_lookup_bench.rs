@@ -38,10 +38,10 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use datafusion::common::ScalarValue;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
+use lance::dataset::mem_wal::DatasetMemWalExt;
 use lance::dataset::mem_wal::scanner::{
     ActiveMemTableRef, LsmDataSourceCollector, LsmPointLookupPlanner, ShardSnapshot,
 };
-use lance::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
 use lance::dataset::{Dataset, WriteParams};
 use lance_core::Result;
 use serde_json::json;
@@ -332,19 +332,16 @@ async fn run_lookup(args: &Args) -> Result<serde_json::Value> {
 
     let shard_id = Uuid::new_v4();
     let max_memtable_rows = args.max_memtable_rows;
-    let config = ShardWriterConfig {
-        shard_id,
-        max_wal_persist_retries: 3,
-        wal_persist_retry_base_delay: std::time::Duration::from_millis(50),
-        shard_spec_id: 0,
-        durable_write: false,
-        max_memtable_size: max_memtable_rows * 200,
-        max_memtable_rows,
-        max_wal_flush_interval: Some(Duration::from_secs(60)),
-        ..ShardWriterConfig::default()
-    };
-
-    let writer = dataset.mem_wal_writer(shard_id, config).await?;
+    let writer = dataset
+        .mem_wal_writer_builder(shard_id)
+        .with_max_wal_persist_retries(3)
+        .with_wal_persist_retry_base_delay(Duration::from_millis(50))
+        .with_durable_write(false)
+        .with_max_memtable_size(max_memtable_rows * 200)
+        .with_max_memtable_rows(max_memtable_rows)
+        .with_max_wal_flush_interval(Duration::from_secs(60))
+        .open()
+        .await?;
 
     let flush_wait = if is_cloud_uri(&args.uri) {
         Duration::from_secs(5)

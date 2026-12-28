@@ -29,13 +29,13 @@ use arrow_array::{
     },
 };
 use arrow_buffer::{
-    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
-    ScalarBuffer,
+    ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, NullBuffer, ScalarBuffer,
 };
 use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
 use lance_arrow::DataTypeExt;
+use lance_arrow::dictionary::addressable_dictionary_values;
 
 use lance_core::{Error, Result};
 
@@ -201,6 +201,10 @@ impl FixedWidthDataBlock {
                 builder.append(byte != 0);
             }
             builder.finish().into_inner()
+        } else if self.data.is_empty() {
+            // A zero-capacity Vec<u8> has a byte-aligned dangling pointer.
+            // Arrow validates alignment even for empty wider primitive arrays.
+            Buffer::default()
         } else {
             self.data.into_buffer()
         };
@@ -364,13 +368,20 @@ struct FixedWidthDataBlockBuilder {
 }
 
 impl FixedWidthDataBlockBuilder {
-    fn new(bits_per_value: u64, estimated_size_bytes: u64) -> Self {
-        assert!(bits_per_value.is_multiple_of(8));
-        Self {
+    fn new(bits_per_value: u64, estimated_size_bytes: u64) -> Result<Self> {
+        if bits_per_value == 0 || !bits_per_value.is_multiple_of(8) {
+            return Err(Error::corrupt_file_named(
+                "data block",
+                format!(
+                    "fixed-width data block width {bits_per_value} bits must be positive and byte-aligned"
+                ),
+            ));
+        }
+        Ok(Self {
             bits_per_value,
             bytes_per_value: bits_per_value / 8,
             values: Vec::with_capacity(estimated_size_bytes as usize),
-        }
+        })
     }
 }
 
@@ -390,13 +401,7 @@ impl DataBlockBuilderImpl for FixedWidthDataBlockBuilder {
 
     fn finish(self: Box<Self>) -> DataBlock {
         let num_values = (self.values.len() / self.bytes_per_value as usize) as u64;
-        let data = if self.values.is_empty() {
-            // A zero-capacity Vec<u8> has a byte-aligned dangling pointer.
-            // Arrow validates alignment even for empty wider primitive arrays.
-            LanceBuffer::from(Buffer::from(MutableBuffer::new(0)))
-        } else {
-            LanceBuffer::from(self.values)
-        };
+        let data = LanceBuffer::from(self.values);
         DataBlock::FixedWidth(FixedWidthDataBlock {
             data,
             bits_per_value: self.bits_per_value,
@@ -2113,6 +2118,9 @@ impl DictionaryDataBlock {
         let dictionary = self
             .dictionary
             .into_arrow_impl((*value_type).clone(), true)?;
+        // A writer stores every entry it is given, so a page can hold more of them
+        // than the keys address, and arrow panics when it rebuilds such an array.
+        let dictionary = addressable_dictionary_values(&key_type, dictionary);
 
         let builder = indices
             .into_builder()
@@ -2537,8 +2545,8 @@ impl DataBlock {
         }
     }
 
-    fn make_builder(&self, estimated_size_bytes: u64) -> Box<dyn DataBlockBuilderImpl> {
-        match self {
+    fn make_builder(&self, estimated_size_bytes: u64) -> Result<Box<dyn DataBlockBuilderImpl>> {
+        Ok(match self {
             Self::FixedWidth(inner) => {
                 if inner.bits_per_value == 1 {
                     Box::new(BitmapDataBlockBuilder::new(estimated_size_bytes))
@@ -2546,7 +2554,7 @@ impl DataBlock {
                     Box::new(FixedWidthDataBlockBuilder::new(
                         inner.bits_per_value,
                         estimated_size_bytes,
-                    ))
+                    )?)
                 }
             }
             Self::VariableWidth(inner) => {
@@ -2563,7 +2571,7 @@ impl DataBlock {
                 }
             }
             Self::FixedSizeList(inner) => {
-                let inner_builder = inner.child.make_builder(estimated_size_bytes);
+                let inner_builder = inner.child.make_builder(estimated_size_bytes)?;
                 Box::new(FixedSizeListBlockBuilder::new(
                     inner_builder,
                     inner.dimension,
@@ -2575,7 +2583,7 @@ impl DataBlock {
                 let estimated_validity_size_bytes = estimated_size_bytes / 16;
                 let inner_builder = nullable
                     .data
-                    .make_builder(estimated_size_bytes - estimated_validity_size_bytes);
+                    .make_builder(estimated_size_bytes - estimated_validity_size_bytes)?;
                 Box::new(NullableDataBlockBuilder::new(
                     inner_builder,
                     estimated_validity_size_bytes as usize,
@@ -2592,12 +2600,12 @@ impl DataBlock {
                     .children
                     .iter()
                     .map(|child| child.make_builder(per_child_estimate))
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 Box::new(StructDataBlockBuilder::new(child_builders))
             }
             Self::AllNull(_) => Box::new(AllNullDataBlockBuilder::default()),
             _ => todo!("make_builder for {:?}", self),
-        }
+        })
     }
 }
 
@@ -2741,6 +2749,10 @@ fn arrow_binary_array_data_to_data_block(
     let offsets = data_vec
         .iter()
         .map(|d| {
+            // Empty ArrayData may omit the terminal offset.
+            if d.is_empty() && d.buffers()[0].is_empty() {
+                return LanceBuffer::from(d.buffers()[0].clone());
+            }
             LanceBuffer::from(d.buffers()[0].slice_with_length(
                 d.offset() * bytes_per_offset,
                 (d.len() + 1) * bytes_per_offset,
@@ -2777,7 +2789,9 @@ fn encode_flat_data(arrays: &[ArrayRef], num_values: u64) -> LanceBuffer {
     let mut buffer = Vec::with_capacity(num_values as usize * bytes_per_value);
     for arr in arrays {
         let data = arr.to_data();
-        buffer.extend_from_slice(data.buffers()[0].as_slice());
+        let start = data.offset() * bytes_per_value;
+        let len = data.len() * bytes_per_value;
+        buffer.extend_from_slice(&data.buffers()[0][start..start + len]);
     }
     LanceBuffer::from(buffer)
 }
@@ -2912,6 +2926,13 @@ fn concat_keys_of_equal_dictionaries(arrays: &[&dyn Array]) -> Option<ArrayRef> 
 /// On overflow the dictionaries are merged exactly instead.  A null stored as a
 /// dictionary value (the 2.0 layout) becomes a null key in the merged array.
 pub(crate) fn concat_decoded_arrays(arrays: &[&dyn Array]) -> Result<ArrayRef> {
+    // A host can supply the destination buffer for large fixed-size-list batches, see
+    // `crate::output_pool`.
+    if arrays.len() > 1
+        && let Some(array) = crate::output_pool::try_pooled_concat(arrays)
+    {
+        return Ok(array);
+    }
     match arrow_select::concat::concat(arrays) {
         Err(arrow_schema::ArrowError::DictionaryKeyOverflowError) => {
             let DataType::Dictionary(key_type, _) = arrays[0].data_type() else {
@@ -3299,27 +3320,50 @@ impl DataBlock {
         }
 
         let mut encoded = match data_type {
-            DataType::Binary | DataType::Utf8 => arrow_binary_to_data_block(arrays, num_values, 32),
-            // View types have no Lance disk representation; cast to the classic offset layout.
-            DataType::Utf8View => {
-                let casted: Vec<ArrayRef> = arrays
+            // View types have no Lance disk representation; cast any view chunks
+            // to the classic offset layout (including when mixed with plain arrays
+            // in the same flushed page).
+            DataType::Binary | DataType::BinaryView => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Utf8)
-                            .expect("Utf8View to Utf8 cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::BinaryView))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::BinaryView) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Binary)
+                                    .expect("BinaryView to Binary cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
-            DataType::BinaryView => {
-                let casted: Vec<ArrayRef> = arrays
+            DataType::Utf8 | DataType::Utf8View => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Binary)
-                            .expect("BinaryView to Binary cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::Utf8View))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::Utf8View) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Utf8)
+                                    .expect("Utf8View to Utf8 cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
             DataType::LargeBinary | DataType::LargeUtf8 => {
                 arrow_binary_to_data_block(arrays, num_values, 64)
@@ -3489,15 +3533,15 @@ impl DataBlockBuilder {
         }
     }
 
-    fn get_builder(&mut self, block: &DataBlock) -> &mut dyn DataBlockBuilderImpl {
+    fn get_builder(&mut self, block: &DataBlock) -> Result<&mut dyn DataBlockBuilderImpl> {
         if self.builder.is_none() {
-            self.builder = Some(block.make_builder(self.estimated_size_bytes));
+            self.builder = Some(block.make_builder(self.estimated_size_bytes)?);
         }
-        self.builder.as_mut().unwrap().as_mut()
+        Ok(self.builder.as_mut().unwrap().as_mut())
     }
 
     pub fn append(&mut self, data_block: &DataBlock, selection: Range<u64>) -> Result<()> {
-        self.get_builder(data_block).append(data_block, selection)
+        self.get_builder(data_block)?.append(data_block, selection)
     }
 
     fn append_ranges(
@@ -3506,7 +3550,7 @@ impl DataBlockBuilder {
         selections: impl IntoIterator<Item = Range<u64>>,
     ) -> Result<()> {
         let full_selection = 0..data_block.num_values();
-        let builder = self.get_builder(data_block);
+        let builder = self.get_builder(data_block)?;
         builder.validate_append(data_block, &full_selection)?;
         for selection in selections {
             if selection.start > selection.end || selection.end > full_selection.end {
@@ -3534,8 +3578,9 @@ mod tests {
     use std::{cell::Cell, sync::Arc};
 
     use arrow_array::{
-        ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, Int8Array, LargeBinaryArray,
-        LargeStringArray, StringArray, StringViewArray, UInt8Array, UInt16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
+        FixedSizeBinaryArray, Int8Array, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray, UInt8Array, UInt16Array,
         cast::AsArray,
         make_array, new_null_array,
         types::{Int8Type, Int32Type, UInt8Type, UInt16Type},
@@ -3600,6 +3645,16 @@ mod tests {
 
         let nullable = data.as_nullable().unwrap();
         assert_eq!(nullable.nulls, LanceBuffer::from(vec![0b00000010]));
+    }
+
+    #[test]
+    fn test_fixed_size_binary_ignores_trailing_bytes_between_arrays() {
+        let first = FixedSizeBinaryArray::try_new(2, Buffer::from(b"ab!"), None).unwrap();
+        let second = FixedSizeBinaryArray::try_new(2, Buffer::from(b"cd"), None).unwrap();
+        let arrays: [ArrayRef; 2] = [Arc::new(first), Arc::new(second)];
+        DataBlock::validate_arrays(&arrays, "binary").unwrap();
+        let data = DataBlock::from_arrays(&arrays, 2).as_fixed_width().unwrap();
+        assert_eq!(data.data, LanceBuffer::copy_slice(b"abcd"));
     }
 
     #[test]
@@ -3769,6 +3824,11 @@ mod tests {
         #[case] bits_per_offset: u8,
         #[case] expected_offsets: LanceBuffer,
     ) {
+        let empty = ArrayData::builder(data_type.clone())
+            .add_buffer(Buffer::default())
+            .add_buffer(Buffer::default())
+            .build()
+            .unwrap();
         let array_data = ArrayData::builder(data_type)
             .len(1)
             .offset(1)
@@ -3777,8 +3837,10 @@ mod tests {
             .build()
             .unwrap();
 
-        DataBlock::validate_array_data(&array_data, "text", 0).unwrap();
-        let data = super::arrow_binary_array_data_to_data_block(&[array_data], 1, bits_per_offset);
+        DataBlock::validate_array_data(&empty, "text", 0).unwrap();
+        DataBlock::validate_array_data(&array_data, "text", 1).unwrap();
+        let data =
+            super::arrow_binary_array_data_to_data_block(&[empty, array_data], 1, bits_per_offset);
 
         let data = data.as_variable_width().unwrap();
         assert_eq!(data.offsets, expected_offsets);
@@ -4782,6 +4844,81 @@ mod tests {
             .collect()
     }
 
+    #[rstest]
+    #[case::int8(DataType::Int8, 8, 128)]
+    #[case::uint8(DataType::UInt8, 8, 256)]
+    #[case::int16(DataType::Int16, 16, 32768)]
+    #[case::uint16(DataType::UInt16, 16, 65536)]
+    fn dictionary_drops_entries_its_keys_cannot_address(
+        #[case] key_type: DataType,
+        #[case] bits_per_value: u64,
+        #[case] addressable: usize,
+        #[values(-1, 0, 1)] spare: i64,
+    ) {
+        // A writer keeps every entry it is given, so a page can hold `spare` entries
+        // past the ones its keys address.
+        let entries = (addressable as i64 + spare) as usize;
+        let kept = entries.min(addressable);
+        let values = StringArray::from_iter_values((0..entries).map(|i| format!("v{i}")));
+        let keys = [0, 5, kept - 1, 5];
+        let indices = if bits_per_value == 8 {
+            LanceBuffer::reinterpret_vec(keys.iter().map(|key| *key as u8).collect::<Vec<_>>())
+        } else {
+            LanceBuffer::reinterpret_vec(keys.iter().map(|key| *key as u16).collect::<Vec<_>>())
+        };
+        let block = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: indices,
+                bits_per_value,
+                num_values: keys.len() as u64,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        });
+        let data_type = DataType::Dictionary(Box::new(key_type), Box::new(DataType::Utf8));
+        let array = make_array(block.into_arrow(data_type.clone(), false).unwrap());
+
+        assert_eq!(array.data_type(), &data_type);
+        assert_eq!(array.as_any_dictionary().values().len(), kept);
+        let expected = keys
+            .iter()
+            .map(|key| Some(format!("v{key}")))
+            .collect::<Vec<_>>();
+        assert_eq!(decode_strings(&array), expected);
+        // A reader combines the batches of one column like this, and they share the
+        // dictionary.  Arrow panics here when the dictionary holds the spare entries.
+        let twice = arrow_select::concat::concat(&[array.as_ref(), array.as_ref()]).unwrap();
+        assert_eq!(
+            decode_strings(&twice),
+            [expected.clone(), expected].concat()
+        );
+    }
+
+    #[test]
+    fn dictionary_keeps_entries_under_keys_that_address_any_number() {
+        // UInt64 keys address more entries than a count can name, so nothing is dropped.
+        let values = StringArray::from_iter_values((0..3).map(|i| format!("v{i}")));
+        let block = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![2_u64, 0, 1]),
+                bits_per_value: 64,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        });
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8));
+        let array = make_array(block.into_arrow(data_type, false).unwrap());
+
+        assert_eq!(array.as_any_dictionary().values().len(), 3);
+        assert_eq!(
+            decode_strings(&array),
+            ["v2", "v0", "v1"]
+                .map(|value| Some(value.to_owned()))
+                .to_vec()
+        );
+    }
+
     #[test]
     fn dictionary_narrows_indices_widened_for_null_slot() {
         // The 2.0 writer appended a null slot at index 128, past the last Int8 key.
@@ -5139,6 +5276,78 @@ mod tests {
             dictionary: Box::new(dict),
         });
         assert!(with_invalid.into_arrow(DataType::Utf8, true).is_err());
+    }
+
+    #[rstest]
+    #[case::zero_width(0)]
+    #[case::non_byte_width(22)]
+    fn dictionary_rejects_invalid_fixed_width(
+        #[case] bits_per_value: u64,
+        #[values(false, true)] nullable: bool,
+        #[values(false, true)] fixed_size_list: bool,
+    ) {
+        let mut dictionary = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::from(vec![0_u8; 16]),
+            bits_per_value,
+            num_values: 4,
+            block_info: BlockInfo::new(),
+        });
+        if fixed_size_list {
+            dictionary = DataBlock::FixedSizeList(super::FixedSizeListBlock {
+                child: Box::new(dictionary),
+                dimension: 2,
+            });
+        }
+        if nullable {
+            dictionary = DataBlock::Nullable(NullableDataBlock {
+                data: Box::new(dictionary),
+                nulls: LanceBuffer::from(vec![0xff]),
+                block_info: BlockInfo::new(),
+            });
+        }
+        let error = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::from(vec![1_u8, 0, 1]),
+                bits_per_value: 8,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(dictionary),
+        }
+        .decode()
+        .unwrap_err();
+        assert!(matches!(error, Error::CorruptFile { .. }));
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("{bits_per_value} bits")),
+            "{message}"
+        );
+        assert!(message.contains("positive and byte-aligned"), "{message}");
+    }
+
+    #[rstest]
+    fn dictionary_decode_preserves_bitmaps(#[values(false, true)] nullable: bool) {
+        let values = BooleanArray::from(vec![
+            Some(false),
+            if nullable { None } else { Some(true) },
+            Some(true),
+        ]);
+        let indices = vec![2_u8, 0, 1, 2];
+        let expected =
+            arrow_select::take::take(&values, &UInt8Array::from(indices.clone()), None).unwrap();
+        let decoded = DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::from(indices),
+                bits_per_value: 8,
+                num_values: 4,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        }
+        .decode()
+        .unwrap();
+        let actual = make_array(decoded.into_arrow(DataType::Boolean, true).unwrap());
+        assert_eq!(actual.as_ref(), expected.as_ref());
     }
 
     #[test]

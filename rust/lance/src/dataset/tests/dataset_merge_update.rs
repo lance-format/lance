@@ -54,7 +54,7 @@ use lance_table::format::{BasePath, DataFile, Fragment};
 use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
 use futures::TryStreamExt;
 use lance_datafusion::datagen::DatafusionDatagenExt;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use rand::seq::SliceRandom;
 use rstest::rstest;
 
@@ -893,6 +893,80 @@ async fn test_insert_subschema_nested_in_a_list(
     assert_eq!(data, expected);
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_insert_subschema_nested_in_a_fixed_size_list(
+    #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+) {
+    use arrow_array::FixedSizeListArray;
+
+    let field_a = Arc::new(ArrowField::new("a", DataType::Int32, true));
+    let field_b = Arc::new(ArrowField::new("b", DataType::Int32, true));
+    let batch_of = |fields: Vec<Arc<ArrowField>>, values: Vec<ArrayRef>| {
+        let structs = StructArray::new(fields.clone().into(), values, None);
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Struct(fields.into()),
+            true,
+        ));
+        let list: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item.clone(),
+            1,
+            Arc::new(structs),
+            None,
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "l",
+            DataType::FixedSizeList(item, 1),
+            true,
+        )]));
+        RecordBatch::try_new(schema, vec![list]).unwrap()
+    };
+
+    let full = batch_of(
+        vec![field_a.clone(), field_b.clone()],
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![2])),
+        ],
+    );
+    let test_uri = TempStrDir::default();
+    let write_params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new(vec![Ok(full.clone())], full.schema());
+    Dataset::write(reader, &test_uri, Some(write_params.clone()))
+        .await
+        .unwrap();
+
+    let just_a = batch_of(
+        vec![field_a.clone()],
+        vec![Arc::new(Int32Array::from(vec![3]))],
+    );
+    let reader = RecordBatchIterator::new(vec![Ok(just_a.clone())], just_a.schema());
+    let dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..write_params
+        }),
+    )
+    .await
+    .unwrap();
+
+    let data = dataset.scan().try_into_batch().await.unwrap();
+    let expected = batch_of(
+        vec![field_a, field_b],
+        vec![
+            Arc::new(Int32Array::from(vec![1, 3])),
+            Arc::new(Int32Array::from(vec![Some(2), None])),
+        ],
+    );
+    assert_eq!(data, expected);
+}
+
 #[tokio::test]
 async fn test_insert_balanced_subschemas() {
     let test_uri = TempStrDir::default();
@@ -1053,7 +1127,7 @@ async fn test_datafile_replacement() {
     // write a new datafile
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
@@ -1163,7 +1237,7 @@ async fn test_datafile_partial_replacement() {
     // write a new datafile
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/test.lance"))
         .await
         .unwrap();
@@ -1350,24 +1424,24 @@ async fn test_datafile_replacement_error() {
     .await
     .unwrap();
 
-    // find the datafile we want to replace
-    let new_data_file = DataFile {
-        path: "test.lance".to_string(),
-        // the second column in the dataset
-        fields: Arc::from([1]),
-        // is located in the first column of this datafile
-        column_indices: Arc::from([0]),
-        file_major_version: 2,
-        file_minor_version: 0,
-        file_size_bytes: CachedFileSize::unknown(),
-        file_metadata_size_bytes: None,
-        base_id: None,
-    };
-
-    let new_data_file = DataFile {
-        fields: Arc::from([0, 1]),
-        ..new_data_file
-    };
+    // A single replacement cannot combine a stored column with a missing one.
+    let batch =
+        arrow_array::record_batch!(("a", Int32, [4, 5, 6]), ("b", Int32, [7, 8, 9])).unwrap();
+    let output = dataset
+        .table_state
+        .storage
+        .create(&dataset.data_dir().join("test.lance"))
+        .await
+        .unwrap();
+    let mut writer = lance_file::versions::v2_2::create_writer(
+        output,
+        dataset.schema().clone(),
+        Default::default(),
+    )
+    .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    writer.finish().await.unwrap();
+    let new_data_file = dataset.create_data_file("test.lance", None).await.unwrap();
 
     let err = Dataset::commit(
         WriteDestination::Dataset(Arc::new(dataset.clone())),
@@ -1410,7 +1484,7 @@ async fn test_replace_dataset() {
         .unwrap();
 
     ds.table_state
-        .object_store
+        .storage
         .as_ref()
         .remove_dir_all(test_path)
         .await
@@ -2470,7 +2544,7 @@ async fn test_update_struct_column_keeps_nested_index(
             .iter()
             .find(|index| index.fields == [field_id])
             .unwrap()
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .unwrap()
             .iter()
             .collect::<Vec<_>>()
@@ -2607,16 +2681,12 @@ async fn test_merge_insert_flat_index_stable_row_id() {
     // coverage ({0}) is a strict subset of the live fragments ({0, 1}), so the
     // rewritten fragment is left to a full scan.
     assert_eq!(
-        dataset
-            .table_state
-            .fragment_bitmap
-            .iter()
-            .collect::<Vec<_>>(),
+        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
         vec![0, 1],
         "the update should have produced a second fragment"
     );
     let effective = val_idx
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .expect("index has a fragment bitmap");
     assert_eq!(
         effective.iter().collect::<Vec<_>>(),
@@ -2624,7 +2694,7 @@ async fn test_merge_insert_flat_index_stable_row_id() {
         "index effectively covers only fragment 0"
     );
     assert!(
-        effective.len() < dataset.table_state.fragment_bitmap.len(),
+        effective.len() < dataset.fragment_bitmap().len(),
         "scan must be partially indexed: the rewritten fragment is not covered by the index"
     );
 
@@ -2883,11 +2953,7 @@ async fn test_merge_insert_flat_index_stable_row_id_multiple_indexes() {
 
     // The update produced a second fragment holding the rewritten row id=1.
     assert_eq!(
-        dataset
-            .table_state
-            .fragment_bitmap
-            .iter()
-            .collect::<Vec<_>>(),
+        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
         vec![0, 1],
         "update should have produced a second fragment"
     );
@@ -2957,7 +3023,7 @@ async fn test_data_replacement_advances_row_lineage() {
     .unwrap();
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&Path::from("data/lineage_replacement.lance"))
         .await
         .unwrap();
@@ -3065,8 +3131,8 @@ async fn test_data_replacement_invalidates_index_bitmap() {
 
     let object_writer = dataset
         .table_state
-        .object_store
-        .create(&Path::from("data/replacement.lance"))
+        .storage
+        .create(&dataset.data_dir().join("replacement.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3078,11 +3144,10 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile matching the existing data file for column 'a'
-    let frag = dataset.get_fragment(0).unwrap();
-    let data_file = frag.data_file_for_field(0).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
@@ -3105,7 +3170,7 @@ async fn test_data_replacement_invalidates_index_bitmap() {
     let indices = dataset.load_indices().await.unwrap();
     let a_index = indices.iter().find(|idx| idx.name == "a_idx").unwrap();
     let effective = a_index
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .unwrap();
     assert!(
         !effective.contains(0),
@@ -3249,7 +3314,7 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
     let new_a_path = dataset.data_dir().join("merge_new_a.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&new_a_path)
         .await
         .unwrap();
@@ -3302,8 +3367,6 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
 /// stale index entries are blocked at query time.
 #[tokio::test]
 async fn test_data_replacement_populates_invalidated_bitmap() {
-    use object_store::path::Path;
-
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("value", DataType::Int32, true),
@@ -3354,8 +3417,8 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
 
     let object_writer = dataset
         .table_state
-        .object_store
-        .create(&Path::from("data/replacement_inv.lance"))
+        .storage
+        .create(&dataset.data_dir().join("replacement_inv.lance"))
         .await
         .unwrap();
     let mut writer = lance_file::versions::v2_2::create_writer(
@@ -3367,13 +3430,10 @@ async fn test_data_replacement_populates_invalidated_bitmap() {
     writer.write_batch(&replacement_batch).await.unwrap();
     writer.finish().await.unwrap();
 
-    // Build replacement DataFile
-    let frag = dataset.get_fragment(0).unwrap();
-    let lance_schema: lance_core::datatypes::Schema = schema.as_ref().try_into().unwrap();
-    let value_field_id = lance_schema.field("value").unwrap().id;
-    let data_file = frag.data_file_for_field(value_field_id as u32).unwrap();
-    let mut new_data_file = data_file.clone();
-    new_data_file.path = "replacement_inv.lance".to_string();
+    let new_data_file = dataset
+        .create_data_file("replacement_inv.lance", None)
+        .await
+        .unwrap();
 
     // Commit DataReplacement
     let read_version = dataset.version().version;
@@ -3481,7 +3541,7 @@ async fn test_fts_stale_entries_after_data_replacement() {
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();
@@ -3635,7 +3695,7 @@ async fn test_cross_column_fast_search_blocks_column_local_stale_postings() {
     let replacement_path = dataset.data_dir().join("body_replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();
@@ -3817,7 +3877,7 @@ async fn test_vector_index_after_data_replacement() {
     let replacement_path = dataset.data_dir().join("replacement.lance");
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&replacement_path)
         .await
         .unwrap();

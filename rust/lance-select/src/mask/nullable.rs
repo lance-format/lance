@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use itertools::{EitherOrBoth, Itertools};
 use lance_core::deepsize::DeepSizeOf;
+use roaring::RoaringBitmap;
 
 use super::RowAddrSelection::{Full, Partial};
 use super::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -137,9 +138,10 @@ fn maps_equal_except_nulls(
     right: &RowAddrTreeMap,
     nulls: Option<&RowAddrTreeMap>,
 ) -> bool {
-    left.iter()
+    let mut pairs = left
+        .iter()
         .merge_join_by(right.iter(), |(left, _), (right, _)| left.cmp(right))
-        .all(|entry| {
+        .map(|entry| {
             let (fragment, left, right) = match entry {
                 EitherOrBoth::Both((fragment, left), (_, right)) => {
                     (fragment, Some(left), Some(right))
@@ -147,14 +149,38 @@ fn maps_equal_except_nulls(
                 EitherOrBoth::Left((fragment, left)) => (fragment, Some(left), None),
                 EitherOrBoth::Right((fragment, right)) => (fragment, None, Some(right)),
             };
-            selections_equal_except_nulls(left, right, nulls.and_then(|nulls| nulls.get(fragment)))
+            (left, right, nulls.and_then(|nulls| nulls.get(fragment)))
+        });
+
+    // Many unequal masks differ in the first fragment, where Roaring's
+    // own comparison can exit before inspecting the remaining containers.
+    let Some((first_left, first_right, first_nulls)) = pairs.next() else {
+        return true;
+    };
+    if !selections_equal_except_nulls(first_left, first_right, first_nulls, RoaringBitmap::eq) {
+        return false;
+    }
+    // Avoid probing each sparse fragment. Only try the word-wise comparator
+    // where the first matched selection suggests a large dense mask.
+    let dense = left.inner.len() > 1
+        && right.inner.len() > 1
+        && matches!(first_left, Some(Partial(bitmap)) if bitmap_has_only_bitsets(bitmap));
+    if dense {
+        pairs.all(|(left, right, nulls)| {
+            selections_equal_except_nulls(left, right, nulls, bitmaps_equal)
         })
+    } else {
+        pairs.all(|(left, right, nulls)| {
+            selections_equal_except_nulls(left, right, nulls, RoaringBitmap::eq)
+        })
+    }
 }
 
 fn selections_equal_except_nulls(
     left: Option<&RowAddrSelection>,
     right: Option<&RowAddrSelection>,
     nulls: Option<&RowAddrSelection>,
+    bitmap_eq: impl FnOnce(&RoaringBitmap, &RoaringBitmap) -> bool,
 ) -> bool {
     if matches!(nulls, Some(Full)) {
         return true;
@@ -171,7 +197,7 @@ fn selections_equal_except_nulls(
                 // to one fragment instead of cloning both complete TRUE sets.
                 (left ^ right).is_subset(nulls)
             } else {
-                left == right
+                bitmap_eq(left, right)
             }
         }
         (Some(Partial(rows)), None) | (None, Some(Partial(rows))) => {
@@ -187,6 +213,36 @@ fn selections_equal_except_nulls(
         }
         (Some(Full), None) | (None, Some(Full)) => nulls.is_some_and(|nulls| nulls.is_full()),
     }
+}
+
+fn bitmap_has_only_bitsets(bitmap: &RoaringBitmap) -> bool {
+    if bitmap.is_full() {
+        return false;
+    }
+    let stats = bitmap.statistics();
+    stats.n_bitset_containers != 0 && stats.n_bitset_containers == stats.n_containers
+}
+
+fn bitmaps_equal(left: &RoaringBitmap, right: &RoaringBitmap) -> bool {
+    // Roaring 0.11.5's statistics can overflow the run cardinality counter
+    // for a full u32 domain. Its normal equality handles these bitmaps.
+    if left.is_full() || right.is_full() {
+        return left == right;
+    }
+    let left_stats = left.statistics();
+    if left_stats.n_bitset_containers == 0
+        || left_stats.n_bitset_containers != left_stats.n_containers
+    {
+        return left == right;
+    }
+    let right_stats = right.statistics();
+    if right_stats.n_bitset_containers != right_stats.n_containers {
+        return left == right;
+    }
+
+    // Equal cardinalities and containment imply equality. On 0.11.5,
+    // bitset containment compares words instead of visiting every set bit.
+    left_stats.cardinality == right_stats.cardinality && left.is_subset(right)
 }
 
 impl std::ops::BitAndAssign<&Self> for NullableRowAddrSet {
@@ -861,6 +917,103 @@ mod tests {
             NullableRowAddrSet::new(full, nulls.clone()),
             NullableRowAddrSet::new(boundaries, nulls),
         );
+    }
+
+    #[test]
+    fn dense_bounds_detect_equal_and_unequal_bitsets() {
+        use crate::{MaskDomain, NullableIndexExprResult};
+
+        let mask = |bitmap, blocked| {
+            let mut selected = RowAddrTreeMap::new();
+            selected.insert_bitmap(6, (0..16_384).step_by(2).collect());
+            selected.insert_bitmap(7, bitmap);
+            let selected = NullableRowAddrSet::new(selected, RowAddrTreeMap::new());
+            if blocked {
+                NullableRowAddrMask::BlockList(selected)
+            } else {
+                NullableRowAddrMask::AllowList(selected)
+            }
+        };
+
+        let dense: RoaringBitmap = (0..131_072).step_by(2).collect();
+        let equal = RoaringBitmap::from_lsb0_bytes(0, &vec![0x55; 16_384]);
+        let other_keys: RoaringBitmap = (65_536..196_608).step_by(2).collect();
+
+        let mut early_difference = dense.clone();
+        early_difference.remove(0);
+        early_difference.insert(1);
+        let mut late_difference = dense.clone();
+        late_difference.remove(131_070);
+        late_difference.insert(131_071);
+
+        for domain in [MaskDomain::RowAddress, MaskDomain::RowId] {
+            for blocked in [false, true] {
+                let original = mask(dense.clone(), blocked);
+                let same = mask(equal.clone(), blocked);
+                assert_eq!(original, same);
+                assert_eq!(same, original);
+                let canonical =
+                    NullableIndexExprResult::new(original.clone(), same).with_domain(domain);
+                assert!(canonical.is_exact());
+                assert_eq!(canonical.domain, domain);
+
+                for unequal in [&early_difference, &late_difference, &other_keys] {
+                    let unequal = mask(unequal.clone(), blocked);
+                    assert_ne!(original, unequal);
+                    assert_ne!(unequal, original);
+                }
+
+                // Vector prefilter bounds are nested even when the bitsets differ.
+                let mut subset = dense.clone();
+                subset.remove(131_070);
+                let (lower, upper) = if blocked {
+                    (original, mask(subset, blocked))
+                } else {
+                    (mask(subset, blocked), original)
+                };
+                assert!(
+                    !NullableIndexExprResult::new(lower, upper)
+                        .with_domain(domain)
+                        .is_exact()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equality_preserves_full_bitmap_and_container_boundaries() {
+        let set = |bitmap| {
+            let mut selected = RowAddrTreeMap::new();
+            selected.insert_bitmap(6, (0..16_384).step_by(2).collect());
+            selected.insert_bitmap(7, bitmap);
+            NullableRowAddrSet::new(selected, RowAddrTreeMap::new())
+        };
+        let full = set(RoaringBitmap::full());
+        let mut full_fragment = RowAddrTreeMap::new();
+        full_fragment.insert_bitmap(6, (0..16_384).step_by(2).collect());
+        full_fragment.insert_fragment(7);
+        let full_fragment = NullableRowAddrSet::new(full_fragment, RowAddrTreeMap::new());
+        assert!(full == full.clone());
+        assert!(full == full_fragment && full_fragment == full);
+
+        let bitset = set((0..65_536).step_by(2).collect());
+        assert!(full != bitset && bitset != full);
+
+        // Roaring 0.11.5 can encode exactly 4,096 values as a bitset or an
+        // array. Its equality rejects that pairing, even with the same rows.
+        let boundary_bitset = set(RoaringBitmap::from_lsb0_bytes(0, &[0x55; 1024]));
+        let boundary_array = set((0..8192).step_by(2).collect());
+        assert_ne!(boundary_bitset, boundary_array);
+        assert_ne!(boundary_array, boundary_bitset);
+
+        let mut run: RoaringBitmap = (0..8192).collect();
+        run.optimize();
+        let mut uncompressed = run.clone();
+        assert!(uncompressed.remove_run_compression());
+        let run = set(run);
+        let uncompressed = set(uncompressed);
+        assert_eq!(run, uncompressed);
+        assert_eq!(uncompressed, run);
     }
 
     #[test]

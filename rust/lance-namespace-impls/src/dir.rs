@@ -24,8 +24,8 @@ pub use builder::DirectoryNamespaceBuilder;
 pub(crate) use marker::{MarkerFileError, put_marker_file_atomic};
 
 use lance::session::Session;
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::OnceCell;
@@ -108,19 +108,23 @@ pub(crate) fn build_column_alterations(
             if let Some(data_type) = &entry.data_type
                 && !data_type.is_null()
             {
-                let type_str = data_type.as_str().ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "data_type for column '{}' must be a JSON string, got: {}",
-                        entry.path, data_type
-                    ))
-                })?;
-                let json_type =
-                    lance_namespace::models::JsonArrowDataType::new(type_str.to_string());
+                // The spec's form is a type object. A bare string is only its type name.
+                let json_type = match data_type.as_str() {
+                    Some(type_name) => {
+                        lance_namespace::models::JsonArrowDataType::new(type_name.to_string())
+                    }
+                    None => serde_json::from_value(data_type.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "data_type for column '{}' must be a JSON Arrow data type, got {}: {}",
+                            entry.path, data_type, e
+                        ))
+                    })?,
+                };
                 let dt =
                     lance_namespace::schema::convert_json_arrow_type(&json_type).map_err(|e| {
                         Error::invalid_input(format!(
-                            "Failed to parse data_type '{}' for column '{}': {}",
-                            type_str, entry.path, e
+                            "Failed to parse data_type {} for column '{}': {}",
+                            data_type, entry.path, e
                         ))
                     })?;
                 alteration = alteration.cast_to(dt);
@@ -229,10 +233,15 @@ impl TableDiscoveryMode {
 /// - `gs://` locations use GCP OAuth2 tokens
 /// - `az://` locations use Azure SAS tokens
 pub struct DirectoryNamespace {
+    /// The root the returned locations are built from: the root as given, or for
+    /// a relative or `~` root, the absolute path it resolved to at build time.
     root: String,
+    /// `root` resolved once at build time; the store, the catalog and the tables are
+    /// opened from it.
+    resolved_root: String,
     storage_options: Option<HashMap<String, String>>,
     session: Option<Arc<Session>>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     manifest_ns: OnceCell<Arc<manifest::ManifestNamespace>>,
     write_manifest_ns: OnceCell<Arc<manifest::ManifestNamespace>>,

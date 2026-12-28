@@ -128,6 +128,37 @@ impl RowAddrRemap {
         }
     }
 
+    /// Physical source offset of the zero-based `rank`-th survivor in `fragment`.
+    /// Only a single compact rewrite records this layout; a composed or direct
+    /// remap, an unknown fragment, or an out-of-range rank returns `None`.
+    pub fn compaction_source_offset(&self, fragment: u32, rank: u32) -> Option<u32> {
+        let Self::Compact(compact) = self else {
+            return None;
+        };
+        let [RemapStep::Compact(step)] = compact.steps.as_slice() else {
+            return None;
+        };
+        match &step.frags.get(&fragment)?.rewritten_offsets {
+            RankedOffsets::Sparse(rows) => rows.get(rank as usize).copied(),
+            RankedOffsets::Roaring(rows) => rows.select(rank),
+            RankedOffsets::Dense(rows) => {
+                let word = rows
+                    .rank_before_word
+                    .partition_point(|&before| before <= rank)
+                    .checked_sub(1)?;
+                let mut bits = rows.words[word];
+                let within_word = rank - rows.rank_before_word[word];
+                if within_word >= bits.count_ones() {
+                    return None;
+                }
+                for _ in 0..within_word {
+                    bits &= bits - 1;
+                }
+                Some((word as u32) * 64 + bits.trailing_zeros())
+            }
+        }
+    }
+
     /// Apply this remap to a batch in place.
     ///
     /// A `None` input remains deleted. An address missing from a remap remains
@@ -1173,6 +1204,16 @@ mod tests {
         }
         assert_eq!(remap.get(addr(frag_id, physical_rows)), None);
         assert_eq!(remap.get(addr(frag_id + 1, 0)), None);
+        for (rank, &address) in rewritten_addrs.iter().enumerate() {
+            assert_eq!(
+                remap.compaction_source_offset(frag_id, rank as u32),
+                Some(RowAddress::from(address).row_offset())
+            );
+        }
+        assert_eq!(
+            remap.compaction_source_offset(frag_id, rewritten_addrs.len() as u32),
+            None
+        );
     }
 
     #[test]

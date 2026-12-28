@@ -32,7 +32,7 @@ import java.util.List;
  * A view of differences between two versions of a dataset.
  *
  * <p>Created by {@link DatasetDeltaBuilder}. Provides methods to list transactions and stream
- * inserted/updated rows between two versions.
+ * inserted, updated, or upserted rows between two versions.
  */
 public class DatasetDelta implements Closeable {
   static {
@@ -125,6 +125,40 @@ public class DatasetDelta implements Closeable {
   }
 
   private native void nativeGetUpdatedRows(long streamAddress, DeltaScanOptions options)
+      throws IOException;
+
+  /** Stream upserted rows with all user columns. See {@link #getUpsertedRows(DeltaScanOptions)}. */
+  public ArrowReader getUpsertedRows() throws IOException {
+    return getUpsertedRows(DeltaScanOptions.builder().build());
+  }
+
+  /**
+   * Stream rows inserted or updated in the range and still present at the end version. A row
+   * inserted and then updated in the range appears once.
+   *
+   * <p>Values come from the end snapshot. The reader always appends {@code _rowid}, {@code
+   * _row_created_at_version}, and {@code _row_last_updated_at_version} to the selected user
+   * columns.
+   *
+   * <pre>{@code
+   * DeltaScanOptions options = DeltaScanOptions.builder().columns(List.of("id")).build();
+   * try (ArrowReader reader = delta.getUpsertedRows(options)) {
+   *   // Read the selected columns.
+   * }
+   * }</pre>
+   *
+   * @param options scan options for this read only
+   * @return a reader that the caller must close
+   * @throws NullPointerException if options is null
+   * @throws IllegalArgumentException if the delta is closed, the range is reversed, a column is
+   *     unknown or duplicated in the end snapshot, or either nonzero endpoint lacks stable row IDs
+   * @throws IOException if the stream cannot be opened
+   */
+  public ArrowReader getUpsertedRows(DeltaScanOptions options) throws IOException {
+    return openRowStream(options, this::nativeGetUpsertedRows);
+  }
+
+  private native void nativeGetUpsertedRows(long streamAddress, DeltaScanOptions options)
       throws IOException;
 
   @FunctionalInterface

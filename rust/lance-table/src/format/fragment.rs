@@ -9,9 +9,9 @@ use bytes::Bytes;
 use lance_core::Error;
 use lance_core::deepsize::DeepSizeOf;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::overlay::{DataOverlayFile, TOMBSTONE_FIELD_ID, sort_overlays_newest_last};
@@ -131,13 +131,13 @@ impl<'de> Deserialize<'de> for DataFile {
 impl DataFile {
     /// Resolve this manifest path in its data directory using the file's backing store.
     #[doc(hidden)]
-    pub fn path_in(&self, directory: Path, store: &ObjectStore) -> Path {
+    pub fn path_in(&self, directory: Path, store: &Storage) -> Path {
         Self::resolve_path(directory, &self.path, store)
     }
 
     /// Resolve a path using the same rules as manifest data files.
     #[doc(hidden)]
-    pub fn resolve_path(mut directory: Path, path: &str, store: &ObjectStore) -> Path {
+    pub fn resolve_path(mut directory: Path, path: &str, store: &Storage) -> Path {
         if path.contains('/') && store.uses_opendal_path_encoding() {
             // Older OpenDAL adapters decoded a slash in the joined part as
             // a separator. Use those same nested keys without encoding it.
@@ -432,12 +432,12 @@ pub struct DataFileFieldInterner {
     inline_bytes: InternCache<u8>,
 }
 
-/// A cache that uses linear scan for small sizes and HashMap for large.
+/// A cache that uses linear scan for small sizes and HashSet for large.
 /// The threshold is chosen so that scan + compare is cheaper than hash for
 /// typical payload sizes (20-200 bytes).
 enum InternCache<T: Eq + std::hash::Hash + Clone> {
     Small(Vec<Arc<[T]>>),
-    Large(HashMap<Arc<[T]>, ()>),
+    Large(HashSet<Arc<[T]>>),
 }
 
 const INTERN_CACHE_UPGRADE_THRESHOLD: usize = 16;
@@ -460,20 +460,17 @@ impl<T: Eq + std::hash::Hash + Clone> InternCache<T> {
                 let arc: Arc<[T]> = Arc::from(v);
                 entries.push(arc.clone());
                 if entries.len() > INTERN_CACHE_UPGRADE_THRESHOLD {
-                    let mut map = HashMap::with_capacity(entries.len());
-                    for e in entries.drain(..) {
-                        map.insert(e, ());
-                    }
-                    *self = Self::Large(map);
+                    let set: HashSet<Arc<[T]>> = entries.drain(..).collect();
+                    *self = Self::Large(set);
                 }
                 arc
             }
-            Self::Large(map) => {
-                if let Some((existing, _)) = map.get_key_value(v.as_slice()) {
+            Self::Large(set) => {
+                if let Some(existing) = set.get(v.as_slice()) {
                     existing.clone()
                 } else {
                     let arc: Arc<[T]> = Arc::from(v);
-                    map.insert(arc.clone(), ());
+                    set.insert(arc.clone());
                     arc
                 }
             }
@@ -1159,8 +1156,6 @@ impl Fragment {
         // compares `fields` as written.
         let replacement_ids = new_file.covered_field_ids(schema);
 
-        // TODO(rmeng): check new file and fragment are the same length
-
         let mut columns_covered = HashSet::new();
         // Set when an existing file covers exactly the replaced
         // fields, so the whole file swaps rather than part of it.
@@ -1216,18 +1211,12 @@ impl Fragment {
                 if file.file_version()? == ConcreteFileVersion::V1 {
                     continue;
                 }
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|field| {
-                        if replacement_ids.contains(field) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *field
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
+                // Keep physical column boundaries for storage statistics.
+                for field in Arc::make_mut(&mut file.fields).iter_mut() {
+                    if replacement_ids.contains(field) {
+                        *field = TOMBSTONE_FIELD_ID;
+                    }
+                }
             }
             // Every data file must share at least one field with
             // the dataset schema: a file kept alive only by
@@ -1372,7 +1361,7 @@ mod tests {
         DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
     };
     use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use serde_json::{Value, json};

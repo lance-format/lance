@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::make_array;
+use arrow_array::{ArrayRef, make_array};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use bytes::Bytes;
@@ -61,8 +61,26 @@ pub(super) fn placeholder_values(data_type: &DataType, len: u64) -> Result<DataB
     }
     let len = usize::try_from(len)
         .map_err(|_| Error::invalid_input("Structural leaf length exceeds addressable memory"))?;
-    let array = make_array(valid_placeholder(ArrayData::new_null(data_type, len))?);
+    let array = new_valid_placeholder(data_type, len)?;
     Ok(DataBlock::from_decoded_array(array))
+}
+
+/// Build `len` unobservable slots of the requested Arrow type, keeping nested
+/// fields valid even where the file format cannot represent parent nulls.
+/// A [`DataType::Null`] slot is always logically null.
+///
+/// ```
+/// # use arrow_schema::DataType;
+/// # use lance_encoding::encodings::logical::primitive::new_valid_placeholder;
+/// let ty = DataType::new_fixed_size_list(DataType::Float32, 2, false);
+/// let bounds = new_valid_placeholder(&ty, 3)?;
+/// assert_eq!(bounds.data_type(), &ty);
+/// assert_eq!(bounds.null_count(), 0);
+/// # Ok::<(), lance_core::Error>(())
+/// ```
+pub fn new_valid_placeholder(data_type: &DataType, len: usize) -> Result<ArrayRef> {
+    let data = ArrayData::new_null(data_type, len);
+    Ok(make_array(valid_placeholder(data)?))
 }
 
 pub(super) fn valid_placeholder(data: ArrayData) -> Result<ArrayData> {
@@ -137,6 +155,31 @@ impl StructuralMetadataIo {
 }
 
 impl EncodingsIo for StructuralMetadataIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self.inner.with_decode_budget(bytes)?.map(|inner| {
+            Arc::new(Self {
+                inner,
+                cache: self.cache.clone(),
+            }) as Arc<dyn EncodingsIo>
+        }))
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.inner.scoped_io_stats()
     }
@@ -146,6 +189,9 @@ impl EncodingsIo for StructuralMetadataIo {
         ranges: Vec<Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+        if self.inner.has_payload_read_budget() {
+            return self.inner.submit_request(ranges, priority);
+        }
         let io = self.inner.clone();
         let cache = self.cache.clone();
         async move {

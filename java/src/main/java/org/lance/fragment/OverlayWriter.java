@@ -58,6 +58,10 @@ public final class OverlayWriter implements AutoCloseable {
    * <p>All batch vectors with an allocator must share a root allocator. The batch can use its own
    * root allocator, independent of the dataset.
    *
+   * <p>Send Decimal128 values for a Decimal32 or Decimal64 column of the same scale; they are
+   * narrowed to the column type. A value outside the column precision throws {@link
+   * IllegalArgumentException}.
+   *
    * <p>If {@code writeBatch} throws, some values from the failed batch may already be staged. Call
    * {@link #abort()} or {@link #close()} to discard the staged overlay. Do not call {@link
    * #finish()} after a write failure.

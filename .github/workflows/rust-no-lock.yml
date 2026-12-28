@@ -32,8 +32,8 @@ env:
 jobs:
   build-no-lock:
     if: github.event_name != 'schedule' || github.repository == 'lance-format/lance'
-    runs-on: ubuntu-24.04
-    # Leave time for a cold build with reduced parallelism on the standard runner.
+    runs-on: ubuntu-24.04-8x
+    # Leave time for a cold build with a single Cargo job.
     timeout-minutes: 120
     env:
       # Need up-to-date compilers for kernels
@@ -59,7 +59,7 @@ jobs:
       - name: Install mold
         run: bash ci/install_mold.sh
       - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
         with:
           tool: protoc
       - name: Build all

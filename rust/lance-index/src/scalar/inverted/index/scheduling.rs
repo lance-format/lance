@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 use futures::{Stream, TryStreamExt};
 use lance_core::{Result, utils::tokio::spawn_cpu};
+use tokio::sync::OwnedMutexGuard;
 
 use super::format::{DEFAULT_FTS_SEARCH_CHUNK, configured_fts_search_chunk};
-use crate::scalar::inverted::FtsSearchResults;
+use crate::scalar::inverted::{FtsSearchMemory, FtsSearchResults};
 
 // A large partition can retain much more position data than a small one. Bound
 // the data queued with each CPU task independently of the partition count.
@@ -81,17 +83,17 @@ where
     })
 }
 
-/// Consume ready inputs before unrelated reads finish. The caller retains its
-/// original bounded I/O window; at most two CPU batches and one pending input
-/// are retained here. The byte target measures inputs after fetch yields them.
-/// Source reads, Arrow decode, and compaction can allocate before that point.
-/// Scored output is accumulated separately until the caller consumes it.
+/// A finite search admits a single partition and returns its permit with the
+/// output for the caller to hold through the merge. Without a pool limit,
+/// consume ready inputs in up to two CPU batches with one pending input.
+/// Their byte target measures inputs after fetch yields them.
 pub(super) async fn score_ready_partitions<T, R, S, W, F>(
+    memory: Option<Arc<FtsSearchMemory>>,
     loads: S,
     chunk_size: usize,
     weight: W,
     score: F,
-) -> Result<FtsSearchResults<R>>
+) -> Result<(FtsSearchResults<R>, Option<OwnedMutexGuard<()>>)>
 where
     T: Send + 'static,
     R: Send + 'static,
@@ -99,15 +101,28 @@ where
     W: Fn(&T) -> usize,
     F: Fn(Vec<T>) -> Result<FtsSearchResults<R>> + Clone + Send + 'static,
 {
+    if let Some(memory) = memory {
+        // A limited chunk contains exactly one partition. Take the permit
+        // before polling any load and move it through the actual CPU job:
+        // cancelling the async caller cannot stop a running scorer. The caller
+        // keeps the permit until it has merged the temporary results.
+        debug_assert_eq!(chunk_size, 1);
+        let permit = memory.admit_partition().await;
+        let loaded: Vec<T> = loads.try_collect().await?;
+        if loaded.is_empty() {
+            return Ok((FtsSearchResults::unaccounted(Vec::new()), Some(permit)));
+        }
+        return spawn_cpu(move || Ok((score(loaded)?, Some(permit)))).await;
+    }
     let batches = score_ready_batches(loads, chunk_size, weight, score);
     futures::pin_mut!(batches);
     let Some(mut output) = batches.try_next().await? else {
-        return Ok(FtsSearchResults::unaccounted(Vec::new()));
+        return Ok((FtsSearchResults::unaccounted(Vec::new()), None));
     };
     while let Some(batch) = batches.try_next().await? {
         output.append(batch)?;
     }
-    Ok(output)
+    Ok((output, None))
 }
 
 fn score_ready_batches<T, R, S, W, F>(
@@ -149,25 +164,44 @@ pub(super) fn buffered_search_chunks(
 }
 
 // All indices share the CPU pool, so query pressure must span index instances.
-pub(super) static MODERN_SEARCHES: SearchConcurrency = SearchConcurrency {
+pub(in crate::scalar::inverted) static MODERN_SEARCHES: SearchConcurrency = SearchConcurrency {
     active: AtomicUsize::new(0),
 };
 
 #[derive(Default)]
-pub(super) struct SearchConcurrency {
+pub(in crate::scalar::inverted) struct SearchConcurrency {
     active: AtomicUsize,
 }
 
 impl SearchConcurrency {
-    pub(super) fn enter(&self) -> SearchGuard<'_> {
+    pub(in crate::scalar::inverted) fn enter(&self) -> SearchGuard<'_> {
         self.active.fetch_add(1, Ordering::Relaxed);
         SearchGuard(self)
     }
 }
 
-pub(super) struct SearchGuard<'a>(&'a SearchConcurrency);
+pub(in crate::scalar::inverted) struct SearchGuard<'a>(&'a SearchConcurrency);
 
 impl SearchGuard<'_> {
+    pub(super) fn scheduling(
+        &self,
+        partitions: usize,
+        workers: usize,
+        io_parallelism: usize,
+        memory: Option<&FtsSearchMemory>,
+    ) -> (usize, usize) {
+        if memory.is_some() {
+            // Neither a posting's decoded size nor its scoring peak is known
+            // before loading. Merge one partition before starting the next.
+            return (1, 1);
+        }
+        let chunk = self.chunk_size(partitions, workers);
+        (
+            chunk,
+            buffered_search_chunks(partitions, chunk, workers, io_parallelism),
+        )
+    }
+
     pub(super) fn chunk_size(&self, partitions: usize, workers: usize) -> usize {
         configured_fts_search_chunk().unwrap_or_else(|| {
             // Keep roughly two waves of work per available worker so uneven
@@ -181,6 +215,54 @@ impl SearchGuard<'_> {
                 .clamp(2, DEFAULT_FTS_SEARCH_CHUNK)
                 .next_power_of_two()
         })
+    }
+
+    /// Partition chunk size and in-flight task limit for multi-partition
+    /// compound scoring on `lance-cpu`.
+    ///
+    /// Unlike `chunk_size` (which targets two waves per worker and floors at 2
+    /// for streaming I/O+CPU overlap), compound scoring runs after partitions
+    /// are loaded, so low concurrency uses `1` partition per task to preserve
+    /// full intra-query parallelism, while high concurrency collapses
+    /// partitions into larger chunks (up to `DEFAULT_FTS_SEARCH_CHUNK`) and
+    /// caps in-flight `spawn_cpu` tasks to avoid oversubscribing the shared
+    /// CPU pool or violating `with_compute_concurrency`.
+    pub(in crate::scalar::inverted) fn compound_scheduling(
+        &self,
+        partitions: usize,
+        workers: usize,
+    ) -> (usize, usize) {
+        let workers = workers.max(1);
+        if let Some(chunk) = configured_fts_search_chunk() {
+            return (chunk, workers);
+        }
+        let active = self.0.active.load(Ordering::Relaxed).max(1);
+        let workers_per_search = workers.div_ceil(active).max(1);
+        let chunk = partitions
+            .div_ceil(workers_per_search)
+            .clamp(1, DEFAULT_FTS_SEARCH_CHUNK);
+        (chunk, workers_per_search)
+    }
+
+    /// Term chunk size and in-flight task limit for `combined_fields` term
+    /// materialization on `lance-cpu`.
+    ///
+    /// Unlike `chunk_size` (which batches partition I/O+CPU waves), all loaded
+    /// postings are already resident in memory before term materialization
+    /// starts. We therefore do not impose a 16-item ceiling: when
+    /// `workers_per_search == 1` (single worker or saturated concurrency),
+    /// `chunk_size >= terms` keeps all terms in a single `spawn_cpu` hop,
+    /// while multi-worker queries finish materialization in one parallel wave.
+    pub(in crate::scalar::inverted) fn combined_term_scheduling(
+        &self,
+        terms: usize,
+        workers: usize,
+    ) -> (usize, usize) {
+        let workers = workers.max(1);
+        let active = self.0.active.load(Ordering::Relaxed).max(1);
+        let workers_per_search = workers.div_ceil(active).max(1);
+        let chunk = terms.div_ceil(workers_per_search).max(1);
+        (chunk, workers_per_search)
     }
 }
 
@@ -203,7 +285,6 @@ mod tests {
     };
     use super::super::{DocCandidate, DocId, MemBM25Scorer, Scorer};
     use super::*;
-    use crate::scalar::inverted::FtsSearchMemory;
 
     async fn score_ready_partitions<T, R, S, W, F>(
         loads: S,
@@ -221,6 +302,37 @@ mod tests {
         score_ready_batches(loads, chunk_size, weight, score)
             .try_concat()
             .await
+    }
+
+    #[tokio::test]
+    async fn posting_admission_precedes_loading_and_survives_scoring() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let loaded = Arc::new(AtomicUsize::new(0));
+        let segment = || {
+            let loaded = loaded.clone();
+            super::score_ready_partitions(
+                Some(memory.clone()),
+                futures::stream::once(async move { Ok(loaded.fetch_add(1, Ordering::Relaxed)) }),
+                1,
+                |_| 1,
+                |rows| Ok(FtsSearchResults::unaccounted(rows)),
+            )
+        };
+        let (first, permit) = segment().await.unwrap();
+        assert_eq!(first.rows, [0]);
+        let mut cancelled = Box::pin(segment());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        let mut next = Box::pin(segment());
+        assert!(futures::poll!(&mut next).is_pending());
+        assert_eq!(loaded.load(Ordering::Relaxed), 1);
+        drop((first, permit));
+        let (second, _) = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.rows, [1]);
     }
 
     #[tokio::test]
@@ -314,6 +426,7 @@ mod tests {
                 document: doc_id,
                 freqs: vec![(0, 2)],
                 doc_length: 2,
+                score: 0.0,
             }],
         };
         let (finish_loading, pending_load) = oneshot::channel::<()>();
@@ -322,7 +435,7 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
         let produced = Arc::new(Notify::new());
         let released = Arc::new(Notify::new());
-        let mut scoring = Box::pin(super::score_ready_partitions(loads, 1, |_| 1, {
+        let mut scoring = Box::pin(super::score_ready_partitions(None, loads, 1, |_| 1, {
             let memory = FtsSearchMemory::for_pool(&pool).unwrap();
             let produced = produced.clone();
             let released = released.clone();
@@ -358,7 +471,7 @@ mod tests {
             drop(scoring);
         } else {
             finish_loading.send(()).unwrap();
-            let output = tokio::time::timeout(timeout, scoring)
+            let (output, _) = tokio::time::timeout(timeout, scoring)
                 .await
                 .unwrap()
                 .unwrap();
@@ -579,5 +692,97 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(concurrency.enter().chunk_size(128, 32), 2);
+    }
+
+    #[test]
+    fn compound_scheduling_adapts_to_concurrency() {
+        let concurrency = SearchConcurrency::default();
+        let g1 = concurrency.enter();
+        // Low concurrency preserves per-partition parallelism (chunk = 1).
+        assert_eq!(g1.compound_scheduling(0, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(1, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(4, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(8, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(16, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(64, 32), (2, 32));
+        // Zero / single workers never divide by zero and cap in-flight tasks at 1.
+        assert_eq!(g1.compound_scheduling(4, 0), (4, 1));
+        assert_eq!(g1.compound_scheduling(64, 0), (DEFAULT_FTS_SEARCH_CHUNK, 1));
+        assert_eq!(g1.compound_scheduling(64, 1), (DEFAULT_FTS_SEARCH_CHUNK, 1));
+
+        // At active = 16 on 32 workers, workers_per_search = 2.
+        let extra_15: Vec<_> = (0..15).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (2, 2));
+        assert_eq!(g1.compound_scheduling(5, 32), (3, 2));
+        assert_eq!(g1.compound_scheduling(8, 32), (4, 2));
+        assert_eq!(g1.compound_scheduling(16, 32), (8, 2));
+
+        // At active = 32 on 32 workers, workers_per_search = 1: collapse into one task (capped at 16).
+        let extra_16: Vec<_> = (0..16).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (4, 1));
+        assert_eq!(g1.compound_scheduling(8, 32), (8, 1));
+        assert_eq!(g1.compound_scheduling(16, 32), (16, 1));
+        assert_eq!(
+            g1.compound_scheduling(64, 32),
+            (DEFAULT_FTS_SEARCH_CHUNK, 1)
+        );
+
+        // Saturated active > workers (e.g., C=64 on 32 workers) keeps max_in_flight = 1.
+        let extra_32: Vec<_> = (0..32).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (4, 1));
+        assert_eq!(
+            g1.compound_scheduling(64, 32),
+            (DEFAULT_FTS_SEARCH_CHUNK, 1)
+        );
+        // 54 workers at active = 64 also collapses to (chunk, 1).
+        assert_eq!(g1.compound_scheduling(4, 54), (4, 1));
+
+        drop(extra_32);
+        drop(extra_16);
+        drop(extra_15);
+        assert_eq!(g1.compound_scheduling(4, 32), (1, 32));
+    }
+
+    #[test]
+    fn combined_term_scheduling_adapts_to_concurrency() {
+        let concurrency = SearchConcurrency::default();
+        let g1 = concurrency.enter();
+        // Low concurrency: 1 term per task up to `workers`, 1 wave beyond `workers`.
+        assert_eq!(g1.combined_term_scheduling(0, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(1, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(4, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (2, 32));
+
+        // Zero / single workers keep everything in one chunk (even >16 terms).
+        assert_eq!(g1.combined_term_scheduling(0, 0), (1, 1));
+        assert_eq!(g1.combined_term_scheduling(4, 0), (4, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 1), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(64, 1), (64, 1));
+
+        // At active = 16 on 32 workers, workers_per_search = 2; on 54 workers,
+        // non-divisible `54.div_ceil(16) = 4`.
+        let extra_15: Vec<_> = (0..15).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(4, 32), (2, 2));
+        assert_eq!(g1.combined_term_scheduling(5, 32), (3, 2));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (10, 2));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (32, 2));
+        assert_eq!(g1.combined_term_scheduling(20, 54), (5, 4));
+
+        // At active = 32 on 32 workers, workers_per_search = 1: single chunk for all term counts.
+        let extra_16: Vec<_> = (0..16).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(4, 32), (4, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (64, 1));
+
+        // Saturated active > workers (C=64 on 32 and 54 workers).
+        let extra_32: Vec<_> = (0..32).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(20, 32), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 54), (20, 1));
+
+        drop(extra_32);
+        drop(extra_16);
+        drop(extra_15);
+        assert_eq!(g1.combined_term_scheduling(4, 32), (1, 32));
     }
 }

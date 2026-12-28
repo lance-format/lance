@@ -41,6 +41,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     )
     .await
     .unwrap();
+    dataset
+        .update_config([(
+            crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            "true",
+        )])
+        .await
+        .unwrap();
     // A single partition keeps `check_partition_adjustment` from selecting a split
     // or a join, which would legitimately merge every segment.
     dataset
@@ -66,16 +73,24 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         .await
         .unwrap();
     let ivf_view = logical_index.as_ivf().unwrap();
+    // The index is in the row-address domain (stable row ids, built by this
+    // version), so the rows it absorbs are identified the same way.
     let new_data = |fragments| async {
         let mut scanner = dataset.scan();
         scanner
             .with_fragments(fragments)
-            .with_row_id()
+            .with_row_address()
             .project(&["vector"])
             .unwrap();
-        scanner.try_into_stream().await.unwrap()
+        crate::index::vector::builder::rename_identity_column_to_row_id(
+            scanner.try_into_stream().await.unwrap(),
+        )
     };
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
+    let unindexed_bitmap = unindexed
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<RoaringBitmap>();
     assert_eq!(
         unindexed.len(),
         1,
@@ -87,9 +102,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed.clone()).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed.clone()).await,
+            fragments: unindexed_bitmap.clone(),
+        }),
         "vector",
         &sources,
+        &[],
         &append_options,
         None,
     )
@@ -103,9 +122,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed).await,
+            fragments: unindexed_bitmap,
+        }),
         "vector",
         &sources,
+        &[],
         &OptimizeOptions::merge(1),
         None,
     )
@@ -118,9 +141,10 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     assert!(
         matches!(
             sources[0].old_data_filter().await.unwrap(),
-            Some(OldIndexDataFilter::RowIds(_))
+            Some(OldIndexDataFilter::Fragments { .. } | OldIndexDataFilter::RowAddresses { .. })
         ),
-        "a stable-row-id segment must filter on exact row-id membership"
+        "a row-address-domain segment must be filtered on what it stores -- addresses -- \
+         even on a stable-row-id dataset, where row-id membership would name other rows"
     );
 }
 
@@ -235,7 +259,7 @@ async fn test_optimize_ivf_hnsw_records_actual_file_sizes() {
     for file in files {
         let actual = dataset
             .table_state
-            .object_store
+            .storage
             .size(&indices_dir.clone().join(file.path.as_str()))
             .await
             .unwrap();
@@ -584,7 +608,7 @@ async fn test_optimize_ivf_pq_legacy_segments(#[case] num_bits: usize) {
         .indices_dir()
         .join(indices[0].uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     assert_eq!(
         read_metadata_offset(&footer).unwrap(),
@@ -921,7 +945,7 @@ async fn index_file_version(dataset: &Dataset, uuid: &Uuid) -> (u16, u16) {
         .indices_dir()
         .join(uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = read_last_block(reader.as_ref()).await.unwrap();
     read_version(&footer).unwrap()
 }

@@ -375,12 +375,86 @@ lance_core::target_kernel! {
     }
 }
 
+/// Runs `$body` with the const `$group` = `$max_group` for each full group of
+/// code bytes starting at `$first`, then with `$group` = 1 per remaining byte.
+/// Each candidate's sum still adds sub-vectors in order starting from zero, so
+/// every distance is independent of the grouping, the SIMD width and the
+/// candidate range.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+macro_rules! for_byte_groups {
+    ($code_bytes:expr, $max_group:path, |$first:ident, $group:ident| $body:block) => {{
+        let code_bytes: usize = $code_bytes;
+        let mut $first = 0;
+        while $first + $max_group <= code_bytes {
+            const $group: usize = $max_group;
+            $body
+            $first += $max_group;
+        }
+        while $first < code_bytes {
+            const $group: usize = 1;
+            $body
+            $first += 1;
+        }
+    }};
+}
+
+/// 4-bit `(low nibble, high nibble)` table rows and candidate codes of the
+/// `G` code bytes from `first`.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+#[allow(clippy::type_complexity)]
+fn rows4<'a, const G: usize>(
+    kernel: &PQKernel<'a>,
+    first: usize,
+    anchor_row: usize,
+    candidates: &Range<usize>,
+) -> ([(&'a [f32; 16], &'a [f32; 16]); G], [&'a [u8]; G]) {
+    (
+        std::array::from_fn(|g| {
+            let byte = first + g;
+            let code = kernel.anchor_code(byte, anchor_row);
+            (
+                kernel.table_row(2 * byte, code & 0x0f),
+                kernel.table_row(2 * byte + 1, code >> 4),
+            )
+        }),
+        std::array::from_fn(|g| kernel.candidate_codes(first + g, candidates)),
+    )
+}
+
+/// Adds the entries of one 4-bit byte group, low nibble first, in byte order,
+/// to `out[start..]`.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
+fn add_entries4<const G: usize>(
+    rows: &[(&[f32; 16], &[f32; 16]); G],
+    codes: &[&[u8]; G],
+    out: &mut [f32],
+    start: usize,
+) {
+    let codes = codes.map(|codes| &codes[..out.len()]);
+    for (c, out) in out.iter_mut().enumerate().skip(start) {
+        for ((low, high), codes) in rows.iter().zip(&codes) {
+            let code = codes[c];
+            *out += low[usize::from(code & 0x0f)];
+            *out += high[usize::from(code >> 4)];
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::*;
     use std::ops::Range;
 
-    use super::{LookupFn, PQKernel};
+    use super::{LookupFn, PQKernel, add_entries4, rows4};
 
     const LANES: usize = 16;
 
@@ -388,68 +462,6 @@ mod x86 {
     /// candidates: their 16 rows stay in registers, and each partial sum is
     /// loaded and stored once per group rather than once per sub-vector.
     const LOOKUP_GROUP: usize = 8;
-
-    /// Runs `$body` with the const `$group` = [`LOOKUP_GROUP`] for each full
-    /// group of code bytes starting at `$first`, then with `$group` = 1 per
-    /// remaining byte. Each candidate's sum still adds sub-vectors in order
-    /// starting from zero, so every distance is independent of the grouping,
-    /// the SIMD width and the candidate range.
-    macro_rules! for_byte_groups {
-        ($code_bytes:expr, |$first:ident, $group:ident| $body:block) => {{
-            let code_bytes: usize = $code_bytes;
-            let mut $first = 0;
-            while $first + LOOKUP_GROUP <= code_bytes {
-                const $group: usize = LOOKUP_GROUP;
-                $body
-                $first += LOOKUP_GROUP;
-            }
-            while $first < code_bytes {
-                const $group: usize = 1;
-                $body
-                $first += 1;
-            }
-        }};
-    }
-
-    /// 4-bit `(low nibble, high nibble)` table rows and candidate codes of the
-    /// `G` code bytes from `first`.
-    #[allow(clippy::type_complexity)]
-    fn rows4<'a, const G: usize>(
-        kernel: &PQKernel<'a>,
-        first: usize,
-        anchor_row: usize,
-        candidates: &Range<usize>,
-    ) -> ([(&'a [f32; 16], &'a [f32; 16]); G], [&'a [u8]; G]) {
-        (
-            std::array::from_fn(|g| {
-                let byte = first + g;
-                let code = kernel.anchor_code(byte, anchor_row);
-                (
-                    kernel.table_row(2 * byte, code & 0x0f),
-                    kernel.table_row(2 * byte + 1, code >> 4),
-                )
-            }),
-            std::array::from_fn(|g| kernel.candidate_codes(first + g, candidates)),
-        )
-    }
-
-    /// Adds the entries of one 4-bit byte group, low nibble first, in byte order,
-    /// to `out[start..]`.
-    fn add_entries4<const G: usize>(
-        rows: &[(&[f32; 16], &[f32; 16]); G],
-        codes: &[&[u8]; G],
-        out: &mut [f32],
-        start: usize,
-    ) {
-        let codes = codes.map(|codes| &codes[..out.len()]);
-        for (c, out) in out.iter_mut().enumerate().skip(start) {
-            for ((low, high), codes) in rows.iter().zip(&codes) {
-                let code = codes[c];
-                *out += low[usize::from(code & 0x0f)];
-                *out += high[usize::from(code >> 4)];
-            }
-        }
-    }
 
     /// Codes of candidates `c..c + 16`, widened to u32 lanes.
     #[target_feature(enable = "avx512f")]
@@ -472,7 +484,7 @@ mod x86 {
         ) {
             out.fill(0.0);
             let n = out.len();
-            for_byte_groups!(kernel.scorer.code_bytes, |first, G| {
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
                 let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
                 let codes = codes.map(|codes| &codes[..n]);
                 // SAFETY: each row holds exactly 16 floats.
@@ -529,7 +541,7 @@ mod x86 {
             const LANES: usize = 8;
             out.fill(0.0);
             let n = out.len();
-            for_byte_groups!(kernel.scorer.code_bytes, |first, G| {
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
                 let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
                 let codes = codes.map(|codes| &codes[..n]);
                 let halves = rows.map(|(low, high)| {
@@ -697,10 +709,107 @@ mod x86 {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64 {
+    use std::arch::aarch64::*;
+    use std::ops::Range;
+
+    use super::{LookupFn, PQKernel, add_entries4, rows4};
+
+    const LANES: usize = 16;
+
+    /// 4-bit code bytes whose table rows are applied per pass over the
+    /// candidates. Each 16-float row occupies 4 NEON registers (`uint8x16x4_t`),
+    /// so `G = 2` keeps 4 tables in 16 registers and avoids spilling the 32-reg
+    /// NEON file (faster than `G = 1` and `G = 4` on Apple Silicon).
+    const LOOKUP_GROUP: usize = 2;
+
+    const BYTE_OFF: [u8; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+
+    /// Expands 16 4-byte-aligned table offsets into four vectors of byte
+    /// indices `[o, o+1, o+2, o+3]` for `vqtbl4q_u8`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn expand_offsets(v: uint8x16_t, byte_off: uint8x16_t) -> [uint8x16_t; 4] {
+        let lo = vzip1q_u8(v, v);
+        let hi = vzip2q_u8(v, v);
+        let lo16 = vreinterpretq_u16_u8(lo);
+        let hi16 = vreinterpretq_u16_u8(hi);
+        [
+            vorrq_u8(vreinterpretq_u8_u16(vzip1q_u16(lo16, lo16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip2q_u16(lo16, lo16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip1q_u16(hi16, hi16)), byte_off),
+            vorrq_u8(vreinterpretq_u8_u16(vzip2q_u16(hi16, hi16)), byte_off),
+        ]
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) LOOKUP4_NEON: LookupFn)]
+        /// Looks 16 candidates' nibbles up per step from 64-byte register-resident
+        /// table rows via `vqtbl4q_u8`.
+        fn lookup4_neon(
+            kernel: &PQKernel<'_>,
+            anchor_row: usize,
+            candidates: Range<usize>,
+            out: &mut [f32],
+        ) {
+            out.fill(0.0);
+            let n = out.len();
+            // SAFETY: `BYTE_OFF` holds exactly 16 initialized bytes.
+            let byte_off = unsafe { vld1q_u8(BYTE_OFF.as_ptr()) };
+            let mask_lo = vdupq_n_u8(0x0f);
+            let mask_hi = vdupq_n_u8(0x3c);
+            for_byte_groups!(kernel.scorer.code_bytes, LOOKUP_GROUP, |first, G| {
+                let (rows, codes) = rows4::<G>(kernel, first, anchor_row, &candidates);
+                let codes = codes.map(|codes| &codes[..n]);
+                // SAFETY: each `[f32; 16]` row is 64 initialized bytes.
+                let tables: [(uint8x16x4_t, uint8x16x4_t); G] = rows.map(|(low, high)| unsafe {
+                    (
+                        vld1q_u8_x4(low.as_ptr().cast()),
+                        vld1q_u8_x4(high.as_ptr().cast()),
+                    )
+                });
+                let mut c = 0;
+                while c + LANES <= n {
+                    let out = &mut out[c..c + LANES];
+                    // SAFETY: `out` holds exactly 16 floats (4 NEON vectors).
+                    let mut sums: [float32x4_t; 4] =
+                        std::array::from_fn(|q| unsafe { vld1q_f32(out[4 * q..].as_ptr()) });
+                    for ((low, high), codes) in tables.iter().zip(&codes) {
+                        // SAFETY: `codes[c..c + LANES]` holds exactly 16 bytes.
+                        let raw = unsafe { vld1q_u8(codes[c..c + LANES].as_ptr()) };
+                        // Byte offsets `4 * (code & 0x0f)` and `4 * (code >> 4)` in `0..64`.
+                        let lo_idx = expand_offsets(vshlq_n_u8::<2>(vandq_u8(raw, mask_lo)), byte_off);
+                        let hi_idx = expand_offsets(vandq_u8(vshrq_n_u8::<2>(raw), mask_hi), byte_off);
+                        for q in 0..4 {
+                            sums[q] = vaddq_f32(
+                                sums[q],
+                                vreinterpretq_f32_u8(vqtbl4q_u8(*low, lo_idx[q])),
+                            );
+                            sums[q] = vaddq_f32(
+                                sums[q],
+                                vreinterpretq_f32_u8(vqtbl4q_u8(*high, hi_idx[q])),
+                            );
+                        }
+                    }
+                    for (q, sum) in sums.into_iter().enumerate() {
+                        // SAFETY: `out` holds exactly 16 floats (4 NEON vectors).
+                        unsafe { vst1q_f32(out[4 * q..].as_mut_ptr(), sum) };
+                    }
+                    c += LANES;
+                }
+                add_entries4(&rows, &codes, out, c);
+            });
+        }
+    }
+}
+
 /// Codeword-distance sums from the anchor to each candidate in a range.
 /// Every kernel sums each candidate's sub-vectors in order starting from
 /// zero, without fused operations, so all kernels give bit-identical
-/// distances for any candidate range.
+/// non-NaN distances for any candidate range (NaNs remain NaN with
+/// unspecified payload).
 type LookupFn = unsafe fn(&PQKernel<'_>, usize, Range<usize>, &mut [f32]);
 
 /// The codeword-table layout a lookup kernel reads.
@@ -757,7 +866,17 @@ const LOOKUP4: &[LookupCandidate] = {
             LookupCandidate::rows(LOOKUP4_SCALAR),
         ]
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        &[
+            LookupCandidate::rows(aarch64::LOOKUP4_NEON),
+            LookupCandidate::rows(LOOKUP4_SCALAR),
+        ]
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         &[LookupCandidate::rows(LOOKUP4_SCALAR)]
     }
@@ -1054,6 +1173,11 @@ mod tests {
             let portable = lookup_candidates(num_bits).last().unwrap().candidate;
             assert_ne!(best_lookup(num_bits).name, portable.name());
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if num_bits == 4 {
+            let portable = lookup_candidates(4).last().unwrap().candidate;
+            assert_ne!(best_lookup(4).name, portable.name());
+        }
         for lookup in supported_lookups(num_bits) {
             let scorer = PQPairScorer {
                 num_bits,
@@ -1088,5 +1212,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Deterministic special-float parity for `LOOKUP4_NEON` against
+    /// `LOOKUP4_SCALAR` across full 16-candidate NEON blocks and tails:
+    /// exact bit equality on finite/cancellation/`-0.0`/subnormal/`±Inf`
+    /// values, and NaN preservation across distinct NaN payloads.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_pq4_neon_special_floats_match_scalar() {
+        let neon = aarch64::LOOKUP4_NEON.kernel().unwrap();
+        let scalar = LOOKUP4_SCALAR.kernel().unwrap();
+        let make_scorer = |code_bytes: usize, table: Vec<f32>, name, kernel| PQPairScorer {
+            num_bits: 4,
+            num_sub_vectors: 2 * code_bytes,
+            code_bytes,
+            metric: DistanceType::L2,
+            table: CodewordTable::new(table, TableLayout::Rows),
+            squared_norms: Vec::new(),
+            lookup: Lookup {
+                name,
+                kernel,
+                layout: TableLayout::Rows,
+            },
+        };
+
+        // 1. Non-NaN edge values (cancellation, -0.0, subnormal, ±Inf): bit-exact.
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            8192.0,
+            -8192.0,
+            f32::from_bits(1),
+            1e-6,
+            -1e6,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.5,
+            -0.5,
+            4097.0,
+            -4097.0,
+            2.0,
+        ];
+        for code_bytes in [2usize, 3] {
+            let num_sub_vectors = 2 * code_bytes;
+            let mut table = vec![0.0f32; num_sub_vectors * 16 * 16];
+            for s in 0..num_sub_vectors {
+                for a in 0..16 {
+                    for c in 0..16 {
+                        table[(s * 16 + a) * 16 + c] = special[(s * 5 + a * 3 + c) % special.len()];
+                    }
+                }
+            }
+            let (anchor_stride, candidate_stride) = (4, 37);
+            let anchor: Vec<u8> = (0..code_bytes * anchor_stride)
+                .map(|i| ((i * 29 + 3) % 256) as u8)
+                .collect();
+            let candidates: Vec<u8> = (0..code_bytes * candidate_stride)
+                .map(|i| ((i * 53 + 7) % 256) as u8)
+                .collect();
+            let neon_scorer = make_scorer(
+                code_bytes,
+                table.clone(),
+                aarch64::LOOKUP4_NEON.name(),
+                neon,
+            );
+            let scalar_scorer = make_scorer(code_bytes, table, LOOKUP4_SCALAR.name(), scalar);
+            let neon_kernel = PQKernel {
+                scorer: &neon_scorer,
+                anchor: &anchor,
+                anchor_stride,
+                candidates: &candidates,
+                candidate_stride,
+                anchor_norms: &[],
+                candidate_norms: &[],
+            };
+            let scalar_kernel = PQKernel {
+                scorer: &scalar_scorer,
+                ..neon_kernel
+            };
+            for range in [0..0, 0..17, 3..22, 1..34] {
+                let mut expected = vec![f32::NAN; range.len()];
+                let mut actual = vec![f32::NAN; range.len()];
+                scalar_kernel.distances(1, range.clone(), &mut expected);
+                neon_kernel.distances(1, range.clone(), &mut actual);
+                for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                    if e.is_nan() {
+                        assert!(a.is_nan(), "code_bytes={code_bytes} {range:?} idx={i}");
+                    } else {
+                        assert_eq!(
+                            a.to_bits(),
+                            e.to_bits(),
+                            "code_bytes={code_bytes} {range:?} idx={i}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Distinct NaN payloads across both a 16-lane NEON block and tail.
+        let code_bytes = 2;
+        let mut table = vec![0.0f32; 2 * code_bytes * 16 * 16];
+        table[0] = f32::from_bits(0x7fc0_0001);
+        table[2 * 256] = f32::from_bits(0x7fc0_0002);
+        let anchor = vec![0u8; code_bytes];
+        let candidates = vec![0u8; code_bytes * 17];
+        let neon_scorer = make_scorer(
+            code_bytes,
+            table.clone(),
+            aarch64::LOOKUP4_NEON.name(),
+            neon,
+        );
+        let scalar_scorer = make_scorer(code_bytes, table, LOOKUP4_SCALAR.name(), scalar);
+        let neon_kernel = PQKernel {
+            scorer: &neon_scorer,
+            anchor: &anchor,
+            anchor_stride: 1,
+            candidates: &candidates,
+            candidate_stride: 17,
+            anchor_norms: &[],
+            candidate_norms: &[],
+        };
+        let scalar_kernel = PQKernel {
+            scorer: &scalar_scorer,
+            ..neon_kernel
+        };
+        let mut expected = vec![0.0f32; 17];
+        let mut actual = vec![0.0f32; 17];
+        scalar_kernel.distances(0, 0..17, &mut expected);
+        neon_kernel.distances(0, 0..17, &mut actual);
+        assert!(expected.iter().all(|v| v.is_nan()));
+        assert!(actual.iter().all(|v| v.is_nan()));
     }
 }

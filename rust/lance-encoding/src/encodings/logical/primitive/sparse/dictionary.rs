@@ -228,6 +228,7 @@ impl StructuralPageScheduler for IndexedScheduler {
         io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>> {
         let io = io.clone();
+        let decode_reservation = io.decode_reservation();
         async move {
             let mut buffers = buffers.buffer_slots.into_iter();
             let payload = buffers
@@ -237,6 +238,7 @@ impl StructuralPageScheduler for IndexedScheduler {
             let slots = self.slots;
             let num_items = self.num_items;
             let indices = spawn_cpu(move || -> Result<Arc<[u32]>> {
+                let _decode_reservation = decode_reservation;
                 let data = decoder.decompress(
                     payload.map(|bytes| LanceBuffer::from_bytes(bytes, 4)),
                     slots,
@@ -360,6 +362,7 @@ impl StructuralPageScheduler for IndexedScheduler {
         } else {
             io
         };
+        let decode_reservation = item_io.decode_reservation();
         let tasks = self.items.schedule_ranges(&item_ranges, item_io)?;
         Ok(vec![PageLoadTask {
             num_rows: count,
@@ -369,6 +372,7 @@ impl StructuralPageScheduler for IndexedScheduler {
                     decoders.push((task.decoder_fut.await?, task.num_rows));
                 }
                 let items = spawn_cpu(move || -> Result<DataBlock> {
+                    let _decode_reservation = decode_reservation;
                     let mut decoders = decoders.into_iter();
                     let Some((mut first_decoder, first_count)) = decoders.next() else {
                         return Ok(DataBlock::AllNull(crate::data::AllNullDataBlock {
@@ -567,6 +571,32 @@ impl CacheKey for DictionaryItemKey {
 }
 
 impl EncodingsIo for DictionaryItemsIo {
+    fn has_payload_read_budget(&self) -> bool {
+        self.inner.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.inner.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(self.inner.with_decode_budget(bytes)?.map(|inner| {
+            Arc::new(Self {
+                inner,
+                cache: self.cache.clone(),
+                capacity_bytes: self.capacity_bytes,
+            }) as Arc<dyn EncodingsIo>
+        }))
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.inner.scoped_io_stats()
     }
@@ -601,7 +631,9 @@ impl EncodingsIo for DictionaryItemsIo {
                 for ((position, key), bytes) in misses.into_iter().zip(loaded) {
                     // Coalesced reads may share a much larger allocation. Cache
                     // an owned item so its accounted size matches retained memory.
-                    if capacity_bytes.is_none_or(|capacity| bytes.len() < capacity) {
+                    if !io.has_payload_read_budget()
+                        && capacity_bytes.is_none_or(|capacity| bytes.len() < capacity)
+                    {
                         let value = Arc::new(DictionaryItemBytes(Bytes::copy_from_slice(&bytes)));
                         cache.insert_with_key(&key, value).await;
                     }
@@ -699,5 +731,55 @@ mod tests {
             unsupported.decoded_expanded_bytes(1),
             Err(Error::NotSupported { .. })
         ));
+    }
+
+    #[test]
+    fn dictionary_items_io_forwards_payload_and_decode_budget_capabilities() {
+        #[derive(Debug)]
+        struct AdmittedIo(Arc<()>);
+
+        impl EncodingsIo for AdmittedIo {
+            fn has_payload_read_budget(&self) -> bool {
+                true
+            }
+
+            fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+                Some(self.0.clone())
+            }
+
+            fn with_decode_budget(&self, _bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+                Ok(Some(Arc::new(Self(self.0.clone()))))
+            }
+
+            fn submit_request(
+                &self,
+                _: Vec<Range<u64>>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                unreachable!()
+            }
+        }
+
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        let cache = LanceCache::with_capacity(1024);
+        let items_io: Arc<dyn EncodingsIo> = Arc::new(DictionaryItemsIo {
+            inner: Arc::new(AdmittedIo(lease)),
+            cache: WeakLanceCache::from(&cache),
+            capacity_bytes: Some(1024),
+        });
+        let ctx = crate::decoder::SchedulerContext::new(items_io, Arc::new(LanceCache::no_cache()));
+        assert!(ctx.io().has_payload_read_budget());
+        let held = ctx.io().decode_reservation().expect("decode reservation");
+        let rebudgeted = ctx
+            .io()
+            .with_decode_budget(128)
+            .unwrap()
+            .expect("with_decode_budget");
+        assert!(rebudgeted.has_payload_read_budget());
+        drop((rebudgeted, ctx));
+        assert!(weak.upgrade().is_some());
+        drop(held);
+        assert!(weak.upgrade().is_none());
     }
 }

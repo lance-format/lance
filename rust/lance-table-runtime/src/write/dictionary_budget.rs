@@ -13,6 +13,7 @@
 //! than their keys address, and continues in a new one.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch};
@@ -44,6 +45,8 @@ enum PathStep {
     Child(String),
     /// The items of a list
     Items,
+    /// The entries struct of a map, named as in the schema
+    Entries(String),
 }
 
 /// The distinct values one dictionary column holds in the current file.
@@ -117,6 +120,7 @@ impl DictionaryValueBudget {
                             .fold(dictionary.column.clone(), |path, step| match step {
                                 PathStep::Child(name) => format!("{path}.{name}"),
                                 PathStep::Items => format!("{path}[]"),
+                                PathStep::Entries(name) => format!("{path}.{name}"),
                             });
                     return Err(Error::invalid_input(format!(
                         "Dictionary column '{path}' would contain {value_count} distinct encoded \
@@ -275,6 +279,12 @@ fn collect_dictionaries(
             collect_dictionaries(column, field.data_type(), path, dictionaries)?;
             path.pop();
         }
+        // The entries are a struct, so the Struct arm visits their key and value.
+        DataType::Map(entries, _) => {
+            path.push(PathStep::Entries(entries.name().clone()));
+            collect_dictionaries(column, entries.data_type(), path, dictionaries)?;
+            path.pop();
+        }
         _ => {}
     }
     Ok(())
@@ -317,6 +327,15 @@ impl TrackedDictionary {
                     }
                     _ => return None,
                 },
+                // A sliced map keeps its whole entries array, as a sliced list keeps
+                // its child; trim it to the entries within the slice.
+                PathStep::Entries(_) => {
+                    let map = array.as_map_opt()?;
+                    let offsets = map.value_offsets();
+                    let start = *offsets.first()? as usize;
+                    let end = *offsets.last()? as usize;
+                    Arc::new(map.entries().slice(start, end - start))
+                }
             };
         }
         Some(array)
@@ -329,8 +348,8 @@ mod tests {
 
     use arrow_array::types::{Int8Type, Int16Type, Int32Type};
     use arrow_array::{
-        DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray, StringArray,
-        StringViewArray, StructArray,
+        Array, DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray, MapArray,
+        StringArray, StringViewArray, StructArray,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{Field, Fields};
@@ -338,8 +357,9 @@ mod tests {
 
     use super::*;
 
-    /// A batch whose top-level, struct-child and list-item dictionaries each reference
-    /// the 100 values starting at `start`, plus an untracked Int32-key dictionary.
+    /// A batch whose top-level, struct-child, list-item and map-value dictionaries each
+    /// reference the 100 values starting at `start`, plus an untracked Int32-key
+    /// dictionary.
     fn nested_batch(start: usize) -> RecordBatch {
         let values =
             || StringArray::from_iter_values((start..start + 100).map(|i| format!("v{i}")));
@@ -355,8 +375,30 @@ mod tests {
             dictionary(),
             None,
         );
-        let child = Arc::new(Field::new("d", data_type, true));
+        let child = Arc::new(Field::new("d", data_type.clone(), true));
         let nested = StructArray::new(Fields::from(vec![child]), vec![dictionary()], None);
+        let entries = StructArray::new(
+            Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", data_type, true),
+            ]),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..100).map(|i| format!("k{i}")),
+                )),
+                dictionary(),
+            ],
+            None,
+        );
+        // Not named `entries`, as maps converted from Parquet are not.
+        let map = MapArray::try_new(
+            Arc::new(Field::new("key_value", entries.data_type().clone(), false)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, 100)),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
         let wide_keys = (0..100).collect::<Int32Array>();
         let wide = DictionaryArray::<Int32Type>::try_new(wide_keys, Arc::new(values())).unwrap();
         RecordBatch::try_from_iter([
@@ -364,6 +406,7 @@ mod tests {
             ("nested", Arc::new(nested) as ArrayRef),
             ("list", Arc::new(list) as ArrayRef),
             ("wide", Arc::new(wide) as ArrayRef),
+            ("map", Arc::new(map) as ArrayRef),
         ])
         .unwrap()
     }
@@ -377,7 +420,10 @@ mod tests {
             .iter()
             .map(|dictionary| (dictionary.column.as_str(), dictionary.path.len()))
             .collect::<Vec<_>>();
-        assert_eq!(tracked, [("top", 0), ("nested", 1), ("list", 1)]);
+        assert_eq!(
+            tracked,
+            [("top", 0), ("nested", 1), ("list", 1), ("map", 2)]
+        );
 
         let wide_only = ArrowSchema::new(vec![schema.field(3).clone()]);
         assert!(
@@ -388,10 +434,11 @@ mod tests {
     }
 
     #[rstest]
-    #[case::top_level(0)]
-    #[case::struct_child(1)]
-    #[case::list_items(2)]
-    fn admits_batches_until_a_dictionary_is_full(#[case] column: usize) {
+    #[case::top_level(0, "top")]
+    #[case::struct_child(1, "nested.d")]
+    #[case::list_items(2, "list[]")]
+    #[case::map_values(4, "map.key_value.value")]
+    fn admits_batches_until_a_dictionary_is_full(#[case] column: usize, #[case] path: &str) {
         let project = |batch: RecordBatch| batch.project(&[column]).unwrap();
         let first = project(nested_batch(0));
         let mut budget = DictionaryValueBudget::try_new(&first.schema())
@@ -414,6 +461,7 @@ mod tests {
         let error = budget.reserve(&batches).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("capacity of 128"));
+        assert!(error.to_string().contains(&format!("'{path}'")), "{error}");
         assert!(budget.is_empty());
         let reservation = budget.reserve(&batches[..2]).unwrap();
         budget.commit(reservation);
@@ -465,16 +513,20 @@ mod tests {
         RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap()
     }
 
-    #[test]
-    fn counts_only_the_items_of_a_sliced_list() {
-        // The slice's items reference v64..v127 and, as the first value of their chunk,
-        // v0: 65 values, which leave room for the next batch's 63. Its whole child holds
-        // all 128.
-        let sliced = list_batch("v", 128).slice(64, 64);
+    #[rstest]
+    #[case::list(list_batch)]
+    #[case::map(map_batch)]
+    fn counts_only_the_elements_of_a_sliced_nested_column(
+        #[case] make: fn(&str, usize) -> RecordBatch,
+    ) {
+        // The slice's elements reference v64..v127 and, as the first value of their
+        // chunk, v0: 65 values, which leave room for the next batch's 63. Its whole child
+        // holds all 128.
+        let sliced = make("v", 128).slice(64, 64);
         let mut budget = DictionaryValueBudget::try_new(&sliced.schema())
             .unwrap()
             .unwrap();
-        let batches = VecDeque::from([sliced.clone(), list_batch("w", 63)]);
+        let batches = VecDeque::from([sliced.clone(), make("w", 63)]);
         let admitted = Admission {
             rows: usize::MAX,
             is_full: false,
@@ -485,7 +537,7 @@ mod tests {
         let mut budget = DictionaryValueBudget::try_new(&sliced.schema())
             .unwrap()
             .unwrap();
-        let batches = VecDeque::from([sliced, list_batch("w", 64)]);
+        let batches = VecDeque::from([sliced, make("w", 64)]);
         let full = Admission {
             rows: 64,
             is_full: true,
@@ -592,6 +644,38 @@ mod tests {
             true,
         )]);
         assert!(DictionaryValueBudget::try_new(&schema).unwrap().is_none());
+    }
+
+    /// A map column `m` of `count` single-entry rows whose values are the Int8
+    /// dictionary values `{prefix}0..{prefix}{count}`.
+    fn map_batch(prefix: &str, count: usize) -> RecordBatch {
+        let keys = (0..count).map(|key| key as i8).collect::<Int8Array>();
+        let dictionary =
+            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, strings(prefix, count)).unwrap())
+                as ArrayRef;
+        let entries = StructArray::new(
+            Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", dictionary.data_type().clone(), true),
+            ]),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..count).map(|i| format!("k{i}")),
+                )),
+                dictionary,
+            ],
+            None,
+        );
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = MapArray::try_new(
+            entries_field,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, count)),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        RecordBatch::try_from_iter([("m", Arc::new(map) as ArrayRef)]).unwrap()
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
 use super::*;
 
 /// `exclusive_partial_score_limit` must agree with `score_sum_cannot_compete`
@@ -166,4 +168,90 @@ fn two_clause_inclusive_bound_rounds_outward_at_f32_boundary() {
         score_sum_upper_bound_factor(2),
         CompetitiveFloorMode::Inclusive,
     ));
+}
+
+fn assert_score_sum_rejection_matches_rounded_bound(
+    partial_score: f32,
+    remaining_upper_bound: f64,
+    floor: f32,
+    factor: f64,
+) {
+    let rounded = f64::from(super::super::bounds::score_sum_upper_bound(
+        partial_score,
+        remaining_upper_bound,
+        factor,
+    ));
+    for (mode, expected) in [
+        (CompetitiveFloorMode::Exclusive, rounded <= f64::from(floor)),
+        (CompetitiveFloorMode::Inclusive, rounded < f64::from(floor)),
+    ] {
+        assert_eq!(
+            score_sum_cannot_compete(partial_score, remaining_upper_bound, floor, factor, mode),
+            expected,
+            "{mode:?}: partial={partial_score:?}, remaining={remaining_upper_bound:?}, floor={floor:?}, factor={factor:?}"
+        );
+    }
+}
+
+#[test]
+fn score_sum_rejection_matches_rounded_bound_at_cutoffs() {
+    for floor in [
+        f32::NEG_INFINITY,
+        -f32::MAX,
+        -1.0,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        f32::MIN_POSITIVE,
+        1.0,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        for cutoff in [floor, next_down_f32(floor)] {
+            let cutoff = f64::from(cutoff);
+            for wide in [
+                cutoff.next_down(),
+                cutoff,
+                cutoff.next_up(),
+                0.0,
+                -0.0,
+                f64::MIN,
+                f64::MAX,
+                f64::NEG_INFINITY,
+                f64::INFINITY,
+                f64::NAN,
+            ] {
+                assert_score_sum_rejection_matches_rounded_bound(0.0, wide, floor, 1.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn score_sum_rejection_matches_rounded_bound_for_random_inputs() {
+    let mut rng = StdRng::seed_from_u64(0x713f_b13a_c352_0a56);
+    for case in 0..10_000 {
+        let partial = f32::from_bits(rng.random());
+        let factor = score_sum_upper_bound_factor(rng.random_range(1..=512));
+        let floor = f32::from_bits(rng.random());
+        let remaining = if case % 2 == 0 {
+            f64::from_bits(rng.random())
+        } else {
+            // Place the widened sum close to a cutoff, including cases where
+            // the addition or multiplication rounds before the f32 conversion.
+            let cutoff = if case % 4 == 1 {
+                floor
+            } else {
+                next_down_f32(floor)
+            };
+            let remaining = f64::from(cutoff) / factor - f64::from(partial);
+            match case % 3 {
+                0 => remaining.next_down(),
+                1 => remaining,
+                _ => remaining.next_up(),
+            }
+        };
+        assert_score_sum_rejection_matches_rounded_bound(partial, remaining, floor, factor);
+    }
 }

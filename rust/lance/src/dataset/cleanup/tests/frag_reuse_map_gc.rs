@@ -20,13 +20,13 @@ use prost::Message;
 impl MockDatasetFixture {
     /// The `_fri/<map_id>/` directories currently on disk.
     async fn list_fri_map_dirs(&self) -> Vec<String> {
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         let (os, path) =
-            ObjectStore::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
+            Storage::from_uri_and_params(registry, &self.dataset_path, &self.os_params())
                 .await
                 .unwrap();
         let mut ids = std::collections::HashSet::new();
-        let mut stream = os.read_dir_all(&path.clone().join("_fri"), None);
+        let mut stream = os.list(Some(&path.clone().join("_fri")));
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -36,7 +36,7 @@ impl MockDatasetFixture {
                     }
                 }
                 Ok(None) => break,
-                Err(Error::NotFound { .. }) => break,
+                Err(lance_io::storage::Error::NotFound { .. }) => break,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -64,7 +64,7 @@ async fn reserve_fragments(dataset: &mut Dataset, num_fragments: u32) {
 /// A persisted dataset (mock store, recorded mtimes) with one
 /// committed stable-partition rewrite; returns the map id of its
 /// row map.
-async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
+pub(super) async fn make_tagged(fixture: &MockDatasetFixture) -> (Dataset, String) {
     let data = lance_datagen::gen_batch()
         .col("i", lance_datagen::array::step::<Int32Type>())
         .into_reader_rows(
@@ -336,6 +336,10 @@ fn composite_compaction(
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: destination
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(destination.metadata.clone()),
                 data_change: false,
             },
         )));
@@ -482,7 +486,7 @@ async fn reference_resolution_reads_external_entries() {
         .join("frag_reuse_details.binpb");
     let mut writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&details_path)
         .await
         .unwrap();
@@ -573,7 +577,7 @@ async fn reference_resolution_reads_external_entries() {
     // collection when an attached version does.
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&details_path)
         .await
         .unwrap();
@@ -734,7 +738,7 @@ async fn commit_delta_segment(dataset: &mut Dataset, covered: Option<&[u32]>) ->
 
 async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -792,7 +796,7 @@ async fn merge_commits_live_coverage_on_tagged_tables() {
     let derived = derived_coverage(&dataset, "i_idx").await;
     assert_eq!(
         derived,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merged segment must answer for every live fragment"
     );
     assert_index_used(&dataset).await;
@@ -905,7 +909,7 @@ async fn partial_merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
     }
     assert_eq!(
         derived_coverage(&dataset, "i_idx").await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     assert_index_used(&dataset).await;
     assert_eq!(dataset.count_rows(None).await.unwrap(), all_rows);

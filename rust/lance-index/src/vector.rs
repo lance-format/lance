@@ -28,6 +28,8 @@ use std::sync::LazyLock;
 use v3::subindex::SubIndexType;
 
 pub mod bq;
+#[doc(hidden)]
+pub mod canonical;
 pub mod distributed;
 pub(crate) mod exact_buffers;
 pub mod flat;
@@ -499,6 +501,18 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         ))
     }
 
+    /// Score a prepared partition using the canonical cross-ISA Float32 profile
+    /// (`CanonicalF32x8NoFma`) and isolated canonical RQ rotation, without
+    /// modifying or sharing native SIMD search caches.
+    #[doc(hidden)]
+    fn score_prepared_partition_rows_canonical(
+        &self,
+        prepared: PreparedPartitionRows,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PartitionRowDistances> {
+        self.score_prepared_partition_rows(prepared, metrics)
+    }
+
     /// Asynchronously prepare a single-partition search so the CPU-heavy portion
     /// can be executed separately.
     async fn prepare_partition_search(
@@ -726,6 +740,12 @@ pub trait VectorIndex: Send + Sync + std::fmt::Debug + Index {
         _metrics: &dyn MetricsCollector,
     ) -> Result<SendableRecordBatchStream> {
         unimplemented!("only for IVF")
+    }
+
+    /// Whether `partition_reader(partition_id, false, ...)` reads only row IDs
+    /// without loading partition vectors or the sub-index.
+    fn supports_row_id_only_partition_reader(&self) -> bool {
+        false
     }
 
     /// A partition's stored rows, read without caching the partition.

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::token_set::DictionaryOpenBudget;
 use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::remap_budget;
+use crate::scalar::inverted::scorer::finite_doc_weight_upper_bound;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -195,19 +199,30 @@ impl Automaton for AsciiFuzzyAutomaton {
 pub(in crate::scalar::inverted) enum FuzzyAutomaton {
     Ascii(AsciiFuzzyAutomaton),
     Unicode(UnicodeLevenshtein),
+    /// Accepts every term that starts with these bytes.
+    Prefix(Vec<u8>),
 }
 
 pub(in crate::scalar::inverted) enum FuzzyAutomatonState {
     Ascii(AsciiFuzzyState),
     Unicode(Option<usize>),
+    /// Bytes of the prefix matched so far, `None` once a byte differs.
+    Prefix(Option<usize>),
 }
 
 impl FuzzyAutomaton {
+    /// The automaton for one query token. With `as_prefix` it accepts every
+    /// term that starts with `token`, as `last_as_prefix` asks for the last
+    /// query position. Otherwise it applies the fuzzy options in `params`.
     pub(in crate::scalar::inverted) fn new(
         token: &str,
         token_type: &DocType,
         params: &FtsSearchParams,
+        as_prefix: bool,
     ) -> Result<Self> {
+        if as_prefix {
+            return Ok(Self::Prefix(token.as_bytes().to_vec()));
+        }
         let fuzzy = fuzzy_term_options(token, token_type, params.fuzziness, params.prefix_length);
         if token.is_ascii() {
             let levenshtein = fst::automaton::Levenshtein::new(token, fuzzy.edit_distance)
@@ -260,6 +275,7 @@ impl Automaton for FuzzyAutomaton {
         match self {
             Self::Ascii(automaton) => FuzzyAutomatonState::Ascii(automaton.start()),
             Self::Unicode(automaton) => FuzzyAutomatonState::Unicode(automaton.start()),
+            Self::Prefix(_) => FuzzyAutomatonState::Prefix(Some(0)),
         }
     }
 
@@ -271,6 +287,9 @@ impl Automaton for FuzzyAutomaton {
             }
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.is_match(state)
+            }
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                *matched == Some(prefix.len())
             }
             _ => false,
         }
@@ -285,6 +304,7 @@ impl Automaton for FuzzyAutomaton {
             (Self::Unicode(automaton), FuzzyAutomatonState::Unicode(state)) => {
                 automaton.can_match(state)
             }
+            (Self::Prefix(_), FuzzyAutomatonState::Prefix(matched)) => matched.is_some(),
             _ => false,
         }
     }
@@ -302,7 +322,19 @@ impl Automaton for FuzzyAutomaton {
                 levenshtein: None,
                 exact_prefix_bytes_matched: None,
             }),
+            (Self::Prefix(prefix), FuzzyAutomatonState::Prefix(matched)) => {
+                FuzzyAutomatonState::Prefix(matched.and_then(|position| {
+                    if position == prefix.len() {
+                        Some(position)
+                    } else if prefix[position] == byte {
+                        Some(position + 1)
+                    } else {
+                        None
+                    }
+                }))
+            }
             (Self::Unicode(_), _) => FuzzyAutomatonState::Unicode(None),
+            (Self::Prefix(_), _) => FuzzyAutomatonState::Prefix(None),
         }
     }
 }
@@ -554,9 +586,8 @@ pub(super) fn validate_no_impact_scorer_upper_bound(
             "global BM25 query weight for token {token:?} must be finite and non-negative, got {query_weight}"
         )));
     }
-    let has_finite_bound = scorer.doc_weight_upper_bound().is_some_and(|bound| {
-        bound.is_finite() && bound >= 0.0 && (query_weight * bound).is_finite()
-    });
+    let has_finite_bound = finite_doc_weight_upper_bound(scorer)
+        .is_some_and(|bound| (query_weight * bound).is_finite());
     if !has_finite_bound {
         return Err(Error::invalid_input(format!(
             "global BM25 scorer cannot provide a finite no-impact upper bound for token {token:?}"
@@ -618,6 +649,7 @@ fn tokens_may_match(
 fn posting_group_demand_counts(
     inverted_list: &PostingListReader,
     token_ids: &[(u32, usize, u32)],
+    restored_bounds: Option<&PostingGroupBoundaries>,
 ) -> HashMap<(u32, u32), usize> {
     let mut demanded_token_ids = token_ids
         .iter()
@@ -628,7 +660,9 @@ fn posting_group_demand_counts(
 
     let mut counts = HashMap::new();
     for token_id in demanded_token_ids {
-        if let Some(group) = inverted_list.group_range_for_token(token_id) {
+        if let Some(group) =
+            inverted_list.group_range_for_token_with_bounds(token_id, restored_bounds)
+        {
             *counts.entry(group).or_default() += 1;
         }
     }
@@ -641,11 +675,13 @@ fn effective_posting_read_policy(
     group_demand_counts: &HashMap<(u32, u32), usize>,
     has_expansions: bool,
     token_id: u32,
+    restored_bounds: Option<&PostingGroupBoundaries>,
 ) -> PostingReadPolicy {
     if requested_policy == PostingReadPolicy::ReadAhead {
         return PostingReadPolicy::ReadAhead;
     }
-    let Some(group) = inverted_list.group_range_for_token(token_id) else {
+    let Some(group) = inverted_list.group_range_for_token_with_bounds(token_id, restored_bounds)
+    else {
         return PostingReadPolicy::CacheAwareExact;
     };
     let demand_count = group_demand_counts.get(&group).copied();
@@ -922,19 +958,55 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
+        Self::load_with_dictionary_budget(
+            store,
+            id,
+            frag_reuse_index,
+            index_cache,
+            token_set_format,
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::scalar::inverted) async fn load_with_dictionary_budget(
+        store: Arc<dyn IndexStore>,
+        id: u64,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        token_set_format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+    ) -> Result<Self> {
         let token_path = token_file_path(id);
         let posting_path = posting_file_path(id);
         let docs_path_owned = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            TokenSet::load_partition_dictionary(
+            TokenSet::load_partition_dictionary_with_budget(
                 index_cache,
                 store.as_ref(),
                 &token_path,
-                token_set_format
+                token_set_format,
+                dict_budget,
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let validation_res = match dict_budget {
+                    Some(budget) => {
+                        let (peak, resident) = PostingListReader::validation_roster_budget_bytes(
+                            invert_list_file.as_ref(),
+                        );
+                        Some((budget.try_reserve(peak)?, resident))
+                    }
+                    None => None,
+                };
+                let budget = index_payload_budget(store.as_ref());
+                let reader =
+                    PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget)
+                        .await?;
+                if let Some((res, resident)) = validation_res {
+                    res.commit(resident)?;
+                }
+                Result::Ok(reader)
             },
             store.open_index_file(&docs_path_owned),
         )?;
@@ -966,27 +1038,45 @@ impl InvertedPartition {
 
     /// Additive sibling of [`Self::load`] for mappings that require
     /// asynchronous batch row-ID translation.
-    pub(crate) async fn load_with_remapping(
+    pub(super) async fn load_with_remapping_and_dictionary_budget(
         store: Arc<dyn IndexStore>,
         id: u64,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
     ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         let token_path = token_file_path(id);
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            TokenSet::load_partition_dictionary(
+            TokenSet::load_partition_dictionary_with_budget(
                 index_cache,
                 store.as_ref(),
                 &token_path,
-                token_set_format
+                token_set_format,
+                dict_budget,
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
-                PostingListReader::try_new(invert_list_file, index_cache).await
+                let validation_res = match dict_budget {
+                    Some(budget) => {
+                        let (peak, resident) = PostingListReader::validation_roster_budget_bytes(
+                            invert_list_file.as_ref(),
+                        );
+                        Some((budget.try_reserve(peak)?, resident))
+                    }
+                    None => None,
+                };
+                let budget = index_payload_budget(store.as_ref());
+                let reader =
+                    PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget)
+                        .await?;
+                if let Some((res, resident)) = validation_res {
+                    res.commit(resident)?;
+                }
+                Result::Ok(reader)
             },
             store.open_index_file(&docs_path),
         )?;
@@ -1043,6 +1133,7 @@ impl InvertedPartition {
         let mut new_groups = Vec::with_capacity(new_tokens.capacity());
         let mut seen = HashSet::new();
         let mut seen_source_terms = HashSet::new();
+        let prefix_group = prefix_query_group(tokens, params);
         for token_idx in 0..tokens.len() {
             let remaining = params.max_expansions.saturating_sub(new_tokens.len());
             if remaining == 0 {
@@ -1055,7 +1146,12 @@ impl InvertedPartition {
                 continue;
             }
             let mut candidates = BTreeSet::new();
-            let automaton = FuzzyAutomaton::new(token, tokens.token_type(), params)?;
+            let automaton = FuzzyAutomaton::new(
+                token,
+                tokens.token_type(),
+                params,
+                prefix_group == Some(group),
+            )?;
             self.collect_fuzzy_candidates_with_automaton(&automaton, remaining, &mut candidates)?;
             for candidate in candidates {
                 if new_tokens.len() >= params.max_expansions {
@@ -1087,7 +1183,7 @@ impl InvertedPartition {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
-        if let TokenMap::Fst(ref map) = self.tokens.tokens {
+        if let TokenMap::Fst(map) = self.tokens.token_map() {
             let mut expanded = Vec::new();
             take_fst_keys(map.search(automaton), &mut expanded, limit);
             candidates.extend(expanded);
@@ -1497,8 +1593,19 @@ impl InvertedPartition {
 
         let has_expansions = token_ids.windows(2).any(|pair| pair[0].2 == pair[1].2);
 
+        let restored_bounds = if requested_read_policy == PostingReadPolicy::CacheAwareExact {
+            self.inverted_list
+                .ensure_grouping_boundaries_restored()
+                .await
+        } else {
+            None
+        };
         let group_demand_counts = if requested_read_policy == PostingReadPolicy::CacheAwareExact {
-            posting_group_demand_counts(self.inverted_list.as_ref(), &token_ids)
+            posting_group_demand_counts(
+                self.inverted_list.as_ref(),
+                &token_ids,
+                restored_bounds.as_deref(),
+            )
         } else {
             HashMap::new()
         };
@@ -1514,6 +1621,7 @@ impl InvertedPartition {
                     &group_demand_counts,
                     has_expansions,
                     token_id,
+                    restored_bounds.as_deref(),
                 );
                 async move {
                     let posting = match read_policy {
@@ -1571,7 +1679,8 @@ impl InvertedPartition {
                     PostingList::Plain(_) => Default::default(),
                 })
                 .collect::<Vec<_>>();
-            let pins = memory.pin_postings(&allocations)?;
+            let strict = index_payload_budget(self.store.as_ref()).is_some();
+            let pins = memory.pin_postings(&allocations, strict)?;
             for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
                 if let PostingList::Compressed(posting) = posting {
                     posting.pin_for_query(pins);
@@ -1641,6 +1750,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             search_after,
+            false,
             &[],
             None,
             None,
@@ -1674,6 +1784,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            false,
             &[],
             None,
             None,
@@ -1693,6 +1804,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1709,6 +1821,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1725,6 +1838,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1745,6 +1859,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1760,7 +1875,7 @@ impl InvertedPartition {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
@@ -1770,7 +1885,7 @@ impl InvertedPartition {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
@@ -1816,7 +1931,18 @@ impl InvertedPartition {
         format_version: InvertedListFormatVersion,
     ) -> Result<InnerBuilder> {
         Ok(self
-            .into_builder_chunked(format_version, None, None)
+            .into_builder_chunked(format_version, None, None, None)
+            .await?
+            .0)
+    }
+
+    pub(in crate::scalar::inverted) async fn into_builder_for_format_with_budget(
+        self,
+        format_version: InvertedListFormatVersion,
+        strict_budget_bytes: Option<usize>,
+    ) -> Result<InnerBuilder> {
+        Ok(self
+            .into_builder_chunked(format_version, None, None, strict_budget_bytes)
             .await?
             .0)
     }
@@ -1826,6 +1952,7 @@ impl InvertedPartition {
         format_version: InvertedListFormatVersion,
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
+        strict_budget_bytes: Option<usize>,
     ) -> Result<(InnerBuilder, usize)> {
         // Legacy per-document positions require singleton reads to protect Arrow's
         // List<i32> offsets. Cap overlap so remote latency is hidden without
@@ -1847,6 +1974,35 @@ impl InvertedPartition {
                 self.id
             )));
         }
+        if let Some(budget) = strict_budget_bytes {
+            let tokens_old = self.tokens.deep_size_of();
+            let est_dict = self
+                .tokens
+                .total_token_bytes()
+                .saturating_add(self.tokens.len().saturating_mul(40));
+            let (est_docs, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+            let est_doc_load_peak = est_docs
+                .saturating_mul(doc_row_bytes)
+                .saturating_mul(2)
+                .saturating_add(est_docs.saturating_mul(32));
+            let est_postings_vec = self
+                .inverted_list
+                .len()
+                .saturating_mul(std::mem::size_of::<PostingListBuilder>());
+            let pre_load_peak = tokens_old
+                .saturating_add(est_dict)
+                .saturating_add(est_doc_load_peak)
+                .saturating_add(self.inverted_list.deep_size_of())
+                .saturating_add(est_postings_vec);
+            if pre_load_peak > budget {
+                return Err(remap_budget::refusal(format!(
+                    "FTS legacy partition {} pre-load decode estimate ({pre_load_peak} bytes) \
+                     exceeds strict budget {budget} bytes",
+                    self.id
+                )));
+            }
+        }
+
         let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
@@ -1860,6 +2016,63 @@ impl InvertedPartition {
         // the identity column it was read under.
         let identity_column = builder.docs.identity_column;
         builder = builder.with_identity_column(identity_column);
+
+        // Under a strict memory budget, never overlap up to 8 un-admitted
+        // positional chunk reads concurrently; serialize chunk reads and verify
+        // every chunk against the remaining budget before reading.
+        let legacy_position_concurrency = if strict_budget_bytes.is_some() {
+            1
+        } else {
+            legacy_position_concurrency
+        };
+        let metadata_and_state_overhead = self.inverted_list.len().saturating_mul(40);
+        let initial_live_bytes = builder
+            .tokens
+            .memory_size()
+            .saturating_add(builder.docs.deep_size_of())
+            .saturating_add(self.inverted_list.deep_size_of())
+            .saturating_add(
+                self.inverted_list
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PostingListBuilder>()),
+            )
+            .saturating_add(metadata_and_state_overhead);
+        let strict_chunk_budget = if let Some(budget) = strict_budget_bytes {
+            if initial_live_bytes > budget {
+                return Err(remap_budget::refusal(format!(
+                    "FTS legacy partition {} decode baseline ({initial_live_bytes} bytes) \
+                     exceeds strict budget {budget} bytes",
+                    self.id
+                )));
+            }
+            let Some(posting_file_bytes) = self.inverted_list.reader.file_size_bytes() else {
+                return Err(remap_budget::refusal(format!(
+                    "FTS legacy partition {} posting file size unavailable under strict budget \
+                     {budget} bytes",
+                    self.id
+                )));
+            };
+            let effective_posting_bytes =
+                match crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                    self.store.as_ref(),
+                    &posting_file_path(self.id),
+                ) {
+                    Some(None) => {
+                        return Err(remap_budget::refusal(format!(
+                            "FTS legacy partition {} posting file uses unbounded compression \
+                             under strict budget {budget} bytes",
+                            self.id
+                        )));
+                    }
+                    Some(Some(bound)) => posting_file_bytes.max(bound),
+                    None => posting_file_bytes,
+                };
+            let worst_case_chunk_read =
+                usize::try_from(effective_posting_bytes).unwrap_or(usize::MAX);
+            Some((budget, initial_live_bytes, worst_case_chunk_read))
+        } else {
+            None
+        };
 
         builder
             .posting_lists
@@ -1884,11 +2097,36 @@ impl InvertedPartition {
                 effective_chunk_tokens,
                 max_list_children_override,
                 legacy_position_concurrency,
-                |posting_list| {
-                    builder
-                        .posting_lists
-                        .push(posting_list.into_builder(&builder.docs));
-                    Ok(())
+                strict_chunk_budget,
+                |posting_list, live_bytes, remaining_chunk_bytes| {
+                    let estimated_decoded = posting_list.estimated_builder_bytes();
+                    if let Some(budget) = strict_budget_bytes {
+                        let next = live_bytes
+                            .saturating_add(remaining_chunk_bytes)
+                            .saturating_add(estimated_decoded);
+                        if next > budget {
+                            return Err(remap_budget::refusal(format!(
+                                "FTS legacy partition {} posting decode requires {next} bytes \
+                                 (live={live_bytes}, chunk={remaining_chunk_bytes}, \
+                                 decoded={estimated_decoded}), exceeding strict budget {budget} bytes",
+                                self.id
+                            )));
+                        }
+                    }
+                    let pb = posting_list.into_builder(&builder.docs);
+                    let actual_pb_bytes = usize::try_from(pb.size()).unwrap_or(usize::MAX);
+                    if let Some(budget) = strict_budget_bytes {
+                        let next_live = live_bytes.saturating_add(actual_pb_bytes);
+                        if next_live > budget {
+                            return Err(remap_budget::refusal(format!(
+                                "FTS legacy partition {} accumulated decoded postings \
+                                 ({next_live} bytes) exceed strict budget {budget} bytes",
+                                self.id
+                            )));
+                        }
+                    }
+                    builder.posting_lists.push(pb);
+                    Ok(actual_pb_bytes)
                 },
             )
             .await?;
@@ -1902,6 +2140,7 @@ impl InvertedPartition {
     /// partition. Peak memory is bounded by `DocSet + TokenSet +
     /// max(read_chunk, largest_single_token_posting) +
     /// 2 * largest_single_token_remap + write_batch + write_buffer`.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) async fn stream_filter_rewrite_to(
         self,
@@ -1915,6 +2154,41 @@ impl InvertedPartition {
         posting_batch_bytes: usize,
         posting_batch_rows: usize,
         read_chunk_target_bytes: u64,
+    ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
+        self.stream_filter_rewrite_to_with_budget(
+            dest_store,
+            partition_id,
+            posting_path,
+            token_path,
+            doc_path,
+            format_version,
+            old_data_filter,
+            posting_batch_bytes,
+            posting_batch_rows,
+            read_chunk_target_bytes,
+            None,
+            None,
+            lance_core::memory::cgroup_memory_limit_bytes().is_some(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) async fn stream_filter_rewrite_to_with_budget(
+        self,
+        dest_store: &dyn IndexStore,
+        partition_id: u64,
+        posting_path: &str,
+        token_path: &str,
+        doc_path: &str,
+        format_version: InvertedListFormatVersion,
+        old_data_filter: Option<&crate::scalar::OldIndexDataFilter>,
+        posting_batch_bytes: usize,
+        posting_batch_rows: usize,
+        read_chunk_target_bytes: u64,
+        explicit_budget_bytes: Option<u64>,
+        write_buffer_bytes: Option<u64>,
+        strict_memory_limit: bool,
     ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
         if self.is_legacy() {
             return Err(Error::internal(
@@ -1932,38 +2206,135 @@ impl InvertedPartition {
             )));
         }
 
-        let mut docs = self.docs.load_build_docset().await?;
-        let removed = if let Some(filter) = old_data_filter {
-            let mut mapping = HashMap::new();
-            for (row_id, _) in docs.iter() {
-                let keep = match filter {
-                    crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
-                        to_keep.contains((*row_id >> 32) as u32)
-                    }
-                    crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
-                        valid_row_ids.contains(*row_id)
-                    }
-                    crate::scalar::OldIndexDataFilter::RowAddresses {
-                        to_keep,
-                        deleted_rows,
-                        ..
-                    } => {
-                        to_keep.contains(
-                            lance_core::utils::address::RowAddress::from(*row_id).fragment_id(),
-                        ) && !deleted_rows.contains(*row_id)
-                    }
-                };
-                if !keep {
-                    mapping.insert(*row_id, None);
-                }
-            }
-            if mapping.is_empty() {
-                Vec::new()
+        let with_position = self.inverted_list.has_positions();
+        let src_format_version = self.inverted_list.reader.format_version()?;
+        let posting_format_may_expand = with_position && src_format_version != format_version;
+        let can_stream = matches!(
+            self.inverted_list.positions_layout,
+            PositionsLayout::None | PositionsLayout::SharedStream(_)
+        ) && (!with_position || format_version.uses_shared_position_stream())
+            && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
+            && self.inverted_list.block_size() == block_size;
+        let tokens_resident_bytes = self.tokens.deep_size_of();
+        let retained_tokens_after_drop = if Arc::strong_count(&self.tokens) > 1 {
+            tokens_resident_bytes
+        } else {
+            0
+        };
+        let posting_reader_resident_bytes = self.inverted_list.deep_size_of();
+        let retained_reader_after_drop = if Arc::strong_count(&self.inverted_list) > 1 {
+            posting_reader_resident_bytes
+        } else {
+            0
+        };
+        let removed_tokens_bytes = self.tokens.len().saturating_mul(4);
+        let target_schema = inverted_list_schema_for_version_with_block_size(
+            with_position,
+            format_version,
+            block_size,
+        );
+        let physical_posting_cols = 4usize
+            + usize::from(target_schema.field_with_name(IMPACT_COL).is_ok()) * 2
+            + usize::from(with_position) * 3;
+        let writer_retained_bytes = write_buffer_bytes
+            .and_then(|b| usize::try_from(b).ok())
+            .unwrap_or_else(|| physical_posting_cols.saturating_mul(8 << 20));
+        let raw_budget = explicit_budget_bytes
+            .and_then(|b| usize::try_from(b).ok())
+            .or_else(|| {
+                lance_core::memory::cgroup_memory_limit_bytes().map(|limit| (limit / 2) as usize)
+            })
+            .unwrap_or(usize::MAX);
+        let write_queue_size = 1usize;
+        let compute_stream_pipeline =
+            |chunk_b: usize, b_bytes: usize, b_rows: usize, max_tok: usize| -> usize {
+                let chunk_tokens = self.tokens.len().min(max_tok);
+                let chunk_token_overhead = chunk_tokens
+                    .saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES);
+                let read_window = chunk_b
+                    .saturating_mul(2)
+                    .saturating_add(chunk_token_overhead)
+                    .saturating_add(posting_remap::chunk_planner_window_bytes(
+                        self.tokens.len(),
+                        max_tok,
+                    ));
+                let max_batch_footprint = b_bytes
+                    .saturating_add(b_rows.saturating_mul(64))
+                    .saturating_mul(2);
+                let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
+                read_window.saturating_add(pipeline)
+            };
+
+        // `LegacyPerDoc` loads per-token metadata (`offsets`/`max_scores`/`lengths`),
+        // clones it into `ChunkBuildState`, and builds `chunk_ranges` (~32–40 B/token).
+        let legacy_metadata_bytes = if can_stream {
+            0
+        } else {
+            self.tokens.len().saturating_mul(48)
+        };
+
+        // Pre-load strict memory admission: reject irreducible partitions
+        // BEFORE reading `docs.lance` so even huge document sets cannot spike
+        // RSS past the caller's strict memory limit.
+        if strict_memory_limit {
+            let (est_num_docs, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+            let est_docs_resident = est_num_docs.saturating_mul(doc_row_bytes);
+            let est_docs_chunk = est_num_docs.min(65_536).saturating_mul(doc_row_bytes);
+            let est_removed_docs = if old_data_filter.is_some() {
+                est_num_docs.saturating_mul(4)
             } else {
-                docs.remap(&lance_core::utils::row_addr_remap::RowAddrRemap::direct(
-                    mapping,
-                ))
+                0
+            };
+            let min_pipeline = if can_stream {
+                compute_stream_pipeline(16 << 10, 32 << 10, 64, 256)
+            } else {
+                legacy_metadata_bytes
+            };
+            let pre_load_required = est_docs_resident
+                .saturating_add(est_docs_chunk)
+                .saturating_add(est_removed_docs)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(min_pipeline);
+            if pre_load_required > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} estimated pre-load footprint {} bytes \
+                     (docs={}, chunk={}, removed_docs={}, tokens={}, writer_retained={}, min_pipeline={}) \
+                     exceeds strict budget {} bytes",
+                    self.id,
+                    pre_load_required,
+                    est_docs_resident,
+                    est_docs_chunk,
+                    est_removed_docs,
+                    tokens_resident_bytes + removed_tokens_bytes,
+                    writer_retained_bytes,
+                    min_pipeline,
+                    raw_budget
+                )));
             }
+        }
+
+        let mut docs = self.docs.load_build_docset_for_filter().await?;
+        let removed = if let Some(filter) = old_data_filter {
+            docs.retain_in_place(|row_id| match filter {
+                crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
+                    to_keep.contains((row_id >> 32) as u32)
+                }
+                crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
+                    valid_row_ids.contains(row_id)
+                }
+                crate::scalar::OldIndexDataFilter::RowAddresses {
+                    to_keep,
+                    deleted_rows,
+                    ..
+                } => {
+                    to_keep.contains(
+                        lance_core::utils::address::RowAddress::from(row_id).fragment_id(),
+                    ) && !deleted_rows.contains(row_id)
+                }
+            })
         } else {
             Vec::new()
         };
@@ -1971,79 +2342,793 @@ impl InvertedPartition {
             return Ok(None);
         }
 
-        let with_position = self.inverted_list.has_positions();
-        let schema = inverted_list_schema_for_version_with_block_size(
-            with_position,
-            format_version,
-            block_size,
-        );
-        self.inverted_list.ensure_metadata_loaded().await?;
-        let chunk_ranges = self
-            .inverted_list
-            .posting_read_chunk_ranges_with_byte_target(
-                POSTING_READ_MAX_CHUNK_TOKENS,
-                POSTING_READ_MAX_LIST_CHILDREN,
-                with_position,
-                Some(read_chunk_target_bytes),
-            )?;
-        let state = self.inverted_list.chunk_build_state();
-
-        let mut writer = dest_store
-            .new_index_file(posting_path, schema.clone())
-            .await?;
-        let mut batch_builder = PostingListBatchBuilder::new(
-            schema,
-            with_position,
-            format_version,
-            posting_batch_rows.max(1),
-        );
-        let mut removed_token_ids = Vec::new();
-        for (tok_start, tok_end) in chunk_ranges {
-            let chunk_postings = self
-                .inverted_list
-                .build_chunk_postings(
-                    tok_start,
-                    tok_end,
-                    with_position,
-                    &state,
-                    ChunkPostingMode::Merge,
+        let orig_num_docs = u32::try_from(docs.len() + removed.len()).map_err(|_| {
+            Error::index("FTS partition document count exceeds u32 range".to_owned())
+        })?;
+        let docs_resident_bytes = docs.deep_size_of();
+        let removed_docs_bytes = removed.capacity().saturating_mul(4);
+        let (_, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+        let mut posting_dest_store = dest_store.clone_arc();
+        let mut token_dest_store = dest_store.clone_arc();
+        let mut doc_dest_store = dest_store.clone_arc();
+        let mut posting_upload_bound = 0usize;
+        let mut initial_legacy_upload_cap = 0usize;
+        if strict_memory_limit {
+            let mut posting_size = self.inverted_list.reader.file_size_bytes();
+            let mut token_size = None;
+            let need_remote_upload_sizes =
+                !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store);
+            if posting_size.is_none() && (need_remote_upload_sizes || !can_stream) {
+                let files = self.store.list_files_with_sizes().await?;
+                let sizes: HashMap<String, u64> =
+                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                posting_size = sizes.get(&posting_file_path(self.id)).copied();
+                token_size = sizes.get(&token_file_path(self.id)).copied();
+            }
+            let posting_src = posting_file_path(self.id);
+            let token_src = token_file_path(self.id);
+            let doc_src = doc_file_path(self.id);
+            let posting_reader_raw = self.inverted_list.reader.get().await?;
+            let posting_file_may_expand =
+                crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                    self.store.as_ref(),
+                    &posting_src,
+                    Some(posting_reader_raw.as_ref()),
+                    dest_store,
+                );
+            let posting_format_may_expand = posting_format_may_expand || posting_file_may_expand;
+            let token_format_may_expand =
+                crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                    self.store.as_ref(),
+                    &token_src,
+                    None,
+                    dest_store,
+                ) || (crate::scalar::lance_format::opened_index_file_version(
+                    self.store.as_ref(),
+                    &token_src,
                 )
-                .await?;
-            for (token_id, posting_list) in chunk_postings {
-                let mut pb = posting_list.into_builder(&docs);
-                if !removed.is_empty() {
-                    pb.remap(&removed);
-                }
-                if pb.is_empty() {
-                    removed_token_ids.push(token_id);
-                    continue;
-                }
-                pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
-                if batch_builder.len() >= posting_batch_rows.max(1)
-                    || batch_builder.payload_bytes() >= posting_batch_bytes
-                {
-                    let batch = batch_builder.finish()?;
-                    writer.write_record_batch(batch).await?;
-                }
+                .is_none()
+                    && posting_file_may_expand);
+            let doc_format_may_expand =
+                crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                    self.store.as_ref(),
+                    &doc_src,
+                    None,
+                    dest_store,
+                ) || (crate::scalar::lance_format::opened_index_file_version(
+                    self.store.as_ref(),
+                    &doc_src,
+                )
+                .is_none()
+                    && posting_file_may_expand);
+            let (selected_posting_store, p_up) =
+                crate::scalar::lance_format::select_rewrite_upload_store_and_bound(
+                    self.store.as_ref(),
+                    &posting_src,
+                    Some(posting_reader_raw.as_ref()),
+                    dest_store,
+                    posting_size,
+                    posting_format_may_expand,
+                );
+            posting_dest_store = selected_posting_store;
+            posting_upload_bound = p_up;
+            let (_, token_upload_bound) =
+                crate::scalar::lance_format::select_rewrite_upload_store_and_bound(
+                    self.store.as_ref(),
+                    &token_src,
+                    None,
+                    dest_store,
+                    token_size.or(Some(tokens_resident_bytes as u64)),
+                    token_format_may_expand,
+                );
+            let (_, doc_upload_bound) =
+                crate::scalar::inverted::builder::select_doc_write_store_and_upload_bound(
+                    dest_store,
+                    &docs,
+                    None,
+                    doc_row_bytes,
+                    &[],
+                    None,
+                    doc_format_may_expand,
+                );
+            let remapped_token_batch_bytes = self
+                .tokens
+                .estimated_remapped_batch_bytes(self.token_set_format);
+            let fst_rebuild_workspace_bytes =
+                if self.token_set_format == TokenSetFormat::Fst && old_data_filter.is_some() {
+                    fst_builder_workspace_bytes(self.tokens.len(), self.tokens.total_token_bytes())
+                } else {
+                    0
+                };
+            let token_phase_non_upload = docs_resident_bytes
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(retained_reader_after_drop)
+                .saturating_add(fst_rebuild_workspace_bytes)
+                .saturating_add(remapped_token_batch_bytes)
+                .saturating_add(writer_retained_bytes);
+            let token_phase_peak = token_phase_non_upload.saturating_add(token_upload_bound);
+            let doc_write_batch_bytes =
+                crate::scalar::inverted::builder::estimate_doc_write_batch_bytes(
+                    dest_store,
+                    &docs,
+                    doc_row_bytes,
+                );
+            let doc_phase_non_upload = docs_resident_bytes
+                .saturating_add(retained_tokens_after_drop)
+                .saturating_add(retained_reader_after_drop)
+                .saturating_add(doc_write_batch_bytes)
+                .saturating_add(writer_retained_bytes);
+            let doc_phase_peak = doc_phase_non_upload.saturating_add(doc_upload_bound);
+            let post_posting_peak = token_phase_peak.max(doc_phase_peak);
+            let Some(token_upload_cap) = crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                dest_store,
+                token_upload_bound,
+                raw_budget.saturating_sub(token_phase_non_upload),
+            ) else {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} post-posting write requires \
+                     {post_posting_peak} bytes (token_batch={remapped_token_batch_bytes}, \
+                     token_upload={token_upload_bound}, doc_upload={doc_upload_bound}), \
+                     exceeding strict budget {raw_budget} bytes",
+                    self.id
+                )));
+            };
+            let Some(doc_upload_cap) = crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                dest_store,
+                doc_upload_bound,
+                raw_budget.saturating_sub(doc_phase_non_upload),
+            ) else {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} post-posting write requires \
+                     {post_posting_peak} bytes (token_batch={remapped_token_batch_bytes}, \
+                     token_upload={token_upload_bound}, doc_upload={doc_upload_bound}), \
+                     exceeding strict budget {raw_budget} bytes",
+                    self.id
+                )));
+            };
+            token_dest_store = crate::scalar::lance_format::index_store_with_upload_memory_cap(
+                dest_store,
+                token_upload_cap,
+            );
+            doc_dest_store = crate::scalar::lance_format::index_store_with_upload_memory_cap(
+                dest_store,
+                doc_upload_cap,
+            );
+            if !can_stream {
+                // `LegacyPerDoc` / V1 reads and decodes an entire token's posting
+                // + position payload in one `read_range` before per-token sizes
+                // can be inspected. Bound the worst-case single-token workspace
+                // using the source posting file size up front before loading
+                // metadata or calling `build_chunk_postings`.
+                let Some(posting_file_bytes) = posting_size else {
+                    return Err(Error::backpressure(format!(
+                        "FTS filtered rewrite for legacy partition {} posting file size \
+                         unavailable under strict budget {raw_budget} bytes",
+                        self.id
+                    )));
+                };
+                let legacy_posting_workspace = usize::try_from(posting_file_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(if with_position { 4 } else { 2 });
+                let non_stream_non_upload = docs_resident_bytes
+                    .saturating_add(removed_docs_bytes)
+                    .saturating_add(tokens_resident_bytes)
+                    .saturating_add(posting_reader_resident_bytes)
+                    .saturating_add(removed_tokens_bytes)
+                    .saturating_add(writer_retained_bytes)
+                    .saturating_add(legacy_metadata_bytes)
+                    .saturating_add(legacy_posting_workspace);
+                let non_stream_posting_peak =
+                    non_stream_non_upload.saturating_add(posting_upload_bound);
+                let Some(cap) = crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                    dest_store,
+                    posting_upload_bound,
+                    raw_budget.saturating_sub(non_stream_non_upload),
+                ) else {
+                    return Err(Error::backpressure(format!(
+                        "FTS filtered rewrite for partition {} posting write requires \
+                         {non_stream_posting_peak} bytes (posting_upload={posting_upload_bound}, \
+                         legacy_metadata={legacy_metadata_bytes}, \
+                         legacy_posting_workspace={legacy_posting_workspace}), \
+                         exceeding strict budget {raw_budget} bytes",
+                        self.id
+                    )));
+                };
+                initial_legacy_upload_cap = cap.min(posting_upload_bound);
             }
         }
-        if !batch_builder.is_empty() {
-            let batch = batch_builder.finish()?;
-            writer.write_record_batch(batch).await?;
-        }
-        let posting_file = writer.finish().await?;
-        drop(writer);
-        drop(batch_builder);
+        let (posting_file, removed_token_ids) = if can_stream {
+            let fixed_resident_bytes = docs_resident_bytes
+                .saturating_add(removed_docs_bytes)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(posting_upload_bound);
+            let budget = raw_budget.saturating_sub(fixed_resident_bytes);
+
+            let target_chunk_bytes = usize::try_from(read_chunk_target_bytes)
+                .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
+                .max(16 << 10);
+            let batch_bytes = posting_batch_bytes.max(1);
+            let batch_rows = posting_batch_rows.max(1);
+            let max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS.min(self.tokens.len().max(256));
+
+            let shrink_stream_pipeline = |target_budget: usize,
+                                          mut chunk_b: usize,
+                                          mut batch_b: usize,
+                                          mut batch_r: usize,
+                                          mut max_toks: usize|
+             -> (usize, usize, usize, usize, usize) {
+                let mut pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                if pipe > target_budget {
+                    while pipe > target_budget && chunk_b > (16 << 10) {
+                        chunk_b = (chunk_b / 2).max(16 << 10);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && batch_b > (32 << 10) {
+                        batch_b = (batch_b / 2).max(32 << 10);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && max_toks > 256 {
+                        max_toks = (max_toks / 2).max(256);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && batch_r > 64 {
+                        batch_r = (batch_r / 2).max(64);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                }
+                (chunk_b, batch_b, batch_r, max_toks, pipe)
+            };
+
+            let (
+                mut target_chunk_bytes,
+                mut batch_bytes,
+                mut batch_rows,
+                mut max_chunk_tokens,
+                pipeline_bytes,
+            ) = shrink_stream_pipeline(
+                budget,
+                target_chunk_bytes,
+                batch_bytes,
+                batch_rows,
+                max_chunk_tokens,
+            );
+            let stream_fixed_base = fixed_resident_bytes.saturating_sub(posting_upload_bound);
+            let stream_non_upload_base = stream_fixed_base.saturating_add(pipeline_bytes);
+            let mut max_stream_upload_cap = if strict_memory_limit {
+                let Some(cap) = crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                    dest_store,
+                    posting_upload_bound,
+                    raw_budget.saturating_sub(stream_non_upload_base),
+                ) else {
+                    return Err(Error::backpressure(format!(
+                        "FTS filtered rewrite for partition {} requires {} bytes \
+                         (resident={}, writer_retained={}, pipeline={}), exceeding strict budget {} bytes",
+                        self.id,
+                        fixed_resident_bytes.saturating_add(pipeline_bytes),
+                        docs_resident_bytes
+                            + tokens_resident_bytes
+                            + removed_docs_bytes
+                            + removed_tokens_bytes,
+                        writer_retained_bytes,
+                        pipeline_bytes,
+                        raw_budget
+                    )));
+                };
+                cap
+            } else {
+                posting_upload_bound
+            };
+            let growing_cloud = strict_memory_limit
+                && crate::scalar::lance_format::index_file_write_uses_growing_cloud_parts(
+                    dest_store,
+                );
+            let max_reclaimable_stream_upload_cap = if growing_cloud {
+                crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                    dest_store,
+                    posting_upload_bound,
+                    raw_budget.saturating_sub(stream_fixed_base),
+                )
+                .unwrap_or(max_stream_upload_cap)
+            } else {
+                max_stream_upload_cap
+            };
+            let mut effective_posting_upload_cap =
+                if growing_cloud && posting_upload_bound > max_stream_upload_cap {
+                    posting_upload_bound
+                        .min(lance_io::object_writer::initial_upload_size().max(1))
+                        .min(max_stream_upload_cap)
+                } else {
+                    posting_upload_bound.min(max_stream_upload_cap)
+                };
+            let docs_arc = Arc::new(docs);
+            let removed_arc = Arc::new(removed);
+            let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
+            let stats = loop {
+                if strict_memory_limit {
+                    posting_dest_store =
+                        crate::scalar::lance_format::index_store_with_upload_memory_cap(
+                            dest_store,
+                            effective_posting_upload_cap,
+                        );
+                }
+                let stream_oversized_budget = raw_budget.saturating_sub(
+                    fixed_resident_bytes
+                        .saturating_sub(posting_upload_bound)
+                        .saturating_add(effective_posting_upload_cap),
+                );
+                let config = posting_remap::StreamRemapConfig {
+                    format_version,
+                    posting_batch_bytes: batch_bytes,
+                    posting_batch_rows: batch_rows,
+                    write_queue_size,
+                    target_chunk_bytes,
+                    max_chunk_tokens,
+                    oversized_gate: oversized_gate.clone(),
+                    oversized_headroom_bytes: 0,
+                    own_pipeline_bytes: 0,
+                    available_budget_bytes: stream_oversized_budget,
+                    exclusive_mode: true,
+                    strict_memory_limit,
+                    #[cfg(test)]
+                    on_oversized_entered: None,
+                    #[cfg(test)]
+                    on_batch_emitted: None,
+                };
+                match posting_remap::stream_remap_posting_file(
+                    &self.inverted_list,
+                    posting_dest_store.as_ref(),
+                    posting_path,
+                    docs_arc.clone(),
+                    orig_num_docs,
+                    removed_arc.clone(),
+                    config,
+                )
+                .await
+                {
+                    Ok(posting_remap::StreamRemapOutcome::Completed(stats)) => break stats,
+                    Ok(posting_remap::StreamRemapOutcome::NeedsExclusiveRetry) => {
+                        unreachable!("exclusive_mode stream remap cannot request exclusive retry")
+                    }
+                    Ok(posting_remap::StreamRemapOutcome::NeedsSmallerReadChunk) => {
+                        let next_chunk_bytes = if target_chunk_bytes > (32 << 10) {
+                            (target_chunk_bytes / 2).max(32 << 10)
+                        } else {
+                            target_chunk_bytes
+                        };
+                        let next_chunk_tokens = if max_chunk_tokens > 256 {
+                            (max_chunk_tokens / 2).max(256)
+                        } else {
+                            max_chunk_tokens
+                        };
+                        if next_chunk_bytes == target_chunk_bytes
+                            && next_chunk_tokens == max_chunk_tokens
+                        {
+                            return Err(Error::backpressure(format!(
+                                "FTS filtered rewrite for partition {} oversized token exceeds strict memory budget even at minimum read chunk",
+                                self.id
+                            )));
+                        }
+                        target_chunk_bytes = next_chunk_bytes;
+                        max_chunk_tokens = next_chunk_tokens;
+                    }
+                    Err(err)
+                        if growing_cloud
+                            && crate::scalar::lance_format::is_upload_cap_backpressure(&err) =>
+                    {
+                        if let Some(next_cap) =
+                            crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                                dest_store,
+                                effective_posting_upload_cap,
+                                max_stream_upload_cap,
+                            )
+                        {
+                            effective_posting_upload_cap = next_cap;
+                            continue;
+                        }
+                        // Reclaim streaming read/batch pipeline buffers by
+                        // replanning against the next higher upload tier before
+                        // rejecting with Backpressure.
+                        if let Some(candidate_cap) =
+                            crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                                dest_store,
+                                effective_posting_upload_cap,
+                                max_reclaimable_stream_upload_cap,
+                            )
+                        {
+                            let target_pipe_budget = raw_budget
+                                .saturating_sub(stream_fixed_base.saturating_add(candidate_cap));
+                            let (new_chunk_b, new_batch_b, new_batch_r, new_max_toks, new_pipe) =
+                                shrink_stream_pipeline(
+                                    target_pipe_budget,
+                                    target_chunk_bytes,
+                                    batch_bytes,
+                                    batch_rows,
+                                    max_chunk_tokens,
+                                );
+                            let replan_non_upload = stream_fixed_base.saturating_add(new_pipe);
+                            let replan_max_upload_cap =
+                                crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                                    dest_store,
+                                    posting_upload_bound,
+                                    raw_budget.saturating_sub(replan_non_upload),
+                                )
+                                .unwrap_or(0);
+                            let chosen_cap = if replan_non_upload.saturating_add(candidate_cap)
+                                <= raw_budget
+                                && candidate_cap <= replan_max_upload_cap
+                            {
+                                Some(candidate_cap)
+                            } else {
+                                crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                                    dest_store,
+                                    effective_posting_upload_cap,
+                                    replan_max_upload_cap,
+                                )
+                            };
+                            if let Some(next_cap) = chosen_cap
+                                && replan_non_upload.saturating_add(next_cap) <= raw_budget
+                            {
+                                target_chunk_bytes = new_chunk_b;
+                                batch_bytes = new_batch_b;
+                                batch_rows = new_batch_r;
+                                max_chunk_tokens = new_max_toks;
+                                max_stream_upload_cap = replan_max_upload_cap;
+                                effective_posting_upload_cap = next_cap;
+                                continue;
+                            }
+                        }
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            docs = Arc::try_unwrap(docs_arc).unwrap_or_else(|arc| (*arc).clone());
+            (
+                stats
+                    .posting_file
+                    .expect("completed stream remap must return posting file"),
+                stats.removed_token_ids,
+            )
+        } else {
+            let schema = inverted_list_schema_for_version_with_block_size(
+                with_position,
+                format_version,
+                block_size,
+            );
+            let pinned_v2 = self.inverted_list.ensure_v2_metadata_pinned().await?;
+            let chunk_ranges = self
+                .inverted_list
+                .posting_read_chunk_ranges_with_byte_target_and_metadata(
+                    POSTING_READ_MAX_CHUNK_TOKENS,
+                    POSTING_READ_MAX_LIST_CHILDREN,
+                    with_position,
+                    Some(read_chunk_target_bytes),
+                    pinned_v2.as_deref(),
+                )?;
+            let state = self
+                .inverted_list
+                .chunk_build_state_with_metadata(pinned_v2);
+
+            let growing_cloud = strict_memory_limit
+                && crate::scalar::lance_format::index_file_write_uses_growing_cloud_parts(
+                    dest_store,
+                );
+            let max_cloud_cap = if growing_cloud {
+                crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    Some(crate::scalar::lance_format::MAX_GROWING_MULTIPART_OBJECT_BYTES),
+                )
+                .max(posting_upload_bound)
+            } else {
+                posting_upload_bound
+            };
+            let legacy_fixed_without_upload = docs_resident_bytes
+                .saturating_add(removed_docs_bytes)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(legacy_metadata_bytes);
+            let mut legacy_posting_upload_cap = if strict_memory_limit {
+                if growing_cloud && posting_upload_bound > initial_legacy_upload_cap {
+                    posting_upload_bound
+                        .min(lance_io::object_writer::initial_upload_size().max(1))
+                        .min(initial_legacy_upload_cap)
+                } else {
+                    initial_legacy_upload_cap
+                }
+            } else {
+                posting_upload_bound
+            };
+            let initial_batch_cap = if strict_memory_limit {
+                posting_batch_rows.clamp(1, 64)
+            } else {
+                posting_batch_rows.max(1)
+            };
+            let max_removed_tokens = self.tokens.len();
+            let push_removed_token = |vec: &mut Vec<u32>, token_id: u32| {
+                if vec.len() == vec.capacity() {
+                    let remaining = max_removed_tokens.saturating_sub(vec.len()).max(1);
+                    let grow = vec.capacity().max(1024).min(remaining);
+                    vec.reserve_exact(grow);
+                }
+                vec.push(token_id);
+            };
+            let (posting_file, removed_token_ids) = loop {
+                if strict_memory_limit {
+                    posting_dest_store =
+                        crate::scalar::lance_format::index_store_with_upload_memory_cap(
+                            dest_store,
+                            legacy_posting_upload_cap,
+                        );
+                }
+                // Always charge the exact active `legacy_posting_upload_cap` in
+                // every downstream dynamic builder / remap / flush check so
+                // upload headroom can never be double-counted.
+                let legacy_fixed_resident =
+                    legacy_fixed_without_upload.saturating_add(legacy_posting_upload_cap);
+                let mut writer = posting_dest_store
+                    .new_index_file(posting_path, schema.clone())
+                    .await?;
+                let mut batch_builder = PostingListBatchBuilder::new(
+                    schema.clone(),
+                    with_position,
+                    format_version,
+                    initial_batch_cap,
+                );
+                let mut removed_token_ids = Vec::new();
+                let mut max_observed_dynamic_bytes = 0usize;
+                let mut upload_cap_tripped: Option<Error> = None;
+                'chunks: for &(tok_start, tok_end) in &chunk_ranges {
+                    let (chunk_postings, chunk_batch_bytes) = self
+                        .inverted_list
+                        .build_chunk_postings_with_size(
+                            tok_start,
+                            tok_end,
+                            with_position,
+                            &state,
+                            ChunkPostingMode::Merge,
+                        )
+                        .await?;
+                    let retained_chunk_bytes = if strict_memory_limit {
+                        let vec_cap = chunk_postings
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(u32, PostingList)>());
+                        let summed_slices = chunk_postings
+                            .iter()
+                            .fold(0usize, |acc, (_, pl)| acc.saturating_add(pl.deep_size_of()));
+                        vec_cap.saturating_add(chunk_batch_bytes.max(summed_slices))
+                    } else {
+                        0
+                    };
+                    for (token_id, posting_list) in chunk_postings {
+                        if strict_memory_limit {
+                            let est_builder = posting_list.estimated_builder_bytes();
+                            let base_token_peak = legacy_fixed_resident
+                                .saturating_add(retained_chunk_bytes)
+                                .saturating_add(est_builder);
+                            if base_token_peak.saturating_add(batch_builder.allocated_bytes())
+                                > raw_budget
+                                && !batch_builder.is_empty()
+                            {
+                                let batch = batch_builder.finish()?;
+                                if let Err(err) = writer.write_record_batch(batch).await {
+                                    if growing_cloud
+                                        && crate::scalar::lance_format::is_upload_cap_backpressure(
+                                            &err,
+                                        )
+                                    {
+                                        upload_cap_tripped = Some(err);
+                                        break 'chunks;
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                            let dyn_bytes = retained_chunk_bytes
+                                .saturating_add(est_builder)
+                                .saturating_add(batch_builder.allocated_bytes());
+                            max_observed_dynamic_bytes = max_observed_dynamic_bytes.max(dyn_bytes);
+                            let token_builder_peak =
+                                legacy_fixed_resident.saturating_add(dyn_bytes);
+                            if token_builder_peak > raw_budget {
+                                return Err(Error::backpressure(format!(
+                                    "FTS filtered rewrite for partition {} token {token_id} requires \
+                                     {token_builder_peak} bytes, exceeding strict budget {raw_budget} bytes",
+                                    self.id
+                                )));
+                            }
+                        }
+                        let mut pb = posting_list.into_builder(&docs);
+                        if !removed.is_empty() {
+                            if strict_memory_limit {
+                                let pb_size = usize::try_from(pb.size()).unwrap_or(usize::MAX);
+                                let scratch = usize::try_from(pb.merge_scratch_bytes()?)
+                                    .unwrap_or(usize::MAX);
+                                let dyn_bytes = retained_chunk_bytes
+                                    .saturating_add(batch_builder.allocated_bytes())
+                                    .saturating_add(pb_size.saturating_mul(2))
+                                    .saturating_add(scratch);
+                                max_observed_dynamic_bytes =
+                                    max_observed_dynamic_bytes.max(dyn_bytes);
+                                let remap_peak = legacy_fixed_resident.saturating_add(dyn_bytes);
+                                if remap_peak > raw_budget {
+                                    return Err(Error::backpressure(format!(
+                                        "FTS filtered rewrite for partition {} token {token_id} \
+                                         posting remap requires {remap_peak} bytes, exceeding strict \
+                                         budget {raw_budget} bytes",
+                                        self.id
+                                    )));
+                                }
+                            }
+                            pb.remap(&removed);
+                        }
+                        if pb.is_empty() {
+                            push_removed_token(&mut removed_token_ids, token_id);
+                            continue;
+                        }
+                        pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
+                        max_observed_dynamic_bytes = max_observed_dynamic_bytes.max(
+                            retained_chunk_bytes.saturating_add(batch_builder.allocated_bytes()),
+                        );
+                        if batch_builder.len() >= posting_batch_rows.max(1)
+                            || batch_builder.payload_bytes() >= posting_batch_bytes
+                            || (strict_memory_limit
+                                && legacy_fixed_resident
+                                    .saturating_add(batch_builder.allocated_bytes())
+                                    >= raw_budget)
+                        {
+                            let batch = batch_builder.finish()?;
+                            if let Err(err) = writer.write_record_batch(batch).await {
+                                if growing_cloud
+                                    && crate::scalar::lance_format::is_upload_cap_backpressure(&err)
+                                {
+                                    upload_cap_tripped = Some(err);
+                                    break 'chunks;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                if upload_cap_tripped.is_none() && !batch_builder.is_empty() {
+                    let batch = batch_builder.finish()?;
+                    if let Err(err) = writer.write_record_batch(batch).await {
+                        if growing_cloud
+                            && crate::scalar::lance_format::is_upload_cap_backpressure(&err)
+                        {
+                            upload_cap_tripped = Some(err);
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+                if upload_cap_tripped.is_none() {
+                    match writer.finish().await {
+                        Ok(posting_file) => {
+                            drop(batch_builder);
+                            break (posting_file, removed_token_ids);
+                        }
+                        Err(err)
+                            if growing_cloud
+                                && crate::scalar::lance_format::is_upload_cap_backpressure(
+                                    &err,
+                                ) =>
+                        {
+                            upload_cap_tripped = Some(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                let err = upload_cap_tripped.expect("upload cap trip must carry error");
+                drop(writer);
+                drop(batch_builder);
+                let max_available_cap = raw_budget
+                    .saturating_sub(
+                        legacy_fixed_without_upload.saturating_add(max_observed_dynamic_bytes),
+                    )
+                    .min(max_cloud_cap);
+                if let Some(next_cap) = crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                    dest_store,
+                    legacy_posting_upload_cap,
+                    max_available_cap,
+                ) {
+                    legacy_posting_upload_cap = next_cap;
+                    continue;
+                }
+                return Err(err);
+            };
+            drop(removed);
+            (posting_file, removed_token_ids)
+        };
         drop(self.inverted_list);
 
         let token_set_format = self.token_set_format;
-        let mut tokens = Arc::unwrap_or_clone(self.tokens);
-        if !removed_token_ids.is_empty() {
-            tokens.remap(&removed_token_ids);
+        let tokens = self.tokens;
+        let max_token_batch_bytes = if strict_memory_limit {
+            let removed_ids_bytes = removed_token_ids
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>());
+            let rank_scratch_bytes =
+                TokenSet::remapped_rank_scratch_bytes(removed_token_ids.len(), tokens.len());
+            let fst_workspace_bytes =
+                if token_set_format == TokenSetFormat::Fst && !removed_token_ids.is_empty() {
+                    fst_builder_workspace_bytes(tokens.len(), tokens.total_token_bytes())
+                } else {
+                    0
+                };
+            let build_fixed = docs_resident_bytes
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(retained_reader_after_drop)
+                .saturating_add(removed_ids_bytes)
+                .saturating_add(rank_scratch_bytes)
+                .saturating_add(fst_workspace_bytes);
+            if build_fixed > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} token rebuild working set requires \
+                     {build_fixed} bytes (docs={docs_resident_bytes}, \
+                     tokens={tokens_resident_bytes}, removed_ids={removed_ids_bytes}, \
+                     rank_scratch={rank_scratch_bytes}), exceeding strict budget \
+                     {raw_budget} bytes",
+                    self.id
+                )));
+            }
+            Some(raw_budget - build_fixed)
+        } else {
+            None
+        };
+        let token_batch = lance_core::utils::tokio::spawn_cpu(move || {
+            tokens.to_remapped_batch_with_budget(
+                &removed_token_ids,
+                token_set_format,
+                max_token_batch_bytes,
+            )
+        })
+        .await?;
+        if strict_memory_limit {
+            let actual_batch_bytes = token_batch.get_array_memory_size();
+            let framed_token_bytes = (actual_batch_bytes as u64).saturating_add(
+                crate::scalar::lance_format::lance_file_framing_overhead_bytes(
+                    actual_batch_bytes as u64,
+                    token_batch.num_rows() as u64,
+                    token_batch.num_columns(),
+                ),
+            );
+            let actual_token_upload_bound =
+                crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    Some(framed_token_bytes),
+                );
+            let actual_token_non_upload = docs_resident_bytes
+                .saturating_add(retained_tokens_after_drop)
+                .saturating_add(retained_reader_after_drop)
+                .saturating_add(actual_batch_bytes)
+                .saturating_add(writer_retained_bytes);
+            let actual_token_write_peak =
+                actual_token_non_upload.saturating_add(actual_token_upload_bound);
+            let Some(actual_token_upload_cap) =
+                crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                    dest_store,
+                    actual_token_upload_bound,
+                    raw_budget.saturating_sub(actual_token_non_upload),
+                )
+            else {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} rebuilt token write requires \
+                     {actual_token_write_peak} bytes (batch={actual_batch_bytes}, \
+                     upload={actual_token_upload_bound}), exceeding strict budget \
+                     {raw_budget} bytes",
+                    self.id
+                )));
+            };
+            token_dest_store = crate::scalar::lance_format::index_store_with_upload_memory_cap(
+                dest_store,
+                actual_token_upload_cap,
+            );
         }
-        let token_batch =
-            lance_core::utils::tokio::spawn_cpu(move || tokens.to_batch(token_set_format)).await?;
-        let mut token_writer = dest_store
+        let mut token_writer = token_dest_store
             .new_index_file(token_path, token_batch.schema())
             .await?;
         token_writer.write_record_batch(token_batch).await?;
@@ -2053,7 +3138,7 @@ impl InvertedPartition {
         let doc_file = InnerBuilder::write_docs_inner(
             partition_id,
             docs.identity_column(),
-            dest_store,
+            doc_dest_store.as_ref(),
             &docs,
             doc_path,
             None,
@@ -2071,8 +3156,13 @@ impl InvertedPartition {
         max_list_children: u64,
     ) -> Result<(InnerBuilder, usize)> {
         let format_version = self.inverted_list.reader.format_version()?;
-        self.into_builder_chunked(format_version, Some(chunk_tokens), Some(max_list_children))
-            .await
+        self.into_builder_chunked(
+            format_version,
+            Some(chunk_tokens),
+            Some(max_list_children),
+            None,
+        )
+        .await
     }
 }
 
@@ -2653,7 +3743,7 @@ mod tests {
         let params = FtsSearchParams::new()
             .with_fuzziness(Some(1))
             .with_prefix_length(1);
-        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params).unwrap();
+        let automaton = FuzzyAutomaton::new("cafe", &DocType::Text, &params, false).unwrap();
 
         assert!(automaton_accepts(&automaton, "café".as_bytes()));
         assert!(!automaton_accepts(&automaton, "dafé".as_bytes()));
@@ -2664,7 +3754,7 @@ mod tests {
     #[case::unicode("éabcdefghijklmnopqrstuvwxyz")]
     fn excessive_fuzziness_is_an_input_error(#[case] token: &str) {
         let params = FtsSearchParams::new().with_fuzziness(Some(10));
-        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params) else {
+        let Err(error) = FuzzyAutomaton::new(token, &DocType::Text, &params, false) else {
             panic!("fuzziness=10 must exceed the automaton construction budget");
         };
 

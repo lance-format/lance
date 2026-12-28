@@ -9,18 +9,23 @@ use lance_core::{Error, Result};
 
 use crate::buffer::LanceBuffer;
 use crate::compression::{
-    DecompressionStrategy, DefaultDecompressionStrategy, PlanarDecompressionStrategy,
+    DecompressionStrategy, DefaultDecompressionStrategy, MiniBlockDecompressor,
+    PlanarDecompressionStrategy,
 };
-use crate::data::DataBlock;
+use crate::data::{DataBlock, VariableWidthBlock};
 use crate::decoder::{PageEncoding, PageInfo};
 use crate::encodings::physical::block::{
     CompressionConfig, CompressionScheme, GeneralBufferCompressor,
 };
 use crate::format::metadata::page_layout::Layout;
-use crate::format::metadata::{CompressiveEncoding, compressive_encoding::Compression};
+use crate::format::metadata::{
+    CompressiveEncoding, MiniBlockLayout, RepDefLayer, compressive_encoding::Compression,
+};
 
 use super::fullzip_decode::inspect_fullzip_frames;
-use super::miniblock_decode::{MiniBlockBuffers, inspect_miniblock_frames};
+use super::miniblock_decode::{
+    MiniBlockBuffers, inspect_miniblock_frames, inspect_miniblock_values,
+};
 
 /// Bound temporary decode memory and the final Arrow output for a flat page
 /// range. The caller already owns the encoded buffers and reserves
@@ -36,8 +41,94 @@ pub fn bounded_page_decode_bytes(
     read: impl Fn(Range<u64>) -> Result<Bytes>,
     check_caller: impl Fn() -> Result<()>,
 ) -> Result<(u64, u64)> {
+    bounded_page_ranges_decode_bytes(
+        data_type,
+        page,
+        std::slice::from_ref(&rows),
+        encoded,
+        inspection_budget,
+        read,
+        check_caller,
+    )
+}
+
+/// Bound temporary decode memory and the final Arrow output for one or more
+/// disjoint flat row ranges within a single physical page.
+#[doc(hidden)]
+pub fn bounded_page_ranges_decode_bytes(
+    data_type: &DataType,
+    page: &PageInfo,
+    ranges: &[Range<u64>],
+    encoded: u64,
+    inspection_budget: u64,
+    read: impl Fn(Range<u64>) -> Result<Bytes>,
+    check_caller: impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
+    bounded_page_ranges_decode_bytes_with_sizing(
+        data_type,
+        page,
+        ranges,
+        encoded,
+        (inspection_budget, PageDecodeSizing::Conservative),
+        read,
+        check_caller,
+    )
+}
+
+/// How to size a flat page after the encoded ranges have been admitted.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageDecodeSizing {
+    /// Use the whole-page or largest-entry bound where a codec needs it.
+    Conservative,
+    /// Size a flat dictionary from the stored keys for the selected rows.
+    DictionaryKeys,
+    /// Size indexed FullZip FSST output from the selected value frames.
+    FullZipFsstFrames,
+}
+
+/// Size a page using the supplied encoded buffers. Selected dictionary sizing
+/// requires the dictionary and touched chunks. FSST frame sizing requires the
+/// selected offsets and value frames, or the full input if read as one buffer.
+#[doc(hidden)]
+pub fn bounded_page_ranges_decode_bytes_with_sizing(
+    data_type: &DataType,
+    page: &PageInfo,
+    ranges: &[Range<u64>],
+    encoded: u64,
+    (budget, sizing): (u64, PageDecodeSizing),
+    read: impl Fn(Range<u64>) -> Result<Bytes>,
+    check_caller: impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
+    if sizing != PageDecodeSizing::Conservative
+        && ranges.windows(2).any(|pair| pair[0].end > pair[1].start)
+    {
+        return Err(Error::invalid_input(
+            "selected decode sizing requires sorted, non-overlapping ranges",
+        ));
+    }
+    if sizing == PageDecodeSizing::FullZipFsstFrames
+        && !matches!(
+            &page.encoding,
+            PageEncoding::Structural(layout)
+                if matches!(&layout.layout, Some(Layout::FullZipLayout(zip))
+                    if zip.bits_rep == 0
+                        && u64::from(zip.num_items) == page.num_rows
+                        && zip.value_compression.as_ref().is_some_and(|codec|
+                            matches!(codec.compression, Some(Compression::Fsst(_)))))
+        )
+    {
+        return Err(Error::invalid_input(
+            "FSST frame sizing requires a flat FullZip FSST page",
+        ));
+    }
+    let inspect_dictionary_keys = sizing == PageDecodeSizing::DictionaryKeys;
     check_caller()?;
-    if rows.start >= rows.end || rows.end > page.num_rows {
+    if ranges.is_empty()
+        || ranges
+            .iter()
+            .any(|rows| rows.start >= rows.end || rows.end > page.num_rows)
+    {
         return Err(Error::invalid_input("count range is outside the data page"));
     }
     if page
@@ -50,7 +141,10 @@ pub fn bounded_page_decode_bytes(
             "count page byte range overflows",
         ));
     }
-    let selected = rows.end - rows.start;
+    let selected = ranges
+        .iter()
+        .try_fold(0u64, |sum, rows| sum.checked_add(rows.end - rows.start))
+        .ok_or_else(|| Error::invalid_input("count range length overflows"))?;
     let width = data_type.primitive_width().or_else(|| match data_type {
         DataType::Boolean => Some(1),
         DataType::FixedSizeBinary(width) => usize::try_from(*width).ok(),
@@ -58,17 +152,21 @@ pub fn bounded_page_decode_bytes(
     });
     // Variable Arrow arrays can use either offsets or inline view descriptors.
     let row_bytes = width.map_or(24, |width| width as u64 + 1);
-    let levels = page.num_rows.saturating_mul(8);
+    let workspace_rows = if sizing == PageDecodeSizing::FullZipFsstFrames {
+        selected
+    } else {
+        page.num_rows
+    };
+    let levels = workspace_rows.saturating_mul(8);
     // Staging, scheduling and level buffers can exist concurrently with the
     // result. Repetition is rejected here so leaf counts cannot outgrow rows.
-    let base_workspace = page
-        .num_rows
+    let base_workspace = workspace_rows
         .saturating_mul(row_bytes)
         .saturating_mul(3)
         .saturating_add(levels.saturating_mul(3))
         .saturating_add(encoded.saturating_mul(2));
-    admit(base_workspace, inspection_budget, "page decode workspace")?;
-    let inspect = inspection_budget - base_workspace;
+    admit(base_workspace, budget, "page decode workspace")?;
+    let inspect = budget - base_workspace;
 
     let encoding = match &page.encoding {
         PageEncoding::Planar(layout) if layout.sparse().is_none() => {
@@ -92,6 +190,7 @@ pub fn bounded_page_decode_bytes(
                     .and_then(|codec| codec.compression.as_ref());
                 let mut codec_workspace = 0;
                 let mut decoded_values = 0u64;
+                let mut unpacked_inner = 0u64;
                 if let Some(Compression::General(general)) = value_compression {
                     let compression = general.compression.as_ref().ok_or_else(|| {
                         Error::corrupt_file_named("count data page", "missing mini-block codec")
@@ -102,17 +201,29 @@ pub fn bounded_page_decode_bytes(
                             "missing inner mini-block codec",
                         )
                     })?;
-                    let split = matches!(
-                        &inner.compression,
-                        Some(Compression::ByteStreamSplit(split))
-                            if layout.dictionary.is_none()
-                                && matches!(split.bits_per_value, 16 | 32 | 64)
-                                && width.map(|width| width as u64 * 8) == Some(split.bits_per_value)
-                    );
-                    if !simple_variable(inner)
-                        && !matches!(inner.compression, Some(Compression::Flat(_)))
-                        && !split
+                    let inner_fixed_bytes = fixed_miniblock_bytes(inner, layout.num_buffers)
+                        .filter(|_| {
+                            !matches!(inner.compression, Some(Compression::IntegerBitpacking(_)))
+                        });
+                    if layout.dictionary.is_some() {
+                        let Some(index_bytes) = inner_fixed_bytes.filter(|&bytes| bytes <= 8)
+                        else {
+                            return Err(Error::backpressure(
+                                "cannot bound the inner mini-block codec",
+                            ));
+                        };
+                        if !matches!(inner.compression, Some(Compression::Flat(_))) {
+                            unpacked_inner = page.num_rows.saturating_mul(index_bytes);
+                        }
+                    } else if simple_variable(inner) {
+                        unpacked_inner = 0;
+                    } else if let Some(inner_bytes) =
+                        inner_fixed_bytes.filter(|&bytes| width.map(|w| w as u64) == Some(bytes))
                     {
+                        if !matches!(inner.compression, Some(Compression::Flat(_))) {
+                            unpacked_inner = page.num_rows.saturating_mul(inner_bytes);
+                        }
+                    } else {
                         return Err(Error::backpressure(
                             "cannot bound the inner mini-block codec",
                         ));
@@ -122,10 +233,14 @@ pub fn bounded_page_decode_bytes(
                         .saturating_mul(64)
                         .saturating_add(layout.num_buffers.saturating_mul(128))
                         .saturating_add(4096);
-                    admit(index_workspace, inspect, "mini-block inspection")?;
+                    admit(
+                        index_workspace.saturating_add(unpacked_inner),
+                        inspect,
+                        "mini-block inspection",
+                    )?;
                     let config =
                         CompressionConfig::new(compression.scheme().try_into()?, compression.level);
-                    inspect_miniblock_frames(layout, buffers, rows, &read, |frame| {
+                    inspect_miniblock_frames(layout, buffers, ranges, &read, |frame| {
                         check_caller()?;
                         let (bytes, workspace) = compressed_frame_bound(
                             config,
@@ -136,13 +251,27 @@ pub fn bounded_page_decode_bytes(
                         decoded_values = decoded_values.saturating_add(bytes);
                         codec_workspace = codec_workspace.max(workspace);
                         admit(
-                            decoded_values.saturating_add(codec_workspace),
+                            decoded_values
+                                .saturating_add(unpacked_inner)
+                                .saturating_add(codec_workspace),
                             inspect,
                             "mini-block decode",
                         )
                     })?;
                 }
                 if let Some(dictionary) = layout.dictionary.as_ref() {
+                    if !matches!(value_compression, Some(Compression::General(_)))
+                        && layout
+                            .value_compression
+                            .as_ref()
+                            .and_then(|codec| fixed_miniblock_bytes(codec, layout.num_buffers))
+                            .filter(|&bytes| bytes <= 8)
+                            .is_none()
+                    {
+                        return Err(Error::backpressure(
+                            "cannot bound the dictionary index codec",
+                        ));
+                    }
                     let (start, size) = buffers.dictionary.ok_or_else(|| {
                         Error::corrupt_file_named("count data page", "missing dictionary")
                     })?;
@@ -154,27 +283,83 @@ pub fn bounded_page_decode_bytes(
                         } else {
                             &base
                         };
-                    let (workspace, largest) = count_dictionary(
+                    let index_codec = layout.value_compression.as_ref();
+                    let compressed_workspace = codec_workspace
+                        .saturating_add(decoded_values)
+                        .saturating_add(unpacked_inner);
+                    let index_workspace = if inspect_dictionary_keys {
+                        if width.is_some() || !can_inspect_dictionary_keys(layout) {
+                            return Err(Error::backpressure(
+                                "cannot inspect selected keys for this dictionary codec",
+                            ));
+                        }
+                        // Decoded keys and an aligned u32 view can coexist with
+                        // the dictionary and chunk index during inspection.
+                        let bytes = page
+                            .num_rows
+                            .saturating_mul(2 * std::mem::size_of::<u32>() as u64)
+                            .saturating_add(
+                                buffers.touched_data_ranges_workspace().unwrap_or(u64::MAX),
+                            )
+                            .saturating_add(4096);
+                        admit(
+                            bytes.saturating_add(compressed_workspace),
+                            inspect,
+                            "dictionary key inspection",
+                        )?;
+                        bytes
+                    } else {
+                        0
+                    };
+                    let dictionary = count_dictionary(
                         strategy,
                         dictionary,
                         read(start..start + size)?,
                         layout.num_dictionary_items,
                         width,
-                        inspect,
+                        if inspect_dictionary_keys {
+                            inspect - index_workspace - compressed_workspace
+                        } else {
+                            inspect
+                        },
                         &check_caller,
                     )?;
+                    let values = if inspect_dictionary_keys {
+                        let (Some(values), Some(codec)) = (&dictionary.values, index_codec) else {
+                            return Err(Error::backpressure(
+                                "missing values or keys for dictionary inspection",
+                            ));
+                        };
+                        count_selected_dictionary_bytes(
+                            layout,
+                            buffers,
+                            ranges,
+                            values,
+                            strategy
+                                .create_miniblock_decompressor(codec, strategy)?
+                                .as_ref(),
+                            &read,
+                            &check_caller,
+                        )?
+                    } else {
+                        dictionary.largest.saturating_mul(selected)
+                    };
                     (
-                        largest.saturating_mul(selected),
-                        workspace
-                            .saturating_add(codec_workspace)
-                            .saturating_add(decoded_values),
+                        values,
+                        dictionary
+                            .workspace
+                            .saturating_add(index_workspace)
+                            .saturating_add(compressed_workspace),
                     )
                 } else if matches!(value_compression, Some(Compression::General(_))) {
-                    // A byte-stream split holds the inflated input and an
-                    // equally sized interleaved output at the same time.
+                    // Fixed-width inner codecs (such as byte-stream split,
+                    // inline bitpacking, or RLE) can hold both the inflated
+                    // General frame and an unpacked chunk buffer concurrently.
                     (
-                        decoded_values,
-                        decoded_values.saturating_add(codec_workspace),
+                        decoded_values.max(unpacked_inner),
+                        decoded_values
+                            .saturating_add(unpacked_inner)
+                            .saturating_add(codec_workspace),
                     )
                 } else if width.is_some() {
                     (0, 0)
@@ -209,7 +394,7 @@ pub fn bounded_page_decode_bytes(
                         layout,
                         &page.buffer_offsets_and_sizes,
                         page.num_rows,
-                        rows,
+                        ranges,
                         &read,
                         |frame| {
                             let (bytes, workspace) =
@@ -220,6 +405,24 @@ pub fn bounded_page_decode_bytes(
                         },
                         &check_caller,
                     )?
+                } else if sizing == PageDecodeSizing::FullZipFsstFrames {
+                    // Parsed symbol and length tables are owned by the decoder.
+                    let symbol_workspace = 4096;
+                    let (values, _) = inspect_fullzip_frames(
+                        layout,
+                        &page.buffer_offsets_and_sizes,
+                        page.num_rows,
+                        ranges,
+                        &read,
+                        |frame| {
+                            let bytes = (frame.len() as u64).checked_mul(8).ok_or_else(|| {
+                                Error::backpressure("full-zip FSST expansion overflows")
+                            })?;
+                            Ok((bytes, 0))
+                        },
+                        &check_caller,
+                    )?;
+                    (values, symbol_workspace)
                 } else if width.is_some() {
                     (0, 0)
                 } else {
@@ -262,11 +465,7 @@ pub fn bounded_page_decode_bytes(
     let temporary = base_workspace
         .saturating_add(extra)
         .saturating_add(output.saturating_mul(2));
-    admit(
-        temporary.saturating_add(output),
-        inspection_budget,
-        "page and output",
-    )?;
+    admit(temporary.saturating_add(output), budget, "page and output")?;
     Ok((temporary, output))
 }
 
@@ -281,6 +480,88 @@ fn admit(bytes: u64, budget: u64, work: &str) -> Result<()> {
 
 fn simple_variable(encoding: &CompressiveEncoding) -> bool {
     matches!(&encoding.compression, Some(Compression::Variable(_)))
+}
+
+fn fixed_miniblock_bytes(encoding: &CompressiveEncoding, num_buffers: u64) -> Option<u64> {
+    match (&encoding.compression, num_buffers) {
+        (Some(Compression::Flat(flat)), 1)
+            if matches!(flat.bits_per_value, 8 | 16 | 32 | 64 | 128) =>
+        {
+            Some(flat.bits_per_value / 8)
+        }
+        (Some(Compression::InlineBitpacking(packed)), 1)
+            if matches!(packed.uncompressed_bits_per_value, 8 | 16 | 32 | 64) =>
+        {
+            Some(packed.uncompressed_bits_per_value / 8)
+        }
+        (Some(Compression::IntegerBitpacking(packed)), 1)
+            if matches!(packed.bits_per_value, 8 | 16 | 32 | 64) =>
+        {
+            Some(u64::from(packed.bits_per_value / 8))
+        }
+        (Some(Compression::ByteStreamSplit(split)), 1)
+            if matches!(split.bits_per_value, 16 | 32 | 64) =>
+        {
+            Some(split.bits_per_value / 8)
+        }
+        (Some(Compression::Rle(rle)), 2) => {
+            let flat_bits = |codec: Option<&CompressiveEncoding>| match codec
+                .and_then(|c| c.compression.as_ref())
+            {
+                Some(Compression::Flat(flat)) => Some(flat.bits_per_value),
+                _ => None,
+            };
+            match (
+                flat_bits(rle.values.as_deref()),
+                flat_bits(rle.run_lengths.as_deref()),
+            ) {
+                (Some(bits @ (8 | 16 | 32 | 64)), Some(8)) => Some(bits / 8),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether selected-row sizing can inspect this flat page's physical u32 keys.
+#[doc(hidden)]
+pub fn can_inspect_dictionary_keys(layout: &MiniBlockLayout) -> bool {
+    if layout.dictionary.is_none()
+        || layout.repetition_index.is_some()
+        || layout.repetition_index_depth != 0
+        || layout.rep_compression.is_some()
+        || !matches!(
+            layout.layers.as_slice(),
+            [layer] if *layer == RepDefLayer::RepdefAllValidItem as i32
+                || *layer == RepDefLayer::RepdefNullableItem as i32
+        )
+    {
+        return false;
+    }
+    let codec = layout
+        .value_compression
+        .as_ref()
+        .and_then(|codec| match &codec.compression {
+            Some(Compression::General(general))
+                if general.compression.as_ref().is_some_and(|config| {
+                    config.scheme() == crate::format::metadata::CompressionScheme::Lz4
+                }) =>
+            {
+                general.values.as_deref()
+            }
+            _ => Some(codec),
+        });
+    codec.is_some_and(|codec| {
+        matches!(
+            codec.compression,
+            Some(
+                Compression::Flat(_)
+                    | Compression::InlineBitpacking(_)
+                    | Compression::ByteStreamSplit(_)
+                    | Compression::Rle(_)
+            )
+        ) && fixed_miniblock_bytes(codec, layout.num_buffers) == Some(4)
+    })
 }
 
 fn variable_bytes(encoding: Option<&CompressiveEncoding>, encoded: u64) -> Result<u64> {
@@ -410,6 +691,55 @@ fn legacy_variable_bytes(encoding: &crate::format::pb::ArrayEncoding, encoded: u
     }
 }
 
+fn count_selected_dictionary_bytes(
+    layout: &MiniBlockLayout,
+    buffers: MiniBlockBuffers,
+    ranges: &[Range<u64>],
+    values: &VariableWidthBlock,
+    decoder: &dyn MiniBlockDecompressor,
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+    check_caller: &impl Fn() -> Result<()>,
+) -> Result<u64> {
+    let bad_keys =
+        || Error::corrupt_file_named("count dictionary", "invalid mini-block dictionary keys");
+    let mut total = 0u64;
+    inspect_miniblock_values(layout, buffers, ranges, read, |rows, encoded| {
+        check_caller()?;
+        let num_rows = rows.end - rows.start;
+        let DataBlock::FixedWidth(keys) = decoder.decompress(encoded, num_rows)? else {
+            return Err(bad_keys());
+        };
+        if keys.bits_per_value != 32
+            || keys.num_values != num_rows
+            || num_rows.checked_mul(4) != Some(keys.data.len() as u64)
+        {
+            return Err(bad_keys());
+        }
+        let keys = keys.data.borrow_to_typed_slice::<u32>();
+        let first = ranges.partition_point(|range| range.end <= rows.start);
+        for range in &ranges[first..] {
+            if range.start >= rows.end {
+                break;
+            }
+            let start = (range.start.max(rows.start) - rows.start) as usize;
+            let end = (range.end.min(rows.end) - rows.start) as usize;
+            // Decoding can expand the stored keys for null rows before applying validity.
+            let bytes = values
+                .selected_data_len(&keys[start..end])
+                .ok_or_else(bad_keys)?;
+            total = total.checked_add(bytes).ok_or_else(bad_keys)?;
+        }
+        Ok(())
+    })?;
+    Ok(total)
+}
+
+struct DictionaryInspection {
+    workspace: u64,
+    largest: u64,
+    values: Option<VariableWidthBlock>,
+}
+
 fn count_dictionary(
     strategy: &dyn DecompressionStrategy,
     encoding: &CompressiveEncoding,
@@ -418,7 +748,7 @@ fn count_dictionary(
     fixed_width: Option<usize>,
     budget: u64,
     check_caller: &impl Fn() -> Result<()>,
-) -> Result<(u64, u64)> {
+) -> Result<DictionaryInspection> {
     let (decoded, codec_memory) = match encoding.compression.as_ref() {
         Some(Compression::Fsst(_)) => {
             if fixed_width.is_some() {
@@ -453,7 +783,11 @@ fn count_dictionary(
         .saturating_add(entries.saturating_add(1).saturating_mul(32))
         .saturating_add(codec_memory);
     if fixed_width.is_some() {
-        return Ok((dictionary_workspace, 0));
+        return Ok(DictionaryInspection {
+            workspace: dictionary_workspace,
+            largest: 0,
+            values: None,
+        });
     }
     admit(dictionary_workspace, budget, "dictionary inspection")?;
     if let Some(Compression::General(general)) = encoding.compression.as_ref()
@@ -515,7 +849,11 @@ fn count_dictionary(
         largest = largest.max(offset - last);
         last = offset;
     }
-    Ok((dictionary_workspace, largest))
+    Ok(DictionaryInspection {
+        workspace: dictionary_workspace,
+        largest,
+        values: Some(dictionary),
+    })
 }
 
 #[cfg(test)]

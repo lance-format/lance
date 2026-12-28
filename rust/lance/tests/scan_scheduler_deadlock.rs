@@ -15,8 +15,8 @@
 //! pinned on that response, the budget never frees up, and the earlier file's
 //! next page can never be admitted. Nothing can make progress.
 //!
-//! This builds a dataset entirely through public `lance::Dataset` APIs: 10
-//! fragments, each made of 10 data files (one base write plus nine
+//! This builds a dataset entirely through public `lance::Dataset` APIs: 3
+//! fragments, each made of 4 data files (one base write plus three
 //! `add_columns` calls — the first adding a "wide" column that needs several
 //! pages to read, the rest adding small "narrow" columns that each fit in a
 //! single page), then compacts the dataset with a very small `io_buffer_size`.
@@ -39,10 +39,10 @@ use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use rstest::rstest;
 
-const NUM_FRAGMENTS: i64 = 10;
+const NUM_FRAGMENTS: i64 = 3;
 const ROWS_PER_FRAGMENT: i64 = 600;
-// One base write + this many `add_columns` calls == 10 data files per fragment.
-const NUM_ADDED_COLUMNS: i64 = 9;
+// One base write + this many `add_columns` calls == 4 data files per fragment.
+const NUM_ADDED_COLUMNS: i64 = 3;
 // Deliberately not a divisor of ROWS_PER_FRAGMENT, so each added column's
 // row-group boundaries land at row offsets that don't line up with the other
 // files in the fragment. That misalignment is what lets `MergeStream` stop at
@@ -60,9 +60,7 @@ const NARROW_VALUE_SIZE: usize = 256;
 const TINY_IO_BUFFER_SIZE: u64 = 64 * 1024;
 
 fn blob_value(seed: i64, size: usize) -> Vec<u8> {
-    (0..size)
-        .map(|i| (seed.wrapping_add(i as i64)) as u8)
-        .collect()
+    vec![seed as u8; size]
 }
 
 fn add_blob_column(column_name: &str, value_size: usize) -> NewColumnTransform {

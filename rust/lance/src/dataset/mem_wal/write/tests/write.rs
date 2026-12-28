@@ -33,27 +33,56 @@ fn test_write_buffer_byte_limit() {
     assert!(error.to_string().contains("max_bytes must be positive"));
 }
 
+#[test]
+fn test_write_buffer_copy_of_slice() {
+    let batch = record_batch!(("id", Int64, (0..4096).collect::<Vec<_>>())).unwrap();
+    let mut buffer = WriteBatchBuffer::new(&ShardWriterConfig::default(), 1024).unwrap();
+    let error = buffer.push_copy(&batch).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("exceeds max_bytes=1024"));
+
+    // The slice retains the same allocation, but its copy only needs one value.
+    let slice = batch.slice(1, 1);
+    assert!(slice.get_array_memory_size() > 1024);
+    buffer.push_copy(&slice).unwrap();
+    assert_eq!(buffer.into_batches(), vec![slice]);
+
+    // Even when the parent fits, successive slices must not each copy its prefix.
+    let prefix = "x".repeat(4096);
+    let slice = record_batch!(("name", Utf8, [Some(prefix.as_str()), None, Some("tail")]))
+        .unwrap()
+        .slice(1, 2);
+    let mut buffer = WriteBatchBuffer::new(&ShardWriterConfig::default(), 8192).unwrap();
+    buffer.push_copy(&slice).unwrap();
+    let batches = buffer.into_batches();
+    assert_eq!(batches[0], slice);
+    assert!(batches[0].get_array_memory_size() < prefix.len());
+}
+
 #[rstest]
-#[case::memtable(true)]
-#[case::wal_only(false)]
-fn test_write_buffer_row_limit(#[case] enable_memtable: bool) {
+#[case::rows(true, 2, 2, Some("4 rows exceeds max_memtable_rows=2"))]
+#[case::batches(true, 4, 1, Some("2 batches exceeds max_memtable_batches=1"))]
+#[case::wal_only(false, 2, 1, None)]
+fn test_write_buffer_memtable_limits(
+    #[case] enable_memtable: bool,
+    #[case] max_memtable_rows: usize,
+    #[case] max_memtable_batches: usize,
+    #[case] expected_error: Option<&str>,
+) {
     let config = ShardWriterConfig {
         enable_memtable,
-        max_memtable_rows: 2,
+        max_memtable_rows,
+        max_memtable_batches,
         ..Default::default()
     };
     let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
     let mut buffer = WriteBatchBuffer::new(&config, 1024 * 1024).unwrap();
     buffer.push(batch.clone()).unwrap();
     let result = buffer.push(batch);
-    if enable_memtable {
+    if let Some(message) = expected_error {
         let error = result.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("4 rows exceeds max_memtable_rows=2")
-        );
+        assert!(error.to_string().contains(message));
         assert_eq!(buffer.into_batches().len(), 1);
     } else {
         result.unwrap();

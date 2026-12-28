@@ -63,14 +63,20 @@ pub(in crate::scalar::inverted) fn score_sum_cannot_compete(
     upper_bound_factor: f64,
     floor_mode: CompetitiveFloorMode,
 ) -> bool {
-    floor_mode.rejects_upper_bound(
-        f64::from(score_sum_upper_bound(
-            partial_score,
-            remaining_upper_bound,
-            upper_bound_factor,
-        )),
-        floor,
-    )
+    // For a positive finite f32 floor, rounding a wide bound upward
+    // cannot move it across a representable cutoff. In inclusive mode a
+    // tie competes, so the last rejected value is the floor's predecessor.
+    // Keep the sum and widening in f64, exactly as in score_sum_upper_bound.
+    let wide = (f64::from(partial_score) + remaining_upper_bound) * upper_bound_factor;
+    if floor > 0.0 && floor.is_finite() {
+        let cutoff = match floor_mode {
+            CompetitiveFloorMode::Exclusive => floor,
+            CompetitiveFloorMode::Inclusive => floor.next_down(),
+        };
+        wide <= f64::from(cutoff)
+    } else {
+        floor_mode.rejects_upper_bound(f64::from(outward_f32_upper_bound(wide)), floor)
+    }
 }
 
 #[inline]
@@ -179,8 +185,13 @@ pub(super) fn conservative_score_sum(scores: impl Iterator<Item = f32>) -> f32 {
     let (num_scores, exact) = scores.fold((0, 0.0_f64), |(count, sum), score| {
         (count + 1, sum + f64::from(score))
     });
-    let widened = exact * score_sum_upper_bound_factor(num_scores);
-    outward_f32_upper_bound(widened)
+    widened_score_sum(num_scores, exact)
+}
+
+/// `conservative_score_sum` of `num_scores` scores whose sum, taken in `f64`
+/// from `0.0` in their order, is `exact`.
+pub(super) fn widened_score_sum(num_scores: usize, exact: f64) -> f32 {
+    outward_f32_upper_bound(exact * score_sum_upper_bound_factor(num_scores))
 }
 
 /// Round a wide score bound to the least `f32` that still covers it.

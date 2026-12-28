@@ -126,3 +126,99 @@ fn pk_key(
         .map(|&col_idx| ScalarValue::try_from_array(batch.column(col_idx).as_ref(), row))
         .collect()
 }
+
+#[cfg(test)]
+pub(super) mod test_support {
+    use std::fmt::{Display, Formatter};
+    use std::hash::{Hash, Hasher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow_array::{BooleanArray, RecordBatch};
+    use arrow_schema::{DataType, Schema};
+    use datafusion::error::{DataFusionError, Result as DFResult};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_plan::ColumnarValue;
+
+    /// Test predicate that counts evaluations and can fail on a chosen call
+    /// (1-based). It lets tests observe when a scan evaluates a batch.
+    #[derive(Debug)]
+    pub(super) struct CountingPredicate {
+        evaluations: Arc<AtomicUsize>,
+        result: bool,
+        fail_on: Option<usize>,
+    }
+
+    impl CountingPredicate {
+        pub(super) fn instrumented(
+            result: bool,
+            fail_on: Option<usize>,
+        ) -> (Arc<dyn PhysicalExpr>, Arc<AtomicUsize>) {
+            let evaluations = Arc::new(AtomicUsize::new(0));
+            let expr = Arc::new(Self {
+                evaluations: evaluations.clone(),
+                result,
+                fail_on,
+            });
+            (expr, evaluations)
+        }
+    }
+
+    impl Display for CountingPredicate {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "counting_predicate")
+        }
+    }
+
+    impl PartialEq for CountingPredicate {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.evaluations, &other.evaluations)
+        }
+    }
+
+    impl Eq for CountingPredicate {}
+
+    impl Hash for CountingPredicate {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            Arc::as_ptr(&self.evaluations).hash(state);
+        }
+    }
+
+    impl PhysicalExpr for CountingPredicate {
+        fn data_type(&self, _: &Schema) -> DFResult<DataType> {
+            Ok(DataType::Boolean)
+        }
+
+        fn nullable(&self, _: &Schema) -> DFResult<bool> {
+            Ok(false)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> DFResult<ColumnarValue> {
+            let call = self.evaluations.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_on == Some(call) {
+                return Err(DataFusionError::Execution(
+                    "counting predicate failure".to_string(),
+                ));
+            }
+            Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(vec![
+                self.result;
+                batch.num_rows()
+            ]))))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> DFResult<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+            write!(f, "counting_predicate")
+        }
+    }
+}

@@ -464,7 +464,9 @@ impl Schema {
             // The row count of a fixed-size list is derived by dividing the
             // number of items by the dimension, so a zero dimension would
             // panic with a divide-by-zero further down the write path.
-            validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            if field.logical_type.as_str().starts_with("fixed_size_list:") {
+                validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            }
         }
 
         Ok(())
@@ -721,7 +723,8 @@ impl Schema {
         })?;
         let mut fields = vec![];
         for field in self.fields.iter() {
-            if let Some(other_field) = other.field(&field.name) {
+            // Schema fields carry literal root names, not field paths.
+            if let Some(other_field) = other.fields.iter().find(|f| f.name == field.name) {
                 if field.data_type().is_nested()
                     && let Some(f) = field.exclude(other_field)
                 {
@@ -1017,7 +1020,8 @@ impl Schema {
 
         let mut merged_fields: Vec<Field> = vec![];
         for mut field in self.fields.iter().cloned() {
-            if let Some(other_field) = other.field(&field.name) {
+            // Schema fields carry literal root names, not field paths.
+            if let Some(other_field) = other.fields.iter().find(|f| f.name == field.name) {
                 // if both are struct types, then merge the fields
                 field.merge(other_field)?;
             }
@@ -1273,7 +1277,7 @@ pub fn explain_fields_difference(
     // Check there are no extra fields or missing fields
     let unexpected_fields = field_names
         .difference(&expected_names)
-        .cloned()
+        .copied()
         .map(prepend_path)
         .collect::<Vec<_>>();
     let missing_fields = expected_names.difference(&field_names);
@@ -1286,12 +1290,12 @@ pub fn explain_fields_difference(
                 let expected_field = expected.iter().find(|ef| ef.name == **f).unwrap();
                 !expected_field.nullable
             })
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     } else {
         missing_fields
-            .cloned()
+            .copied()
             .map(prepend_path)
             .collect::<Vec<_>>()
     };
@@ -1367,6 +1371,12 @@ pub enum OnMissing {
 /// A trait for something that we can project fields from.
 pub trait Projectable: Debug + Send + Sync {
     fn schema(&self) -> &Schema;
+
+    /// Whether scalar list predicates may automatically read only their needed
+    /// element fields. Sources that merge whole list values must opt out.
+    fn supports_list_element_pruning(&self) -> bool {
+        true
+    }
 }
 
 impl Projectable for Schema {
@@ -1565,6 +1575,11 @@ impl Projection {
         Self::empty(base).union_schema(&schema)
     }
 
+    /// The source the projection selects from.
+    pub fn base(&self) -> &dyn Projectable {
+        self.base.as_ref()
+    }
+
     /// The schema the projection selects from
     pub fn base_schema(&self) -> &Schema {
         self.base.schema()
@@ -1626,24 +1641,42 @@ impl Projection {
 
         let fields = self.base.schema().resolve(column).or_else(|| {
             let path = parse_field_path(column).ok()?;
-            let (child, parent) = path.split_last()?;
-            let parent =
-                format_field_path_minimal(&parent.iter().map(String::as_str).collect::<Vec<_>>());
-            let fields = self.base.schema().resolve(parent)?;
+            // The longest prefix of the path that names a field.
+            let (len, fields) = (1..path.len()).rev().find_map(|len| {
+                let prefix = format_field_path_minimal(
+                    &path[..len].iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                Some((len, self.base.schema().resolve(prefix)?))
+            })?;
             let field = fields.last()?;
-            if field.is_blob_v2()
+            if len + 1 == path.len()
+                && field.is_blob_v2()
                 && self.blob_handling.returns_description(field)
                 && super::BLOB_V2_DESC_LANCE_FIELD
                     .children
                     .iter()
-                    .any(|descriptor| descriptor.name == *child)
+                    .any(|descriptor| descriptor.name == path[len])
             {
                 // Descriptor children are synthesized at read time and have no stored field
                 // IDs. Select the physical blob and its ancestors, not a descriptor child.
-                Some(fields)
-            } else {
-                None
+                return Some(fields);
             }
+            // Past a map the rest of the path is a key lookup, read below.
+            fields
+                .iter()
+                .any(|f| f.logical_type.is_map())
+                .then_some(fields)
+        });
+        // A map is read as a whole: the rest of a path through it is a key
+        // lookup, such as `m.k` for `m['k']`, and a lookup needs the keys and
+        // the values even when the key spells a child, as `m['entries'].key`
+        // spells `m.entries.key`. The outermost map is read, as `Field::project`
+        // does.
+        let fields = fields.map(|mut fields| {
+            if let Some(map) = fields.iter().position(|f| f.logical_type.is_map()) {
+                fields.truncate(map + 1);
+            }
+            fields
         });
         if let Some(fields) = fields {
             self.field_ids.extend(fields.iter().map(|f| f.id));
@@ -2039,20 +2072,32 @@ pub fn parse_field_path(path: &str) -> Result<Vec<String>> {
 
 /// Format a field path, quoting field names that require escaping.
 ///
-/// Field names are quoted if they contain any character that is not alphanumeric
-/// or underscore, to ensure safe SQL parsing.
+/// Field names are quoted if they contain any character that is not
+/// alphanumeric or underscore, to ensure safe SQL parsing. Names after the
+/// first are also quoted if they start with a digit or are one of the literals
+/// `null`, `true` or `false` (in any case): after a `.`, SQL reads those as a
+/// number or a value rather than a field name.
 ///
 /// For example: ["parent", "child.with.dot"] formats to "parent.`child.with.dot`"
 /// For example: ["meta-data", "user-id"] formats to "`meta-data`.`user-id`"
+/// For example: ["parent", "1st"] formats to "parent.`1st`"
 /// Backticks in field names are escaped by doubling them.
 /// For example: \["field`with`backticks"\] formats to "`field``with``backticks`"
 pub fn format_field_path(fields: &[&str]) -> String {
     fields
         .iter()
-        .map(|field| {
+        .enumerate()
+        .map(|(index, field)| {
             // Quote if the field contains any non-identifier character
-            // (i.e., anything other than alphanumeric or underscore)
-            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_');
+            // (i.e., anything other than alphanumeric or underscore), or if it
+            // follows a `.` and SQL would read it as a number (`s.1st`) or a
+            // literal (`s.null`) instead of a field.
+            let needs_quoting = field.chars().any(|c| !c.is_alphanumeric() && c != '_')
+                || (index > 0
+                    && (field.starts_with(|c: char| c.is_ascii_digit())
+                        || ["null", "true", "false"]
+                            .iter()
+                            .any(|keyword| field.eq_ignore_ascii_case(keyword))));
             if needs_quoting {
                 // Escape backticks by doubling them (PostgreSQL style)
                 let escaped = field.replace('`', "``");
@@ -2193,6 +2238,90 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    /// The planner writes a map lookup such as `m['k']` as the path `m.k`, so
+    /// the rest of a path past a map field is a key, and the whole map is
+    /// selected, both by a projection and by `Schema::project`.
+    #[rstest::rstest]
+    #[case::top_level("m", "m.k")]
+    #[case::past_key("m", "m.k.x")]
+    #[case::in_struct("s.m", "s.m.k")]
+    #[case::key_named_like_entries("ms", "ms.entries.x")]
+    #[case::key_named_like_entries_in_struct("s.ms", "s.ms.entries.x")]
+    // `ms['entries'].x` on a value with field `x`, and `m['entries'].key`,
+    // spell real paths through the map but are lookups all the same.
+    #[case::key_spells_value_child("ms", "ms.entries.value.x")]
+    #[case::key_spells_map_key("m", "m.entries.key")]
+    #[case::key_spells_map_key_in_struct("s.ms", "s.ms.entries.key")]
+    fn test_map_key_path_projects_map(#[case] map_path: &str, #[case] key_path: &str) {
+        let entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new("value", DataType::Int32, true),
+            ])),
+            false,
+        );
+        let map = ArrowField::new("m", DataType::Map(Arc::new(entries), false), true);
+        // A map whose value is a struct, so `ms.entries.x` is the lookup
+        // `ms['entries'].x` and not a field.
+        let struct_entries = ArrowField::new(
+            "entries",
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("key", DataType::Utf8, false),
+                ArrowField::new(
+                    "value",
+                    DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                        "x",
+                        DataType::Int32,
+                        true,
+                    )])),
+                    true,
+                ),
+            ])),
+            false,
+        );
+        let struct_map =
+            ArrowField::new("ms", DataType::Map(Arc::new(struct_entries), false), true);
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            map.clone(),
+            struct_map.clone(),
+            ArrowField::new(
+                "s",
+                DataType::Struct(ArrowFields::from(vec![map, struct_map])),
+                true,
+            ),
+        ]);
+        let schema = Arc::new(Schema::try_from(&schema).unwrap());
+
+        let expected = Projection::empty(schema.clone())
+            .union_column(map_path, OnMissing::Error)
+            .unwrap();
+        let actual = Projection::empty(schema.clone())
+            .union_column(key_path, OnMissing::Error)
+            .unwrap();
+        assert_eq!(actual.to_arrow_schema(), expected.to_arrow_schema());
+        assert_eq!(
+            schema.project(&[key_path]).unwrap(),
+            schema.project(&[map_path]).unwrap()
+        );
+
+        // Selecting by id still names only the field: dropping a map child
+        // uses it.
+        let key_id = schema.field(&format!("{map_path}.entries.key")).unwrap().id;
+        let key = schema.project_by_ids(&[key_id], true);
+        assert!(key.field(&format!("{map_path}.entries.key")).is_some());
+        assert!(key.field(&format!("{map_path}.entries.value")).is_none());
+
+        // A path past a struct field still has to name a field.
+        let missing = format!("s.missing.{}", key_path);
+        assert!(
+            Projection::empty(schema)
+                .union_column(&missing, OnMissing::Error)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -2398,6 +2527,16 @@ mod tests {
             format_field_path(&["field`with`backticks"]),
             "`field``with``backticks`"
         );
+
+        // After a `.`, SQL reads a name starting with a digit as a number and
+        // a literal keyword as a value.
+        assert_eq!(format_field_path(&["parent", "1st"]), "parent.`1st`");
+        assert_eq!(format_field_path(&["s", "null"]), "s.`null`");
+        assert_eq!(format_field_path(&["s", "TRUE"]), "s.`TRUE`");
+        assert_eq!(format_field_path(&["x1", "_1"]), "x1._1");
+        assert_eq!(format_field_path(&["s", "nullable"]), "s.nullable");
+        // A top-level name is resolved as a column and stays bare.
+        assert_eq!(format_field_path(&["1st"]), "1st");
     }
 
     #[test]
@@ -3032,6 +3171,184 @@ mod tests {
 
     #[rstest]
     #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::unclosed_backtick("`a")]
+    fn test_merge_preserves_literal_names(#[case] name: &str) {
+        let left_arrow = ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "x",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]);
+        let right_arrow = ArrowSchema::new(vec![
+            ArrowField::new(
+                name,
+                DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                    "y",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            ),
+            // Unrelated top-level column that would collide if "`a`" were unquoted.
+            ArrowField::new("a", DataType::Utf8, true),
+        ]);
+        let left = Schema::try_from(&left_arrow).unwrap();
+        let right = Schema::try_from(&right_arrow).unwrap();
+        left.validate_writable().unwrap();
+        right.validate_writable().unwrap();
+        let merged = left.merge(&right).unwrap();
+        let target = merged.fields.iter().find(|f| f.name == name).unwrap();
+        let child_names: Vec<&str> = target.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(child_names, vec!["x", "y"]);
+        assert!(merged.fields.iter().any(|f| f.name == "a"));
+
+        // Merging incompatible types on the same literal column name must fail.
+        let int_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let str_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Utf8,
+            true,
+        )]))
+        .unwrap();
+        assert!(int_schema.merge(&str_schema).is_err());
+
+        // Merging disjoint literal column `name` (Int32) and "a" (Utf8) must keep both.
+        let plain_str = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Utf8,
+            true,
+        )]))
+        .unwrap();
+        let disjoint = int_schema.merge(&plain_str).unwrap();
+        let names: Vec<&str> = disjoint.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec![name, "a"]);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
+    #[case::embedded_backtick("a`b")]
+    #[case::quoted_name("`a`")]
+    #[case::unclosed_backtick("`a")]
+    fn test_exclude_preserves_literal_names(#[case] name: &str) {
+        // Primitive column: excluding itself drops it; excluding unrelated "a" keeps it.
+        let primitive_base = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new(name, DataType::Int32, true),
+            ArrowField::new("keep", DataType::Int32, true),
+        ]))
+        .unwrap();
+        primitive_base.validate_writable().unwrap();
+
+        let drop_primitive = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let excluded_primitive = primitive_base.exclude(&drop_primitive).unwrap();
+        let remaining_primitive: Vec<&str> = excluded_primitive
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(remaining_primitive, vec!["keep"]);
+
+        let unrelated_primitive = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            true,
+        )]))
+        .unwrap();
+        let untouched_primitive = primitive_base.exclude(&unrelated_primitive).unwrap();
+        let untouched_primitive_names: Vec<&str> = untouched_primitive
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(untouched_primitive_names, vec![name, "keep"]);
+
+        // Nested struct column: full drop, partial child drop, and non-collision with "a".
+        let base = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new(
+                name,
+                DataType::Struct(ArrowFields::from(vec![
+                    ArrowField::new("x", DataType::Int32, true),
+                    ArrowField::new("y", DataType::Int32, true),
+                ])),
+                true,
+            ),
+            ArrowField::new("keep", DataType::Int32, true),
+        ]))
+        .unwrap();
+        base.validate_writable().unwrap();
+
+        let drop_all = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![
+                ArrowField::new("x", DataType::Int32, true),
+                ArrowField::new("y", DataType::Int32, true),
+            ])),
+            true,
+        )]))
+        .unwrap();
+        let excluded_all = base.exclude(&drop_all).unwrap();
+        let remaining: Vec<&str> = excluded_all
+            .fields
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["keep"]);
+
+        let drop_child = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            name,
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "y",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        let excluded_child = base.exclude(&drop_child).unwrap();
+        let target = excluded_child
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap();
+        let children: Vec<&str> = target.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(children, vec!["x"]);
+
+        let unrelated_struct = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Struct(ArrowFields::from(vec![ArrowField::new(
+                "y",
+                DataType::Int32,
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        let untouched = base.exclude(&unrelated_struct).unwrap();
+        let untouched_target = untouched.fields.iter().find(|f| f.name == name).unwrap();
+        let untouched_children: Vec<&str> = untouched_target
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(untouched_children, vec!["x", "y"]);
+    }
+
+    #[rstest]
+    #[case::plain("plain")]
     #[case::backtick("a`b")]
     #[case::quoted_name("`a`")]
     fn test_intersection(#[case] name: &str) {
@@ -3604,6 +3921,134 @@ mod tests {
         assert!(out_of_order.compare_with_options(&expected, &options));
         let res = out_of_order.explain_difference(&expected, &options);
         assert!(res.is_none(), "Expected None, got {:?}", res);
+    }
+
+    fn int_struct(names: &[&str]) -> DataType {
+        DataType::Struct(
+            names
+                .iter()
+                .map(|name| ArrowField::new(*name, DataType::Int64, true))
+                .collect(),
+        )
+    }
+
+    fn packed(field: ArrowField) -> ArrowField {
+        field.with_metadata(HashMap::from([(
+            "lance-encoding:packed".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn list_of(item: ArrowField) -> DataType {
+        DataType::List(Arc::new(item))
+    }
+
+    fn map_of(value: DataType) -> DataType {
+        let entries = DataType::Struct(ArrowFields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", value, true),
+        ]));
+        DataType::Map(Arc::new(ArrowField::new("entries", entries, false)), false)
+    }
+
+    /// A column `w` that holds `pair` in or under a packed struct or a map.
+    fn stored_whole(shape: &str, pair: DataType) -> ArrowField {
+        let w = |data_type| ArrowField::new("w", data_type, true);
+        let named = |name, data_type| ArrowField::new(name, data_type, true);
+        match shape {
+            "packed_struct" => packed(w(pair)),
+            "map_value" => w(map_of(pair)),
+            "packed_in_struct" => w(DataType::Struct(ArrowFields::from(vec![packed(named(
+                "p", pair,
+            ))]))),
+            "list_of_packed" => w(list_of(packed(named("item", pair)))),
+            "list_in_map_value" => w(map_of(list_of(named("item", pair)))),
+            _ => unreachable!("unknown shape {shape}"),
+        }
+    }
+
+    #[rstest]
+    #[case(
+        "packed_struct",
+        "`w` had mismatched children: fields did not match, missing=[w.y], unexpected=[]"
+    )]
+    #[case(
+        "map_value",
+        "`w` had mismatched children: `w.entries` had mismatched children: \
+         `w.entries.value` had mismatched children: fields did not match, \
+         missing=[w.entries.value.y], unexpected=[]"
+    )]
+    #[case(
+        "packed_in_struct",
+        "`w` had mismatched children: `w.p` had mismatched children: fields did not match, \
+         missing=[w.p.y], unexpected=[]"
+    )]
+    #[case(
+        "list_of_packed",
+        "`w` had mismatched children: `w.item` had mismatched children: fields did not match, \
+         missing=[w.item.y], unexpected=[]"
+    )]
+    #[case(
+        "list_in_map_value",
+        "`w` had mismatched children: `w.entries` had mismatched children: \
+         `w.entries.value` had mismatched children: `w.entries.value.item` had mismatched \
+         children: fields did not match, missing=[w.entries.value.item.y], unexpected=[]"
+    )]
+    fn test_packed_struct_and_map_fields_cannot_be_missing(
+        #[case] shape: &str,
+        #[case] difference: &str,
+        #[values(false, true)] allow_subschema: bool,
+    ) {
+        let schema = |pair: DataType| {
+            Schema::try_from(&ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int64, true),
+                stored_whole(shape, pair),
+            ]))
+            .unwrap()
+        };
+        let expected = schema(int_struct(&["x", "y"]));
+        // What an append and a merge insert allow: a missing nullable field or
+        // a subschema, in any field order.
+        let options = SchemaCompareOptions {
+            allow_missing_if_nullable: !allow_subschema,
+            allow_subschema,
+            ignore_field_order: true,
+            ..Default::default()
+        };
+
+        let partial = schema(int_struct(&["x"]));
+        assert!(!partial.compare_with_options(&expected, &options));
+        assert_eq!(
+            partial.explain_difference(&expected, &options).as_deref(),
+            Some(difference)
+        );
+
+        // The whole column can still be left out, and field order is not
+        // part of the rule.
+        let without_column = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            true,
+        )]))
+        .unwrap();
+        assert!(without_column.compare_with_options(&expected, &options));
+        assert_eq!(without_column.explain_difference(&expected, &options), None);
+        let reordered = schema(int_struct(&["y", "x"]));
+        assert!(reordered.compare_with_options(&expected, &options));
+        assert_eq!(reordered.explain_difference(&expected, &options), None);
+
+        // Legacy files store the fields of a packed struct one by one, so
+        // their writers ask for those to be compared as a plain struct's.
+        let options = SchemaCompareOptions {
+            allow_missing_packed_struct_fields: true,
+            ..options
+        };
+        let has_map = shape.contains("map");
+        assert_eq!(partial.compare_with_options(&expected, &options), !has_map);
+        assert_eq!(
+            partial.explain_difference(&expected, &options).as_deref(),
+            has_map.then_some(difference)
+        );
     }
 
     #[test]

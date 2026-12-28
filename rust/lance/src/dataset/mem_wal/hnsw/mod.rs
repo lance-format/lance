@@ -14,7 +14,10 @@ mod graph;
 mod storage;
 
 pub use graph::{BuildParams, HnswGraph, SearchParams};
-pub use storage::{ArrowFixedSizeListVectorStore, VectorSource};
+pub use storage::{
+    ArrowFixedSizeListVectorStore, HnswElement, VectorSource, all_fsl_rows_eligible,
+    count_fsl_eligible_rows, is_f32_slice_eligible, is_fsl_row_eligible, validate_fsl_batch,
+};
 
 #[cfg(test)]
 pub use graph::{LanceHnswMetadata, ScoredPoint, SearchResult};

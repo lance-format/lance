@@ -46,10 +46,12 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+mod blob_layers;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
 mod repetition_index;
+mod streaming_dict;
 mod structural_encoder;
 mod structure;
 mod wide_value_split;
@@ -66,6 +68,8 @@ pub use field::{
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
+#[doc(hidden)]
+pub use structure::new_valid_placeholder;
 
 const FILL_BYTE: u8 = 0xFE;
 const DEFAULT_DICT_DIVISOR: u64 = 2;
@@ -120,6 +124,30 @@ fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
             (load_bytes, load_bytes)
         }
         None => (LARGE_PAGE_LOAD_BYTES, 2 * LARGE_PAGE_LOAD_BYTES),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PageSchedulingContext<'a> {
+    /// Enclosing structs in the physical field, excluding the synthetic root.
+    struct_depth: usize,
+    /// Enclosing structural fixed-size lists in the physical field.
+    fsl_depth: usize,
+    /// Product of enclosing structural fixed-size-list dimensions, or `None`
+    /// if a dimension is zero or the product overflowed `u64`.
+    row_group_size: Option<u64>,
+    /// Shared by all pages of a single column read.
+    tile_fill_budget: Option<&'a Arc<AtomicU64>>,
+}
+
+impl Default for PageSchedulingContext<'_> {
+    fn default() -> Self {
+        Self {
+            struct_depth: 0,
+            fsl_depth: 0,
+            row_group_size: Some(1),
+            tile_fill_budget: None,
+        }
     }
 }
 
@@ -276,14 +304,12 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>>;
 
-    /// Schedule ranges with an optional shared tile-fill budget across pages of
-    /// a single column read job. Schedulers that do not expand ranges into
-    /// cached value tiles delegate directly to [`Self::schedule_ranges`].
-    fn schedule_ranges_with_tile_budget(
+    /// Schedule ranges with the enclosing field's path and read budget.
+    fn schedule_ranges_with_context(
         &self,
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
-        _tile_fill_budget: Option<&Arc<AtomicU64>>,
+        _context: PageSchedulingContext<'_>,
     ) -> Result<Vec<PageLoadTask>> {
         self.schedule_ranges(ranges, io)
     }

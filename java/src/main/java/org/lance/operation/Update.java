@@ -175,9 +175,12 @@ public class Update implements Operation {
   /** Deep-equality for {@code Map<Long, byte[]>}: keys by value, arrays by content. */
   private static boolean offsetMapsEqual(Map<Long, byte[]> a, Map<Long, byte[]> b) {
     if (a == b) return true;
-    if (a.size() != b.size()) return false;
+    if (a == null || b == null || a.size() != b.size()) return false;
     for (Map.Entry<Long, byte[]> entry : a.entrySet()) {
-      if (!Arrays.equals(entry.getValue(), b.get(entry.getKey()))) return false;
+      if (!b.containsKey(entry.getKey())
+          || !Arrays.equals(entry.getValue(), b.get(entry.getKey()))) {
+        return false;
+      }
     }
     return true;
   }
@@ -213,8 +216,10 @@ public class Update implements Operation {
     h = 31 * h + Arrays.hashCode(fieldsForPreservingFragBitmap);
     // Sum entry hashes (XOR key ^ array-content hash) so result is insertion-order-independent.
     int mapHash = 0;
-    for (Map.Entry<Long, byte[]> entry : updatedFragmentOffsets.entrySet()) {
-      mapHash += Long.hashCode(entry.getKey()) ^ Arrays.hashCode(entry.getValue());
+    if (updatedFragmentOffsets != null) {
+      for (Map.Entry<Long, byte[]> entry : updatedFragmentOffsets.entrySet()) {
+        mapHash += Objects.hashCode(entry.getKey()) ^ Arrays.hashCode(entry.getValue());
+      }
     }
     h = 31 * h + mapHash;
     return h;

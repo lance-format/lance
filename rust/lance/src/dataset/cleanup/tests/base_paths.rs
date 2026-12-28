@@ -109,10 +109,10 @@ async fn cleanup_keeps_parent_objects_of_branch_recorded_under_another_uri_spell
 ) {
     let uri = TempStrDir::default();
     let respelled = respell(uri.as_str());
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     assert_eq!(
-        ObjectStore::extract_path_from_uri(registry.clone(), &respelled).unwrap(),
-        ObjectStore::extract_path_from_uri(registry, uri.as_str()).unwrap()
+        Storage::extract_path_from_uri(registry.clone(), &respelled).unwrap(),
+        Storage::extract_path_from_uri(registry, uri.as_str()).unwrap()
     );
     assert_cleanup_keeps_branch_parent_objects(uri.as_str(), &respelled).await;
 }
@@ -154,8 +154,8 @@ async fn data_objects(dataset: &Dataset) -> Vec<Path> {
         .map(|dir| dataset.table_state.base.clone().join(dir));
     dataset
         .table_state
-        .object_store
-        .read_dir_all(&dataset.table_state.base, None)
+        .storage
+        .list(Some(&dataset.table_state.base))
         .map_ok(|meta| meta.location)
         .try_filter(|path| future::ready(dirs.iter().any(|dir| path.prefix_matches(dir))))
         .try_collect()
@@ -331,7 +331,7 @@ async fn cleanup_keeps_compaction_output_listed_through_local_aliases(
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
 }
 
-fn managed_descriptor_batch(base_id: Option<u32>) -> RecordBatch {
+pub(super) fn managed_descriptor_batch(base_id: Option<u32>) -> RecordBatch {
     let mut values = BlobDescriptorArrayBuilder::new("blob");
     values
         .push(BlobDescriptor::Managed {
@@ -727,7 +727,7 @@ pub(super) async fn patch_legacy_blob_page(
     use lance_io::utils::CachedFileSize;
 
     assert!(dataset.manifest.has_managed_blobs());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let mut bytes = store.read_one_all(path).await.unwrap().to_vec();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::default_for_testing());
     let file = scheduler
@@ -770,6 +770,7 @@ pub(super) fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
 async fn cleanup_rejects_nested_managed_base_before_deletion(
     #[case] uri: &str,
     #[case] alias: bool,
+    #[values(false, true)] fast: bool,
 ) {
     let fixture = MockDatasetFixture::try_new().unwrap();
     let nested = format!("{}/_blobs", fixture.dataset_path);
@@ -800,8 +801,9 @@ async fn cleanup_rejects_nested_managed_base_before_deletion(
     )
     .await
     .unwrap();
+    dataset.update_config([("revision", "2")]).await.unwrap();
     simulate_legacy_managed_reference(&dataset).await;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let orphan = dataset
         .table_state
         .base
@@ -812,7 +814,8 @@ async fn cleanup_rejects_nested_managed_base_before_deletion(
     let deletes = count_deletes(&fixture);
     let before = fixture.count_files().await.unwrap();
     let error = dataset
-        .cleanup(expire_below(dataset.version_id(), true))
+        .cleanup(expire_below(dataset.version_id(), !fast))
+        .fast_path(fast)
         .execute()
         .await
         .unwrap_err();
@@ -845,9 +848,10 @@ async fn cleanup_rejects_nested_managed_base_before_deletion(
 #[case::bare_on_sibling("receipt.blob", false)]
 #[case::canonical_on_nested_base("_blobs/receipt.blob", true)]
 #[tokio::test]
-async fn cascade_rejects_invalid_managed_reference_in_expired_child_before_deletion(
+async fn reject_invalid_managed_reference_in_child_before_deletion(
     #[case] uri: &str,
     #[case] nested: bool,
+    #[values(None, Some(false), Some(true))] fast_cascade: Option<bool>,
 ) {
     let fixture = MockDatasetFixture::try_new().unwrap();
     let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
@@ -890,17 +894,21 @@ async fn cascade_rejects_invalid_managed_reference_in_expired_child_before_delet
     )
     .await
     .unwrap();
-    simulate_legacy_managed_reference(&child).await;
-    let mut child = Dataset::write(
-        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
-        Arc::new(child),
-        Some(WriteParams {
-            mode: WriteMode::Overwrite,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
+    let mut child = if fast_cascade.is_some() {
+        child
+    } else {
+        simulate_legacy_managed_reference(&child).await;
+        Dataset::write(
+            RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+            Arc::new(child),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    };
     child
         .update_config([
             ("lance.auto_cleanup.interval", "1"),
@@ -908,14 +916,36 @@ async fn cascade_rejects_invalid_managed_reference_in_expired_child_before_delet
         ])
         .await
         .unwrap();
+    if fast_cascade.is_some() {
+        simulate_legacy_managed_reference(&child).await;
+    }
     parent.update_config([("revision", "2")]).await.unwrap();
     let deletes = count_deletes(&fixture);
     let before = fixture.count_files().await.unwrap();
+    if fast_cascade == Some(false) {
+        let cleanup = parent
+            .cleanup(expire_below(parent.version_id(), false))
+            .fast_path(true);
+        let error = FULL_BLOB_CACHES
+            .scope((), cleanup.execute())
+            .await
+            .unwrap_err();
+        assert_contains!(error.to_string(), "base_id 7");
+        assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    }
     let error = parent
         .cleanup(CleanupPolicy {
-            clean_referenced_branches: true,
-            ..expire_below(parent.version_id(), true)
+            clean_referenced_branches: fast_cascade.unwrap_or(true),
+            ..expire_below(
+                if fast_cascade == Some(false) {
+                    1
+                } else {
+                    parent.version_id()
+                },
+                fast_cascade.is_none(),
+            )
         })
+        .fast_path(fast_cascade.is_some())
         .execute()
         .await
         .unwrap_err();
@@ -941,12 +971,13 @@ async fn cleanup_keeps_nested_root_added_on_child(
     #[case] is_dataset_root: bool,
     #[case] blob_scheme: &str,
 ) {
+    clock_past_blob_upload_deadline();
     // `file+direct` is opt-in, so the sessions must register it explicitly.
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     #[cfg(target_os = "linux")]
     registry.insert(
         "file+direct",
-        Arc::new(lance_io::object_store::providers::local::FileStoreProvider),
+        Arc::new(lance_io::storage::providers::local::FileStoreProvider),
     );
     let session = Arc::new(Session::new(0, 0, registry));
     let uri = TempStrDir::default();
@@ -1053,12 +1084,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
         .join("_blobs")
         .join("receipt.blob");
     assert!(
-        parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        parent.table_state.storage.exists(&receipt).await.unwrap(),
         "parent cleanup deleted a live blob registered only on its child"
     );
     let child = Arc::new(parent.checkout_branch("child").await.unwrap());
@@ -1071,12 +1097,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
     parent.delete_branch("child").await.unwrap();
     clean_every_old_version_in(&parent).await;
     assert!(
-        !parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        !parent.table_state.storage.exists(&receipt).await.unwrap(),
         "cleanup retained {receipt}"
     );
 }
@@ -1084,6 +1105,7 @@ async fn cleanup_keeps_nested_root_added_on_child(
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
+    clock_past_blob_upload_deadline();
     let uri = TempStrDir::default();
     let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
     let mut parent = Dataset::write(
@@ -1137,7 +1159,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .with_branch("child", Some(child.version_id()))
         .with_base_store_params(
             "s3://bucket-b/orders",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(storage_options.clone()),
                 )),
@@ -1164,7 +1186,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
     let parent = DatasetBuilder::from_uri(uri.as_str())
         .with_base_store_params(
             "s3://bucket-b/orders",
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(storage_options),
                 )),
@@ -1175,11 +1197,11 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .await
         .unwrap();
     let child = parent.checkout_branch("child").await.unwrap();
-    let foreign = child.object_store(Some(7)).await.unwrap();
+    let foreign = child.storage(Some(7)).await.unwrap();
     assert_eq!(foreign.store_prefix, "s3$bucket-b");
     assert!(!crate::dataset::blob::may_be_same_store(
         child.session.store_registry().as_ref(),
-        &parent.table_state.object_store,
+        &parent.table_state.storage,
         foreign.scheme(),
         &foreign.store_prefix,
     ));
@@ -1190,14 +1212,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
         .clone()
         .join("_blobs")
         .join("receipt.blob");
-    assert!(
-        parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap()
-    );
+    assert!(parent.table_state.storage.exists(&receipt).await.unwrap());
     cleanup_old_versions(
         &parent,
         CleanupPolicy {
@@ -1209,12 +1224,7 @@ async fn cleanup_reclaims_a_parent_blob_named_only_by_a_foreign_root() {
     .await
     .unwrap();
     assert!(
-        !parent
-            .table_state
-            .object_store
-            .exists(&receipt)
-            .await
-            .unwrap(),
+        !parent.table_state.storage.exists(&receipt).await.unwrap(),
         "parent cleanup kept {receipt} for a root on {prefix}",
         prefix = foreign.store_prefix
     );
@@ -1408,8 +1418,8 @@ async fn parent_base_ids_follow_branch_lineage_then_location(
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn different_buckets_are_not_the_same_location() {
-    let registry = Arc::new(ObjectStoreRegistry::default());
-    let params = ObjectStoreParams {
+    let registry = Arc::new(StorageRegistry::default());
+    let params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("region".to_string(), "us-east-1".to_string()),
@@ -1420,7 +1430,7 @@ async fn different_buckets_are_not_the_same_location() {
         ..Default::default()
     };
     let (owner, base) =
-        ObjectStore::from_uri_and_params(registry.clone(), "s3://bucket-a/orders", &params)
+        Storage::from_uri_and_params(registry.clone(), "s3://bucket-a/orders", &params)
             .await
             .unwrap();
     assert!(may_be_same_location(
@@ -1460,7 +1470,7 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
     .unwrap();
 
     async fn parent_base(dataset: &Dataset, base_account: &str) -> (String, bool) {
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("account_name".to_string(), "account-a".to_string()),
@@ -1473,10 +1483,10 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         let registry = dataset.session.store_registry();
         let owner_uri = "az://container@account-a.dfs.core.windows.net/orders";
         let (owner, owner_base) =
-            ObjectStore::from_uri_and_params(registry, owner_uri, &params.scoped_to_base(None))
+            Storage::from_uri_and_params(registry, owner_uri, &params.scoped_to_base(None))
                 .await
                 .unwrap();
-        let mut dataset = dataset.with_object_store(owner.clone(), Some(params.clone()));
+        let mut dataset = dataset.with_storage(owner.clone(), Some(params.clone()));
         dataset.table_state.base = owner_base.clone();
         dataset.table_state.uri = owner_uri.to_string();
         dataset.refs = crate::dataset::refs::Refs::new(
@@ -1497,7 +1507,7 @@ async fn same_path_on_another_azure_account_is_not_a_parent_base() {
         Arc::make_mut(&mut dataset.manifest)
             .base_paths
             .insert(7, base);
-        let opened = dataset.object_store(Some(7)).await.unwrap();
+        let opened = dataset.storage(Some(7)).await.unwrap();
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.branch = Some("branch".to_string());
         let task = CleanupTask::new(
@@ -1531,7 +1541,7 @@ async fn unnamed_root_keeps_a_relative_uri_recorded_elsewhere() {
         let registry = parent.session.store_registry();
         assert!(!may_be_same_location(
             registry.as_ref(),
-            &parent.table_state.object_store,
+            &parent.table_state.storage,
             parent.initial_storage_options(),
             "../dataset",
             &parent.table_state.base,

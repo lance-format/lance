@@ -13,9 +13,9 @@ use lance_core::utils::fragment_reuse::MappingReader;
 use lance_core::utils::stable_partition::CountsMatrix;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 use std::{collections::HashMap, future::Future};
@@ -50,7 +50,7 @@ impl StablePartitionMapping {
     /// The file is opened when the first valid, nonempty request arrives.
     /// With `block_cache`, label reads can reuse cached decoded chunks.
     pub fn try_from_file(
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         path: Path,
         file_size: u64,
         metadata_cache: LanceCache,
@@ -147,6 +147,79 @@ impl StablePartitionMapping {
                 Ok(reader)
             })
             .await
+    }
+
+    /// Recover positions in the concatenated physical sources for sorted offsets in
+    /// one destination. Stable partitioning preserves source order within a label,
+    /// so only the label blocks containing those ordinals need to be read.
+    /// For example, if label A occurs at positions 1, 4 and 6, offsets `[0, 2]`
+    /// in destination A correspond to source positions `[1, 6]`.
+    pub async fn source_positions(&self, destination: u32, offsets: &[u32]) -> Result<Vec<u64>> {
+        let label = self
+            .destinations
+            .iter()
+            .position(|d| d.id == u64::from(destination))
+            .ok_or_else(|| Error::invalid_input(format!("unknown destination {destination}")))?
+            as u16;
+        if offsets.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::invalid_input(
+                "destination offsets must be strictly increasing",
+            ));
+        }
+        if offsets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = self.open_reader().await?;
+        let counts = reader.counts();
+        let mut positions = Vec::with_capacity(offsets.len());
+        let mut pending = offsets;
+        let mut held = None;
+        while let Some(&first) = pending.first() {
+            if first >= counts.total(label) {
+                return Err(Error::invalid_input(format!(
+                    "offset {first} outside destination {destination} with {} rows",
+                    counts.total(label)
+                )));
+            }
+            let mut lo = 0;
+            let mut hi = counts.num_blocks();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if counts.count_before(mid + 1, label) <= first {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let end = counts.count_before(lo + 1, label);
+            let (block_offsets, rest) = pending.split_at(pending.partition_point(|&off| off < end));
+            let labels = reader.block_labels_reusing(lo, lo, &mut held).await?;
+            let mut requested = block_offsets.iter().copied().peekable();
+            let mut ordinal = counts.count_before(lo, label);
+            let range = counts.block_range(lo);
+            if labels.len() as u64 != range.end - range.start {
+                return Err(corrupt(format!(
+                    "row-map block {lo} has an unexpected label count"
+                )));
+            }
+            for (i, value) in labels.iter().enumerate() {
+                if value == Some(label) {
+                    if requested.next_if_eq(&ordinal).is_some() {
+                        positions.push(range.start + i as u64);
+                    }
+                    ordinal = ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| corrupt("row-map count overflow"))?;
+                }
+            }
+            if ordinal != end || requested.peek().is_some() {
+                return Err(corrupt(format!(
+                    "counts disagree with destination {destination} labels in block {lo}"
+                )));
+            }
+            pending = rest;
+        }
+        Ok(positions)
     }
 }
 
@@ -324,7 +397,7 @@ mod tests {
 
     #[tokio::test]
     async fn opens_the_bound_lance_file_on_first_translation() {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let metadata_cache = LanceCache::with_capacity(1024 * 1024);
         let mapping = StablePartitionMapping::try_from_file(
@@ -366,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn block_labels_rejects_blocks_on_an_empty_row_map() {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let size = write_labels(&store, &path, vec![], 8).await;
         let cache = LanceCache::with_capacity(1024 * 1024);
@@ -434,7 +507,7 @@ mod tests {
     }
 
     async fn write_labels(
-        store: &ObjectStore,
+        store: &Storage,
         path: &Path,
         labels: Vec<Option<u16>>,
         block_rows: u32,
@@ -468,7 +541,7 @@ mod tests {
     }
 
     async fn counted_file(labels: Vec<Option<u16>>, block_rows: u32) -> Arc<CountingReader> {
-        let (store, directory) = ObjectStore::from_uri("memory://").await.unwrap();
+        let (store, directory) = Storage::from_uri("memory://").await.unwrap();
         let path = directory.join(MAPPING_FILE);
         let size = write_labels(&store, &path, labels, block_rows).await;
         let file = open_file(
@@ -530,6 +603,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(counting.take(), (2, 24));
+
+        // Reverse lookup of three destination offsets also touches only blocks 0 and 99.
+        assert_eq!(
+            mapping.source_positions(2, &[0, 1, 399]).await.unwrap(),
+            vec![0, 2, 798]
+        );
+        assert_eq!(counting.take(), (2, 16));
+        assert!(mapping.source_positions(2, &[]).await.unwrap().is_empty());
+        assert!(mapping.source_positions(2, &[1, 1]).await.is_err());
+        assert!(mapping.source_positions(2, &[400]).await.is_err());
+        assert_eq!(counting.take(), (0, 0));
     }
 
     /// A long run of consecutive blocks (several chunks) discovers its

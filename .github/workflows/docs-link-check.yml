@@ -59,7 +59,8 @@ jobs:
           # this checkout alone and would report as broken on every run.
           #
           # crates.io answers automated clients with 403/404 no matter the user
-          # agent, so it is excluded rather than reported every day.
+          # agent, and pillow.readthedocs.io rate-limits automated runners with
+          # 429, so both are excluded rather than reported on scheduled runs.
           args: >-
             --scheme https
             --scheme http
@@ -67,6 +68,7 @@ jobs:
             --max-retries 3
             --timeout 20
             --exclude '^https://crates\.io/'
+            --exclude '^https://pillow\.readthedocs\.io/'
             'docs/src/**/*.md'
           format: markdown
           output: ./lychee/out.md

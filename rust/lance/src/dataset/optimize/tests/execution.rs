@@ -199,9 +199,13 @@ async fn test_compact_all_good(
 ///
 /// 2.1+ only: the 2.0 encoding does not store struct validity, so masked
 /// child nulls stay rejected at write time there.
+#[rstest]
 #[tokio::test]
-async fn test_compact_null_structs_with_non_nullable_children() {
-    let data_storage_version = LanceFileVersion::V2_1;
+async fn test_compact_null_structs_with_non_nullable_children(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2, LanceFileVersion::V2_3)]
+    data_storage_version: LanceFileVersion,
+    #[values(false, true)] packed: bool,
+) {
     use arrow_array::{Float64Array, StructArray, cast::AsArray};
     use arrow_buffer::NullBuffer;
     use arrow_schema::Fields;
@@ -215,7 +219,9 @@ async fn test_compact_null_structs_with_non_nullable_children() {
     ]);
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
-        Field::new("position", DataType::Struct(child_fields.clone()), true),
+        Field::new("position", DataType::Struct(child_fields.clone()), true).with_metadata(
+            HashMap::from([("lance-encoding:packed".to_string(), packed.to_string())]),
+        ),
     ]));
 
     // Every third row is a null struct; the children physically hold 0.0
@@ -698,8 +704,8 @@ async fn test_compact_with_data_cache_bytes(
         .unwrap()
         .join(data_file.path.as_str());
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file_scheduler = scheduler
         .open_file(&path, &data_file.file_size_bytes)

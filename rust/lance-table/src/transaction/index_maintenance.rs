@@ -9,7 +9,6 @@
 //! drop the index. Getting this wrong does not fail the commit -- it silently
 //! returns stale rows from the index -- so each rule here is paired with a test.
 
-use crate::format::clustering::ChangedReferences;
 use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affects_index};
 use crate::format::{Fragment, IndexMetadata};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
@@ -35,7 +34,13 @@ enum Withdrawal<'a> {
     AllRetired,
     /// An in-place rewrite of the listed fields per live fragment; applies to
     /// the segments indexing one of those fields.
-    Columns(&'a [(u64, Vec<u32>)]),
+    Columns {
+        rewrites: &'a [(u64, Vec<u32>)],
+        /// Whether to also remove live rewritten fragments directly. `false`
+        /// when the caller already pruned live fragments in action order and
+        /// only needs retired provenance withdrawn along the lineage.
+        include_live: bool,
+    },
     /// A compaction whose source fragments the listed segments cannot
     /// translate through the deferred history.
     UndeferrableSegments {
@@ -48,7 +53,7 @@ impl Withdrawal<'_> {
     fn reason(&self) -> &'static str {
         match self {
             Self::AllRetired => "transaction cleanup left retired provenance unverified",
-            Self::Columns(_) => "an in-place rewrite of an indexed column",
+            Self::Columns { .. } => "an in-place rewrite of an indexed column",
             Self::UndeferrableSegments { .. } => {
                 "its type cannot translate stored addresses through the deferred history \
                  of this compaction"
@@ -252,6 +257,33 @@ impl Transaction {
         }
     }
 
+    /// Withdraw only retired provenance reaching `rewrites` through `lineage`.
+    ///
+    /// Used by `WorkingManifest`, which already prunes live fragments as each
+    /// action applies so segments added after a rebind keep their live
+    /// coverage while still seeing newly added siblings during retirement.
+    pub(crate) fn withdraw_retired_in_place_rewrites(
+        indices: &mut Vec<IndexMetadata>,
+        rewrites: Vec<(u64, Vec<u32>)>,
+        schema: &Schema,
+        live: &RoaringBitmap,
+        lineage: &TaggedLineage,
+    ) {
+        if rewrites.is_empty() {
+            return;
+        }
+        let rewrites = Self::expand_rewritten_fields(schema, rewrites);
+        Self::withdraw_coverage(
+            indices,
+            Some(lineage),
+            live,
+            Withdrawal::Columns {
+                rewrites: &rewrites,
+                include_live: false,
+            },
+        );
+    }
+
     /// Whether `index` depends on any of `field_ids`: one of its fields, a
     /// field nested under one of them, or a field containing one of them.
     /// Index maintenance must decide dependency on whole subtrees, never by
@@ -349,7 +381,15 @@ impl Transaction {
         live: &RoaringBitmap,
         rewrites: &[(u64, Vec<u32>)],
     ) {
-        Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites));
+        Self::withdraw_coverage(
+            indices,
+            lineage,
+            live,
+            Withdrawal::Columns {
+                rewrites,
+                include_live: true,
+            },
+        );
     }
 
     /// Withdraw, from the listed segments only, their coverage of the
@@ -425,9 +465,12 @@ impl Transaction {
         for index in indices.iter_mut().filter(|index| !is_system_index(index)) {
             // Rewritten fragments this segment must give up, with the fields
             // selection already applied; `None` leaves the segment alone.
-            let rewritten_for_segment: Option<Vec<u32>> = match withdrawal {
-                Withdrawal::AllRetired => None,
-                Withdrawal::Columns(rewrites) => {
+            let (rewritten_for_segment, include_live): (Option<Vec<u32>>, bool) = match withdrawal {
+                Withdrawal::AllRetired => (None, true),
+                Withdrawal::Columns {
+                    rewrites,
+                    include_live,
+                } => {
                     let indexed: HashSet<u32> = index
                         .dependency_fields()
                         .iter()
@@ -443,7 +486,7 @@ impl Transaction {
                         // so no rewrite reached its rows.
                         continue;
                     }
-                    Some(rewritten)
+                    (Some(rewritten), include_live)
                 }
                 Withdrawal::UndeferrableSegments {
                     segments,
@@ -452,7 +495,7 @@ impl Transaction {
                     if !segments.contains(&index.uuid) {
                         continue;
                     }
-                    Some(rewritten.iter().collect())
+                    (Some(rewritten.iter().collect()), true)
                 }
             };
             let Some(bitmap) = index.fragment_bitmap.as_mut() else {
@@ -472,7 +515,11 @@ impl Transaction {
             let mut withdrawn = if let Some(rewritten_for_segment) = rewritten_for_segment {
                 let rewritten_for_segment: RoaringBitmap =
                     rewritten_for_segment.into_iter().collect();
-                let mut withdrawn = &*bitmap & &rewritten_for_segment;
+                let mut withdrawn = if include_live {
+                    &*bitmap & &rewritten_for_segment
+                } else {
+                    RoaringBitmap::new()
+                };
                 // Every retired source whose rows reach any rewritten fragment
                 // goes; the sources of one transition all reach the same
                 // destinations, so the transition is withdrawn whole. Each
@@ -750,6 +797,32 @@ impl Transaction {
         schema: &Schema,
         fragments: &[Fragment],
     ) {
+        let mut existing_fragments: Option<RoaringBitmap> = None;
+        Self::retain_relevant_indices_with(indices, schema, |index| {
+            let existing = existing_fragments
+                .get_or_insert_with(|| fragments.iter().map(|f| f.id as u32).collect());
+            index
+                .effective_fragment_bitmap(existing)
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_empty())
+        });
+    }
+
+    /// Retain indices whose dependency fields still exist in `schema` and prune
+    /// empty multi-segment siblings using the caller-supplied `has_live_coverage`
+    /// predicate.
+    ///
+    /// `has_live_coverage` is only invoked for untagged multi-segment indices
+    /// that carry a `fragment_bitmap`, so callers do not need to materialize
+    /// the full surviving fragment set when no such segments exist.
+    pub(crate) fn retain_relevant_indices_with(
+        indices: &mut Vec<IndexMetadata>,
+        schema: &Schema,
+        mut has_live_coverage: impl FnMut(&IndexMetadata) -> bool,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
         let field_ids = schema
             .fields_pre_order()
             .map(|f| f.id)
@@ -779,11 +852,6 @@ impl Transaction {
 
         let mut uuids_to_keep = std::collections::HashSet::new();
 
-        let existing_fragments = fragments
-            .iter()
-            .map(|f| f.id as u32)
-            .collect::<RoaringBitmap>();
-
         // Under a tagged fragment reuse history a segment's stored bitmap is
         // its provenance (the retired source fragments it was built from),
         // not the fragments it serves: its live coverage is derived at query
@@ -812,13 +880,9 @@ impl Transaction {
             }
 
             if same_name_indices.len() > 1 {
-                let (empty_indices, non_empty_indices): (Vec<_>, Vec<_>) =
-                    same_name_indices.iter().partition(|index| {
-                        index
-                            .effective_fragment_bitmap(&existing_fragments)
-                            .as_ref()
-                            .is_none_or(|bitmap| bitmap.is_empty())
-                    });
+                let (empty_indices, non_empty_indices): (Vec<_>, Vec<_>) = same_name_indices
+                    .iter()
+                    .partition(|index| !has_live_coverage(index));
 
                 if non_empty_indices.is_empty() {
                     // All indices are empty -- keep only the earliest-created definition.
@@ -1064,116 +1128,6 @@ impl Transaction {
         }
         Ok(())
     }
-
-    fn duplicate_rewrite_error(version: u64, fragment_id: u64) -> Error {
-        Error::commit_conflict_source(
-            version,
-            format!(
-                "a rewrite operation attempts to replace fragment id={} more than once",
-                fragment_id
-            )
-            .into(),
-        )
-    }
-
-    pub(super) fn handle_rewrite_fragments(
-        final_fragments: &mut Vec<Fragment>,
-        groups: &[RewriteGroup],
-        fragment_id: &mut u64,
-        version: u64,
-        _next_row_id: Option<&u64>,
-        changed_clustering_references: &mut ChangedReferences,
-    ) -> Result<()> {
-        // Index fragment positions up front so each rewrite group is located in
-        // O(1). Scanning and splicing/retaining the fragment list per group is
-        // O(groups * fragments) and dominates commit time on manifests with
-        // millions of fragments.
-        let positions: HashMap<u64, usize> = final_fragments
-            .iter()
-            .enumerate()
-            .map(|(position, fragment)| (fragment.id, position))
-            .collect();
-
-        // Contiguous groups have their new fragments spliced in at the position
-        // of their first old fragment; non-contiguous groups have their new
-        // fragments appended at the end.
-        let mut removed = vec![false; final_fragments.len()];
-        let mut replacements: HashMap<usize, Vec<Fragment>> = HashMap::new();
-        let mut appended: Vec<Fragment> = Vec::new();
-
-        for group in groups {
-            let start = *positions.get(&group.old_fragments[0].id).ok_or_else(|| {
-                Error::commit_conflict_source(
-                    version,
-                    format!(
-                        "dataset does not contain a fragment a rewrite operation wants to replace: id={}",
-                        group.old_fragments[0].id
-                    )
-                    .into(),
-                )
-            })?;
-
-            let contiguous = start + group.old_fragments.len() <= final_fragments.len()
-                && group
-                    .old_fragments
-                    .iter()
-                    .enumerate()
-                    .all(|(i, old)| final_fragments[start + i].id == old.id);
-
-            let new_fragments = Self::fragments_with_ids(group.new_fragments.clone(), fragment_id)
-                .collect::<Result<Vec<_>>>()?;
-            // These are this commit's outputs, whichever path places them.
-            for fragment in &new_fragments {
-                changed_clustering_references.fragment(fragment);
-            }
-
-            // Version metadata for rewritten fragments is handled by the compaction code
-            // (recalc_versions_for_rewritten_fragments) which preserves version information
-            // from the original fragments. We don't modify it here.
-
-            if contiguous {
-                for (i, old_fragment) in group.old_fragments.iter().enumerate() {
-                    let position = start + i;
-                    if removed[position] {
-                        return Err(Self::duplicate_rewrite_error(version, old_fragment.id));
-                    }
-                    removed[position] = true;
-                }
-                replacements.insert(start, new_fragments);
-            } else {
-                for old_fragment in group.old_fragments.iter() {
-                    let position = positions.get(&old_fragment.id).ok_or_else(|| {
-                        Error::commit_conflict_source(
-                            version,
-                            format!(
-                                "dataset does not contain a fragment a rewrite operation wants to replace: id={}",
-                                old_fragment.id
-                            )
-                            .into(),
-                        )
-                    })?;
-                    if removed[*position] {
-                        return Err(Self::duplicate_rewrite_error(version, old_fragment.id));
-                    }
-                    removed[*position] = true;
-                }
-                appended.extend(new_fragments);
-            }
-        }
-
-        let mut rewritten = Vec::with_capacity(final_fragments.len() + appended.len());
-        for (position, fragment) in std::mem::take(final_fragments).into_iter().enumerate() {
-            if let Some(new_fragments) = replacements.remove(&position) {
-                rewritten.extend(new_fragments);
-            }
-            if !removed[position] {
-                rewritten.push(fragment);
-            }
-        }
-        rewritten.extend(appended);
-        *final_fragments = rewritten;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1227,165 +1181,6 @@ mod tests {
         // rejected.
         let mixed = vec![group(&[1, 2], &[10])];
         assert!(Transaction::ordered_rewrite_groups(&mixed, Some(&reordered)).is_err());
-    }
-
-    #[test]
-    fn test_rewrite_fragments() {
-        let existing_fragments: Vec<Fragment> = (0..10).map(Fragment::new).collect();
-
-        let mut final_fragments = existing_fragments;
-        let rewrite_groups = vec![
-            // Since these are contiguous, they will be put in the same location
-            // as 1 and 2.
-            RewriteGroup {
-                old_fragments: vec![Fragment::new(1), Fragment::new(2)],
-                // These two fragments were previously reserved
-                new_fragments: vec![Fragment::new(15), Fragment::new(16)],
-            },
-            // These are not contiguous, so they will be inserted at the end.
-            RewriteGroup {
-                old_fragments: vec![Fragment::new(5), Fragment::new(8)],
-                // We pretend this id was not reserved.  Does not happen in practice today
-                // but we want to leave the door open.
-                new_fragments: vec![Fragment::new(0)],
-            },
-        ];
-
-        let mut fragment_id = 20;
-        let version = 0;
-
-        Transaction::handle_rewrite_fragments(
-            &mut final_fragments,
-            &rewrite_groups,
-            &mut fragment_id,
-            version,
-            None,
-            &mut ChangedReferences::default(),
-        )
-        .unwrap();
-
-        assert_eq!(fragment_id, 21);
-
-        let expected_fragments: Vec<Fragment> = vec![
-            Fragment::new(0),
-            Fragment::new(15),
-            Fragment::new(16),
-            Fragment::new(3),
-            Fragment::new(4),
-            Fragment::new(6),
-            Fragment::new(7),
-            Fragment::new(9),
-            Fragment::new(20),
-        ];
-
-        assert_eq!(final_fragments, expected_fragments);
-    }
-
-    #[test]
-    fn test_rewrite_fragments_missing_fragment() {
-        let mut final_fragments: Vec<Fragment> = (0..4).map(Fragment::new).collect();
-        let rewrite_groups = vec![RewriteGroup {
-            old_fragments: vec![Fragment::new(7)],
-            new_fragments: vec![Fragment::new(0)],
-        }];
-
-        let mut fragment_id = 10;
-        let result = Transaction::handle_rewrite_fragments(
-            &mut final_fragments,
-            &rewrite_groups,
-            &mut fragment_id,
-            42,
-            None,
-            &mut ChangedReferences::default(),
-        );
-
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::CommitConflict { .. }));
-        assert!(error.to_string().contains("id=7"));
-    }
-
-    #[test]
-    fn test_rewrite_fragments_non_contiguous_missing_fragment() {
-        // The group's first old fragment (1) exists, but it is not adjacent to
-        // the second old fragment (7), which does not exist. The group takes
-        // the non-contiguous path, which must still error instead of silently
-        // dropping fragment 7 from the rewrite.
-        let mut final_fragments: Vec<Fragment> = (0..4).map(Fragment::new).collect();
-        let rewrite_groups = vec![RewriteGroup {
-            old_fragments: vec![Fragment::new(1), Fragment::new(7)],
-            new_fragments: vec![Fragment::new(0)],
-        }];
-
-        let mut fragment_id = 10;
-        let result = Transaction::handle_rewrite_fragments(
-            &mut final_fragments,
-            &rewrite_groups,
-            &mut fragment_id,
-            42,
-            None,
-            &mut ChangedReferences::default(),
-        );
-
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::CommitConflict { .. }));
-        assert!(error.to_string().contains("id=7"));
-    }
-
-    #[test]
-    fn test_rewrite_fragments_past_the_end() {
-        // The group's old fragments start near the end of the list and would
-        // index past it if the contiguity check were not bounds-checked.
-        let mut final_fragments: Vec<Fragment> = (0..4).map(Fragment::new).collect();
-        let rewrite_groups = vec![RewriteGroup {
-            old_fragments: vec![Fragment::new(3), Fragment::new(0)],
-            new_fragments: vec![Fragment::new(10)],
-        }];
-
-        let mut fragment_id = 11;
-        Transaction::handle_rewrite_fragments(
-            &mut final_fragments,
-            &rewrite_groups,
-            &mut fragment_id,
-            42,
-            None,
-            &mut ChangedReferences::default(),
-        )
-        .unwrap();
-
-        // Non-contiguous: fragments 3 and 0 are removed, new fragment 10 is
-        // appended at the end.
-        let expected_fragments: Vec<Fragment> =
-            vec![Fragment::new(1), Fragment::new(2), Fragment::new(10)];
-        assert_eq!(final_fragments, expected_fragments);
-    }
-
-    #[test]
-    fn test_rewrite_fragments_duplicate_fragment() {
-        let mut final_fragments: Vec<Fragment> = (0..4).map(Fragment::new).collect();
-        let rewrite_groups = vec![
-            RewriteGroup {
-                old_fragments: vec![Fragment::new(1), Fragment::new(2)],
-                new_fragments: vec![Fragment::new(0)],
-            },
-            RewriteGroup {
-                old_fragments: vec![Fragment::new(2), Fragment::new(3)],
-                new_fragments: vec![Fragment::new(0)],
-            },
-        ];
-
-        let mut fragment_id = 10;
-        let result = Transaction::handle_rewrite_fragments(
-            &mut final_fragments,
-            &rewrite_groups,
-            &mut fragment_id,
-            42,
-            None,
-            &mut ChangedReferences::default(),
-        );
-
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::CommitConflict { .. }));
-        assert!(error.to_string().contains("id=2"));
     }
 
     #[rstest]

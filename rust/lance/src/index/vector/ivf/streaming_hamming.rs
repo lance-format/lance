@@ -446,6 +446,7 @@ pub(super) fn append_local_coreset(
             None,
             data,
             KMeansStepOptions {
+                f32_l2: super::F32L2Kernel::Standard,
                 dimension,
                 metric_type: DistanceType::Hamming,
                 num_partitions: local_k,

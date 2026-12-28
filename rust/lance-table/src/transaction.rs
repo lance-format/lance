@@ -21,6 +21,11 @@
 //! update_map         incremental edits to the manifest's string maps
 //! validate           pre-commit checks against the manifest being replaced
 //! prepare            what a commit attempt settles about the index list first
+//! logical            shared parent header and logical fragment changes
+//! append             pure logical preparation for Operation::Append
+//! delete             pure logical preparation for Operation::Delete
+//! rewrite            pure logical preparation for Operation::Rewrite
+//! update             pure logical preparation for Operation::Update
 //! manifest_build     applying an operation to produce the next manifest
 //! index_maintenance  how that narrows or drops index metadata
 //! row_version        how it assigns row ids and per-row version metadata
@@ -29,33 +34,44 @@
 //! ```
 
 pub mod action;
+mod append;
 mod builder;
 mod conflicts;
+mod delete;
 mod index_maintenance;
+pub(crate) mod logical;
 mod manifest_build;
+mod manifest_seal;
 mod operation;
 mod prepare;
 mod proto;
+mod rewrite;
 mod row_version;
 pub mod staged;
+mod update;
 mod update_map;
 mod validate;
 
 #[cfg(test)]
+mod manifest_build_lookup_tests;
+#[cfg(test)]
 mod mem_wal_schema_change_tests;
+#[cfg(test)]
+mod proto_decode_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use builder::{Transaction, TransactionBuilder};
+pub use builder::{EXACT_SOURCE_CAS_PROPERTY, Transaction, TransactionBuilder};
 pub use manifest_build::RANGE_SEGMENTS_CONFIG_KEY;
+pub use manifest_seal::{check_fragment_ids, fix_schema, seal_manifest_after_migration};
 pub use operation::{
-    DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex,
-    TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets, merge_introduces_required_field,
-    reordered_sources,
+    DataOverlayGroup, DataReplacementGroup, FragmentColumnRewrite, Operation, RewriteGroup,
+    RewrittenIndex, TaggedRewriteAssembly, UpdateMode, UpdatedFragmentOffsets,
+    merge_introduces_required_field, reordered_sources,
 };
 pub use prepare::{FragReuseUpdate, PreparedIndices};
 pub use row_version::has_writer_placed_lineage;
-pub use staged::StagedChanges;
+pub use staged::{StagedChanges, StagedStep};
 pub use update_map::{
     UpdateMap, UpdateMapEntry, translate_config_updates, translate_schema_metadata_updates,
 };

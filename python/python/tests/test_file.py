@@ -23,6 +23,29 @@ def test_file_read_projection(tmp_path):
     assert reader.read_all().to_table() == table.select("a")
 
 
+@pytest.mark.parametrize(
+    "uri, options, exception, message",
+    [
+        (
+            "memory:///file.lance",
+            {"block_size": "64KiB"},
+            ValueError,
+            "block_size.*64KiB",
+        ),
+        ("file:///%FF", {}, ValueError, "%FF"),
+        (
+            "s3://bucket/file.lance",
+            {"use_opendal": "true", "aws_provider_scheme": "ecs"},
+            NotImplementedError,
+            "provider_scheme",
+        ),
+    ],
+)
+def test_file_reader_storage_errors(uri, options, exception, message):
+    with pytest.raises(exception, match=message):
+        LanceFileReader(uri, storage_options=options)
+
+
 def test_file_writer(tmp_path):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])
@@ -122,16 +145,69 @@ def test_aborted_write(tmp_path):
     assert not path.exists()
 
 
-def test_multiple_close(tmp_path):
+def _check_rejects_use(writer, message):
+    for use in [
+        lambda: writer.write_batch(pa.table({"a": [4]})),
+        # An empty table can have no batches.
+        lambda: writer.write_batch(pa.table({"a": pa.array([], pa.int64())})),
+        lambda: writer.add_schema_metadata("key", "value"),
+        lambda: writer.add_global_buffer(b"data"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            use()
+
+
+@pytest.mark.parametrize("schema", [pa.schema([pa.field("a", pa.int64())]), None])
+def test_exception_in_context_aborts_write(tmp_path, schema):
+    path = tmp_path / "foo.lance"
+    with pytest.raises(RuntimeError, match="source failed"):
+        with LanceFileWriter(str(path), schema) as writer:
+            if schema is not None:
+                writer.write_batch(pa.table({"a": [1, 2, 3]}))
+            raise RuntimeError("source failed")
+    assert list(tmp_path.iterdir()) == []
+    writer.close()
+    assert list(tmp_path.iterdir()) == []
+    _check_rejects_use(writer, "after its write was aborted")
+
+
+def test_failed_write_removes_temporary_file(tmp_path):
+    schema = pa.schema([pa.field("a", pa.int64())])
+    try:
+        with LanceFileWriter(str(tmp_path / "foo.lance"), schema) as writer:
+            writer.write_batch(pa.table({"b": [1]}))
+    except Exception:
+        # The traceback is still alive here and must not keep the writer open.
+        assert list(tmp_path.iterdir()) == []
+    else:
+        pytest.fail("a batch without the column was written")
+
+
+def test_failed_close_removes_temporary_file(tmp_path):
+    with pytest.raises(ValueError, match="No schema provided"):
+        with LanceFileWriter(str(tmp_path / "foo.lance")) as writer:
+            try:
+                writer.close()
+            finally:
+                assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("from_session", [False, True])
+def test_use_after_close(tmp_path, from_session):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])
-    writer = LanceFileWriter(str(path), schema)
+    if from_session:
+        writer = LanceFileSession(str(tmp_path)).open_writer("foo.lance", schema=schema)
+    else:
+        writer = LanceFileWriter(str(path), schema)
     writer.write_batch(pa.table({"a": [1, 2, 3]}))
     writer.close()
     size_bytes = writer.size_bytes
     # The second close is a no-op and must not clear the recorded size
     writer.close()
     assert writer.size_bytes == size_bytes
+    _check_rejects_use(writer, "after it was closed")
+    assert path.stat().st_size == size_bytes
 
 
 @pytest.mark.parametrize("num_rows", [0, 3])
@@ -678,12 +754,11 @@ def test_compression(tmp_path):
 
 
 def test_blob(tmp_path):
-    # 100 1MiB values.  If we store as regular large_binary we end up
+    # 100 distinct 1MiB values.  If we store as regular large_binary we end up
     # with several pages of values.  If we store as a blob we get a
     # single page
-    expected = pa.table(
-        {"val": pa.array([b"0" * (1024 * 1024)] * 100, pa.large_binary())}
-    )
+    values = [bytes([i]) * (1024 * 1024) for i in range(100)]
+    expected = pa.table({"val": pa.array(values, pa.large_binary())})
     schema_no_blob = pa.schema([pa.field("val", pa.large_binary())])
     schema_blob = pa.schema(
         [pa.field("val", pa.large_binary(), metadata={"lance-encoding:blob": "true"})]
@@ -691,8 +766,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "no_blob.lance"
     with LanceFileWriter(str(path), schema_no_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -701,8 +776,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "blob.lance"
     with LanceFileWriter(str(path), schema_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -946,6 +1021,60 @@ def test_session_list_with_delimiter(tmp_path):
     empty = session.list_with_delimiter("nonexistent")
     assert empty.common_prefixes == []
     assert empty.objects == []
+
+
+def test_session_list_returns_usable_paths(tmp_path):
+    # Listed paths must name the same files when passed back to the session,
+    # including characters that object store paths percent-encode.
+    session = LanceFileSession(str(tmp_path))
+    schema = pa.schema([pa.field("x", pa.int64())])
+    names = ["a#1.lance", "b%20c.lance", "d[0]/e~f.lance"]
+    for name in names:
+        with session.open_writer(name, schema=schema) as writer:
+            writer.write_batch(pa.table({"x": [1]}))
+
+    listed = sorted(session.list())
+    assert listed == sorted(names)
+    for name in listed:
+        assert session.contains(name)
+        assert session.open_reader(name).read_all().to_table().num_rows == 1
+
+    result = session.list_with_delimiter()
+    assert result.common_prefixes == ["d[0]"]
+    assert sorted(result.objects) == ["a#1.lance", "b%20c.lance"]
+    assert session.list_with_delimiter("d[0]").objects == ["d[0]/e~f.lance"]
+
+
+def test_session_list_rejects_names_without_a_session_path(tmp_path):
+    # A file created outside the session with a literal escape in its name has
+    # no session path. Its decoded name is the nested file `a/b.lance`, and its
+    # stored spelling is the name of the sibling the session writes for
+    # "a%2Fb.lance", so listing it fails instead of returning an aliased name.
+    schema = pa.schema([pa.field("x", pa.int64())])
+    session = LanceFileSession(str(tmp_path))
+    with session.open_writer("a/b.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [1]}))
+    with session.open_writer("a%2Fb.lance", schema=schema) as writer:
+        writer.write_batch(pa.table({"x": [2]}))
+    assert sorted(session.list()) == ["a%2Fb.lance", "a/b.lance"]
+    assert session.list_with_delimiter().objects == ["a%2Fb.lance"]
+
+    (tmp_path / "a%2Fb.lance").write_bytes(b"literal")
+    with pytest.raises(OSError, match="no session path"):
+        session.list()
+    with pytest.raises(OSError, match="no session path"):
+        session.list_with_delimiter()
+
+    # Each session name still addresses its own file.
+    assert session.open_reader("a/b.lance").read_all().to_table()["x"].to_pylist() == [
+        1
+    ]
+    assert session.open_reader("a%2Fb.lance").read_all().to_table()[
+        "x"
+    ].to_pylist() == [2]
+    session.delete_file("a%2Fb.lance")
+    assert (tmp_path / "a%2Fb.lance").read_bytes() == b"literal"
+    assert (tmp_path / "a" / "b.lance").exists()
 
 
 def test_session_contains(tmp_path):

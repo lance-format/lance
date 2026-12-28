@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 
 /// A per-scan cache of `ScanScheduler`s for non-default bases.
 ///
@@ -55,22 +55,18 @@ impl BaseSchedulers {
         }
     }
 
-    /// Return the scheduler for `base_id`, building it once from `object_store`
+    /// Return the scheduler for `base_id`, building it once from `storage`
     /// and reusing it for every later file read from the same base.
-    pub(super) fn get_or_create(
-        &self,
-        base_id: u32,
-        object_store: Arc<ObjectStore>,
-    ) -> Arc<ScanScheduler> {
+    pub(super) fn get_or_create(&self, base_id: u32, storage: Arc<Storage>) -> Arc<ScanScheduler> {
         let mut schedulers = self.schedulers.lock().unwrap();
         schedulers
             .entry(base_id)
             .or_insert_with(|| {
                 let config = match self.io_buffer_size {
                     Some(io_buffer_size) => SchedulerConfig::new(io_buffer_size),
-                    None => SchedulerConfig::max_bandwidth(&object_store),
+                    None => SchedulerConfig::max_bandwidth(&storage),
                 };
-                ScanScheduler::new(object_store, config)
+                ScanScheduler::new(storage, config)
             })
             .clone()
     }
@@ -127,6 +123,29 @@ pub struct FragReadConfig {
 }
 
 impl FragReadConfig {
+    pub(crate) fn scheduler_for_file(
+        &self,
+        base_id: Option<u32>,
+        storage: &Arc<Storage>,
+    ) -> (Arc<ScanScheduler>, u32) {
+        if let Some(base_id) = base_id {
+            let scheduler = match &self.base_schedulers {
+                Some(cache) => cache.get_or_create(base_id, storage.clone()),
+                None => {
+                    ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(storage))
+                }
+            };
+            (scheduler, self.reader_priority.unwrap_or(0))
+        } else if let Some(scheduler) = &self.scan_scheduler {
+            (scheduler.clone(), self.reader_priority.unwrap_or(0))
+        } else {
+            (
+                ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(storage)),
+                0,
+            )
+        }
+    }
+
     pub fn with_row_id(mut self, value: bool) -> Self {
         self.with_row_id = value;
         self
@@ -215,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn test_base_schedulers_shares_one_per_base() {
         let cache = BaseSchedulers::new(4 * 1024 * 1024);
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         // Repeated resolutions of the same base reuse one scheduler, so opening
         // many files from a base does not multiply scheduler budgets.

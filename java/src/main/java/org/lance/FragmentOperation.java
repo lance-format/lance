@@ -22,8 +22,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-@Deprecated
 /** Fragment related operations. Use {@link Transaction} instead */
+@Deprecated
 public abstract class FragmentOperation {
   protected static void validateFragments(List<FragmentMetadata> fragments) {
     if (fragments == null || fragments.isEmpty()) {
@@ -80,8 +80,14 @@ public abstract class FragmentOperation {
       Preconditions.checkNotNull(path);
       Preconditions.checkNotNull(readVersion);
       try (ArrowSchema arrowSchema = Utils.toFfi(schema, allocator)) {
-        return Dataset.commitOverwrite(
-            allocator, path, arrowSchema.memoryAddress(), readVersion, fragments, storageOptions);
+        try {
+          return Dataset.commitOverwrite(
+              allocator, path, arrowSchema.memoryAddress(), readVersion, fragments, storageOptions);
+        } finally {
+          if (arrowSchema.snapshot().release != 0) {
+            arrowSchema.release();
+          }
+        }
       }
     }
   }

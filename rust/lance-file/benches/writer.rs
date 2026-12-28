@@ -45,8 +45,8 @@ use lance_derive::async_trait;
 use lance_file::{
     version::ConcreteFileVersion, versions as file_versions, writer::FileWriterOptions,
 };
-use lance_io::{object_store::ObjectStore, object_writer::WriteResult, traits::Writer};
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::{object_writer::WriteResult, storage::Storage, traits::Writer};
 use tokio::{io::AsyncWrite, runtime::Runtime, time::Sleep};
 
 const CODE_WIDTH: i32 = 256;
@@ -173,7 +173,7 @@ impl Sink {
     async fn create_writer(&self, iteration: u64) -> Box<dyn Writer> {
         match self {
             Self::File(dir) => {
-                let (store, base) = ObjectStore::from_uri(dir).await.unwrap();
+                let (store, base) = Storage::from_uri(dir).await.unwrap();
                 let path: Path = base.join(format!("bench_{iteration}.lance"));
                 store.create(&path).await.unwrap()
             }
@@ -183,6 +183,7 @@ impl Sink {
 }
 
 /// Process CPU time (user + sys) so far.
+#[cfg(unix)]
 fn process_cpu_time() -> Duration {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` fully initializes the struct on success.
@@ -192,6 +193,12 @@ fn process_cpu_time() -> Duration {
     };
     let to_duration = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1_000);
     to_duration(usage.ru_utime) + to_duration(usage.ru_stime)
+}
+
+/// `getrusage` is Unix-only, so CPU time is not measured elsewhere.
+#[cfg(not(unix))]
+fn process_cpu_time() -> Duration {
+    Duration::ZERO
 }
 
 async fn write_all(

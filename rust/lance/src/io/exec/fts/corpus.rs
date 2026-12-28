@@ -276,7 +276,7 @@ impl SharedFtsCorpus {
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
                 || producer.query().operator != Operator::And
-                || producer.query().fuzziness != Some(0)
+                || producer.query().expands_vocabulary()
                 || producer.query().boost != 1.0
                 || producer.document_granularity() != consumer.document_granularity()
                 || producer.params().phrase_slop != consumer.params().phrase_slop
@@ -329,10 +329,7 @@ fn require_same_snapshot(producer: &Dataset, consumer: &Dataset) -> DataFusionRe
     // handles; a decoder resolves the pinned table once for the whole corpus.
     if producer.uri() != consumer.uri()
         || !Arc::ptr_eq(&producer.manifest, &consumer.manifest)
-        || !Arc::ptr_eq(
-            &producer.table_state.object_store,
-            &consumer.table_state.object_store,
-        )
+        || !Arc::ptr_eq(&producer.table_state.storage, &consumer.table_state.storage)
     {
         return Err(DataFusionError::Plan(format!(
             "FTS corpus branches must share an opened dataset snapshot (producer version {}, consumer version {})",

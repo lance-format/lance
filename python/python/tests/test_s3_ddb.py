@@ -520,3 +520,25 @@ def test_s3_drop(s3_bucket: str):
     dataset = lance.write_dataset(table, tmp_path, storage_options=storage_options)
     dataset.validate()
     lance.LanceDataset.drop(tmp_path, storage_options=storage_options)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("use_opendal", [False, True])
+def test_session_lists_distinct_escaped_names(s3_bucket: str, tmp_path, use_opendal):
+    # Under a base that OpenDAL displays decoded, `b%20c.txt` and `b c.txt` must
+    # still list as distinct names that each reach their own object.
+    session = LanceFileSession(
+        f"s3://{s3_bucket}/{uuid.uuid4().hex}/run~1",
+        storage_options={**CONFIG, "use_opendal": str(use_opendal).lower()},
+    )
+    source = tmp_path / "payload"
+    for name, body in [("b%20c.txt", b"percent"), ("b c.txt", b"space")]:
+        source.write_bytes(body)
+        session.upload_file(str(source), name)
+
+    listed = session.list_with_delimiter().objects
+    assert sorted(listed) == ["b c.txt", "b%20c.txt"]
+    assert sorted(session.list()) == ["b c.txt", "b%20c.txt"]
+    assert session.read_range("b%20c.txt", 0, 7) == b"percent"
+    session.delete_file("b%20c.txt")
+    assert session.list_with_delimiter().objects == ["b c.txt"]

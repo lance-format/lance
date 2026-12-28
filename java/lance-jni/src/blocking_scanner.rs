@@ -4,20 +4,23 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::arrow_compat::{widen_stream_for_java, widened_schema};
+use crate::arrow_compat::{aggregate_input, widen_stream_for_java, widened_schema};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_rust};
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
-use arrow::{ffi::FFI_ArrowSchema, ffi_stream::FFI_ArrowArrayStream};
+use arrow::ffi::FFI_ArrowSchema;
+use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_schema::{DataType, Field, SchemaRef};
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JString, JValueGen};
-use jni::sys::{JNI_TRUE, jboolean, jint};
+use jni::sys::{JNI_TRUE, jboolean, jbyteArray, jint};
 use jni::{JNIEnv, sys::jlong};
+use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::scanner::{
-    AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback,
-    ExecutionSummaryCounts, FragmentSlice, MaterializationStyle, OrderedIndexMode, Scanner,
-    SplitOptions,
+    AggregateExpr, AggregateSplitPlan, ColumnOrdering, DatasetRecordBatchStream,
+    ExecutionStatsCallback, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
+    LateMaterialization, MaterializationStyle, OrderedIndexMode, PartialScanOptions, Scanner,
+    SplitOptions, scan_partial_state_with_options,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -29,15 +32,17 @@ use lance_index::scalar::inverted::{
     },
 };
 use lance_io::ffi::to_ffi_arrow_array_stream;
+use lance_io::stream::reader_to_stream;
 use lance_linalg::distance::DistanceType;
-use lance_select::RowAddrTreeMap;
+use lance_select::{RowAddrMask, RowAddrTreeMap};
 use uuid::Uuid;
 
 use crate::{
     RT, block_on,
-    blocking_dataset::{BlockingDataset, NATIVE_DATASET},
+    blocking_dataset::{BlockingDataset, NATIVE_DATASET, clone_dataset},
+    session::session_from_java,
     traits::IntoJava,
-    utils::parse_approx_mode,
+    utils::{extract_base_store_params, extract_storage_options, parse_approx_mode},
 };
 
 #[unsafe(no_mangle)]
@@ -62,20 +67,21 @@ pub const NATIVE_SCANNER: &str = "nativeScannerHandle";
 #[derive(Clone)]
 pub struct BlockingScanner {
     pub(crate) inner: Arc<Scanner>,
-    stats: Arc<Mutex<Option<ExecutionSummaryCounts>>>,
+    stats: Option<Arc<Mutex<Option<ExecutionSummaryCounts>>>>,
 }
 
 impl BlockingScanner {
     pub fn create(mut scanner: Scanner, collect_stats: bool) -> Self {
-        let stats = Arc::new(Mutex::new(None));
-        if collect_stats {
+        let stats = collect_stats.then(|| {
+            let stats = Arc::new(Mutex::new(None));
             let stats_for_callback = stats.clone();
             let callback: ExecutionStatsCallback = Arc::new(move |counts| {
                 let mut guard = stats_for_callback.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(counts.clone());
             });
             scanner.scan_stats_callback(callback);
-        }
+            stats
+        });
 
         Self {
             inner: Arc::new(scanner),
@@ -84,8 +90,9 @@ impl BlockingScanner {
     }
 
     fn reset_stats(&self) {
-        let mut guard = self.stats.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+        if let Some(stats) = &self.stats {
+            *stats.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 
     pub fn open_stream(&self) -> Result<DatasetRecordBatchStream> {
@@ -105,7 +112,11 @@ impl BlockingScanner {
     }
 
     pub fn get_stats(&self) -> Option<ExecutionSummaryCounts> {
-        self.stats.lock().unwrap().clone()
+        self.stats
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -306,7 +317,7 @@ fn get_document_granularity(
 pub(crate) struct ScannerOptions<'a> {
     pub fragment_ids_obj: JObject<'a>,
     pub fragment_slices_obj: JObject<'a>,
-    pub physical_row_addresses_obj: JObject<'a>,
+    pub row_filters_obj: JObject<'a>,
     pub index_segments_obj: JObject<'a>,
     pub columns_obj: JObject<'a>,
     pub substrait_filter_obj: JObject<'a>,
@@ -328,6 +339,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub late_materialization_obj: JObject<'a>,
     pub column_orderings: JObject<'a>,
     pub use_scalar_index: jboolean,
+    pub scalar_index_policy: JString<'a>,
     pub ignored_scalar_indices_obj: JObject<'a>,
     pub ordered_index: JString<'a>,
     pub fast_search: jboolean,
@@ -369,16 +381,33 @@ fn parse_fragment_slices(
     })
 }
 
-fn parse_physical_row_addresses(
+fn read_row_filter(
     env: &mut JNIEnv<'_>,
-    physical_row_addresses_obj: &JObject<'_>,
-) -> Result<Option<RowAddrTreeMap>> {
-    env.get_optional(physical_row_addresses_obj, |env, byte_array_obj| {
-        let bytes = env.convert_byte_array(JByteArray::from(byte_array_obj))?;
-        RowAddrTreeMap::deserialize_from(bytes.as_slice()).map_err(|e| {
-            Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
-        })
-    })
+    filters: &JObject<'_>,
+    field: &str,
+) -> Result<Option<Vec<u8>>> {
+    let bytes = env.get_field(filters, field, "[B")?.l()?;
+    if bytes.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(env.convert_byte_array(JByteArray::from(bytes))?))
+}
+
+pub(crate) fn read_column_orderings(
+    env: &mut JNIEnv,
+    orderings: &JObject,
+) -> Result<Vec<ColumnOrdering>> {
+    let list = env.get_list(orderings)?;
+    let mut keys = Vec::with_capacity(list.size(env)? as usize);
+    let mut iter = list.iter(env)?;
+    while let Some(key) = iter.next(env)? {
+        keys.push(ColumnOrdering {
+            column_name: env.get_string_from_method(&key, "getColumnName")?,
+            nulls_first: env.get_boolean_from_method(&key, "isNullFirst")?,
+            ascending: env.get_boolean_from_method(&key, "isAscending")?,
+        });
+    }
+    Ok(keys)
 }
 
 pub(crate) fn get_ordered_index_mode(env: &mut JNIEnv, name: &JString) -> Result<OrderedIndexMode> {
@@ -413,8 +442,8 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     let fragment_slices = parse_fragment_slices(env, &options.fragment_slices_obj)?;
-    let physical_row_addresses =
-        parse_physical_row_addresses(env, &options.physical_row_addresses_obj)?;
+    let filters = &options.row_filters_obj;
+    let physical_row_addresses = read_row_filter(env, filters, "physicalRowAddresses")?;
     if fragment_slices.is_some() && physical_row_addresses.is_some() {
         return Err(Error::input_error(
             "Cannot set both fragmentSlices and physicalRowAddresses".to_string(),
@@ -423,8 +452,16 @@ pub(crate) fn build_scanner_with_options<'a>(
     if let Some(slices) = fragment_slices {
         block_on(scanner.with_fragment_slices(&slices))?;
     }
-    if let Some(rows) = physical_row_addresses {
+    if let Some(bytes) = physical_row_addresses {
+        let rows = RowAddrTreeMap::deserialize_from(bytes.as_slice()).map_err(|e| {
+            Error::input_error(format!("Failed to deserialize physicalRowAddresses: {e}"))
+        })?;
         scanner.with_physical_row_addr_prefilter(rows);
+    }
+    let allow = read_row_filter(env, filters, "rowIdAllowlist")?;
+    let block = read_row_filter(env, filters, "rowIdBlocklist")?;
+    if let Some(mask) = RowAddrMask::from_serialized_parts(allow.as_deref(), block.as_deref())? {
+        scanner.with_row_id_prefilter(mask);
     }
 
     env.get_optional(&options.index_segments_obj, |env, java_segments| {
@@ -493,6 +530,8 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     scanner.use_scalar_index(options.use_scalar_index == JNI_TRUE);
+    let policy: String = env.get_string(&options.scalar_index_policy)?.into();
+    scanner.scalar_index_policy(policy.parse()?);
     if let Some(ignored_scalar_indices) =
         env.get_strings_opt(&options.ignored_scalar_indices_obj)?
     {
@@ -670,21 +709,7 @@ pub(crate) fn build_scanner_with_options<'a>(
     })?;
 
     env.get_optional(&options.column_orderings, |env, java_obj| {
-        let list = env.get_list(&java_obj)?;
-        let mut iter = list.iter(env)?;
-        let mut results = Vec::with_capacity(list.size(env)? as usize);
-        while let Some(elem) = iter.next(env)? {
-            let column_name = env.get_string_from_method(&elem, "getColumnName")?;
-            let nulls_first = env.get_boolean_from_method(&elem, "isNullFirst")?;
-            let ascending = env.get_boolean_from_method(&elem, "isAscending")?;
-            let col_order = ColumnOrdering {
-                ascending,
-                nulls_first,
-                column_name,
-            };
-            results.push(col_order)
-        }
-        scanner.order_by(Some(results))?;
+        scanner.order_by(Some(read_column_orderings(env, &java_obj)?))?;
         Ok(())
     })?;
 
@@ -716,7 +741,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,    // Optional<List<Integer>>
     fragment_slices_obj: JObject<'local>, // Optional<List<FragmentSlice>>
-    physical_row_addresses_obj: JObject<'local>, // Optional<byte[]>
+    row_filters_obj: JObject<'local>,     // ScanOptions.RowFilters
     index_segments_obj: JObject<'local>,  // Optional<List<UUID>>
     columns_obj: JObject<'local>,         // Optional<List<String>>
     substrait_filter_obj: JObject<'local>, // Optional<ByteBuffer>
@@ -738,14 +763,15 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     late_materialization_obj: JObject<'local>, // Optional<MaterializationStyle>
     column_orderings: JObject<'local>,    // Optional<List<ColumnOrdering>>
     use_scalar_index: jboolean,           // boolean
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>, // Optional<List<String>>
-    ordered_index: JString<'local>,       // String
-    fast_search: jboolean,                // boolean
-    substrait_aggregate_obj: JObject<'local>, // Optional<ByteBuffer>
-    collect_stats: jboolean,              // boolean
-    include_deleted_rows: jboolean,       // boolean
-    strict_batch_size: jboolean,          // boolean
-    disable_scoring_autoprojection: jboolean, // boolean
+    ordered_index: JString<'local>,              // String
+    fast_search: jboolean,                       // boolean
+    substrait_aggregate_obj: JObject<'local>,    // Optional<ByteBuffer>
+    collect_stats: jboolean,                     // boolean
+    include_deleted_rows: jboolean,              // boolean
+    strict_batch_size: jboolean,                 // boolean
+    disable_scoring_autoprojection: jboolean,    // boolean
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -754,7 +780,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             jdataset,
             fragment_ids_obj,
             fragment_slices_obj,
-            physical_row_addresses_obj,
+            row_filters_obj,
             index_segments_obj,
             columns_obj,
             substrait_filter_obj,
@@ -776,6 +802,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
+            scalar_index_policy,
             ignored_scalar_indices_obj,
             ordered_index,
             fast_search,
@@ -794,7 +821,7 @@ fn inner_create_scanner<'local>(
     jdataset: JObject<'local>,
     fragment_ids_obj: JObject<'local>,
     fragment_slices_obj: JObject<'local>,
-    physical_row_addresses_obj: JObject<'local>,
+    row_filters_obj: JObject<'local>,
     index_segments_obj: JObject<'local>,
     columns_obj: JObject<'local>,
     substrait_filter_obj: JObject<'local>,
@@ -816,6 +843,7 @@ fn inner_create_scanner<'local>(
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
+    scalar_index_policy: JString<'local>,
     ignored_scalar_indices_obj: JObject<'local>,
     ordered_index: JString<'local>,
     fast_search: jboolean,
@@ -833,7 +861,7 @@ fn inner_create_scanner<'local>(
     let options = ScannerOptions {
         fragment_ids_obj,
         fragment_slices_obj,
-        physical_row_addresses_obj,
+        row_filters_obj,
         index_segments_obj,
         columns_obj,
         substrait_filter_obj,
@@ -855,6 +883,7 @@ fn inner_create_scanner<'local>(
         late_materialization_obj,
         column_orderings,
         use_scalar_index,
+        scalar_index_policy,
         ignored_scalar_indices_obj,
         ordered_index,
         fast_search,
@@ -925,6 +954,12 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_openStream(
 }
 
 fn inner_open_stream(env: &mut JNIEnv, j_scanner: JObject, stream_addr: jlong) -> Result<()> {
+    check_output_stream(stream_addr)?;
+    let scanner = scanner_ref(env, j_scanner)?;
+    export_stream(scanner.open_stream()?, stream_addr)
+}
+
+fn check_output_stream(stream_addr: jlong) -> Result<()> {
     if stream_addr == 0 {
         return Err(Error::input_error(
             "ArrowArrayStream address must not be null".to_string(),
@@ -957,11 +992,10 @@ fn inner_open_stream(env: &mut JNIEnv, j_scanner: JObject, stream_addr: jlong) -
         ));
     }
 
-    let record_batch_stream = {
-        let scanner_guard =
-            unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
-        scanner_guard.open_stream()?
-    };
+    Ok(())
+}
+
+fn export_stream(record_batch_stream: DatasetRecordBatchStream, stream_addr: jlong) -> Result<()> {
     let ffi_stream = to_ffi_arrow_array_stream(
         widen_stream_for_java(record_batch_stream),
         RT.handle().clone(),
@@ -988,7 +1022,11 @@ fn inner_import_ffi_schema(env: &mut JNIEnv, j_scanner: JObject, schema_addr: jl
             unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
         scanner_guard.schema()?
     };
-    // Describes the stream from `openStream`, so it carries the same widening.
+    export_schema(schema, schema_addr)
+}
+
+fn export_schema(schema: SchemaRef, schema_addr: jlong) -> Result<()> {
+    // Schema and stream must expose the same decimal widths to Java.
     let schema = widened_schema(&schema).unwrap_or(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(&*schema)?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
@@ -1010,30 +1048,40 @@ fn inner_count_rows(env: &mut JNIEnv, j_scanner: JObject) -> Result<u64> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplits<'local>(
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanSplitsWithOptions<'local>(
     mut env: JNIEnv<'local>,
     j_scanner: JObject<'local>,
-    max_rows: JObject<'local>,
-    max_bytes: JObject<'local>,
+    options: JObject<'local>,
 ) -> JLongArray<'local> {
     ok_or_throw_with_return!(
         env,
-        inner_plan_splits(&mut env, j_scanner, max_rows, max_bytes),
+        inner_plan_splits(&mut env, j_scanner, options),
         JLongArray::default()
     )
 }
 
-/// Each split crosses as its slice count followed by one (fragment ID, row
-/// offset, row count) triple per slice, so a plan of many slices costs one
-/// JNI call.
 fn inner_plan_splits<'local>(
     env: &mut JNIEnv<'local>,
     j_scanner: JObject,
-    max_rows: JObject,
-    max_bytes: JObject,
+    options: JObject,
 ) -> Result<JLongArray<'local>> {
-    let mut cap = |name: &str, obj: &JObject| -> Result<Option<u64>> {
-        env.get_long_opt(obj)?
+    let (options, policy) = split_options(env, &options)?;
+    let scanner = scanner_ref(env, j_scanner)?;
+    let splits = block_on(scanner.inner.plan_splits_by_index(&options, &policy))?;
+    pack_splits(env, &splits)
+}
+
+fn scanner_ref(env: &mut JNIEnv, j_scanner: JObject) -> Result<BlockingScanner> {
+    // SAFETY: the Java scanner holds its read lock and has checked the handle.
+    // Drop the field guard before running the scan or calling back into Java.
+    let scanner =
+        unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
+    Ok(scanner.clone())
+}
+
+fn split_options(env: &mut JNIEnv, options: &JObject) -> Result<(SplitOptions, IndexSplitPolicy)> {
+    let mut cap = |name: &str, getter: &str| -> Result<Option<u64>> {
+        env.get_optional_i64_from_method(options, getter)?
             .map(|value| {
                 u64::try_from(value).map_err(|_| {
                     Error::input_error(format!(
@@ -1043,19 +1091,33 @@ fn inner_plan_splits<'local>(
             })
             .transpose()
     };
-    let options = SplitOptions {
-        max_rows: cap("maxRows", &max_rows)?,
-        max_bytes: cap("maxBytes", &max_bytes)?,
+    let limits = SplitOptions {
+        max_rows: cap("maxRows", "getMaxRows")?,
+        max_bytes: cap("maxBytes", "getMaxBytes")?,
     };
-    let scanner = {
-        // SAFETY: createScanner stores a BlockingScanner in this field, and planSplits holds
-        // the scanner's read lock after checking the handle, so close() cannot free it here.
-        let scanner_guard =
-            unsafe { env.get_rust_field::<_, _, BlockingScanner>(j_scanner, NATIVE_SCANNER) }?;
-        scanner_guard.inner.clone()
-    };
-    let splits = block_on(scanner.plan_splits(&options))?;
+    let mut policy = IndexSplitPolicy::default();
+    if let Some(limit) = cap("indexedMaxFragments", "getIndexedMaxFragments")? {
+        policy = policy.with_indexed_max_fragments(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxFragments", "getUnindexedMaxFragments")? {
+        policy = policy.with_unindexed_max_fragments(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxRows", "getUnindexedMaxRows")? {
+        policy = policy.with_unindexed_max_rows(limit);
+    }
+    if let Some(limit) = cap("unindexedMaxBytes", "getUnindexedMaxBytes")? {
+        policy = policy.with_unindexed_max_bytes(limit);
+    }
+    Ok((limits, policy))
+}
 
+/// Each split crosses as its slice count followed by one (fragment ID, row
+/// offset, row count) triple per slice, so a plan of many slices costs one
+/// JNI call.
+fn pack_splits<'local>(
+    env: &mut JNIEnv<'local>,
+    splits: &[Vec<FragmentSlice>],
+) -> Result<JLongArray<'local>> {
     let slice_count: usize = splits.iter().map(Vec::len).sum();
     let len = slice_count
         .checked_mul(3)
@@ -1070,7 +1132,7 @@ fn inner_plan_splits<'local>(
             ))
         })?;
     let mut plan = Vec::with_capacity(len as usize);
-    for split in &splits {
+    for split in splits {
         plan.push(split.len() as i64);
         for slice in split {
             // Offsets and counts stay within a fragment's u32 row address space.
@@ -1084,6 +1146,219 @@ fn inner_plan_splits<'local>(
     let array = env.new_long_array(len)?;
     env.set_long_array_region(&array, 0, &plan)?;
     Ok(array)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativePlanAggregateSplitsWithOptions<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    j_scanner: JObject<'local>,
+    allocator: JObject<'local>,
+    options: JObject<'local>,
+) -> JObject<'local> {
+    let result = (|| -> Result<_> {
+        let (options, policy) = split_options(&mut env, &options)?;
+        let scanner = scanner_ref(&mut env, j_scanner)?;
+        // Coordinator work must not overwrite the last worker's scan statistics.
+        let mut planner = scanner.inner;
+        if scanner.stats.is_some() {
+            Arc::make_mut(&mut planner).scan_stats_callback(Arc::new(|_| {}));
+        }
+        let plan = block_on(planner.plan_aggregate_splits_by_index(&options, &policy))?;
+        let assignments = pack_splits(&mut env, plan.splits())?;
+        let obj = env.new_object(
+            "org/lance/ipc/AggregateSplitPlan",
+            "(Lorg/apache/arrow/memory/BufferAllocator;[J)V",
+            &[(&allocator).into(), (&assignments).into()],
+        )?;
+        // SAFETY: publish the handle only after Java has decoded all assignments.
+        // AggregateSplitPlan.close takes the same type exactly once.
+        unsafe { env.set_rust_field(&obj, NATIVE_PLAN, Arc::new(plan)) }?;
+        Ok(obj)
+    })();
+    ok_or_throw_with_return!(env, result, JObject::null())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativeExecuteAggregateSplit(
+    mut env: JNIEnv,
+    j_scanner: JObject,
+    j_split: JObject,
+    stream_addr: jlong,
+) {
+    let result = (|| -> Result<()> {
+        check_output_stream(stream_addr)?;
+        let split = parse_fragment_slices(&mut env, &j_split)?
+            .ok_or_else(|| Error::input_error("split is required".into()))?;
+        let scanner = scanner_ref(&mut env, j_scanner)?;
+        scanner.reset_stats();
+        let stream = block_on(scanner.inner.execute_aggregate_split(&split))?;
+        export_stream(stream, stream_addr)
+    })();
+    ok_or_throw_without_return!(env, result);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeSerializePartialState(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    j_slices: JObject,
+) -> jbyteArray {
+    let result = (|| -> Result<jbyteArray> {
+        let slices = parse_fragment_slices(&mut env, &j_slices)?
+            .ok_or_else(|| Error::input_error("slices is required".into()))?;
+        let dataset = clone_dataset(&mut env, &java_dataset)?;
+        let state = dataset.inner.serialize_partial_state(&slices)?;
+        Ok(env.byte_array_from_slice(&state)?.into_raw())
+    })();
+    ok_or_throw_with_return!(env, result, std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativeScanPartialState(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    state: JByteArray,
+    columns: JObject,           // List<String>
+    filter: JObject,            // Optional<String>
+    storage_options: JObject,   // Map<String, String>
+    base_store_params: JObject, // Map<String, Map<String, String>>
+    session: JObject,           // Session, null for none
+    options: JObject,           // PartialScanOptions
+    stream_addr: jlong,
+) {
+    let result = (|| -> Result<()> {
+        check_output_stream(stream_addr)?;
+        let uri: String = env.get_string(&uri)?.into();
+        let state = env.convert_byte_array(&state)?;
+        let columns = env.get_strings(&columns)?;
+        let filter = env.get_string_opt(&filter)?;
+        let storage_options = extract_storage_options(&mut env, &storage_options)?;
+        let mut builder = DatasetBuilder::from_uri(&uri);
+        if !storage_options.is_empty() {
+            builder = builder.with_storage_options(storage_options);
+        }
+        for (base_path, store_params) in extract_base_store_params(&mut env, &base_store_params)? {
+            builder = builder.with_base_store_params(base_path, store_params);
+        }
+        if let Some(session) = session_from_java(&mut env, &session)? {
+            builder = builder.with_session(session);
+        }
+        let options = partial_scan_options(&mut env, &options)?;
+        let stream = block_on(scan_partial_state_with_options(
+            builder,
+            &state,
+            &columns,
+            filter.as_deref(),
+            &options,
+        ))
+        .map_err(|error| match error.find_root() {
+            // The core reports a protobuf error in the embedded manifest as an IO error.
+            lance::Error::IO { source, .. } if source.is::<prost::DecodeError>() => {
+                Error::input_error(error.to_string())
+            }
+            _ => Error::from(error),
+        })?;
+        export_stream(stream, stream_addr)
+    })();
+    ok_or_throw_without_return!(env, result);
+}
+
+fn partial_scan_options(env: &mut JNIEnv, options: &JObject) -> Result<PartialScanOptions> {
+    let late_materialization =
+        env.get_optional_from_method(options, "getLateMaterialization", |env, style| {
+            let style_name = env.get_string_from_method(&style, "toRustString")?;
+            Ok(match style_name.as_str() {
+                "heuristic" => None,
+                "all_early" => Some(LateMaterialization::None),
+                "all_late" => Some(LateMaterialization::All),
+                "all_early_except" => Some(LateMaterialization::Columns(import_vec_from_method(
+                    env,
+                    &style,
+                    "getColumns",
+                    |env, column| Ok(env.get_string(&JString::from(column))?.into()),
+                )?)),
+                other => {
+                    return Err(Error::input_error(format!(
+                        "Unsupported materialization style: {other}"
+                    )));
+                }
+            })
+        })?;
+    Ok(PartialScanOptions {
+        batch_size: env.get_optional_long_from_method(options, "getBatchSize")?,
+        batch_readahead: env.get_optional_usize_from_method(options, "getBatchReadahead")?,
+        fragment_readahead: env.get_optional_usize_from_method(options, "getFragmentReadahead")?,
+        io_buffer_size: env.get_optional_u64_from_method(options, "getIoBufferSize")?,
+        late_materialization: late_materialization.flatten(),
+        ..Default::default()
+    })
+}
+
+const NATIVE_PLAN: &str = "nativePlanHandle";
+
+fn aggregate_plan(env: &mut JNIEnv, obj: JObject) -> Result<Arc<AggregateSplitPlan>> {
+    // SAFETY: the Java monitor or an active merge keeps this handle alive.
+    let plan = unsafe { env.get_rust_field::<_, _, Arc<AggregateSplitPlan>>(obj, NATIVE_PLAN) }?;
+    Ok(plan.clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_AggregateSplitPlan_nativePartialSchema(
+    mut env: JNIEnv,
+    obj: JObject,
+    schema_addr: jlong,
+) {
+    let result = aggregate_plan(&mut env, obj)
+        .and_then(|plan| export_schema(plan.partial_schema(), schema_addr));
+    ok_or_throw_without_return!(env, result);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_AggregateSplitPlan_nativeMerge(
+    mut env: JNIEnv,
+    obj: JObject,
+    input_addr: jlong,
+    output_addr: jlong,
+) {
+    let result = (|| -> Result<()> {
+        check_output_stream(output_addr)?;
+        let plan = aggregate_plan(&mut env, obj)?;
+        if input_addr == 0 {
+            return Err(Error::input_error(
+                "Missing aggregate split input stream".into(),
+            ));
+        }
+        let ptr = input_addr as *mut FFI_ArrowArrayStream;
+        // SAFETY: merge exports into a private ArrowBuf. Move its possibly
+        // unaligned stream to Rust and clear Java's copy before any fallible step.
+        let input = unsafe {
+            let input = std::ptr::read_unaligned(ptr);
+            std::ptr::write_unaligned(ptr, FFI_ArrowArrayStream::empty());
+            input
+        };
+        let reader = ArrowArrayStreamReader::try_new(input).map_err(|err| {
+            Error::io_error(format!("Cannot import aggregate split input: {err}"))
+        })?;
+        let partials = aggregate_input(reader, plan.partial_schema())?;
+        let stream = block_on(async { plan.merge(reader_to_stream(partials)) })?;
+        export_stream(stream, output_addr)
+    })();
+    ok_or_throw_without_return!(env, result);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_AggregateSplitPlan_nativeClose(
+    mut env: JNIEnv,
+    obj: JObject,
+) {
+    // SAFETY: Java serializes close and waits for merges to acquire their own state.
+    let result: Result<Arc<AggregateSplitPlan>> =
+        unsafe { env.take_rust_field(obj, NATIVE_PLAN) }.map_err(Into::into);
+    ok_or_throw_without_return!(env, result);
 }
 
 const SCAN_STATS_CLASS: &str = "org/lance/ipc/ScanStats";
@@ -1152,9 +1427,22 @@ fn inner_serialize_row_addresses<'local>(
         env.get_long_array_region(&jaddresses, 0, &mut addrs)?;
     }
     let rows = RowAddrTreeMap::from_iter(addrs.into_iter().map(|addr| addr as u64));
-    let mut buf = Vec::new();
+    let size = rows.serialized_size();
+    check_row_filter_size(size)?;
+    let mut buf = Vec::with_capacity(size);
     rows.serialize_into(&mut buf)?;
     Ok(env.byte_array_from_slice(&buf)?)
+}
+
+// A sparse set can expand beyond a Java array even when the input long[] fits.
+fn check_row_filter_size(size: usize) -> Result<()> {
+    if size > jint::MAX as usize {
+        return Err(Error::input_error(format!(
+            "Serialized row filter size {size} exceeds the Java byte array limit of {} bytes",
+            jint::MAX
+        )));
+    }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]
@@ -1179,4 +1467,11 @@ fn inner_get_stats<'local>(
         Some(stats) => (&stats).into_java(env),
         None => Ok(JObject::null()),
     }
+}
+
+#[test]
+fn row_filter_must_fit_in_a_java_byte_array() {
+    let limit = jint::MAX as usize;
+    assert!(check_row_filter_size(limit).is_ok());
+    assert!(check_row_filter_size(limit + 1).is_err());
 }

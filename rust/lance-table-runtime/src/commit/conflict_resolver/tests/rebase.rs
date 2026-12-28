@@ -196,7 +196,7 @@ async fn test_conflicting_rebase(
 
     let affected_rows = RowAddrTreeMap::from_iter([0]);
 
-    dataset.state.object_store.as_ref().io_stats_incremental(); // reset
+    dataset.state.storage.as_ref().io_stats_incremental(); // reset
     let mut rebase = TransactionRebase::try_new_with_inserted_row_count(
         &dataset,
         txn.clone(),
@@ -206,7 +206,7 @@ async fn test_conflicting_rebase(
     .await
     .unwrap();
 
-    let io_stats = dataset.state.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset.state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
     assert_io_eq!(io_stats, write_iops, 0);
 
@@ -228,16 +228,27 @@ async fn test_conflicting_rebase(
         vec![(0, true)],
     );
 
-    let io_stats = dataset.state.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset.state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
     assert_io_eq!(io_stats, write_iops, 0);
 
     let res = rebase.finish(&latest_dataset).await;
-    assert!(matches!(res, Err(Error::RetryableCommitConflict { .. })));
 
-    let io_stats = dataset.state.object_store.as_ref().io_stats_incremental();
+    let io_stats = dataset.state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0, "deletion file should be cached");
-    assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
+    if ours == "delete_partial" && other == "delete_partial" {
+        // Both deletes target the same row: the deletion vectors union instead
+        // of forcing a retry (#6149).
+        let rebased = res.unwrap();
+        assert_eq!(rebased.read_version, latest_dataset.manifest.version);
+        assert!(
+            io_stats.write_iops > 0,
+            "the merged deletion file is written"
+        );
+    } else {
+        assert!(matches!(res, Err(Error::RetryableCommitConflict { .. })));
+        assert_io_eq!(io_stats, write_iops, 0, "failed before writing");
+    }
 }
 
 /// How a concurrent Merge differs from the state an Update read.
@@ -478,6 +489,7 @@ fn update_over_additive_merge(#[case] change: MergeChange, #[case] lands: bool) 
         read_schema: (!matches!(change, MergeChange::NoReadSchema)).then_some(read_schema),
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let merge = Transaction::new_from_version(
         1,

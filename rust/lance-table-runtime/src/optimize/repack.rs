@@ -610,7 +610,7 @@ pub async fn execute_repack_plan_with_output_bases(
             base_id,
             TargetBaseInfo {
                 base_id,
-                object_store: snapshot.object_store(Some(base_id)).await?,
+                storage: snapshot.storage(Some(base_id)).await?,
                 base_dir: base.extract_path(snapshot.state.session.store_registry())?,
                 is_dataset_root: base.is_dataset_root,
             },
@@ -839,7 +839,7 @@ async fn discard(
         ..Fragment::new(fragment_id)
     };
     cleanup_data_fragments(
-        &dataset.state.object_store,
+        &dataset.state.storage,
         &dataset.state.base,
         target_bases,
         &[partial],
@@ -860,11 +860,7 @@ fn task_read_config(
         get_default_io_buffer_size_override()
             .or_else(|| constrained_policy.map(|policy| policy.io_buffer_bytes))
     });
-    let mut config = with_io_schedulers(
-        FragReadConfig::default(),
-        &table.state.object_store,
-        io_buffer,
-    );
+    let mut config = with_io_schedulers(FragReadConfig::default(), &table.state.storage, io_buffer);
     if let Some(file_options) = table.file_reader_options() {
         config = config.with_file_reader_options(file_options.clone());
     }

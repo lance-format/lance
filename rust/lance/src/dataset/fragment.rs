@@ -38,7 +38,7 @@ use roaring::RoaringBitmap;
 use self::write::FragmentCreateBuilder;
 
 use super::hash_joiner::HashJoiner;
-use super::scanner::Scanner;
+use super::scanner::{DecodedColumnWidths, Scanner};
 use super::updater::Updater;
 use super::write::seeds::LanceWriteSeedHook;
 use super::{NewColumnTransform, WriteParams, schema_evolution, versions};
@@ -131,6 +131,27 @@ impl FileFragment {
         Self { dataset, core }
     }
 
+    /// Returns full-file decoded bytes per row for matching fields in this fragment.
+    /// Only immediately available in-memory measurements are included. A partial
+    /// read, cache miss or async-only cache yields no entry for that field.
+    /// This never opens a file or performs I/O. Reuse the result as a hint only
+    /// for reads of the same fragment and projection.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset) {
+    /// if let Some(fragment) = dataset.get_fragment(0) {
+    ///     let widths = fragment.cached_decoded_column_widths(dataset.schema());
+    ///     if let Some(field) = dataset.schema().field("payload") {
+    ///         let bytes_per_row = widths.get(field);
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn cached_decoded_column_widths(&self, projection: &Schema) -> DecodedColumnWidths {
+        self.core.cached_decoded_column_widths(projection)
+    }
+
     pub(super) fn as_runtime(&self) -> &lance_table_runtime::FileFragment {
         &self.core
     }
@@ -179,8 +200,7 @@ impl FileFragment {
     ) -> Result<Fragment> {
         let filepath = dataset.data_dir().join(filename);
         let file_version =
-            determine_file_version(dataset.table_state.object_store.as_ref(), &filepath, None)
-                .await?;
+            determine_file_version(dataset.table_state.storage.as_ref(), &filepath, None).await?;
 
         super::versions::create_fragment_from_file(
             file_version,
@@ -217,8 +237,8 @@ impl FileFragment {
         // determine the column offsets
         let mut frag = Fragment::new(fragment_id as u64);
         let scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+            dataset.table_state.storage.clone(),
+            SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
         );
         let file_scheduler = scheduler
             .open_file(&filepath, &CachedFileSize::unknown())
@@ -230,7 +250,7 @@ impl FileFragment {
             &dataset
                 .table_state
                 .metadata_cache
-                .file_metadata_cache(&filepath),
+                .data_file_metadata_cache(&dataset.table_state.storage.store_prefix, &filepath),
             dataset
                 .table_state
                 .file_reader_options
@@ -296,8 +316,8 @@ impl FileFragment {
             return Ok(totals);
         }
         let scan_scheduler = ScanScheduler::new(
-            self.dataset.table_state.object_store.clone(),
-            SchedulerConfig::max_bandwidth(self.dataset.table_state.object_store.as_ref()),
+            self.dataset.table_state.storage.clone(),
+            SchedulerConfig::max_bandwidth(self.dataset.table_state.storage.as_ref()),
         );
         let pairs = self
             .storage_stats_with(self.dataset.schema(), scan_scheduler)
@@ -549,6 +569,8 @@ impl FileFragment {
     /// The projection may include the `_rowid` and `_rowaddr` system columns
     /// (for example from [`Schema::project_preserve_system_columns`]). They
     /// are returned in the order they appear in the projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn take(&self, indices: &[u32], projection: &Schema) -> Result<RecordBatch> {
         self.core.take(indices, projection).await
     }
@@ -731,6 +753,38 @@ impl FileFragment {
             .lance_file_format();
         self.updater_with_version(columns, schemas, batch_size, blob_handling, write_version)
             .await
+    }
+
+    pub(crate) async fn updater_with_read_config<T: AsRef<str>>(
+        &self,
+        columns: Option<&[T]>,
+        schemas: Option<(Schema, Schema)>,
+        batch_size: Option<u32>,
+        blob_handling: Option<BlobHandling>,
+        read_config: FragReadConfig,
+    ) -> Result<Updater> {
+        let write_version = self
+            .dataset
+            .manifest
+            .data_storage_format
+            .lance_file_format();
+        let updater = Box::pin(self.core.updater_with_version_and_budget(
+            columns,
+            schemas,
+            batch_size,
+            blob_handling,
+            write_version,
+            || super::scanner::get_default_batch_size().unwrap_or(1024),
+            read_config,
+            None,
+            None,
+        ))
+        .await?;
+        let hook = Arc::new(LanceWriteSeedHook::new(self.dataset.session.clone()));
+        Ok(Updater::from_runtime(
+            self.clone(),
+            updater.with_seed_hook(hook),
+        ))
     }
 
     pub(crate) async fn updater_with_version<T: AsRef<str>>(
@@ -1005,6 +1059,12 @@ impl FileFragment {
     /// This is the fragment-level version of [`Dataset::add_columns`].
     /// Call [`Self::add_columns_with_cleanup`] when the resulting files will be
     /// committed by a separate fallible operation and explicit cleanup is needed.
+    ///
+    /// A child added to a stored `list<struct>` column needs lists of the same
+    /// length as the stored lists in every row. A child added to a stored struct must
+    /// not leave a row without a value for a required field: see
+    /// [`Dataset::add_columns`]. Otherwise this returns an invalid input error and the
+    /// new data file is removed.
     pub async fn add_columns(
         &self,
         transforms: NewColumnTransform,
@@ -1428,7 +1488,7 @@ pub(crate) mod tests {
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_file::versions::v1::reader::FileReader as V1FileReader;
     use lance_file::writer::FileWriterOptions;
-    use lance_io::{assert_io_eq, assert_io_lt, object_store::ObjectStore};
+    use lance_io::{assert_io_eq, assert_io_lt, storage::Storage};
     use lance_table::format::DeletionFile;
     use pretty_assertions::assert_eq;
     use rstest::rstest;
@@ -1525,8 +1585,8 @@ pub(crate) mod tests {
         use std::sync::Arc;
 
         use arrow_array::{
-            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
-            StructArray, UInt64Array,
+            Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+            RecordBatchIterator, StringArray, StructArray, UInt64Array,
         };
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -1535,13 +1595,14 @@ pub(crate) mod tests {
         use lance_core::utils::tempfile::TempStrDir;
         use lance_file::version::LanceFileVersion;
         use lance_file::writer::FileWriterOptions;
-        use lance_io::object_store::ObjectStoreParams;
         use lance_io::read_budget::QueryId;
         use lance_io::scheduler::IoStats;
+        use lance_io::storage::Path;
+        use lance_io::storage::StorageParams;
         use lance_io::utils::CachedFileSize;
+        use lance_io::utils::tracking_store::IoRequestRecord;
         use lance_table::format::DataFile;
         use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-        use object_store::path::Path;
         use roaring::RoaringBitmap;
         use rstest::rstest;
 
@@ -1613,12 +1674,7 @@ pub(crate) mod tests {
             // The manifest records the bare filename; only the physical write is
             // data-dir qualified.
             let path = dataset.data_dir().join(filename.as_str());
-            let obj_writer = dataset
-                .table_state
-                .object_store
-                .create(&path)
-                .await
-                .unwrap();
+            let obj_writer = dataset.table_state.storage.create(&path).await.unwrap();
             let file_version = version.resolve();
             let mut writer = lance_file::versions::create_writer(
                 file_version,
@@ -2245,7 +2301,7 @@ pub(crate) mod tests {
                 version,
             )
             .await;
-            let store = &dataset.table_state.object_store;
+            let store = &dataset.table_state.storage;
             let reused_path = dataset.data_dir().join("reused.lance");
             let file_size = store.size(&reused_path).await.unwrap();
             store
@@ -2259,7 +2315,7 @@ pub(crate) mod tests {
             const BLOCK_SIZE: usize = 64 * 1024;
             assert!(file_size < BLOCK_SIZE as u64);
             let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
-                .with_store_params(ObjectStoreParams {
+                .with_store_params(StorageParams {
                     block_size: Some(BLOCK_SIZE),
                     ..Default::default()
                 })
@@ -2274,7 +2330,7 @@ pub(crate) mod tests {
                 .open(&projection, FragReadConfig::default())
                 .await
                 .unwrap();
-            let store = &dataset.table_state.object_store;
+            let store = &dataset.table_state.storage;
             store.io_stats_incremental();
 
             let first = reader.estimate_read(Arc::from([1..2])).await.unwrap();
@@ -2304,6 +2360,7 @@ pub(crate) mod tests {
             // Read through the same fragment context with a fresh recorder for
             // the unit. Compare the charge with the same base read before the
             // overlay existed, and check that it did not repeat the footer I/O.
+            // Offset 3 is uncovered, so the unit still reads the base column.
             let base = dataset.checkout_version(base_version).await.unwrap();
             let base_reader = base
                 .get_fragment(0)
@@ -2314,7 +2371,7 @@ pub(crate) mod tests {
             let base_stats = IoStats::new();
             base_reader
                 .with_io_stats(base_stats.recorder())
-                .take_range(4..5, 1)
+                .take_range(3..5, 2)
                 .await
                 .unwrap()
                 .buffered(1)
@@ -2326,14 +2383,14 @@ pub(crate) mod tests {
             let unit_stats = IoStats::new();
             let batches = reader
                 .with_io_stats(unit_stats.recorder())
-                .take_range(4..5, 1)
+                .take_range(3..5, 2)
                 .await
                 .unwrap()
                 .buffered(1)
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
-            assert_eq!(col(&batches[0], "val").values(), &[400]);
+            assert_eq!(col(&batches[0], "val").values(), &[30, 400]);
             assert!(unit_stats.snapshot().bytes_read > base_stats.snapshot().bytes_read);
             let requests = store.io_stats_incremental().requests;
             let payload: Vec<_> = requests
@@ -2404,9 +2461,9 @@ pub(crate) mod tests {
             let val_only = dataset.schema().project_by_ids(&[1], true);
 
             // Measure only the reads that resolve the take.
-            dataset.table_state.object_store.io_stats_incremental();
+            dataset.table_state.storage.io_stats_incremental();
             let batch = frag.take(&[0, 1], &val_only).await.unwrap();
-            let io = dataset.table_state.object_store.io_stats_incremental();
+            let io = dataset.table_state.storage.io_stats_incremental();
 
             // The overlay's `val` column alone is N*4 bytes; resolving two adjacent
             // offsets must read only a small fraction of it.
@@ -2423,6 +2480,169 @@ pub(crate) mod tests {
             let val = col(&batch, "val");
             assert_eq!(val.value(0), values[0]);
             assert_eq!(val.value(1), values[1]);
+        }
+
+        /// Rows whose projected column overlays fully cover must not read that
+        /// column from the base data file. The base value is always replaced, and
+        /// reading it cost one object-store request per scattered taken row.
+        #[rstest]
+        #[tokio::test]
+        async fn test_fully_overlaid_column_skips_base_read(
+            #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
+        ) {
+            const N: u32 = 4096;
+            const DIM: i32 = 32;
+            let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+            let emb = |offsets: &[u32], add: f32| -> ArrayRef {
+                let values = offsets
+                    .iter()
+                    .flat_map(|&offset| std::iter::repeat_n(offset as f32 + add, DIM as usize))
+                    .collect::<Vec<_>>();
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        item.clone(),
+                        DIM,
+                        Arc::new(Float32Array::from(values)),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            };
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int32, true),
+                ArrowField::new("emb", DataType::FixedSizeList(item.clone(), DIM), true),
+            ]));
+            let all = (0..N).collect::<Vec<_>>();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from_iter_values(0..N as i32)),
+                    emb(&all, 0.0),
+                ],
+            )
+            .unwrap();
+            let write_params = WriteParams {
+                max_rows_per_file: N as usize,
+                data_storage_version: Some(version),
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
+            let mut dataset = Dataset::write(reader, "memory://", Some(write_params))
+                .await
+                .unwrap();
+            dataset.delete("id = 70").await.unwrap();
+            // Together the overlays cover offsets 0..3072; the newer wins on 1024..2048.
+            let older = (0..2048).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "older",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(older.iter().copied())),
+                vec![emb(&older, 10_000.0)],
+                version,
+            )
+            .await;
+            let newer = (1024..3072).collect::<Vec<_>>();
+            let dataset = commit_overlay(
+                dataset,
+                "newer",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap(newer.iter().copied())),
+                vec![emb(&newer, 20_000.0)],
+                version,
+            )
+            .await;
+
+            let frag = dataset.get_fragment(0).unwrap();
+            let base_files = frag
+                .metadata()
+                .files
+                .iter()
+                .map(|file| file.path.clone())
+                .collect::<Vec<_>>();
+            let base_requests = |requests: &[IoRequestRecord]| {
+                requests
+                    .iter()
+                    .filter(|request| {
+                        request
+                            .path
+                            .filename()
+                            .is_some_and(|name| base_files.iter().any(|file| file.ends_with(name)))
+                    })
+                    .count()
+            };
+            let first_values = |batch: &RecordBatch| -> Vec<f32> {
+                let emb = batch
+                    .column_by_name("emb")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .unwrap();
+                (0..emb.len())
+                    .map(|row| {
+                        let value = emb.value(row);
+                        let value = value.as_any().downcast_ref::<Float32Array>().unwrap();
+                        assert!(value.values().iter().all(|v| *v == value.value(0)));
+                        value.value(0)
+                    })
+                    .collect()
+            };
+            let store = dataset.table_state.storage.clone();
+            let emb_only = dataset.schema().project_by_ids(&[1], true);
+            let reader = frag
+                .open(&emb_only, FragReadConfig::default())
+                .await
+                .unwrap();
+
+            // A take of covered rows, including a deleted one, reads only overlays.
+            store.io_stats_incremental();
+            let batch = reader
+                .take_as_batch(&[10, 70, 1500, 3000], None)
+                .await
+                .unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(first_values(&batch), vec![10_010.0, 21_500.0, 23_000.0]);
+            assert_eq!(base_requests(&requests), 0, "{requests:#?}");
+            assert!(!requests.is_empty());
+
+            // So does a ranged read, the path the filtered scan uses.
+            let batches = reader
+                .read_ranges(Arc::from([0..3, 2046..2050]), 1024)
+                .await
+                .unwrap()
+                .buffered(1)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let requests = store.io_stats_incremental().requests;
+            let values = batches.iter().flat_map(first_values).collect::<Vec<_>>();
+            assert_eq!(
+                values,
+                vec![
+                    10_000.0, 10_001.0, 10_002.0, 22_046.0, 22_047.0, 22_048.0, 22_049.0
+                ]
+            );
+            assert_eq!(base_requests(&requests), 0, "{requests:#?}");
+
+            // An uncovered row still reads its base value.
+            let batch = reader.take_as_batch(&[10, 3500], None).await.unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(first_values(&batch), vec![10_010.0, 3500.0]);
+            assert!(base_requests(&requests) > 0);
+
+            // An uncovered column in the projection still reads from the base.
+            let reader = frag
+                .open(&full_schema(&dataset), FragReadConfig::default())
+                .await
+                .unwrap();
+            store.io_stats_incremental();
+            let batch = reader.take_as_batch(&[10, 1500], None).await.unwrap();
+            let requests = store.io_stats_incremental().requests;
+            assert_eq!(col(&batch, "id").values(), &[10, 1500]);
+            assert_eq!(first_values(&batch), vec![10_010.0, 21_500.0]);
+            assert!(base_requests(&requests) > 0);
         }
 
         /// Row-selection pruning: an overlay whose coverage is disjoint from the
@@ -2451,7 +2671,7 @@ pub(crate) mod tests {
             // Delete the overlay's data file: opening it now fails.
             dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&Path::from("data/miss.lance"))
                 .await
                 .unwrap();
@@ -2916,7 +3136,7 @@ pub(crate) mod tests {
             // Delete the overlay's data file: opening it now fails.
             dataset
                 .table_state
-                .object_store
+                .storage
                 .delete(&Path::from("data/valov.lance"))
                 .await
                 .unwrap();
@@ -3867,14 +4087,14 @@ pub(crate) mod tests {
         }
         let fragment = dataset.get_fragment(0).unwrap();
         let projection = dataset.schema().project::<&str>(&[]).unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let batch = fragment.take(indices, &projection).await.unwrap();
         assert_eq!(batch.num_columns(), 0);
         assert_eq!(batch.num_rows(), indices.len());
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .io_stats_incremental()
                 .requests
                 .iter()
@@ -3986,7 +4206,7 @@ pub(crate) mod tests {
         let added_file = fragment.metadata().files[1].path.clone();
 
         let projection = dataset.schema().project(&["col1"]).unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let reader = fragment
             .open(&projection, FragReadConfig::default())
             .await
@@ -3995,7 +4215,7 @@ pub(crate) mod tests {
         assert_eq!(rows.num_rows(), 2);
         let data_files_read: HashSet<String> = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .requests
             .iter()
@@ -5218,7 +5438,7 @@ pub(crate) mod tests {
             99,
             dataset.version().version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5259,7 +5479,7 @@ pub(crate) mod tests {
             99,
             dataset.version().version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5426,7 +5646,7 @@ pub(crate) mod tests {
             fragment_id,
             dataset.version().version,
             &deletion_vector,
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
             0,
         )
         .await
@@ -5756,9 +5976,9 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        let (object_store, base_path) = ObjectStore::from_uri(test_uri).await.unwrap();
+        let (storage, base_path) = Storage::from_uri(test_uri).await.unwrap();
         let file_reader = V1FileReader::try_new_with_fragment_id(
-            &object_store,
+            &storage,
             &base_path
                 .clone()
                 .join("data")
@@ -5883,7 +6103,8 @@ pub(crate) mod tests {
         use super::*;
         use arrow_array::types::Int32Type;
         use lance_datagen::ArrayGeneratorExt;
-        use lance_io::object_store::{ObjectStoreRegistry, WrappingObjectStore, uri_to_url};
+        use lance_io::storage::BackendWrapper;
+        use lance_io::storage::{StorageRegistry, uri_to_url};
         use lance_io::utils::tracking_store::{IOTracker, IoStats};
         use lance_table::format::{ROW_ID_FIELD_ID, RowIdMeta};
         use pretty_assertions::assert_eq;
@@ -5961,7 +6182,7 @@ pub(crate) mod tests {
                 .with_session(Arc::new(Session::new(
                     0,
                     0,
-                    Arc::new(ObjectStoreRegistry::default()),
+                    Arc::new(StorageRegistry::default()),
                 )))
                 .load()
                 .await
@@ -5994,7 +6215,7 @@ pub(crate) mod tests {
             } else {
                 dataset.schema().clone()
             };
-            dataset.table_state.object_store.io_stats_incremental();
+            dataset.table_state.storage.io_stats_incremental();
             let reader = fragment
                 .open(
                     &projection,
@@ -6004,7 +6225,7 @@ pub(crate) mod tests {
                 .unwrap();
             let batch = reader.read_range_as_batch(0..12).await.unwrap();
             assert_eq!(batch.num_rows(), 10);
-            let stats = dataset.table_state.object_store.io_stats_incremental();
+            let stats = dataset.table_state.storage.io_stats_incremental();
             assert_eq!(lineage_reads(&stats, &fragment), 0, "{stats:?}");
             if addresses_only {
                 let expected: Vec<u64> = (0..12)
@@ -6037,10 +6258,10 @@ pub(crate) mod tests {
             if addresses_only {
                 scanner.project::<&str>(&[]).unwrap().with_row_address();
             }
-            dataset.table_state.object_store.io_stats_incremental();
+            dataset.table_state.storage.io_stats_incremental();
             let batch = scanner.try_into_batch().await.unwrap();
             assert_eq!(batch.num_rows(), 20);
-            let stats = dataset.table_state.object_store.io_stats_incremental();
+            let stats = dataset.table_state.storage.io_stats_incremental();
             for fragment in dataset.get_fragments() {
                 assert_eq!(lineage_reads(&stats, &fragment), 0, "{stats:?}");
             }
@@ -6174,13 +6395,13 @@ pub(crate) mod tests {
                 .unwrap();
             let plan = scanner.explain_plan(false).await.unwrap();
             assert!(plan.contains("ScalarIndex"), "{plan}");
-            dataset.table_state.object_store.io_stats_incremental();
+            dataset.table_state.storage.io_stats_incremental();
             let batch = scanner.try_into_batch().await.unwrap();
             assert_eq!(
                 batch["i"].as_primitive::<Int32Type>().values().as_ref(),
                 [10, 11, 12, 14, 15, 16]
             );
-            let stats = dataset.table_state.object_store.io_stats_incremental();
+            let stats = dataset.table_state.storage.io_stats_incremental();
             for fragment in dataset.get_fragments() {
                 assert_eq!(
                     lineage_reads(&stats, &fragment),
@@ -6195,9 +6416,9 @@ pub(crate) mod tests {
             let (_dir, dataset) = fixture(true).await;
             let failures = Arc::new(FailingProxyStore::new());
             let tracker = Arc::new(IOTracker::default());
-            let request_dataset = dataset.with_object_store_wrappers([
-                failures.clone() as Arc<dyn WrappingObjectStore>,
-                tracker.clone() as Arc<dyn WrappingObjectStore>,
+            let request_dataset = dataset.with_backend_wrappers([
+                failures.clone() as Arc<dyn BackendWrapper>,
+                tracker.clone() as Arc<dyn BackendWrapper>,
             ]);
             let fragment = request_dataset.get_fragments().remove(0);
             let mut reader = fragment
@@ -6336,7 +6557,7 @@ pub(crate) mod tests {
             .await;
 
         let new_data = make_gen().into_batch_rows(RowCount::from(128)).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let file_path = dataset.data_dir().join("some_file.lance");
         let object_writer = store.create(&file_path).await.unwrap();
         let mut file_writer = lance_file::versions::create_lazy_writer(
@@ -6416,22 +6637,14 @@ pub(crate) mod tests {
         let projection = dataset.schema().project(&["col_0"]).unwrap();
         let fragment = dataset.get_fragment(0).unwrap();
 
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
         let narrow_reader = fragment
             .open(&projection, FragReadConfig::default())
             .await
             .unwrap();
         let mut empty_narrow_stream = narrow_reader.take_range(0..0, 1024).await.unwrap();
         assert!(empty_narrow_stream.next().await.is_none());
-        let narrow_metadata_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let narrow_metadata_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert!(
             narrow_metadata_stats.read_iops <= 3,
             "expected lazy metadata open to skip the schema buffer read, iops={}, bytes={}",
@@ -6446,11 +6659,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut empty_full_stream = full_reader.take_range(0..0, 1024).await.unwrap();
         assert!(empty_full_stream.next().await.is_none());
-        let full_metadata_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let full_metadata_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
 
         assert_eq!(full_metadata_stats.read_iops, 1);
         assert!(
@@ -6484,11 +6693,9 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(taken_values.values(), &[0, 777, 999]);
 
-        let object_store = dataset.object_store(None).await.unwrap();
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        );
+        let storage = dataset.storage(None).await.unwrap();
+        let scheduler =
+            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
         let stats = fragment
             .storage_stats_with(&projection, scheduler)
             .await
@@ -6512,22 +6719,14 @@ pub(crate) mod tests {
             .collect();
         expected.sort_unstable_by_key(|(field_id, _)| *field_id);
 
-        dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        dataset.table_state.storage.as_ref().io_stats_incremental();
         let stats = dataset
             .get_fragment(0)
             .unwrap()
             .storage_stats()
             .await
             .unwrap();
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_eq!(
             io_stats.read_iops, 0,
             "v1 fragment stats should not open data files, read {} bytes",
@@ -6629,11 +6828,7 @@ pub(crate) mod tests {
 
         // Assert file is small (< 4300 bytes)
         {
-            let stats = dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_stats_incremental();
+            let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
             assert_io_eq!(stats, write_iops, 3);
             assert_io_lt!(stats, written_bytes, 4300);
         }
@@ -6659,11 +6854,7 @@ pub(crate) mod tests {
         assert_eq!(data.num_rows(), 1);
         assert_eq!(data.num_columns(), 7);
 
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(stats, read_iops, 1);
         assert_io_lt!(stats, read_bytes, 4096);
     }

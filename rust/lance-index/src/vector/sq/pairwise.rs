@@ -7,10 +7,11 @@
 //! integer `Σ(a − b)²` times `value_scale²`, and the dot product expands into
 //! the integer `Σ a·b` plus per-row code sums staged once.
 //!
-//! On x86-64 with AVX-512 VNNI, one anchor row is scored against eight
-//! candidate rows per pass, with squared L2 in its dot form
-//! `Σa² + Σb² − 2Σa·b` over staged per-row code statistics. Every integer is
-//! exact, so each distance is bit-identical to the portable per-pair kernels.
+//! On x86-64 with AVX-512 VNNI and on aarch64 with NEON dotprod, one anchor
+//! row is scored against eight candidate rows per pass, with squared L2 in its
+//! dot form `Σa² + Σb² − 2Σa·b` over staged per-row code statistics. Every
+//! integer is exact, so each distance is bit-identical to the portable
+//! per-pair kernels.
 
 use std::{ops::Range, sync::Arc};
 
@@ -230,7 +231,14 @@ lance_core::dispatch! {
         {
             &[x86::L2_AVX512_VNNI, L2_PORTABLE]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[aarch64::L2_NEON_DOTPROD, L2_PORTABLE]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[L2_PORTABLE]
         }
@@ -243,7 +251,14 @@ lance_core::dispatch! {
         {
             &[x86::DOT_AVX512_VNNI, DOT_PORTABLE]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[aarch64::DOT_NEON_DOTPROD, DOT_PORTABLE]
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
         {
             &[DOT_PORTABLE]
         }
@@ -609,6 +624,239 @@ mod x86 {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod aarch64 {
+    //! Little-endian NEON dotprod kernels scoring one anchor row against 8
+    //! candidate rows per pass: each 16-byte anchor block is loaded once for
+    //! all 8 rows, and the 8 accumulators are reduced together.
+    //!
+    //! `UDOT` (`vdotq_u32`) multiplies unsigned bytes directly into u32 lanes,
+    //! so no 128-bias XOR or candidate-sum correction is needed for L2. For
+    //! `dim <= MAX_BATCHED_DIM`, every lane, `Σ a·b` (max `32768 * 255² =
+    //! 2,130,739,200 < i32::MAX`), `Σa² + Σb²` (max `4,261,478,400 < u32::MAX`),
+    //! `2·Σa·b` (max `4,261,478,400 < u32::MAX`), and the final squared L2 all
+    //! fit in `u32` without overflow on valid staged statistics.
+
+    use std::arch::aarch64::*;
+
+    use super::{DotFn, DotTerms, L2Fn, MAX_BATCHED_DIM, dot_u8_u64};
+
+    const ROWS: usize = 8;
+
+    /// Unsigned dots `Σ a·b` of the anchor against `ROWS` consecutive candidate
+    /// rows starting at `rows`, returned in row order as `[0..4, 4..8]`.
+    ///
+    /// # Safety
+    /// The CPU supports `dotprod`, `anchor` points at `dim` bytes, `rows`
+    /// points at `ROWS * dim` bytes, and `dim <= MAX_BATCHED_DIM`.
+    #[target_feature(enable = "dotprod")]
+    #[inline]
+    unsafe fn dots_8(anchor: *const u8, rows: *const u8, dim: usize) -> [uint32x4_t; 2] {
+        let mut acc = [vdupq_n_u32(0); ROWS];
+        let mut k = 0;
+        while k + 64 <= dim {
+            // SAFETY: `k + 64 <= dim` for the anchor and every row.
+            unsafe {
+                let a = vld1q_u8_x4(anchor.add(k));
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    let b = vld1q_u8_x4(rows.add(r * dim + k));
+                    let mut s = *acc;
+                    s = vdotq_u32(s, a.0, b.0);
+                    s = vdotq_u32(s, a.1, b.1);
+                    s = vdotq_u32(s, a.2, b.2);
+                    s = vdotq_u32(s, a.3, b.3);
+                    *acc = s;
+                }
+            }
+            k += 64;
+        }
+        while k + 16 <= dim {
+            // SAFETY: `k + 16 <= dim` for the anchor and every row.
+            unsafe {
+                let a = vld1q_u8(anchor.add(k));
+                for (r, acc) in acc.iter_mut().enumerate() {
+                    let b = vld1q_u8(rows.add(r * dim + k));
+                    *acc = vdotq_u32(*acc, a, b);
+                }
+            }
+            k += 16;
+        }
+        let [mut lo, mut hi] = reduce(acc);
+        if k < dim {
+            let mut tail = [0u32; ROWS];
+            for d in k..dim {
+                // SAFETY: `d < dim` for the anchor and every row.
+                let a = unsafe { u32::from(*anchor.add(d)) };
+                for (r, slot) in tail.iter_mut().enumerate() {
+                    // SAFETY: `d < dim` for every row.
+                    let b = unsafe { u32::from(*rows.add(r * dim + d)) };
+                    *slot += a * b;
+                }
+            }
+            // SAFETY: `tail` holds 8 contiguous u32s.
+            unsafe {
+                lo = vaddq_u32(lo, vld1q_u32(tail.as_ptr()));
+                hi = vaddq_u32(hi, vld1q_u32(tail.as_ptr().add(4)));
+            }
+        }
+        [lo, hi]
+    }
+
+    /// Horizontal sums of 8 accumulators as two vectors, in accumulator order.
+    #[target_feature(enable = "dotprod")]
+    #[inline]
+    fn reduce(acc: [uint32x4_t; ROWS]) -> [uint32x4_t; 2] {
+        let lo = vpaddq_u32(vpaddq_u32(acc[0], acc[1]), vpaddq_u32(acc[2], acc[3]));
+        let hi = vpaddq_u32(vpaddq_u32(acc[4], acc[5]), vpaddq_u32(acc[6], acc[7]));
+        [lo, hi]
+    }
+
+    /// Low 32 bits of 8 staged u64 statistics, in little-endian lane order.
+    ///
+    /// # Safety
+    /// The CPU supports `dotprod` and `values` points at 8 readable u64s.
+    #[target_feature(enable = "dotprod")]
+    #[inline]
+    unsafe fn load_low32(values: *const u64) -> [uint32x4_t; 2] {
+        // SAFETY: the caller guarantees 8 readable u64s.
+        unsafe {
+            let lo = vcombine_u32(
+                vmovn_u64(vld1q_u64(values)),
+                vmovn_u64(vld1q_u64(values.add(2))),
+            );
+            let hi = vcombine_u32(
+                vmovn_u64(vld1q_u64(values.add(4))),
+                vmovn_u64(vld1q_u64(values.add(6))),
+            );
+            [lo, hi]
+        }
+    }
+
+    /// First rows of the 8-row groups covering `num_rows >= ROWS` rows. A
+    /// partial tail is covered by one more group ending at the last row: it
+    /// rescores a few rows, whose exact values are rewritten unchanged.
+    fn groups(num_rows: usize) -> impl Iterator<Item = usize> {
+        let tail = (!num_rows.is_multiple_of(ROWS)).then(|| num_rows - ROWS);
+        (0..num_rows / ROWS).map(|g| g * ROWS).chain(tail)
+    }
+
+    /// Checks the slice shapes every unchecked access relies on; returns `dim`.
+    fn check_shapes(anchor: &[u8], codes: &[u8], sums: &[u64], out: &[f32]) -> usize {
+        let dim = anchor.len();
+        assert!(
+            (1..=MAX_BATCHED_DIM).contains(&dim),
+            "SQ batched kernel dim={dim} must be in 1..={MAX_BATCHED_DIM}"
+        );
+        assert_eq!(sums.len().checked_mul(dim), Some(codes.len()));
+        assert_eq!(out.len(), sums.len());
+        dim
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("dotprod")]
+        #[candidate(pub(super) L2_NEON_DOTPROD: L2Fn)]
+        /// Squared L2 times `scale` of the anchor against every candidate row.
+        fn l2_distances_neon_dotprod(
+            anchor: &[u8],
+            anchor_squares: u64,
+            codes: &[u8],
+            sums: &[u64],
+            squares: &[u64],
+            scale: f32,
+            out: &mut [f32],
+        ) {
+            if out.is_empty() && sums.is_empty() && codes.is_empty() && squares.is_empty() {
+                return;
+            }
+            let dim = check_shapes(anchor, codes, sums, out);
+            assert_eq!(squares.len(), sums.len());
+            let num_rows = sums.len();
+            if num_rows < ROWS {
+                for ((out, row), &row_squares) in
+                    out.iter_mut().zip(codes.chunks_exact(dim)).zip(squares)
+                {
+                    let dot = dot_u8_u64(row, anchor);
+                    *out = (anchor_squares + row_squares - 2 * dot) as f32 * scale;
+                }
+                return;
+            }
+            let anchor_squares = vdupq_n_u32(anchor_squares as u32);
+            let scale = vdupq_n_f32(scale);
+            for i in groups(num_rows) {
+                // SAFETY: rows `i..i + ROWS` are in bounds of every slice, and
+                // this function enables `dotprod`.
+                unsafe {
+                    let [dot_lo, dot_hi] =
+                        dots_8(anchor.as_ptr(), codes.as_ptr().add(i * dim), dim);
+                    let [sq_lo, sq_hi] = load_low32(squares.as_ptr().add(i));
+                    // Σa² + Σb² − 2Σa·b fits in `u32` without overflow on valid
+                    // staged statistics (`<= MAX_BATCHED_DIM * 255² = 2,130,739,200`).
+                    let l2_lo = vsubq_u32(
+                        vaddq_u32(anchor_squares, sq_lo),
+                        vshlq_n_u32::<1>(dot_lo),
+                    );
+                    let l2_hi = vsubq_u32(
+                        vaddq_u32(anchor_squares, sq_hi),
+                        vshlq_n_u32::<1>(dot_hi),
+                    );
+                    let out_ptr = out.as_mut_ptr().add(i);
+                    vst1q_f32(out_ptr, vmulq_f32(vcvtq_f32_u32(l2_lo), scale));
+                    vst1q_f32(out_ptr.add(4), vmulq_f32(vcvtq_f32_u32(l2_hi), scale));
+                }
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("dotprod")]
+        #[candidate(pub(super) DOT_NEON_DOTPROD: DotFn)]
+        /// Dot distances of the anchor against every candidate row.
+        fn dot_distances_neon_dotprod(
+            anchor: &[u8],
+            codes: &[u8],
+            sums: &[u64],
+            terms: &DotTerms,
+            out: &mut [f32],
+        ) {
+            if out.is_empty() && sums.is_empty() && codes.is_empty() {
+                return;
+            }
+            let dim = check_shapes(anchor, codes, sums, out);
+            let num_rows = sums.len();
+            if num_rows < ROWS {
+                for ((out, row), &row_sum) in out.iter_mut().zip(codes.chunks_exact(dim)).zip(sums)
+                {
+                    *out = terms.distance(dot_u8_u64(row, anchor), row_sum);
+                }
+                return;
+            }
+            let one = vdupq_n_f32(1.0);
+            let constant = vdupq_n_f32(terms.constant);
+            let lower_scale = vdupq_n_f32(terms.lower_scale);
+            let distance_scale = vdupq_n_f32(terms.distance_scale);
+            let anchor_sum = vdupq_n_f32(terms.anchor_sum);
+            for i in groups(num_rows) {
+                // SAFETY: rows `i..i + ROWS` are in bounds of every slice, and
+                // this function enables `dotprod`.
+                unsafe {
+                    let [dot_lo, dot_hi] =
+                        dots_8(anchor.as_ptr(), codes.as_ptr().add(i * dim), dim);
+                    let [sum_lo, sum_hi] = load_low32(sums.as_ptr().add(i));
+                    let out_ptr = out.as_mut_ptr().add(i);
+                    for (offset, (dots, sums)) in [(0, (dot_lo, sum_lo)), (4, (dot_hi, sum_hi))] {
+                        // Separate multiplies and adds in `DotTerms::distance` order.
+                        let sum_term =
+                            vmulq_f32(lower_scale, vaddq_f32(vcvtq_f32_u32(sums), anchor_sum));
+                        let code_term = vmulq_f32(distance_scale, vcvtq_f32_u32(dots));
+                        let dot = vaddq_f32(vaddq_f32(constant, sum_term), code_term);
+                        vst1q_f32(out_ptr.add(offset), vsubq_f32(one, dot));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,6 +1016,10 @@ mod tests {
         {
             assert!(scorer.batched);
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            assert!(scorer.batched);
+        }
         let codes: Vec<u8> = (0..rows)
             .flat_map(|r| {
                 (0..dim).map(move |i| match r % 4 {
@@ -839,5 +1091,109 @@ mod tests {
             candidates.iter().map(|c| c.features()).collect()
         }
         assert_eq!(features(SQ_L2.candidates()), features(SQ_DOT.candidates()));
+    }
+
+    /// Exhaustive bit-exact parity of the little-endian aarch64 NEON dotprod
+    /// kernels against the portable u64 kernels across row counts, dimensions,
+    /// non-exact f32 rounding values, empty batches, and over-limit panics.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_sq_aarch64_neon_dotprod_parity() {
+        let Some(l2_neon) = aarch64::L2_NEON_DOTPROD.kernel() else {
+            return;
+        };
+        let dot_neon = aarch64::DOT_NEON_DOTPROD.kernel().unwrap();
+        let l2_portable = SQ_L2.fallback();
+        let dot_portable = SQ_DOT.fallback();
+
+        let dims = [1, 7, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 127, 128, 1536];
+        let row_counts = [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33];
+        let max_rows = *row_counts.iter().max().unwrap();
+
+        for &dim in &dims {
+            // Mix extreme, non-exact f32 rounding (all-255 with one 254 ->
+            // dot=99,878,145 at dim=1536 rounds to 99,878,144), and varied rows.
+            let codes: Vec<u8> = (0..max_rows)
+                .flat_map(|r| {
+                    (0..dim).map(move |i| match r % 5 {
+                        0 => 0,
+                        1 => 255,
+                        2 => {
+                            if i == 0 {
+                                254
+                            } else {
+                                255
+                            }
+                        }
+                        3 => {
+                            if i % 2 == 0 {
+                                255
+                            } else {
+                                0
+                            }
+                        }
+                        _ => ((i * 131 + r * 37 + 11) % 256) as u8,
+                    })
+                })
+                .collect();
+            let sq = ScalarQuantizer::with_bounds(8, dim, -1.0..1.5);
+            for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+                let scorer = SQPairScorer::new(&sq, metric).unwrap();
+                assert!(scorer.batched);
+                let staged = stage(&scorer, &codes, 0..max_rows);
+                let neon_kernel = SQKernel {
+                    l2: l2_neon,
+                    dot: dot_neon,
+                    ..scorer.kernel(&staged, &staged).unwrap()
+                };
+                let portable_kernel = SQKernel {
+                    l2: l2_portable,
+                    dot: dot_portable,
+                    ..scorer.kernel(&staged, &staged).unwrap()
+                };
+                for anchor in [0, 1, 2, 4] {
+                    for &num_rows in &row_counts {
+                        let mut actual = vec![f32::NAN; num_rows];
+                        let mut expected = vec![f32::NAN; num_rows];
+                        neon_kernel.distances(anchor, 0..num_rows, &mut actual);
+                        portable_kernel.distances(anchor, 0..num_rows, &mut expected);
+                        assert_eq!(
+                            actual.iter().map(|d| d.to_bits()).collect::<Vec<_>>(),
+                            expected.iter().map(|d| d.to_bits()).collect::<Vec<_>>(),
+                            "{metric} dim={dim} anchor={anchor} num_rows={num_rows}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Empty batch (including dim == 0) is a safe no-op; dim > MAX_BATCHED_DIM panics.
+        let mut empty = [];
+        let terms = DotTerms {
+            constant: 0.0,
+            lower_scale: 1.0,
+            distance_scale: 1.0,
+            anchor_sum: 0.0,
+        };
+        l2_neon.call(&[], 0, &[], &[], &[], 1.0, &mut empty);
+        dot_neon.call(&[], &[], &[], &terms, &mut empty);
+        let over_dim = MAX_BATCHED_DIM + 1;
+        let anchor = vec![255u8; over_dim];
+        let row = vec![255u8; over_dim];
+        let sum = [over_dim as u64 * 255];
+        let sqs = [over_dim as u64 * 255 * 255];
+        let mut out = [0.0f32; 1];
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                l2_neon.call(&anchor, sqs[0], &row, &sum, &sqs, 1.0, &mut out);
+            }))
+            .is_err()
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dot_neon.call(&anchor, &row, &sum, &terms, &mut out);
+            }))
+            .is_err()
+        );
     }
 }

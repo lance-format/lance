@@ -23,39 +23,130 @@ use rand::RngCore;
 //   https://en.wikipedia.org/wiki/Givens_rotation
 const FAST_ROTATION_ROUNDS: usize = 4;
 
-#[inline]
-fn fwht_in_place_scalar(values: &mut [f32]) {
-    // In-place FWHT butterfly network.
-    // For each stage, pair entries (x, y) and map to (x + y, x - y).
-    // Complexity: O(n log n) operations, no extra heap allocation.
-    debug_assert!(values.len().is_power_of_two());
-    let mut half = 1usize;
-    while half < values.len() {
-        let step = half * 2;
-        for block in values.chunks_exact_mut(step) {
-            let (left, right) = block.split_at_mut(half);
-            for (x, y) in left.iter_mut().zip(right.iter_mut()) {
-                let lx = *x;
-                let ry = *y;
-                *x = lx + ry;
-                *y = lx - ry;
-            }
+type FwhtFn = unsafe fn(&mut [f32]);
+type KacsWalkFn = unsafe fn(&mut [f32]);
+type RescaleFn = unsafe fn(&mut [f32], f32);
+
+lance_core::dispatch! {
+    static FWHT: Dispatch<FwhtFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::FWHT_AVX512, x86::FWHT_AVX2, FWHT_SCALAR]
         }
-        half = step;
+        #[cfg(target_arch = "x86")]
+        {
+            &[x86::FWHT_AVX2, FWHT_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::FWHT_NEON, FWHT_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[FWHT_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static KACS_WALK: Dispatch<KacsWalkFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::KACS_WALK_AVX512, x86::KACS_WALK_AVX2, KACS_WALK_SCALAR]
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            &[x86::KACS_WALK_AVX2, KACS_WALK_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::KACS_WALK_NEON, KACS_WALK_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[KACS_WALK_SCALAR]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static RESCALE: Dispatch<RescaleFn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::RESCALE_AVX512, x86::RESCALE_AVX2, RESCALE_SCALAR]
+        }
+        #[cfg(target_arch = "x86")]
+        {
+            &[x86::RESCALE_AVX2, RESCALE_SCALAR]
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[aarch64::RESCALE_NEON, RESCALE_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            &[RESCALE_SCALAR]
+        }
+    };
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(FWHT_SCALAR: FwhtFn)]
+    #[inline]
+    fn fwht_in_place_scalar(values: &mut [f32]) {
+        // In-place FWHT butterfly network.
+        // For each stage, pair entries (x, y) and map to (x + y, x - y).
+        // Complexity: O(n log n) operations, no extra heap allocation.
+        debug_assert!(values.len().is_power_of_two());
+        let mut half = 1usize;
+        while half < values.len() {
+            let step = half * 2;
+            for block in values.chunks_exact_mut(step) {
+                let (left, right) = block.split_at_mut(half);
+                for (x, y) in left.iter_mut().zip(right.iter_mut()) {
+                    let lx = *x;
+                    let ry = *y;
+                    *x = lx + ry;
+                    *y = lx - ry;
+                }
+            }
+            half = step;
+        }
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(KACS_WALK_SCALAR: KacsWalkFn)]
+    #[inline]
+    fn kacs_walk_scalar(values: &mut [f32]) {
+        let half = values.len() / 2;
+        let (left, right) = values.split_at_mut(half);
+        for (x, y) in left.iter_mut().zip(right.iter_mut()) {
+            let lx = *x;
+            let ry = *y;
+            *x = lx + ry;
+            *y = lx - ry;
+        }
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(RESCALE_SCALAR: RescaleFn)]
+    #[inline]
+    fn rescale_scalar(values: &mut [f32], factor: f32) {
+        for value in values.iter_mut() {
+            *value *= factor;
+        }
     }
 }
 
 #[inline]
 fn fwht_in_place(values: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        if values.len() >= 8 {
-            // SAFETY: NEON is part of the aarch64 baseline.
-            unsafe { aarch64::fwht_in_place_neon(values) };
-            return;
-        }
-    }
-    fwht_in_place_scalar(values);
+    // SAFETY: `FWHT.get()` only returns kernels whose host CPU feature requirements are met.
+    unsafe { (FWHT.get().as_fn())(values) };
 }
 
 /// Applies a random diagonal matrix with +/-1 entries by toggling the f32
@@ -105,7 +196,282 @@ mod x86 {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    use super::{FlipSignsFn, flip_signs_scalar};
+    use super::{
+        FlipSignsFn, FwhtFn, KacsWalkFn, RescaleFn, flip_signs_scalar, fwht_in_place_scalar,
+    };
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) FWHT_AVX2: FwhtFn)]
+        pub(super) fn fwht_in_place_avx2(values: &mut [f32]) {
+            let len = values.len();
+            debug_assert!(len.is_power_of_two());
+            if len < 8 {
+                fwht_in_place_scalar(values);
+                return;
+            }
+            let ptr = values.as_mut_ptr();
+
+            // Fused in-register stages half = 1, 2, 4 across 8 floats at a time.
+            let mut i = 0;
+            while i < len {
+                // SAFETY: len is a power of two >= 8 and i advances by 8.
+                let mut v = unsafe { _mm256_loadu_ps(ptr.add(i)) };
+
+                // Stage half = 1: (x, y) -> (x + y, x - y)
+                let evens = _mm256_moveldup_ps(v);
+                let odds = _mm256_movehdup_ps(v);
+                let addsub = _mm256_addsub_ps(evens, odds);
+                v = _mm256_permute_ps(addsub, 0b10_11_00_01);
+
+                // Stage half = 2: pairs of 2 floats
+                let lo2 = _mm256_permute_ps(v, 0x44);
+                let hi2 = _mm256_permute_ps(v, 0xEE);
+                v = _mm256_blend_ps(_mm256_add_ps(lo2, hi2), _mm256_sub_ps(lo2, hi2), 0xCC);
+
+                // Stage half = 4: pairs of 4 floats (128-bit lanes)
+                let lo4 = _mm256_permute2f128_ps(v, v, 0x00);
+                let hi4 = _mm256_permute2f128_ps(v, v, 0x11);
+                v = _mm256_blend_ps(_mm256_add_ps(lo4, hi4), _mm256_sub_ps(lo4, hi4), 0xF0);
+
+                // SAFETY: ptr.add(i) covers the same 8 writable floats loaded above.
+                unsafe { _mm256_storeu_ps(ptr.add(i), v) };
+                i += 8;
+            }
+
+            // Stages half >= 8: direct 8-wide AVX2 butterflies.
+            let mut half = 8usize;
+            while half < len {
+                let step = half * 2;
+                let mut base = 0;
+                while base < len {
+                    let mut j = 0;
+                    while j < half {
+                        // SAFETY: half is a multiple of 8 and base + step <= len.
+                        unsafe {
+                            let l_ptr = ptr.add(base + j);
+                            let r_ptr = ptr.add(base + half + j);
+                            let lv = _mm256_loadu_ps(l_ptr);
+                            let rv = _mm256_loadu_ps(r_ptr);
+                            _mm256_storeu_ps(l_ptr, _mm256_add_ps(lv, rv));
+                            _mm256_storeu_ps(r_ptr, _mm256_sub_ps(lv, rv));
+                        }
+                        j += 8;
+                    }
+                    base += step;
+                }
+                half = step;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) FWHT_AVX512: FwhtFn)]
+        pub(super) fn fwht_in_place_avx512(values: &mut [f32]) {
+            let len = values.len();
+            debug_assert!(len.is_power_of_two());
+            if len < 16 {
+                fwht_in_place_scalar(values);
+                return;
+            }
+            let ptr = values.as_mut_ptr();
+
+            // Fused in-register stages half = 1, 2, 4, 8 across 16 floats at a time.
+            let mut i = 0;
+            while i < len {
+                // SAFETY: len is a power of two >= 16 and i advances by 16.
+                let mut v = unsafe { _mm512_loadu_ps(ptr.add(i)) };
+
+                // Stage half = 1
+                let evens = _mm512_moveldup_ps(v);
+                let odds = _mm512_movehdup_ps(v);
+                v = _mm512_mask_sub_ps(_mm512_add_ps(evens, odds), 0xAAAA, evens, odds);
+
+                // Stage half = 2
+                let lo2 = _mm512_permute_ps(v, 0x44);
+                let hi2 = _mm512_permute_ps(v, 0xEE);
+                v = _mm512_mask_sub_ps(_mm512_add_ps(lo2, hi2), 0xCCCC, lo2, hi2);
+
+                // Stage half = 4 (128-bit lane pairs: [L0,L0,L2,L2] vs [L1,L1,L3,L3])
+                let lo4 = _mm512_shuffle_f32x4(v, v, 0xA0);
+                let hi4 = _mm512_shuffle_f32x4(v, v, 0xF5);
+                v = _mm512_mask_sub_ps(_mm512_add_ps(lo4, hi4), 0xF0F0, lo4, hi4);
+
+                // Stage half = 8 (256-bit lane pairs: [L0,L1,L0,L1] vs [L2,L3,L2,L3])
+                let lo8 = _mm512_shuffle_f32x4(v, v, 0x44);
+                let hi8 = _mm512_shuffle_f32x4(v, v, 0xEE);
+                v = _mm512_mask_sub_ps(_mm512_add_ps(lo8, hi8), 0xFF00, lo8, hi8);
+
+                // SAFETY: ptr.add(i) covers the same 16 writable floats loaded above.
+                unsafe { _mm512_storeu_ps(ptr.add(i), v) };
+                i += 16;
+            }
+
+            // Stages half >= 16: direct 16-wide AVX-512 butterflies.
+            let mut half = 16usize;
+            while half < len {
+                let step = half * 2;
+                let mut base = 0;
+                while base < len {
+                    let mut j = 0;
+                    while j < half {
+                        // SAFETY: half is a multiple of 16 and base + step <= len.
+                        unsafe {
+                            let l_ptr = ptr.add(base + j);
+                            let r_ptr = ptr.add(base + half + j);
+                            let lv = _mm512_loadu_ps(l_ptr);
+                            let rv = _mm512_loadu_ps(r_ptr);
+                            _mm512_storeu_ps(l_ptr, _mm512_add_ps(lv, rv));
+                            _mm512_storeu_ps(r_ptr, _mm512_sub_ps(lv, rv));
+                        }
+                        j += 16;
+                    }
+                    base += step;
+                }
+                half = step;
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) KACS_WALK_AVX2: KacsWalkFn)]
+        pub(super) fn kacs_walk_avx2(values: &mut [f32]) {
+            let half = values.len() / 2;
+            let ptr = values.as_mut_ptr();
+            let simd_len = half & !7;
+            let mut i = 0;
+            while i < simd_len {
+                // SAFETY: i + 8 <= half and half + i + 8 <= values.len().
+                unsafe {
+                    let l_ptr = ptr.add(i);
+                    let r_ptr = ptr.add(half + i);
+                    let lv = _mm256_loadu_ps(l_ptr);
+                    let rv = _mm256_loadu_ps(r_ptr);
+                    _mm256_storeu_ps(l_ptr, _mm256_add_ps(lv, rv));
+                    _mm256_storeu_ps(r_ptr, _mm256_sub_ps(lv, rv));
+                }
+                i += 8;
+            }
+            while i < half {
+                // SAFETY: i < half and half + i < values.len().
+                unsafe {
+                    let lx = *ptr.add(i);
+                    let ry = *ptr.add(half + i);
+                    *ptr.add(i) = lx + ry;
+                    *ptr.add(half + i) = lx - ry;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) KACS_WALK_AVX512: KacsWalkFn)]
+        pub(super) fn kacs_walk_avx512(values: &mut [f32]) {
+            let half = values.len() / 2;
+            let ptr = values.as_mut_ptr();
+            let simd_len = half & !15;
+            let mut i = 0;
+            while i < simd_len {
+                // SAFETY: i + 16 <= half and half + i + 16 <= values.len().
+                unsafe {
+                    let l_ptr = ptr.add(i);
+                    let r_ptr = ptr.add(half + i);
+                    let lv = _mm512_loadu_ps(l_ptr);
+                    let rv = _mm512_loadu_ps(r_ptr);
+                    _mm512_storeu_ps(l_ptr, _mm512_add_ps(lv, rv));
+                    _mm512_storeu_ps(r_ptr, _mm512_sub_ps(lv, rv));
+                }
+                i += 16;
+            }
+            while i < half {
+                // SAFETY: i < half and half + i < values.len().
+                unsafe {
+                    let lx = *ptr.add(i);
+                    let ry = *ptr.add(half + i);
+                    *ptr.add(i) = lx + ry;
+                    *ptr.add(half + i) = lx - ry;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) RESCALE_AVX2: RescaleFn)]
+        pub(super) fn rescale_avx2(values: &mut [f32], factor: f32) {
+            let len = values.len();
+            let ptr = values.as_mut_ptr();
+            let fvec = _mm256_set1_ps(factor);
+            let simd_len = len & !15;
+            let mut i = 0;
+            while i < simd_len {
+                // SAFETY: i + 16 <= len.
+                unsafe {
+                    let p0 = ptr.add(i);
+                    let p1 = ptr.add(i + 8);
+                    _mm256_storeu_ps(p0, _mm256_mul_ps(_mm256_loadu_ps(p0), fvec));
+                    _mm256_storeu_ps(p1, _mm256_mul_ps(_mm256_loadu_ps(p1), fvec));
+                }
+                i += 16;
+            }
+            while i + 8 <= len {
+                // SAFETY: i + 8 <= len.
+                unsafe {
+                    let p = ptr.add(i);
+                    _mm256_storeu_ps(p, _mm256_mul_ps(_mm256_loadu_ps(p), fvec));
+                }
+                i += 8;
+            }
+            while i < len {
+                // SAFETY: i < len.
+                unsafe { *ptr.add(i) *= factor };
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) RESCALE_AVX512: RescaleFn)]
+        pub(super) fn rescale_avx512(values: &mut [f32], factor: f32) {
+            let len = values.len();
+            let ptr = values.as_mut_ptr();
+            let fvec = _mm512_set1_ps(factor);
+            let simd_len = len & !31;
+            let mut i = 0;
+            while i < simd_len {
+                // SAFETY: i + 32 <= len.
+                unsafe {
+                    let p0 = ptr.add(i);
+                    let p1 = ptr.add(i + 16);
+                    _mm512_storeu_ps(p0, _mm512_mul_ps(_mm512_loadu_ps(p0), fvec));
+                    _mm512_storeu_ps(p1, _mm512_mul_ps(_mm512_loadu_ps(p1), fvec));
+                }
+                i += 32;
+            }
+            while i + 16 <= len {
+                // SAFETY: i + 16 <= len.
+                unsafe {
+                    let p = ptr.add(i);
+                    _mm512_storeu_ps(p, _mm512_mul_ps(_mm512_loadu_ps(p), fvec));
+                }
+                i += 16;
+            }
+            while i < len {
+                // SAFETY: i < len.
+                unsafe { *ptr.add(i) *= factor };
+                i += 1;
+            }
+        }
+    }
 
     lance_core::target_kernel! {
         #[target_features("avx2")]
@@ -145,7 +511,9 @@ mod x86 {
 mod aarch64 {
     use std::arch::aarch64::*;
 
-    use super::{FlipSignsFn, flip_signs_scalar};
+    use super::{
+        FlipSignsFn, FwhtFn, KacsWalkFn, RescaleFn, flip_signs_scalar, fwht_in_place_scalar,
+    };
 
     lance_core::target_kernel! {
         #[target_features("neon")]
@@ -185,10 +553,16 @@ mod aarch64 {
         }
     }
 
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn fwht_in_place_neon(values: &mut [f32]) {
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) FWHT_NEON: FwhtFn)]
+        pub(super) fn fwht_in_place_neon(values: &mut [f32]) {
         let len = values.len();
-        debug_assert!(len.is_power_of_two() && len >= 8);
+        debug_assert!(len.is_power_of_two());
+        if len < 8 {
+            fwht_in_place_scalar(values);
+            return;
+        }
         let ptr = values.as_mut_ptr();
 
         // Stage half = 1: pair (2k, 2k+1) across 8 floats per iteration.
@@ -262,10 +636,13 @@ mod aarch64 {
             }
             half = step;
         }
+        }
     }
 
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn kacs_walk_neon(values: &mut [f32]) {
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) KACS_WALK_NEON: KacsWalkFn)]
+        pub(super) fn kacs_walk_neon(values: &mut [f32]) {
         let half = values.len() / 2;
         let ptr = values.as_mut_ptr();
         let simd_len = half & !3;
@@ -293,10 +670,13 @@ mod aarch64 {
             }
             i += 1;
         }
+        }
     }
 
-    #[target_feature(enable = "neon")]
-    pub(super) unsafe fn rescale_neon(values: &mut [f32], factor: f32) {
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) RESCALE_NEON: RescaleFn)]
+        pub(super) fn rescale_neon(values: &mut [f32], factor: f32) {
         let len = values.len();
         let ptr = values.as_mut_ptr();
         let fvec = vdupq_n_f32(factor);
@@ -321,6 +701,7 @@ mod aarch64 {
             }
             i += 1;
         }
+        }
     }
 }
 
@@ -340,41 +721,14 @@ fn flip_signs(values: &mut [f32], signs: &[u8]) {
 
 #[inline]
 fn kacs_walk(values: &mut [f32]) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is part of the aarch64 baseline.
-        unsafe { aarch64::kacs_walk_neon(values) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        // A fixed-angle (pi/4) plane-rotation-like sweep over paired coordinates:
-        // (x, y) -> (x + y, x - y). Up to normalization, this is a 2x2 Hadamard block
-        // and corresponds to one Kac-style mixing step.
-        let half = values.len() / 2;
-        let (left, right) = values.split_at_mut(half);
-        for (x, y) in left.iter_mut().zip(right.iter_mut()) {
-            let lx = *x;
-            let ry = *y;
-            *x = lx + ry;
-            *y = lx - ry;
-        }
-    }
+    // SAFETY: `KACS_WALK.get()` only returns kernels whose host CPU feature requirements are met.
+    unsafe { (KACS_WALK.get().as_fn())(values) };
 }
 
 #[inline]
 fn rescale(values: &mut [f32], factor: f32) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is part of the aarch64 baseline.
-        unsafe { aarch64::rescale_neon(values, factor) };
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        // Keep the transform numerically stable and approximately orthonormal.
-        for value in values.iter_mut() {
-            *value *= factor;
-        }
-    }
+    // SAFETY: `RESCALE.get()` only returns kernels whose host CPU feature requirements are met.
+    unsafe { (RESCALE.get().as_fn())(values, factor) };
 }
 
 #[inline]
@@ -493,6 +847,74 @@ mod tests {
             kernel.call(&mut actual, signs);
             let actual: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
             assert_eq!(actual, expected, "{} len={len}", candidate.name());
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_fwht_candidates_match_scalar_bit_exact(
+        #[values(2, 4, 8, 16, 32, 64, 128, 512, 1024)] len: usize,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(0x9e37_79b9 + len as u64);
+        let input: Vec<f32> = (0..len).map(|_| rng.random_range(-3.5..3.5)).collect();
+        let mut expected = input.clone();
+        fwht_in_place_scalar(&mut expected);
+        let expected_bits: Vec<u32> = expected.iter().map(|v| v.to_bits()).collect();
+        for candidate in FWHT.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut actual = input.clone();
+            // SAFETY: `candidate.kernel()` only returns kernels supported by the host CPU.
+            unsafe { (kernel.as_fn())(&mut actual) };
+            let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(actual_bits, expected_bits, "{} len={len}", candidate.name());
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_kacs_walk_and_rescale_candidates_match_scalar_bit_exact(
+        #[values(8, 16, 24, 128, 200, 1024, 1536)] len: usize,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(0x517c_c1b7 + len as u64);
+        let input: Vec<f32> = (0..len).map(|_| rng.random_range(-2.5..2.5)).collect();
+
+        let mut expected_kac = input.clone();
+        kacs_walk_scalar(&mut expected_kac);
+        let expected_kac_bits: Vec<u32> = expected_kac.iter().map(|v| v.to_bits()).collect();
+        for candidate in KACS_WALK.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut actual = input.clone();
+            // SAFETY: `candidate.kernel()` only returns kernels supported by the host CPU.
+            unsafe { (kernel.as_fn())(&mut actual) };
+            let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                actual_bits,
+                expected_kac_bits,
+                "{} len={len}",
+                candidate.name()
+            );
+        }
+
+        let factor = 0.03125f32;
+        let mut expected_scale = input.clone();
+        rescale_scalar(&mut expected_scale, factor);
+        let expected_scale_bits: Vec<u32> = expected_scale.iter().map(|v| v.to_bits()).collect();
+        for candidate in RESCALE.candidates() {
+            let Some(kernel) = candidate.kernel() else {
+                continue;
+            };
+            let mut actual = input.clone();
+            // SAFETY: `candidate.kernel()` only returns kernels supported by the host CPU.
+            unsafe { (kernel.as_fn())(&mut actual, factor) };
+            let actual_bits: Vec<u32> = actual.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                actual_bits,
+                expected_scale_bits,
+                "{} len={len}",
+                candidate.name()
+            );
         }
     }
 

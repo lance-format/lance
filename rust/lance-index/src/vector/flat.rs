@@ -113,7 +113,7 @@ pub async fn compute_distance(
         let vectors = vectors
             .into_data()
             .into_builder()
-            .null_bit_buffer(validity_buffer.map(|b| b.buffer().clone()))
+            .nulls(validity_buffer)
             .build()
             .map(make_array)?;
         let distances = match vectors.data_type() {
@@ -136,4 +136,63 @@ pub async fn compute_distance(
             .map_err(|e| Error::execution(format!("Failed to adding distance column: {}", e)))
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::types::UInt8Type;
+    use arrow_array::{FixedSizeListArray, UInt8Array, UInt64Array};
+
+    #[tokio::test]
+    async fn hamming_distance_keeps_sliced_vector_validity() {
+        let vectors = FixedSizeListArray::from_iter_primitive::<UInt8Type, _, _>(
+            [
+                Some([Some(255); 8]),
+                None,
+                Some([Some(0); 8]),
+                Some([Some(128); 8]),
+                None,
+                Some([Some(255); 8]),
+                Some([Some(1); 8]),
+            ],
+            8,
+        );
+        for masked in [false, true] {
+            let row_ids = UInt64Array::from_iter(
+                (0..7).map(|id| if masked && id == 5 { None } else { Some(id) }),
+            );
+            let batch = RecordBatch::try_from_iter([
+                ("vector", Arc::new(vectors.clone()) as ArrayRef),
+                (ROW_ID, Arc::new(row_ids) as ArrayRef),
+            ])
+            .unwrap()
+            .slice(1, 6);
+            let result = compute_distance(
+                Arc::new(UInt8Array::from(vec![0; 8])),
+                DistanceType::Hamming,
+                "vector",
+                batch,
+            )
+            .await
+            .unwrap();
+
+            let hits: Vec<_> = result[ROW_ID]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .iter()
+                .zip(
+                    result[DIST_COL]
+                        .as_primitive::<arrow_array::types::Float32Type>()
+                        .iter(),
+                )
+                .filter_map(|(id, distance)| id.zip(distance))
+                .collect();
+            let mut expected = vec![(2, 0.0), (3, 8.0)];
+            if !masked {
+                expected.push((5, 64.0));
+            }
+            expected.push((6, 8.0));
+            assert_eq!(hits, expected);
+        }
+    }
 }

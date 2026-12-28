@@ -1452,6 +1452,15 @@ public class ScannerTest {
             new FragmentOperation.Append(Collections.singletonList(metadata));
         try (Dataset appended =
             Dataset.commit(allocator, datasetPath, appendOp, Optional.of(dataset.version()))) {
+          ScanOptions strict =
+              new ScanOptions.Builder()
+                  .filter("id < 5")
+                  .scalarIndexPolicy(ScanOptions.ScalarIndexPolicy.REQUIRE_FULL)
+                  .build();
+          try (LanceScanner scanner = dataset.newScan(strict)) {
+            assertEquals(5, scanner.countRows());
+          }
+          assertScanFails(appended, strict, "require_full");
           try (LanceScanner scanner =
               appended.newScan(new ScanOptions.Builder().filter("id < 5").build())) {
             assertEquals(10, scanner.countRows());

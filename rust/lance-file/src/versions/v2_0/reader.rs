@@ -174,7 +174,7 @@ pub async fn prepare_projection(
     }
 }
 
-fn field_column_shape(field: &Field) -> (bool, bool) {
+pub fn field_column_shape(field: &Field) -> (bool, bool) {
     if field.is_blob() || field.is_packed_struct() {
         return (true, false);
     }
@@ -224,7 +224,9 @@ pub fn projection_from_column_names(
     column_names: &[&str],
 ) -> Result<ReaderProjection> {
     let field_id_to_column_index = super::field_id_to_column_index(schema);
-    let projected = schema.project(column_names)?;
+    let mut marked = schema.clone();
+    crate::reader::structural::mark_packed_child_sources(&mut marked.fields);
+    let projected = marked.project(column_names)?;
     Ok(projection_from_field_ids(
         &projected,
         &field_id_to_column_index,
@@ -328,6 +330,10 @@ impl ReadProjection for V20ReadProjection {
             projection,
             metadata_index,
         ))
+    }
+
+    fn field_column_shape(&self) -> fn(&Field) -> (bool, bool) {
+        field_column_shape
     }
 
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64> {

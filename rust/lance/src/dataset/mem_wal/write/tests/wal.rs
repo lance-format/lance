@@ -195,9 +195,10 @@ async fn test_wal_only_async_batches_multiple_puts() {
     let mut config = wal_only_config(Uuid::new_v4());
     let shard_id = config.shard_id;
     // Non-durable: puts should accumulate in the pending queue until
-    // close() drains them with a single WAL entry.
+    // close() drains them with a single WAL entry. The longest allowed
+    // interval keeps the ticker from firing during the test.
     config.durable_write = false;
-    config.max_wal_flush_interval = None;
+    config.max_wal_flush_interval = Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
     config.max_wal_buffer_size = 100 * 1024 * 1024; // never crossed
 
     let writer = ShardWriter::open(
@@ -479,10 +480,10 @@ async fn test_wal_only_size_trigger_fires_repeatedly() {
 
     let mut config = wal_only_config(Uuid::new_v4());
     let shard_id = config.shard_id;
-    // Non-durable so puts don't auto-flush. Time trigger off so only
-    // the size trigger drives flushes.
+    // Non-durable so puts don't auto-flush. The longest allowed interval
+    // keeps the time trigger quiet so only the size trigger drives flushes.
     config.durable_write = false;
-    config.max_wal_flush_interval = None;
+    config.max_wal_flush_interval = Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL);
     // Pick a tiny threshold so a single batch crosses it.
     config.max_wal_buffer_size = 1;
 

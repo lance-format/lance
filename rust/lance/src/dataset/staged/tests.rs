@@ -28,10 +28,14 @@ fn id_batch(ids: impl IntoIterator<Item = i32>) -> RecordBatch {
 }
 
 async fn ids(dataset: &Dataset) -> Vec<i32> {
-    let batch = dataset.scan().try_into_batch().await.unwrap();
-    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
-    ids.sort_unstable();
-    ids
+    scan_ids(&dataset.scan()).await
+}
+
+async fn scan_ids(scanner: &Scanner) -> Vec<i32> {
+    let batch = scanner.try_into_batch().await.unwrap();
+    let mut values = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    values
 }
 
 fn fragment_ids(dataset: &Dataset) -> Vec<u64> {
@@ -75,4 +79,77 @@ fn merge_small_fragments() -> CompactionOptions {
     }
 }
 
+fn is_conflict_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::CommitConflict { .. } | Error::RetryableCommitConflict { .. }
+    )
+}
+
+fn list_all_files_rel(root: &str, subdir: &str) -> std::collections::BTreeSet<String> {
+    let dir = std::path::Path::new(root).join(subdir);
+    if !dir.exists() {
+        return std::collections::BTreeSet::new();
+    }
+    let mut out = std::collections::BTreeSet::new();
+    let mut stack = vec![dir.clone()];
+    while let Some(cur) = stack.pop() {
+        for entry in std::fs::read_dir(&cur).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                out.insert(
+                    path.strip_prefix(&dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    out
+}
+
+fn managed_blob_schema(dedicated_threshold: &str) -> Arc<arrow_schema::Schema> {
+    use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+    use lance_table_runtime::blob::{BlobFieldOptions, blob_field_with_options};
+    use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+
+    let dedicated = NonZeroUsize::new(dedicated_threshold.parse().unwrap()).unwrap();
+    let blob_field = blob_field_with_options(
+        "blob",
+        true,
+        BlobFieldOptions::default()
+            .with_inline_size_threshold(0)
+            .with_dedicated_size_threshold(dedicated),
+    );
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false).with_metadata(
+                HashMap::from([(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]),
+            ),
+            blob_field,
+        ],
+        HashMap::from([(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())]),
+    ))
+}
+
+fn managed_blob_batch(schema: Arc<arrow_schema::Schema>, rows: &[(i32, &[u8])]) -> RecordBatch {
+    use lance_table_runtime::blob::BlobArrayBuilder;
+
+    let ids = Int32Array::from_iter_values(rows.iter().map(|r| r.0));
+    let mut blobs = BlobArrayBuilder::new(rows.len());
+    for (_, data) in rows {
+        blobs.push_bytes(data).unwrap();
+    }
+    RecordBatch::try_new(schema, vec![Arc::new(ids), blobs.finish().unwrap()]).unwrap()
+}
+
 mod append;
+mod delete_update;
+mod isolation;
+mod merge_insert;

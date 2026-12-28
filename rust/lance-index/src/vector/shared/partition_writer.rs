@@ -16,7 +16,7 @@ use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
 use lance_arrow::{DataTypeExt, FixedSizeListArrayExt, RecordBatchExt};
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::writer::FileWriter;
 
 use crate::vector::PQ_CODE_COLUMN;
@@ -710,6 +710,32 @@ impl PackedRqStreamUnpacker {
     }
 }
 
+/// The identity column of a PQ partition batch and its field, under whichever
+/// name the batch carries: `_rowaddr` when it is bound for a row-address-domain
+/// auxiliary file, `_rowid` otherwise. The transposed output keeps the field,
+/// so the name the caller chose is the name written.
+fn pq_identity_column(batch: &RecordBatch) -> Result<(arrow_schema::FieldRef, &UInt64Array)> {
+    let (index, field) = [ROW_ADDR, ROW_ID]
+        .into_iter()
+        .find_map(|name| batch.schema_ref().column_with_name(name).map(|(i, _)| i))
+        .map(|index| (index, batch.schema_ref().fields()[index].clone()))
+        .ok_or_else(|| {
+            Error::index(format!(
+                "Identity column {ROW_ADDR} or {ROW_ID} missing in PQ partition batch"
+            ))
+        })?;
+    let ids = batch
+        .column(index)
+        .as_primitive_opt::<UInt64Type>()
+        .ok_or_else(|| {
+            Error::index(format!(
+                "Identity column {} is not UInt64 in PQ partition batch",
+                field.name()
+            ))
+        })?;
+    Ok((field, ids))
+}
+
 /// Transpose row-major PQ batches in memory in a single copy (avoiding
 /// `concat_batches` + `transpose` double-copy) and write byte-bounded chunks to
 /// `writer`. Returns the exact number of rows written.
@@ -748,15 +774,7 @@ pub(crate) async fn write_pq_batches_in_memory(
     })?;
     let code_byte_width = usize::try_from(pq_fsl.value_length())
         .map_err(|_| Error::index(format!("Invalid PQ code width: {}", pq_fsl.value_length())))?;
-    let row_id_field = first_non_empty
-        .schema()
-        .field_with_name(ROW_ID)
-        .map_err(|_| {
-            Error::index(format!(
-                "Row ID column {ROW_ID} missing in PQ partition batch"
-            ))
-        })?
-        .clone();
+    let (row_id_field, _) = pq_identity_column(first_non_empty)?;
     let pq_field = first_non_empty
         .schema()
         .field_with_name(PQ_CODE_COLUMN)
@@ -766,7 +784,10 @@ pub(crate) async fn write_pq_batches_in_memory(
             ))
         })?
         .clone();
-    let out_schema = Arc::new(ArrowSchema::new(vec![row_id_field, pq_field]));
+    let out_schema = Arc::new(ArrowSchema::new(vec![
+        row_id_field.as_ref().clone(),
+        pq_field,
+    ]));
 
     let total_code_bytes = total_rows
         .checked_mul(code_byte_width)
@@ -782,11 +803,7 @@ pub(crate) async fn write_pq_batches_in_memory(
         if n == 0 {
             continue;
         }
-        let ids = batch
-            .column_by_name(ROW_ID)
-            .ok_or_else(|| Error::index(format!("Column {ROW_ID} missing in PQ batch")))?
-            .as_primitive_opt::<UInt64Type>()
-            .ok_or_else(|| Error::index(format!("Column {ROW_ID} is not UInt64 in PQ batch")))?;
+        let (_, ids) = pq_identity_column(&batch)?;
         row_ids.extend_from_slice(ids.values());
         if ids.null_count() == 0 {
             row_id_nulls.append_n_non_nulls(n);
@@ -944,11 +961,7 @@ impl SpillPqPartitionTransposer {
             return Ok(());
         }
 
-        let ids = batch
-            .column_by_name(ROW_ID)
-            .ok_or_else(|| Error::index(format!("Column {ROW_ID} missing in PQ batch")))?
-            .as_primitive_opt::<UInt64Type>()
-            .ok_or_else(|| Error::index(format!("Column {ROW_ID} is not UInt64 in PQ batch")))?;
+        let (row_id_field, ids) = pq_identity_column(batch)?;
         let pq_col = batch.column_by_name(PQ_CODE_COLUMN).ok_or_else(|| {
             Error::index(format!("PQ column {PQ_CODE_COLUMN} missing in PQ batch"))
         })?;
@@ -977,17 +990,15 @@ impl SpillPqPartitionTransposer {
             }
             None => {
                 self.code_byte_width = Some(width);
-                let row_id_field = batch
-                    .schema()
-                    .field_with_name(ROW_ID)
-                    .map_err(|_| Error::index(format!("Column {ROW_ID} missing")))?
-                    .clone();
                 let pq_field = batch
                     .schema()
                     .field_with_name(PQ_CODE_COLUMN)
                     .map_err(|_| Error::index(format!("Column {PQ_CODE_COLUMN} missing")))?
                     .clone();
-                self.out_schema = Some(Arc::new(ArrowSchema::new(vec![row_id_field, pq_field])));
+                self.out_schema = Some(Arc::new(ArrowSchema::new(vec![
+                    row_id_field.as_ref().clone(),
+                    pq_field,
+                ])));
             }
             Some(_) => {}
         }
@@ -1216,10 +1227,10 @@ mod tests {
     use lance_file::versions;
     use lance_file::writer::FileWriterOptions;
     use lance_io::ReadBatchParams;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path;
 
     fn make_pq_batch(row_ids: &[u64], code_width: usize, seed_offset: u8) -> RecordBatch {
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -1368,7 +1379,7 @@ mod tests {
         }
     }
 
-    async fn read_all_batches(store: &Arc<ObjectStore>, path: &Path) -> RecordBatch {
+    async fn read_all_batches(store: &Arc<Storage>, path: &Path) -> RecordBatch {
         let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
         let reader = FileReader::try_open(
             sched
@@ -1432,7 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_rq_matches_full_pack_across_boundary_sizes() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let rotated_dim = 64usize;
 
         for total_rows in [0usize, 1, 31, 32, 33, 63, 64, 65, 97, 160] {
@@ -1488,7 +1499,7 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_rq_mixed_version_column_order_both_shard_orders() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let rotated_dim = 64usize;
 
         // 19 rows from legacy sequential shard + 25 rows from new blocked shard = 44 rows:
@@ -1572,7 +1583,7 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_rq_wide_8192_dim_byte_bounded() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let rotated_dim = 8192usize;
         let row_ids: Vec<u64> = (0..70).collect();
         let full = make_rq5_batch(&row_ids, rotated_dim, false);
@@ -1623,7 +1634,7 @@ mod tests {
     #[tokio::test]
     async fn test_spill_pq_transposer_8bit_and_4bit_multi_chunk_matches_transpose() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         // Test both 8-bit PQ (width = num_sub_vectors = 16) and 4-bit PQ (width = num_sub_vectors / 2 = 8).
         for (tag, code_width, total_rows) in [("pq8", 16usize, 257usize), ("pq4", 8usize, 193usize)]
@@ -1758,7 +1769,7 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_rq_compacts_retained_parent_slices() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let rotated_dim = 512usize;
         let num_bits = 5u8;
         let parent_rows = 2048usize; // ~680 KiB per distinct parent batch
@@ -1820,7 +1831,7 @@ mod tests {
     #[tokio::test]
     async fn test_streaming_rq_colocation_and_legacy_ex_code_normalization() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let rotated_dim = 64usize;
         let num_bits = 5u8;
 
@@ -1902,7 +1913,7 @@ mod tests {
     #[tokio::test]
     async fn test_pq_in_memory_and_spill_preserve_null_row_ids() {
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let code_width = 8usize;
 
         let schema = Arc::new(ArrowSchema::new(vec![

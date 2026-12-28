@@ -301,11 +301,14 @@ async fn delete_splits_each_query_page_into_batches_of_25() {
     let first_batch = (1..=25)
         .map(|version| (base_uri.to_string(), version.to_string()))
         .collect::<Vec<_>>();
-    assert_eq!(deleted_keys(&recorded[2].1, table), first_batch);
-    assert_eq!(
+    let mut batches = [
+        deleted_keys(&recorded[2].1, table),
         deleted_keys(&recorded[3].1, table),
-        vec![(base_uri.to_string(), "26".to_string())]
-    );
+    ];
+    // Chunks within a page execute concurrently, so either batch may arrive first.
+    batches.sort_by_key(|batch| std::cmp::Reverse(batch.len()));
+    assert_eq!(batches[0], first_batch);
+    assert_eq!(batches[1], vec![(base_uri.to_string(), "26".to_string())]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -453,4 +456,116 @@ async fn get_latest_manifest_location_keeps_the_stored_path() {
         .expect("the row names a manifest");
     assert_eq!(location.version, 1);
     assert_eq!(location.path.as_ref(), SPECIAL_PATH);
+}
+
+#[tokio::test]
+async fn get_latest_manifest_location_bounds_query_below_detached_version_mask() {
+    use lance_table::format::DETACHED_VERSION_MASK;
+
+    let table = "lance_latest_bound_detached";
+    let base_uri = "s3://bucket/table";
+    let (endpoint, recorded) = scripted_endpoint(vec![
+        describe_table(table),
+        json!({"Items": [row(base_uri, "2")]}),
+    ]);
+
+    let store = DynamoDBExternalManifestStore::new_external_store(
+        client(&endpoint),
+        table,
+        "test-committer",
+    )
+    .await
+    .unwrap();
+    let location = store
+        .get_latest_manifest_location(base_uri)
+        .await
+        .unwrap()
+        .expect("the row names an attached manifest");
+    assert_eq!(location.version, 2);
+
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded[1].0, "Query");
+    let body = &recorded[1].1;
+    let expr = body["KeyConditionExpression"].as_str().unwrap();
+    assert!(
+        expr.contains("#version < :detached_version_mask"),
+        "expected detached upper bound in KeyConditionExpression, got: {expr}"
+    );
+    assert_eq!(body["ExpressionAttributeNames"]["#version"], "version");
+    assert_eq!(
+        body["ExpressionAttributeValues"][":detached_version_mask"]["N"],
+        DETACHED_VERSION_MASK.to_string()
+    );
+    assert_eq!(body["ScanIndexForward"], false);
+    assert_eq!(body["Limit"], 1);
+    assert_eq!(body["ConsistentRead"], true);
+}
+
+#[tokio::test]
+async fn get_latest_manifest_location_rejects_detached_item_if_returned() {
+    use lance_table::format::DETACHED_VERSION_MASK;
+
+    let table = "lance_latest_reject_detached";
+    let base_uri = "s3://bucket/table";
+    let detached = DETACHED_VERSION_MASK | 7;
+    let (endpoint, _recorded) = scripted_endpoint(vec![
+        describe_table(table),
+        json!({"Items": [{
+            "base_uri": {"S": base_uri},
+            "version": {"N": detached.to_string()},
+            "path": {"S": format!("_versions/d{detached}.manifest")},
+        }]}),
+    ]);
+
+    let store = DynamoDBExternalManifestStore::new_external_store(
+        client(&endpoint),
+        table,
+        "test-committer",
+    )
+    .await
+    .unwrap();
+    let err = store
+        .get_latest_manifest_location(base_uri)
+        .await
+        .expect_err("detached latest item must be rejected");
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("detached version"), "{err}");
+}
+
+#[tokio::test]
+async fn get_manifest_location_still_resolves_explicit_detached_version() {
+    use lance_table::format::DETACHED_VERSION_MASK;
+    use lance_table::io::commit::ManifestNamingScheme;
+
+    let table = "lance_get_explicit_detached";
+    let base_uri = "s3://bucket/table";
+    let detached = DETACHED_VERSION_MASK | 1_000_000_000_000_000_000;
+    let detached_path = format!("_versions/d{detached}.manifest");
+    assert_eq!(detached.to_string().len(), 20);
+    let (endpoint, recorded) = scripted_endpoint(vec![
+        describe_table(table),
+        json!({"Item": {
+            "base_uri": {"S": base_uri},
+            "version": {"N": detached.to_string()},
+            "path": {"S": detached_path},
+        }}),
+    ]);
+
+    let store = DynamoDBExternalManifestStore::new_external_store(
+        client(&endpoint),
+        table,
+        "test-committer",
+    )
+    .await
+    .unwrap();
+    let location = store
+        .get_manifest_location(base_uri, detached)
+        .await
+        .unwrap();
+    assert_eq!(location.version, detached);
+    assert_eq!(location.path.as_ref(), detached_path);
+    assert_eq!(location.naming_scheme, ManifestNamingScheme::V2);
+    let recorded = recorded.lock().unwrap();
+    assert_eq!(recorded[1].0, "GetItem");
+    assert_eq!(recorded[1].1["Key"]["version"]["N"], detached.to_string());
 }

@@ -109,15 +109,15 @@ null. This guarantee covers only clients that enforce feature flags.
 
 ### Timestamp Types
 
-Timestamp types represent a point in time and may include timezone information.
-Format: `timestamp:<unit>:<timezone>`
+A timestamp uses `timestamp:<unit>:<timezone>`. The unit is `s` (seconds), `ms` (milliseconds),
+`us` (microseconds), or `ns` (nanoseconds).
 
-- **Unit**: `s` (seconds), `ms` (milliseconds), `us` (microseconds), `ns` (nanoseconds)
-- **Timezone**: IANA timezone string (e.g., `UTC`, `America/New_York`) or `-` for no timezone
+The timezone is the entire suffix after the second colon. It can be a timezone name or a fixed
+offset. Use `-` when the timestamp has no timezone.
 
-Examples:
 - `timestamp:us:UTC` - Microsecond precision timestamp in UTC
 - `timestamp:ms:America/New_York` - Millisecond precision timestamp in America/New_York timezone
+- `timestamp:us:+08:00` - Microsecond precision timestamp with a fixed UTC offset of +08:00
 - `timestamp:ns:-` - Nanosecond precision timestamp with no timezone
 
 ### Complex Types
@@ -130,20 +130,8 @@ A struct is a container for named fields with heterogeneous types.
 |---|---|---|
 | `struct` | `Struct` | Composite type containing multiple named fields |
 
-Struct fields are represented as child fields in the schema.
-
-Example schema with a struct:
-```protobuf
-Field {
-    name: "address"
-    type: "struct"
-    children: [
-        Field { name: "street", type: "string" },
-        Field { name: "city", type: "string" },
-        Field { name: "zip", type: "int32" }
-    ]
-}
-```
+Each child follows the struct in the flat field list and references the struct's `id` through
+`parent_id`. See [Nested Structure](#nested-structure).
 
 #### List Types
 
@@ -376,7 +364,9 @@ The schema is serialized using protobuf messages. Key messages include:
 %%% proto.message.lance.file.Field %%%
 ```
 
-The Field message contains:
+When `type` is omitted, it decodes as `PARENT` (0), even for scalar and list fields.
+Use `logical_type` for the data type and `parent_id` for nesting.
+
 - **id**: Unique field identifier (int32)
 - **name**: Field name (string)
 - **type**: Field type enum (PARENT, REPEATED, or LEAF)
@@ -463,7 +453,7 @@ dataset fields. The `blob_id` value identifies a stored Blob object; it is not a
 
 ## Example Schemas
 
-The examples below use a simplified representation of the field structure. In the actual protobuf format, `type` refers to the field type enum (PARENT/REPEATED/LEAF) and `logical_type` contains the data type string representation.
+The examples below omit `type` and show each field's data type in `logical_type`.
 
 ### Simple Table
 

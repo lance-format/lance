@@ -132,7 +132,7 @@ async fn test_byte_prewarm_reopens_serialized_groups(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -295,7 +295,7 @@ async fn cached_fts_versions_release_posting_readers(
     let tmpdir = TempObjDir::default();
     let metadata_cache = Arc::new(LanceCache::with_capacity(1 << 20));
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         metadata_cache.clone(),
     ));
@@ -331,7 +331,7 @@ async fn cached_fts_versions_release_posting_readers(
             .unwrap();
         let inverted = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
         let mut readers = Vec::with_capacity(2);
-        for partition in &inverted.partitions {
+        for partition in inverted.partitions.iter() {
             readers.push(Arc::downgrade(
                 partition.inverted_list.reader.get().await.unwrap(),
             ));
@@ -348,7 +348,7 @@ async fn cached_fts_versions_release_posting_readers(
         for request_store in [
             store.clone(),
             Arc::new(LanceIndexStore::new(
-                ObjectStore::local().into(),
+                Storage::local().into(),
                 tmpdir.clone(),
                 metadata_cache.clone(),
             )),
@@ -364,7 +364,7 @@ async fn cached_fts_versions_release_posting_readers(
                 .unwrap();
             let inverted = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
             readers.clear();
-            for partition in &inverted.partitions {
+            for partition in inverted.partitions.iter() {
                 readers.push(Arc::downgrade(
                     partition.inverted_list.reader.get().await.unwrap(),
                 ));
@@ -460,7 +460,7 @@ impl CacheBackend for CacheWithoutResidentProbe {
 async fn test_posting_cache_conflict_across_partitions() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -590,7 +590,7 @@ async fn test_posting_cache_conflict_across_partitions() {
 async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -766,7 +766,7 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
 async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_warming_impacts() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -833,7 +833,7 @@ async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_
 async fn test_packed_prewarm_groups_do_not_retain_the_full_chunk() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -973,7 +973,7 @@ async fn test_prewarm_streams_in_chunks_preserves_content(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1119,7 +1119,7 @@ async fn test_prewarm_streams_in_chunks_with_positions(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1331,7 +1331,7 @@ async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1407,7 +1407,7 @@ async fn test_prewarm_restores_metadata_after_persistent_posting_pressure(
 async fn test_strict_modern_prewarm_fails_when_index_cache_cannot_hold_all_partitions() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1762,7 +1762,7 @@ impl IndexStore for ScopedCountingStore {
 async fn test_partition_scoped_load_validation_and_persistent_ids() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1824,7 +1824,7 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     // Rejects unpartitioned store without metadata.lance.
     let empty_dir = TempObjDir::default();
     let empty_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         empty_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1913,10 +1913,10 @@ async fn test_partition_scoped_load_validation_and_persistent_ids() {
     let legacy_fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
         "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
     );
-    let legacy_obj_path = object_store::path::Path::from_filesystem_path(&legacy_fixture_path)
+    let legacy_obj_path = lance_io::storage::Path::from_filesystem_path(&legacy_fixture_path)
         .expect("valid legacy fixture path");
     let legacy_inner: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         legacy_obj_path,
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2038,7 +2038,7 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
 
     let tmpdir = TempObjDir::default();
     let lance_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2269,7 +2269,7 @@ async fn test_prewarm_same_df_high_tf_skew_preserves_positions_and_boundaries(
 ) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2511,7 +2511,7 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
     }
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::with_format_version(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
@@ -2623,7 +2623,7 @@ async fn test_packed_single_block_bm25_search_populates_bound_cache_lazily() {
 
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2718,4 +2718,106 @@ async fn test_packed_single_block_bm25_search_populates_bound_cache_lazily() {
         sb_cache.is_initialized(),
         "live BM25 OR search on packed single-block postings must enter keyed bounds evaluation"
     );
+}
+
+#[tokio::test]
+async fn test_with_allowed_rows_shared_keeps_live_owner_filters_and_clears_on_snapshot() {
+    let tmpdir = TempObjDir::default();
+    let storage = Arc::new(Storage::local());
+    let metadata_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let format_version = lance_file::version::ConcreteFileVersion::V2_0;
+    let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::with_format_version(
+        storage.clone(),
+        tmpdir.clone(),
+        Arc::new(metadata_cache.with_key_prefix((*tmpdir).as_ref())),
+        format_version,
+    ));
+
+    let batch = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("doc", DataType::Utf8, false),
+            arrow_schema::Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec![
+                "alpha beta gamma",
+                "alpha delta epsilon",
+                "alpha zeta eta",
+            ])),
+            Arc::new(UInt64Array::from(vec![0u64, 1, 2])),
+        ],
+    )
+    .unwrap();
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::iter(vec![Ok(batch)]),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default());
+    builder.update(stream, store.as_ref(), None).await.unwrap();
+
+    let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let root = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    let root_dyn: Arc<dyn ScalarIndex> = root.clone();
+    let root_ptr = Arc::as_ptr(&root) as usize;
+    let snapshot = root
+        .cache_snapshot()
+        .unwrap()
+        .map(|snap| Arc::new(snap) as Arc<dyn ScalarIndex>);
+    let entry = Arc::new(
+        crate::scalar::registry::StoreBoundScalarIndexCacheEntry::with_snapshot(
+            store.clone(),
+            root_dyn,
+            snapshot,
+            &cache,
+        ),
+    );
+    cache
+        .insert_unsized_with_key(&crate::scalar::registry::ScalarIndexCacheKey, entry.clone())
+        .await;
+
+    // Create an allowed-rows view restricting to row 1 only, then drop the root handle.
+    let mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1u64])));
+    let view = root.with_allowed_rows_shared(mask);
+    drop(root);
+
+    // The cache's Weak<dyn ScalarIndex> live binding must remain alive via `_live_owner`.
+    let live = entry
+        .live_index_for_lance_store(&storage, &tmpdir, &metadata_cache, format_version, &cache)
+        .expect("with_allowed_rows_shared must keep root live_index alive");
+    assert_eq!(Arc::as_ptr(&live) as *const () as usize, root_ptr);
+    drop(live);
+
+    // Search through `view` must filter to row 1 only.
+    let tokens = Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text));
+    let (docs, _scores) = view
+        .bm25_search(
+            tokens,
+            Arc::new(FtsSearchParams::new().with_limit(Some(10))),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs, vec![1u64]);
+
+    // Neither `cache_snapshot()` nor `with_store_and_cache()` may retain `_live_owner`.
+    let view_snapshot = view.cache_snapshot().unwrap().unwrap();
+    let view_rebound = view
+        .with_store_and_cache(store.clone(), None, Some(&cache))
+        .unwrap()
+        .unwrap();
+    drop(view);
+
+    assert!(
+        entry
+            .live_index_for_lance_store(&storage, &tmpdir, &metadata_cache, format_version, &cache)
+            .is_none(),
+        "dropping the shared view must release root live_index even while snapshot/rebound handles exist"
+    );
+    drop(view_snapshot);
+    drop(view_rebound);
 }

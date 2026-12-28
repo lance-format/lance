@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -988,9 +989,18 @@ public class AsyncScannerTest {
    * <p>With the fix, {@code JNI_OnLoad} pre-resolves the class on the loading thread (which has the
    * correct classloader) and passes a {@code GlobalRef} to the dispatcher — so the dispatcher never
    * calls {@code FindClass}.
+   *
+   * <p>Namespaces implemented in Java are called from native threads too, so they run through the
+   * same isolated JVM.
    */
-  @Test
-  void testClassloaderIsolationWithForkedJvm(@TempDir Path tempDir) throws Exception {
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "org.lance.ClassloaderBugHelper",
+        "org.lance.namespace.NamespaceClassloaderHelper"
+      })
+  void testClassloaderIsolationWithForkedJvm(String helperClass, @TempDir Path tempDir)
+      throws Exception {
     // --- Collect full classpath from the current classloader hierarchy ---
     List<String> classpathEntries = new ArrayList<>();
     ClassLoader cl = Thread.currentThread().getContextClassLoader();
@@ -1036,6 +1046,9 @@ public class AsyncScannerTest {
     List<String> command = new ArrayList<>();
     command.add(javaBin);
 
+    // Match the surefire stack size: debug JNI runs Rust futures on the calling thread.
+    command.add("-Xss4m");
+
     // Add --add-opens flags matching surefire config (required by Arrow/Netty)
     command.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
     command.add("--add-opens=java.base/java.lang.invoke=ALL-UNNAMED");
@@ -1062,6 +1075,7 @@ public class AsyncScannerTest {
     command.add("org.lance.ClassloaderBugBootstrap");
     command.add(fullClasspath);
     command.add(tempDir.toString());
+    command.add(helperClass);
 
     ProcessBuilder pb = new ProcessBuilder(command);
     pb.redirectErrorStream(false);

@@ -30,9 +30,10 @@ use crate::scalar::inverted::{
 };
 pub use lance_tokenizer::Language;
 use lance_tokenizer::{
-    AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
-    RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
-    Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
+    AsciiFoldingFilter, CodeLexTokenizer, ComposeWordMarks, IcuTokenizer, LowerCaser,
+    NgramTokenizer, RawTokenizer, RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter,
+    TextAnalyzer, TextAnalyzerBuilder, Token, TokenFilter, TokenStream, Tokenizer,
+    WhitespaceTokenizer, WordDelimiterFilter,
 };
 
 /// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
@@ -816,6 +817,7 @@ impl InvertedIndexParams {
     /// (`with_position`, `block_size`, worker/memory/format settings) are ignored:
     /// two columns can differ there yet still be safe to combine in a
     /// `combined_fields` (BM25F) query. Used by cross-field FTS validation.
+    /// An unset `lance_tokenizer` counts as `"text"`.
     ///
     /// ```
     /// use lance_index::scalar::InvertedIndexParams;
@@ -856,7 +858,8 @@ impl InvertedIndexParams {
             // than merely required to match its siblings.
             document_granularity: _,
         } = self;
-        lance_tokenizer == &other.lance_tokenizer
+        lance_tokenizer.as_deref().unwrap_or("text")
+            == other.lance_tokenizer.as_deref().unwrap_or("text")
             && base_tokenizer == &other.base_tokenizer
             && language == &other.language
             && max_token_length == &other.max_token_length
@@ -1054,6 +1057,54 @@ impl InvertedIndexParams {
         self.block_size
     }
 
+    /// Return the explicit FTS memory setting in MiB, before environment defaults.
+    /// `None` means the caller did not specify this setting.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+    /// let params = InvertedIndexParams::default().memory_limit_mb(2);
+    /// assert_eq!(params.explicit_memory_limit_mb(), Some(2));
+    /// ```
+    pub fn explicit_memory_limit_mb(&self) -> Option<u64> {
+        self.memory_limit_mb
+    }
+
+    /// Conservative workspace for cloning the configuration or constructing one
+    /// audited text analyzer. Reserve this before copying custom stop words.
+    /// The estimate includes collection growth and fixed analyzer state.
+    ///
+    /// ```
+    /// # use lance_index::scalar::inverted::InvertedIndexParams;
+    /// let bytes = InvertedIndexParams::default().build_configuration_bytes()?;
+    /// assert!(bytes >= 64 * 1024);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn build_configuration_bytes(&self) -> Result<usize> {
+        let initial = self
+            .base_tokenizer
+            .len()
+            .checked_add(self.lance_tokenizer.as_ref().map_or(0, String::len))
+            .and_then(|bytes| bytes.checked_mul(16))
+            .and_then(|bytes| bytes.checked_add(64 * 1024))
+            .ok_or_else(|| Error::invalid_input("FTS analyzer configuration size overflow"))?;
+        self.custom_stop_words
+            .iter()
+            .flatten()
+            .chain(&self.covering_columns)
+            .try_fold(initial, |bytes, value| {
+                value
+                    .len()
+                    .checked_mul(16)
+                    .and_then(|text| text.checked_add(256))
+                    .and_then(|value| bytes.checked_add(value))
+                    .ok_or_else(|| {
+                        Error::invalid_input(
+                            "FTS stop-word or covering-column configuration size overflow",
+                        )
+                    })
+            })
+    }
+
     pub fn memory_limit_mb(mut self, memory_limit_mb: u64) -> Self {
         self.memory_limit_mb = Some(memory_limit_mb);
         self
@@ -1216,8 +1267,20 @@ impl InvertedIndexParams {
 
     pub fn build(&self) -> Result<Box<dyn LanceTokenizer>> {
         self.validate(None)?;
-        let tokenizer = self.build_text_analyzer()?;
+        self.wrap_text_analyzer(self.build_text_analyzer()?)
+    }
 
+    pub(super) fn build_for_unpartitioned_index(&self) -> Result<Box<dyn LanceTokenizer>> {
+        if self.base_tokenizer != "simple" {
+            return self.build();
+        }
+        self.validate(None)?;
+        // These postings were written with alphanumeric-only word boundaries.
+        let limited = self.limit_token_length(SimpleTokenizer::alphanumeric_only());
+        self.wrap_text_analyzer(self.apply_term_filters(limited)?)
+    }
+
+    fn wrap_text_analyzer(&self, tokenizer: TextAnalyzer) -> Result<Box<dyn LanceTokenizer>> {
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
                 let mut tokenizer = TextTokenizer::new(tokenizer);
@@ -1256,7 +1319,7 @@ impl InvertedIndexParams {
         // Current writers reject n-gram indices with positions. Existing ones
         // split explicit fuzzy queries into words, even though documents use n-grams.
         if self.has_ngram_positions() {
-            let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
+            let analyzer = TextAnalyzer::from(SimpleTokenizer::alphanumeric_only());
             return Some(match tokenizer.doc_type() {
                 DocType::Text => Box::new(TextTokenizer::new(analyzer)),
                 DocType::Json => Box::new(JsonTokenizer::new(analyzer).with_legacy_query_syntax()),
@@ -1269,19 +1332,33 @@ impl InvertedIndexParams {
         self.with_position && self.base_tokenizer == "ngram"
     }
 
-    fn apply_standard_filters<T: lance_tokenizer::Tokenizer>(
-        &self,
-        base: T,
-    ) -> Result<TextAnalyzer> {
+    fn limit_token_length<T: Tokenizer>(&self, base: T) -> impl Tokenizer {
+        OptionalFilter(self.max_token_length.map(RemoveLongFilter::limit)).transform(base)
+    }
+
+    fn apply_standard_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
+        let limited = self.limit_token_length(base);
+        // Check the byte limit on the source spelling. Compose words before stemming
+        // and folding so both spellings of an accented word pass through the same filters.
+        if self.ascii_folding
+            && matches!(
+                self.base_tokenizer.as_str(),
+                "simple" | "code" | "icu/split"
+            )
+        {
+            self.apply_term_filters(ComposeWordMarks.transform(limited))
+        } else {
+            self.apply_term_filters(limited)
+        }
+    }
+
+    fn apply_term_filters<T: Tokenizer>(&self, base: T) -> Result<TextAnalyzer> {
         let stop_words = if self.remove_stop_words {
             Some(self.stop_word_filter()?)
         } else {
             None
         };
         Ok(TextAnalyzer::builder(base)
-            .filter(OptionalFilter(
-                self.max_token_length.map(RemoveLongFilter::limit),
-            ))
             .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
             .filter(OptionalFilter(
                 self.stem.then(|| Stemmer::new(self.language)),
@@ -1303,25 +1380,7 @@ impl InvertedIndexParams {
                 let delimiter = self.split_identifiers.then(|| {
                     WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
                 });
-                let stop_words = if self.remove_stop_words {
-                    Some(self.stop_word_filter()?)
-                } else {
-                    None
-                };
-                Ok(TextAnalyzer::builder(base)
-                    .filter(OptionalFilter(delimiter))
-                    .filter(OptionalFilter(
-                        self.max_token_length.map(RemoveLongFilter::limit),
-                    ))
-                    .filter(OptionalFilter(self.lower_case.then_some(LowerCaser)))
-                    .filter(OptionalFilter(
-                        self.stem.then(|| Stemmer::new(self.language)),
-                    ))
-                    .filter(OptionalFilter(stop_words))
-                    .filter(OptionalFilter(
-                        self.ascii_folding.then_some(AsciiFoldingFilter),
-                    ))
-                    .build())
+                self.apply_standard_filters(OptionalFilter(delimiter).transform(base))
             }
             "icu" => self.apply_standard_filters(IcuTokenizer::default().into_streaming()),
             "icu/split" => self.apply_standard_filters(
@@ -1531,6 +1590,8 @@ mod tests {
 
         // Storage/layout-only differences keep the same tokenization.
         assert!(base.same_tokenization(&base.clone().with_position(true)));
+        assert!(base.same_tokenization(&base.clone().lance_tokenizer("text".to_string())));
+        assert!(!base.same_tokenization(&base.clone().lance_tokenizer("json".to_string())));
 
         // Tokenizer-affecting differences are detected.
         assert!(!base.same_tokenization(&base.clone().stem(!base.stem)));
@@ -2089,6 +2150,18 @@ mod tests {
             tokens,
             vec!["hello", "world", "こんにちは", "世界", "alpha", "beta"]
         );
+    }
+
+    #[rstest]
+    #[case::hindi("हिन्दी_गीत", &["हिन्दी", "गीत"])]
+    #[case::precomposed("naïve_parser", &["naive", "parser"])]
+    #[case::decomposed("nai\u{308}ve_parser", &["naive", "parser"])]
+    fn test_icu_split_combining_marks(#[case] text: &str, #[case] expected: &[&str]) {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("icu/split".to_string())
+            .stem(false)
+            .remove_stop_words(false);
+        assert_eq!(tokenize(&params, text).unwrap(), expected);
     }
 
     #[test]

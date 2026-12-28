@@ -17,13 +17,14 @@ use lance_core::{
     datatypes::{Field, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::object_writer::PendingSinglePutCollector;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
-use object_store::path::Path;
+use lance_table::format::{DataFile, Fragment};
 use tracing::info;
 
 use super::bases::blob_base_resolver;
@@ -55,6 +56,7 @@ pub struct FragmentWriteOptions<'a> {
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
+    pub pending_single_puts: Option<PendingSinglePutCollector>,
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -99,7 +101,7 @@ fn balanced_row_counts(total_rows: usize, max_rows_per_file: usize) -> VecDeque<
 async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: &Schema,
     mut buffered_reader: futures::stream::BoxStream<'static, Result<Vec<RecordBatch>>>,
@@ -112,9 +114,10 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     preassigned_data_file_name: Option<Arc<String>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
+    pending_single_puts: Option<PendingSinglePutCollector>,
 ) -> Result<Vec<Fragment>>
 where
-    OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
+    OpenWriter: Fn(Arc<Storage>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
     let has_preassigned_file_name = preassigned_data_file_name.is_some();
@@ -125,17 +128,19 @@ where
     // for its byte or dictionary budget the remaining chunks no longer line up
     // with the file boundaries and must be cut at the room left.
     let caps_rows_within_a_file = !matches!(version, ConcreteFileVersion::V1);
+    let local_blob_payloads =
+        (!has_preassigned_file_name).then(BlobPayloadInventory::for_write_failure_cleanup);
     let options = WriterOptions {
         source_store_registry: dataset
             .map(|ds| ds.session().store_registry())
             .unwrap_or_else(|| params.store_registry()),
         preassigned_data_file_name,
-        created_blob_payloads,
+        created_blob_payloads: local_blob_payloads.clone(),
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
     let cleanup_bases = target_bases_info.clone();
     let writer_generator = WriterGenerator::new(
-        object_store.clone(),
+        storage.clone(),
         base_dir,
         schema,
         open_writer,
@@ -411,6 +416,12 @@ where
     drop(buffered_reader);
 
     if let Err(error) = write_result {
+        // Wait for any deferred single-PUT uploads started during this call
+        // before deleting written fragment files so cleanup cannot race an
+        // in-flight upload and leave an orphan behind.
+        if let Some(pending) = &pending_single_puts {
+            let _ = pending.wait_all().await;
+        }
         // A retry can reuse a preassigned file and its sidecars. Their paths
         // alone do not establish that this attempt owns them.
         if !has_preassigned_file_name {
@@ -422,7 +433,7 @@ where
                 });
             // The writer has been dropped before deleting published objects.
             cleanup_fragment_files(
-                &object_store,
+                &storage,
                 base_dir,
                 cleanup_bases.as_deref(),
                 &fragments,
@@ -431,8 +442,17 @@ where
                     .map(|(name, id)| (name.as_str(), *id)),
             )
             .await;
+            if let Some(local_blob_payloads) = local_blob_payloads {
+                local_blob_payloads.delete_all().await;
+            }
         }
         return Err(error);
+    }
+
+    if let (Some(caller_payloads), Some(local_payloads)) =
+        (created_blob_payloads, local_blob_payloads)
+    {
+        caller_payloads.extend_from(&local_payloads);
     }
 
     Ok(fragments)
@@ -444,40 +464,67 @@ where
 /// - Errors from individual `delete` calls are logged and swallowed, never returned —
 ///   callers should propagate the original write error.
 /// - Files in the dataset's default storage (`base_id == None`) are deleted via
-///   `object_store`; files whose `base_id` matches an entry in `target_bases` are
+///   `storage`; files whose `base_id` matches an entry in `target_bases` are
 ///   deleted via that base's object store. Files in bases not listed in
 ///   `target_bases` are skipped because we don't have their object stores here.
 /// - Safe to call with an empty slice.
 /// - Must be called before the fragments are committed, otherwise live data may be deleted.
 pub async fn cleanup_data_fragments(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_dir: &Path,
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
 ) {
-    cleanup_fragment_files(object_store, base_dir, target_bases, fragments, None).await;
+    cleanup_fragment_files(storage, base_dir, target_bases, fragments, None).await;
+}
+
+/// Remove uncommitted data files (for example column-patch files) and their
+/// associated Blob v2 sidecar directories.
+///
+/// Must only be called before commit or after confirmed `NotPublished` failure.
+pub async fn cleanup_data_files(
+    storage: &Storage,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[DataFile],
+) {
+    let entries: Vec<(&str, Option<u32>)> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file.base_id))
+        .collect();
+    cleanup_written_file_entries(storage, base_dir, target_bases, &entries).await;
 }
 
 async fn cleanup_fragment_files(
-    object_store: &ObjectStore,
+    storage: &Storage,
     base_dir: &Path,
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
     unfinished_file: Option<(&str, Option<u32>)>,
 ) {
-    let data_dir = base_dir.clone().join(DATA_DIR);
-    let mut skipped_external = 0usize;
     // Deliberately not `referenced_lance_files()`: callers decide which
     // files belong to the failed write. `schema_evolution` passes a live
     // fragment whose `files` it narrowed to the newly written ones while
     // leaving `overlays` untouched, so including overlays here would delete
     // live data.
-    let files = fragments
+    let entries: Vec<(&str, Option<u32>)> = fragments
         .iter()
         .flat_map(|fragment| &fragment.files)
         .map(|file| (file.path.as_str(), file.base_id))
-        .chain(unfinished_file);
-    for (name, base_id) in files {
+        .chain(unfinished_file)
+        .collect();
+    cleanup_written_file_entries(storage, base_dir, target_bases, &entries).await;
+}
+
+async fn cleanup_written_file_entries(
+    storage: &Storage,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    files: &[(&str, Option<u32>)],
+) {
+    let data_dir = base_dir.clone().join(DATA_DIR);
+    let mut skipped_external = 0usize;
+    for &(name, base_id) in files {
         let (store, file_dir) = if let Some(base_id) = base_id {
             match target_bases.and_then(|bases| bases.iter().find(|b| b.base_id == base_id)) {
                 Some(base_info) => {
@@ -486,7 +533,7 @@ async fn cleanup_fragment_files(
                     } else {
                         base_info.base_dir.clone()
                     };
-                    (base_info.object_store.as_ref(), dir)
+                    (base_info.storage.as_ref(), dir)
                 }
                 None => {
                     skipped_external += 1;
@@ -494,7 +541,7 @@ async fn cleanup_fragment_files(
                 }
             }
         } else {
-            (object_store, data_dir.clone())
+            (storage, data_dir.clone())
         };
 
         let path = file_dir.clone().join(name);
@@ -502,7 +549,7 @@ async fn cleanup_fragment_files(
             Ok(()) => {
                 info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_DATA, path = name);
             }
-            Err(Error::NotFound { .. }) => {}
+            Err(lance_io::storage::Error::NotFound { .. }) => {}
             Err(e) => {
                 log::warn!("Failed to clean up orphaned data file '{}': {}", path, e);
             }
@@ -515,7 +562,7 @@ async fn cleanup_fragment_files(
         {
             let blob_dir = file_dir.join(stem);
             match store.remove_dir_all(blob_dir.clone()).await {
-                Err(e) if !matches!(e, Error::NotFound { .. }) => {
+                Err(e) if !matches!(e, lance_io::storage::Error::NotFound { .. }) => {
                     log::warn!("Failed to clean up orphaned blob dir '{}': {}", blob_dir, e);
                 }
                 _ => {}
@@ -533,7 +580,7 @@ async fn cleanup_fragment_files(
 
 struct WriterGenerator<OpenWriter> {
     /// Default object store (used when no target bases specified)
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     /// Default base directory (used when no target bases specified)
     base_dir: Path,
     schema: Schema,
@@ -550,11 +597,11 @@ struct WriterGenerator<OpenWriter> {
 
 impl<OpenWriter, OpenWriterFuture> WriterGenerator<OpenWriter>
 where
-    OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
+    OpenWriter: Fn(Arc<Storage>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
     OpenWriterFuture: Future<Output = Result<Box<dyn GenericWriter>>> + Send,
 {
     pub fn new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_dir: &Path,
         schema: &Schema,
         open_writer: OpenWriter,
@@ -562,7 +609,7 @@ where
         options: WriterOptions,
     ) -> Self {
         Self {
-            object_store,
+            storage,
             base_dir: base_dir.clone(),
             schema: schema.clone(),
             open_writer,
@@ -598,7 +645,7 @@ where
 
         let writer = if let Some(base_info) = self.select_target_base() {
             (self.open_writer)(
-                base_info.object_store.clone(),
+                base_info.storage.clone(),
                 self.schema.clone(),
                 base_info.base_dir.clone(),
                 WriterOptions {
@@ -612,7 +659,7 @@ where
             .await?
         } else {
             (self.open_writer)(
-                self.object_store.clone(),
+                self.storage.clone(),
                 self.schema.clone(),
                 self.base_dir.clone(),
                 WriterOptions {
@@ -634,7 +681,7 @@ where
 pub async fn write_fragments(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
@@ -642,15 +689,7 @@ pub async fn write_fragments(
     options: FragmentWriteOptions<'_>,
 ) -> Result<(Vec<Fragment>, Schema)> {
     write_fragments_with_v1_buffer_accounting(
-        version,
-        dataset,
-        object_store,
-        base_dir,
-        schema,
-        data,
-        params,
-        options,
-        None,
+        version, dataset, storage, base_dir, schema, data, params, options, None,
     )
     .await
 }
@@ -659,7 +698,7 @@ pub async fn write_fragments(
 pub async fn write_fragments_with_v1_buffer_accounting(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
@@ -676,6 +715,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         created_blob_payloads,
         sidecar_rewrite,
         seed_hook,
+        pending_single_puts,
     } = options;
     params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
     validate_external_blob_write_params(&params)?;
@@ -708,7 +748,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
     let fragments = Box::pin(write_fragments_direct_with_v1_buffer_accounting(
         version,
         dataset,
-        object_store,
+        storage,
         base_dir,
         &schema,
         data,
@@ -721,6 +761,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
         disable_dictionary_split,
         sidecar_rewrite,
         v1_buffer_accounting,
+        pending_single_puts,
     ))
     .await?;
     Ok((fragments, schema))
@@ -730,7 +771,7 @@ pub async fn write_fragments_with_v1_buffer_accounting(
 pub async fn write_fragments_direct(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: &Schema,
     data: SendableRecordBatchStream,
@@ -746,7 +787,7 @@ pub async fn write_fragments_direct(
     write_fragments_direct_with_v1_buffer_accounting(
         version,
         dataset,
-        object_store,
+        storage,
         base_dir,
         schema,
         data,
@@ -759,6 +800,7 @@ pub async fn write_fragments_direct(
         disable_dictionary_split,
         sidecar_rewrite,
         None,
+        None,
     )
     .await
 }
@@ -767,7 +809,7 @@ pub async fn write_fragments_direct(
 async fn write_fragments_direct_with_v1_buffer_accounting(
     version: ConcreteFileVersion,
     dataset: Option<&Table>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_dir: &Path,
     schema: &Schema,
     data: SendableRecordBatchStream,
@@ -780,6 +822,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     disable_dictionary_split: bool,
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     v1_buffer_accounting: Option<crate::optimize::budget::V1ChunkedBufferAccounting>,
+    pending_single_puts: Option<PendingSinglePutCollector>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
@@ -842,7 +885,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
     };
     let external_base_resolver = match version {
         ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3 => {
-            blob_base_resolver(dataset, &params, schema, Some((&object_store, base_dir))).await?
+            blob_base_resolver(dataset, &params, schema, Some((&storage, base_dir))).await?
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
@@ -860,20 +903,23 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => None,
     };
+    let pending_for_open = pending_single_puts.clone();
     do_write_fragments_impl(
         version,
         dataset,
-        object_store,
+        storage,
         base_dir,
         schema,
         buffered_reader,
         params,
-        move |object_store, schema, base_dir, options| {
+        move |storage, schema, base_dir, options| {
             let sidecar_rewrite = sidecar_rewrite.clone();
+            let pending_single_puts = pending_for_open.clone();
             async move {
                 let mut options = options;
                 options.sidecar_rewrite = sidecar_rewrite;
-                open_writer(version, &object_store, &schema, &base_dir, options).await
+                options.pending_single_puts = pending_single_puts;
+                open_writer(version, &storage, &schema, &base_dir, options).await
             }
         },
         external_base_resolver,
@@ -883,6 +929,7 @@ async fn write_fragments_direct_with_v1_buffer_accounting(
         preassigned_data_file_name,
         created_blob_payloads,
         dictionary_budget,
+        pending_single_puts,
     )
     .await
 }
@@ -893,11 +940,15 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Mutex;
 
+    use arrow_array::RecordBatchIterator;
+
     use super::super::{
         InsertBuilder, WriteProgressFn, file::open_current_writer, progress::WriteFragmentProgress,
     };
     use super::*;
+    use crate::TableBuilder;
     use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use crate::fragment::FragmentCreateBuilder;
     use lance_core::cache::LanceCache;
     use lance_core::datatypes::BlobKind;
     use lance_encoding::{
@@ -910,10 +961,12 @@ mod tests {
     use lance_io::{
         ReadBatchParams,
         scheduler::{ScanScheduler, SchedulerConfig},
+        storage::StorageParams,
         stream::RecordBatchStreamAdapter,
         utils::CachedFileSize,
     };
-    use lance_table::format::DataFile;
+    use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+    use lance_table::format::{BasePath, DataFile};
 
     fn dedicated_blob_batch(payloads: &[&[u8]]) -> RecordBatch {
         let mut blobs = BlobArrayBuilder::new(payloads.len());
@@ -937,9 +990,25 @@ mod tests {
         RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
     }
 
-    async fn data_file_paths(store: &ObjectStore, dir: &Path) -> BTreeSet<Path> {
+    fn managed_blob_batch(payloads: &[&[u8]]) -> RecordBatch {
+        let mut blobs = BlobArrayBuilder::new(payloads.len());
+        for payload in payloads {
+            blobs.push_bytes(payload).unwrap();
+        }
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default()
+                .with_inline_size_threshold(1)
+                .with_dedicated_size_threshold(NonZeroUsize::new(8).unwrap()),
+        );
+        let schema = ArrowSchema::new(vec![field]);
+        RecordBatch::try_new(Arc::new(schema), vec![blobs.finish().unwrap()]).unwrap()
+    }
+
+    async fn data_file_paths(store: &Storage, dir: &Path) -> BTreeSet<Path> {
         store
-            .list(Some(dir.clone()))
+            .list(Some(dir))
             .map_ok(|entry| entry.location)
             .try_collect()
             .await
@@ -967,19 +1036,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(table.count_fragments(), 2);
-        let primary_store = table.object_store(None).await.unwrap();
+        let primary_store = table.storage(None).await.unwrap();
         let primary_dir = table.data_dir();
         let committed_paths = data_file_paths(&primary_store, &primary_dir).await;
 
         let target = external_is_dataset_root.map(|is_dataset_root| TargetBaseInfo {
             base_id: 1,
-            object_store: Arc::new(ObjectStore::memory()),
+            storage: Arc::new(Storage::memory()),
             base_dir: Path::from("external"),
             is_dataset_root,
         });
         let (write_store, write_dir) = match &target {
             Some(base) => (
-                base.object_store.clone(),
+                base.storage.clone(),
                 if base.is_dataset_root {
                     base.base_dir.clone().join(DATA_DIR)
                 } else {
@@ -1045,9 +1114,214 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::worker_directory(WriteMode::Create, None)]
+    #[case::existing_table(WriteMode::Append, None)]
+    #[case::target_base(WriteMode::Append, Some(1))]
+    #[tokio::test]
+    async fn fragment_stream_error_reclaims_managed_payloads(
+        #[case] mode: WriteMode,
+        #[case] target_base_id: Option<u32>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let table_dir = temp.path().join("table");
+        let uri = table_dir.to_str().unwrap();
+        let target_dir = temp.path().join("target");
+        let target_uri = url::Url::from_directory_path(&target_dir)
+            .unwrap()
+            .to_string();
+        let mut params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            max_rows_per_file: 2,
+            ..Default::default()
+        };
+        let write_dir = if let Some(base_id) = target_base_id {
+            params = params
+                .with_initial_bases(vec![BasePath::new(base_id, target_uri.clone(), None, true)])
+                .with_base_store_params(&target_uri, StorageParams::default())
+                .with_target_bases(vec![base_id]);
+            &target_dir
+        } else {
+            &table_dir
+        };
+        let managed_batch = |payloads: &[&[u8]]| {
+            let batch = dedicated_blob_batch(payloads);
+            let schema =
+                batch.schema_ref().as_ref().clone().with_metadata(
+                    [(MANAGED_BLOBS_META_KEY.to_string(), "true".to_string())].into(),
+                );
+            RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap()
+        };
+        let committed_version = if matches!(mode, WriteMode::Append) {
+            let table = InsertBuilder::new(uri)
+                .with_params(&WriteParams {
+                    max_rows_per_file: 1,
+                    ..params.clone()
+                })
+                .execute(vec![managed_batch(&[
+                    b"committed first",
+                    b"committed second",
+                ])])
+                .await
+                .unwrap();
+            assert_eq!(table.count_fragments(), 2);
+            params.initial_bases = None;
+            Some(table.version_id())
+        } else {
+            None
+        };
+        params.mode = mode;
+        let (store, base) = Storage::from_uri(write_dir.to_str().unwrap())
+            .await
+            .unwrap();
+        let blob_dir = base.clone().join("_blobs");
+        let committed_payloads = data_file_paths(&store, &blob_dir).await;
+        let builder = FragmentCreateBuilder::new(uri).write_params(&params);
+        let staged = managed_batch(&[b"previously staged"]);
+        let schema = staged.schema();
+        let fragments = builder
+            .write_fragments(RecordBatchIterator::new([Ok(staged)], schema))
+            .await
+            .unwrap();
+        assert_eq!(fragments.len(), 1);
+        let payloads = data_file_paths(&store, &blob_dir).await;
+        let staged_paths: Vec<_> = payloads.difference(&committed_payloads).collect();
+        assert_eq!(staged_paths.len(), 1);
+        let staged_path = staged_paths[0].clone();
+        let before = data_file_paths(&store, &base).await;
+
+        let batch = managed_batch(&[b"first payload", b"second payload", b"third payload"]);
+        let schema = batch.schema();
+        let stream = futures::stream::iter([Ok(batch)]).chain(futures::stream::once({
+            let store = store.clone();
+            async move {
+                let current_payloads = data_file_paths(&store, &blob_dir).await;
+                assert_eq!(current_payloads.difference(&payloads).count(), 3);
+                Err(Error::invalid_input("late batch failed"))
+            }
+        }));
+        let stream: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        let error = builder.write_fragments(stream).await.unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("late batch failed"), "{error}");
+        assert_eq!(data_file_paths(&store, &base).await, before);
+        assert_eq!(
+            store.read_one_all(&staged_path).await.unwrap().as_ref(),
+            b"previously staged"
+        );
+
+        if let Some(version) = committed_version {
+            let mut builder = TableBuilder::from_uri(uri);
+            if target_base_id.is_some() {
+                builder = builder.with_base_store_params(target_uri, StorageParams::default());
+            }
+            let table = builder.load().await.unwrap();
+            assert_eq!(table.version_id(), version);
+            assert_eq!(table.count_rows().await.unwrap(), 2);
+            let blobs = table.take_blobs_by_indices(&[0, 1], "blob").await.unwrap();
+            assert_eq!(blobs.len(), 2);
+            for (blob, expected) in blobs
+                .iter()
+                .zip([b"committed first".as_slice(), b"committed second"])
+            {
+                let blob = blob.as_ref().unwrap();
+                assert_eq!(blob.kind(), BlobKind::Managed);
+                assert_eq!(blob.read().await.unwrap().as_ref(), expected);
+            }
+        } else {
+            assert!(!table_dir.join("_versions").exists());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::primary(None)]
+    #[case::external_dataset_root(Some(true))]
+    #[case::external_data_dir(Some(false))]
+    #[tokio::test]
+    async fn stream_error_cleans_up_managed_blob_payloads(
+        #[case] external_is_dataset_root: Option<bool>,
+    ) {
+        let committed = managed_blob_batch(&[b"pack", b"committed dedicated"]);
+        let table = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_3),
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
+            .execute(vec![committed])
+            .await
+            .unwrap();
+        let primary_store = table.storage(None).await.unwrap();
+        let primary_blobs_dir = table.state.base.clone().join(crate::paths::BLOBS_DIR);
+        let committed_blobs = data_file_paths(&primary_store, &primary_blobs_dir).await;
+        assert_eq!(committed_blobs.len(), 2);
+
+        let target = external_is_dataset_root.map(|is_dataset_root| TargetBaseInfo {
+            base_id: 1,
+            storage: Arc::new(Storage::memory()),
+            base_dir: Path::from("external"),
+            is_dataset_root,
+        });
+        let (write_store, write_blobs_dir) = match &target {
+            Some(base) => (
+                base.storage.clone(),
+                base.base_dir.clone().join(crate::paths::BLOBS_DIR),
+            ),
+            None => (primary_store.clone(), primary_blobs_dir.clone()),
+        };
+        let before_blobs = data_file_paths(&write_store, &write_blobs_dir).await;
+        let batch = managed_blob_batch(&[b"p1", b"dedicated uncommitted"]);
+        let arrow_schema = batch.schema();
+        let stream = futures::stream::iter([Ok(batch)]).chain(futures::stream::once({
+            let (store, dir, before) = (
+                write_store.clone(),
+                write_blobs_dir.clone(),
+                before_blobs.clone(),
+            );
+            async move {
+                let paths = data_file_paths(&store, &dir).await;
+                assert!(
+                    paths.difference(&before).count() >= 2,
+                    "first batch must have flushed managed _blobs/*.blob payloads before failure"
+                );
+                Err(Error::invalid_input("late batch failed"))
+            }
+        }));
+        let error = write_fragments(
+            ConcreteFileVersion::V2_3,
+            Some(&table),
+            primary_store.clone(),
+            &table.state.base,
+            table.schema().clone(),
+            Box::pin(RecordBatchStreamAdapter::new(arrow_schema, stream)),
+            WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: 2,
+                ..Default::default()
+            },
+            FragmentWriteOptions {
+                target_bases_info: target.map(|base| vec![base]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("late batch failed"), "{error}");
+        assert_eq!(
+            data_file_paths(&write_store, &write_blobs_dir).await,
+            before_blobs
+        );
+        assert_eq!(
+            data_file_paths(&primary_store, &primary_blobs_dir).await,
+            committed_blobs
+        );
+    }
+
     struct FailOnFinish {
         writer: Box<dyn GenericWriter>,
-        store: Arc<ObjectStore>,
+        store: Arc<Storage>,
         data_dir: Path,
     }
 
@@ -1078,7 +1352,7 @@ mod tests {
     #[case::end_of_stream(2)]
     #[tokio::test]
     async fn finish_error_cleans_up_unfinished_blob_sidecars(#[case] max_rows_per_file: usize) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let base = Path::from("table");
         let batch = dedicated_blob_batch(&[b"uncommitted"]);
         let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
@@ -1105,6 +1379,7 @@ mod tests {
             None,
             None,
             SeedCollector::disabled(),
+            None,
             None,
             None,
             None,
@@ -1149,7 +1424,7 @@ mod tests {
             .execute(vec![batch.clone()])
             .await
             .unwrap();
-        let store = table.object_store(None).await.unwrap();
+        let store = table.storage(None).await.unwrap();
         let dir = table.data_dir();
         let before = data_file_paths(&store, &dir).await;
         assert_eq!(before.len(), 2);
@@ -1211,7 +1486,7 @@ mod tests {
         ));
         let stats = Arc::new(Mutex::new(Vec::new()));
         let progress = stats.clone();
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let base = Path::from("pending-page-buffers");
         let (fragments, _) = write_fragments(
             ConcreteFileVersion::V2_3,
@@ -1288,7 +1563,7 @@ mod tests {
     }
 
     async fn open_v2_1_test_writer(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         schema: Schema,
         base_dir: Path,
         options: WriterOptions,
@@ -1302,7 +1577,7 @@ mod tests {
                 data_file.base_id = base_id;
                 Ok((writer, data_file))
             },
-            &object_store,
+            &storage,
             &schema,
             &base_dir,
             options,
@@ -1313,7 +1588,7 @@ mod tests {
     #[tokio::test]
     async fn test_explicit_data_file_bases_writer_generator() {
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
         use std::sync::Arc;
 
         // Create test schema
@@ -1325,18 +1600,18 @@ mod tests {
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
 
         // Create in-memory object store
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let base_dir = Path::from("test/bucket2");
 
         // Test WriterGenerator with explicit data file bases configuration
         let target_bases = vec![TargetBaseInfo {
             base_id: 2,
-            object_store: object_store.clone(),
+            storage: storage.clone(),
             base_dir: base_dir.clone(),
             is_dataset_root: false, // Test uses direct data directory
         }];
         let writer_generator = WriterGenerator::new(
-            object_store.clone(),
+            storage.clone(),
             &base_dir,
             &schema,
             open_v2_1_test_writer,
@@ -1359,7 +1634,7 @@ mod tests {
         use arrow_array::Int32Array;
         use arrow_array::RecordBatch;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
         use std::sync::Arc;
 
         // Create test data
@@ -1377,12 +1652,12 @@ mod tests {
         .unwrap();
 
         // Create in-memory object store and writer
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let base_dir = Path::from("test/bucket2");
 
         let mut inner_writer = open_writer(
             LanceFileVersion::Stable.resolve(),
-            &object_store,
+            &storage,
             &schema,
             &base_dir,
             WriterOptions {
@@ -1410,7 +1685,7 @@ mod tests {
         use arrow_array::Int32Array;
         use arrow_array::RecordBatch;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
         use std::sync::Arc;
 
         // Create test schema
@@ -1422,34 +1697,34 @@ mod tests {
         let schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
 
         // Create in-memory object stores for different bases
-        let store1 = Arc::new(ObjectStore::memory());
-        let store2 = Arc::new(ObjectStore::memory());
-        let store3 = Arc::new(ObjectStore::memory());
+        let store1 = Arc::new(Storage::memory());
+        let store2 = Arc::new(Storage::memory());
+        let store3 = Arc::new(Storage::memory());
 
         // Create WriterGenerator with multiple target bases
         let target_bases = vec![
             TargetBaseInfo {
                 base_id: 1,
-                object_store: store1.clone(),
+                storage: store1.clone(),
                 base_dir: Path::from("base1"),
                 is_dataset_root: false,
             },
             TargetBaseInfo {
                 base_id: 2,
-                object_store: store2.clone(),
+                storage: store2.clone(),
                 base_dir: Path::from("base2"),
                 is_dataset_root: false,
             },
             TargetBaseInfo {
                 base_id: 3,
-                object_store: store3.clone(),
+                storage: store3.clone(),
                 base_dir: Path::from("base3"),
                 is_dataset_root: false,
             },
         ];
 
         let writer_generator = WriterGenerator::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             &Path::from("default"),
             &schema,
             open_v2_1_test_writer,

@@ -17,12 +17,14 @@ use aws_sdk_dynamodb::operation::{
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, DeleteRequest, KeyType, WriteRequest,
 };
+use futures::StreamExt;
 use lance_derive::async_trait;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use snafu::OptionExt;
 use tokio::sync::RwLock;
 use tracing::warn;
 
+use crate::format::{DETACHED_VERSION_MASK, is_detached_version};
 use crate::io::commit::external_manifest::ExternalManifestStore;
 use lance_core::error::NotFoundSnafu;
 use lance_core::error::box_error;
@@ -180,6 +182,49 @@ fn parse_path_attribute(path: &str) -> Result<Path> {
 
 /// The maximum number of write requests `BatchWriteItem` accepts.
 const BATCH_WRITE_ITEM_LIMIT: usize = 25;
+
+/// Maximum number of `BatchWriteItem` requests sent concurrently for a single
+/// DynamoDB Query page during [`DynamoDBExternalManifestStore::delete`].
+const MAX_CONCURRENT_BATCH_DELETES: usize = 8;
+
+/// Execute `requests` in chunks of at most [`BATCH_WRITE_ITEM_LIMIT`], with at
+/// most [`MAX_CONCURRENT_BATCH_DELETES`] chunks in flight at once.
+///
+/// On the first error, no new chunks are started, but already in-flight chunks
+/// are drained to completion before returning the error so a caller that
+/// retries and recreates the dataset at the same `base_uri` cannot race with
+/// an orphaned delete request.
+async fn delete_chunks_concurrently<'a, F, Fut>(
+    requests: &'a [WriteRequest],
+    mut f: F,
+) -> Result<()>
+where
+    F: FnMut(&'a [WriteRequest]) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut chunks = requests.chunks(BATCH_WRITE_ITEM_LIMIT);
+    let mut in_flight = futures::stream::FuturesUnordered::new();
+    let mut first_err = None;
+
+    while in_flight.len() < MAX_CONCURRENT_BATCH_DELETES {
+        let Some(chunk) = chunks.next() else {
+            break;
+        };
+        in_flight.push(f(chunk));
+    }
+
+    while let Some(result) = in_flight.next().await {
+        if let Err(err) = result {
+            first_err.get_or_insert(err);
+        } else if first_err.is_none()
+            && let Some(chunk) = chunks.next()
+        {
+            in_flight.push(f(chunk));
+        }
+    }
+
+    first_err.map_or(Ok(()), Err)
+}
 
 /// How many times to re-send the rows `BatchWriteItem` reports as unprocessed
 /// before giving up and reporting them.
@@ -476,10 +521,20 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
     ) -> Result<Option<ManifestLocation>> {
         let query_result = self
             .ddb_query()
-            .key_condition_expression(format!("{} = :{}", base_uri!(), base_uri!()))
+            .key_condition_expression(format!(
+                "{} = :{} AND #{} < :detached_version_mask",
+                base_uri!(),
+                base_uri!(),
+                version!(),
+            ))
+            .expression_attribute_names(format!("#{}", version!()), version!())
             .expression_attribute_values(
                 format!(":{}", base_uri!()),
                 AttributeValue::S(base_uri.into()),
+            )
+            .expression_attribute_values(
+                ":detached_version_mask",
+                AttributeValue::N(DETACHED_VERSION_MASK.to_string()),
             )
             .scan_index_forward(false)
             .limit(1)
@@ -517,6 +572,11 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
                 match (version_attribute, path_attribute) {
                     (AttributeValue::N(version), AttributeValue::S(path)) => {
                         let version = version.parse().map_err(|e| Error::invalid_input(format!("dynamodb error: could not parse the version number returned {}, error: {}", version, e)))?;
+                        if is_detached_version(version) {
+                            return Err(Error::invalid_input(format!(
+                                "dynamodb error: latest manifest query for {base_uri} returned detached version {version}"
+                            )));
+                        }
                         let path = parse_path_attribute(path)?;
                         let naming_scheme = detect_naming_scheme_from_path(&path)?;
                         let location = ManifestLocation {
@@ -628,10 +688,9 @@ impl ExternalManifestStore for DynamoDBExternalManifestStore {
             let items = page.items.unwrap_or_default();
             let delete_requests = page_delete_requests(base_uri, &items)?;
 
-            // DeleteItem is one round trip per row; batch them instead.
-            for chunk in delete_requests.chunks(BATCH_WRITE_ITEM_LIMIT) {
-                self.batch_delete(chunk).await?;
-            }
+            // DeleteItem is one round trip per row; batch them instead, with
+            // bounded concurrency across chunks in the page.
+            delete_chunks_concurrently(&delete_requests, |chunk| self.batch_delete(chunk)).await?;
         }
         Ok(())
     }
@@ -773,5 +832,143 @@ mod tests {
                 "{attribute:?}: unexpected message {err}"
             );
         }
+    }
+
+    fn make_delete_requests(count: usize) -> Vec<WriteRequest> {
+        (0..count)
+            .map(|version| {
+                let delete = DeleteRequest::builder()
+                    .key(base_uri!(), AttributeValue::S("s3://bucket/table".into()))
+                    .key(version!(), AttributeValue::N(version.to_string()))
+                    .build()
+                    .unwrap();
+                WriteRequest::builder().delete_request(delete).build()
+            })
+            .collect()
+    }
+
+    fn request_version(req: &WriteRequest) -> usize {
+        match req.delete_request().unwrap().key.get(version!()).unwrap() {
+            AttributeValue::N(v) => v.parse().unwrap(),
+            other => panic!("expected numeric version, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_delete_future_is_send() {
+        fn assert_send<F: std::future::Future + Send>(_: F) {}
+        let _ = |store: &DynamoDBExternalManifestStore, uri: &str| {
+            assert_send(store.delete(uri));
+        };
+    }
+
+    #[tokio::test]
+    async fn test_delete_chunks_concurrently_covers_edge_sizes() {
+        for count in [
+            0usize,
+            1,
+            BATCH_WRITE_ITEM_LIMIT,
+            BATCH_WRITE_ITEM_LIMIT * 10 + 7,
+        ] {
+            let requests = make_delete_requests(count);
+            let mut versions = Vec::new();
+            delete_chunks_concurrently(&requests, |chunk| {
+                assert!(!chunk.is_empty());
+                assert!(chunk.len() <= BATCH_WRITE_ITEM_LIMIT);
+                versions.extend(chunk.iter().map(request_version));
+                async { Ok(()) }
+            })
+            .await
+            .unwrap();
+
+            versions.sort_unstable();
+            assert_eq!(versions, (0..count).collect::<Vec<_>>(), "count={count}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_chunks_concurrently_bounds_in_flight_and_drains_on_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Notify, mpsc};
+
+        let requests = Arc::new(make_delete_requests(
+            BATCH_WRITE_ITEM_LIMIT * (MAX_CONCURRENT_BATCH_DELETES + 1),
+        ));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let fail = Arc::new(Notify::new());
+        let release_siblings = Arc::new(Notify::new());
+
+        let task_requests = requests.clone();
+        let task_started = started.clone();
+        let task_fail = fail.clone();
+        let task_release = release_siblings.clone();
+        let handle = tokio::spawn(async move {
+            delete_chunks_concurrently(&task_requests, |chunk| {
+                let idx = task_started.fetch_add(1, Ordering::SeqCst);
+                let _ = (chunk, started_tx.send(idx));
+                let fail = task_fail.clone();
+                let release = task_release.clone();
+                async move {
+                    if idx == 0 {
+                        fail.notified().await;
+                        Err(Error::io("boom"))
+                    } else {
+                        release.notified().await;
+                        Ok(())
+                    }
+                }
+            })
+            .await
+        });
+
+        // All MAX_CONCURRENT_BATCH_DELETES chunks must start while none complete.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for _ in 0..MAX_CONCURRENT_BATCH_DELETES {
+                started_rx
+                    .recv()
+                    .await
+                    .expect("channel unexpectedly closed");
+            }
+        })
+        .await
+        .expect("expected MAX_CONCURRENT_BATCH_DELETES chunks in flight concurrently");
+
+        // Give the spawned task a chance to poll past the limit if unbounded.
+        tokio::task::yield_now().await;
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            MAX_CONCURRENT_BATCH_DELETES,
+            "concurrency must not exceed MAX_CONCURRENT_BATCH_DELETES"
+        );
+        assert!(
+            started_rx.try_recv().is_err(),
+            "extra chunk must not start while MAX_CONCURRENT_BATCH_DELETES are in flight"
+        );
+
+        // Failing one in-flight chunk must wait for already-started siblings to
+        // finish before returning, without starting the remaining chunk.
+        fail.notify_one();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "must drain already in-flight chunks before returning the error"
+        );
+
+        release_siblings.notify_waiters();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("error must propagate once in-flight chunks drain")
+            .expect("task must not panic")
+            .expect_err("failing chunk must return error");
+
+        assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            MAX_CONCURRENT_BATCH_DELETES,
+            "unstarted chunk must not start after an error"
+        );
     }
 }

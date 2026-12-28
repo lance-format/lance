@@ -511,7 +511,13 @@ fn rebuild(
             .chain([(ROW_ID, ROW_ID)])
             .collect::<Vec<_>>();
         for field in schema.fields() {
-            if !kept.iter().any(|(_, alias)| *alias == field.name()) {
+            // An alias may reuse this name for a deferred column. Passing the
+            // input column through under it would return the wrong values.
+            let is_alias = projection
+                .expr()
+                .iter()
+                .any(|projected| projected.alias == *field.name());
+            if !is_alias && field.name() != ROW_ID {
                 kept.push((field.name(), field.name()));
             }
         }
@@ -950,6 +956,42 @@ mod tests {
         let expected = run(plan).await;
         let keys: ArrayRef = Arc::new(Int32Array::from(vec![6, 5, 4]));
         assert_eq!(&expected["wide"], &keys);
+        assert_eq!(run(rewritten).await, expected);
+    }
+
+    /// `other AS key` reuses the name of the sort key's source column. The
+    /// deferred output must come from `other`, not from the narrowed `key`.
+    #[rstest]
+    #[case::renamed_sort_key("rank")]
+    #[case::swapped_names("other")]
+    #[tokio::test]
+    async fn takes_an_alias_that_reuses_the_sort_key_name(
+        #[case] sort_alias: &str,
+        #[values(false, true)] is_partitioned: bool,
+    ) {
+        let dataset = dataset(true, true).await;
+        let input = read(&dataset, false, &["key", "wide", "other"]);
+        // Without `wide` there would be nothing left to take, so the rule would
+        // decline instead of returning the wrong column.
+        let input = project(
+            input,
+            [("key", sort_alias), ("other", "key"), ("wide", "wide")],
+        )
+        .unwrap();
+        let ordering = LexOrdering::new([PhysicalSortExpr::new(
+            col(sort_alias, &input.schema()).unwrap(),
+            SortOptions::default(),
+        )])
+        .unwrap();
+        let plan = top_k_by(input, ordering, is_partitioned);
+
+        let rewritten = optimize(&TopKLateMaterialization::new(), &plan);
+
+        assert_eq!(reads(&rewritten), [["key", ROW_ID]]);
+        assert_eq!(rewritten.schema(), plan.schema());
+        let expected = run(plan).await;
+        let others: ArrayRef = Arc::new(Int32Array::from(vec![0, 10, 20]));
+        assert_eq!(&expected["key"], &others);
         assert_eq!(run(rewritten).await, expected);
     }
 

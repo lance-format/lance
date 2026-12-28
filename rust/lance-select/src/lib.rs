@@ -17,11 +17,14 @@
 //! consumers (benchmarks, downstream filtering code) can depend on the
 //! mask substrate without pulling in either of those larger crates.
 
+mod builder;
 pub mod mask;
 pub mod result;
 
+pub use builder::{DEFAULT_CHUNK_CAPACITY, PreparedRowAddrTreeMap, RowAddrTreeMapBuilder};
 pub use mask::{
-    NullableRowAddrMask, NullableRowAddrSet, PreparedRowAddrMask, RowAddrMask, RowAddrSelection,
-    RowAddrTreeMap, RowIdMask, RowIdSet, RowSetOps, bitmap_to_ranges, ranges_to_bitmap,
+    MaskRangeRuns, NullableRowAddrMask, NullableRowAddrSet, PreparedRowAddrMask, RowAddrMask,
+    RowAddrSelection, RowAddrTreeMap, RowIdMask, RowIdSet, RowSetOps, bitmap_to_ranges,
+    ranges_to_bitmap,
 };
 pub use result::{IndexExprResult, MaskDomain, NullableIndexExprResult};

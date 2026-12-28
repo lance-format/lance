@@ -233,6 +233,7 @@ pub(super) async fn search_with_locations(
         limit,
         unordered_results,
         memory.as_deref(),
+        None,
         |hit| &hit.document,
     )
     .await

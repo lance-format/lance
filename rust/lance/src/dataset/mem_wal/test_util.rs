@@ -3,7 +3,7 @@
 
 //! Test-only object store that injects WAL and SSTable write failures and
 //! records the paths it serves (for
-//! asserting which opens actually resolved through a given `ObjectStoreParams`).
+//! asserting which opens actually resolved through a given `StorageParams`).
 
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
@@ -13,23 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use tokio::sync::{Notify, oneshot};
-
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShardManifestRenameFailure {
-    BeforePublish,
-    AfterPublish,
-}
 
 #[derive(Debug)]
 struct HeadBarrier {
@@ -81,15 +72,19 @@ pub struct FailControls {
     get_barriers: StdMutex<Vec<GetBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
-    /// Hold only writes to the selected object path until released.
-    hold_write_path: StdMutex<Option<Path>>,
     held_put: StdMutex<Option<HeldPut>>,
-    /// Fail the atomic rename to this exact shard manifest destination.
-    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
-    manifest_rename_failures: AtomicUsize,
+    held_blob_put: StdMutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl FailControls {
+    /// Pause just the next `.blob` sidecar PUT before it writes to the inner store.
+    pub fn hold_next_blob_put(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, wait_for_put) = oneshot::channel();
+        let (release_put, release) = oneshot::channel();
+        *self.held_blob_put.lock().unwrap() = Some((entered, release));
+        (wait_for_put, release_put)
+    }
+
     /// Pause just the next PUT to a path, so a competing writer can publish first.
     pub fn hold_next_put(&self, path: Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, wait_for_put) = oneshot::channel();
@@ -109,12 +104,8 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
-        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
-    }
-    pub fn hold_write_to(&self, path: Path) {
-        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -128,8 +119,7 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
-        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
+        if self.block_sstable_puts.load(Ordering::SeqCst) {
             released.await;
         }
         if self
@@ -137,7 +127,7 @@ impl FailControls {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "failing-test-store",
                 source: "injected SSTable write failure".into(),
             });
@@ -161,15 +151,6 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
-    }
-    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
-        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
-    }
-    pub fn clear_manifest_rename_failure(&self) {
-        self.manifest_rename_failure.lock().unwrap().take();
-    }
-    pub fn manifest_rename_failures(&self) -> usize {
-        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -250,27 +231,18 @@ impl FailControls {
     }
 }
 
-/// Wraps the inner store with [`FailingObjectStore`] at construction.
+/// Wraps the inner store with [`FailingStorage`] at construction.
 #[derive(Debug)]
 struct FailingWrapper {
     controls: Arc<FailControls>,
 }
 
-impl WrappingObjectStore for FailingWrapper {
-    fn wrap(&self, _prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
-        Arc::new(FailingObjectStore {
+impl BackendWrapper for FailingWrapper {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(FailingStorage {
             inner: original,
             controls: self.controls.clone(),
         })
-    }
-
-    // Injects behaviour into every request, so a listing must not go around it.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -283,34 +255,34 @@ struct HeldPut {
 
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
 #[derive(Debug)]
-struct FailingObjectStore {
-    inner: Arc<dyn OSObjectStore>,
+struct FailingStorage {
+    inner: Arc<dyn StorageBackend>,
     controls: Arc<FailControls>,
 }
 
-impl FailingObjectStore {
+impl FailingStorage {
     /// WAL entries live under `.../wal/`; manifests (`.../manifest/`) are never
     /// failed so `ShardWriter::open`/`claim_epoch` still work.
     fn is_wal_entry(location: &Path) -> bool {
         location.as_ref().contains("/wal/")
     }
 
-    fn injected_error() -> object_store::Error {
-        object_store::Error::Generic {
+    fn injected_error() -> StorageError {
+        StorageError::Generic {
             store: "failing-test-store",
             source: "injected transient WAL put failure".to_string().into(),
         }
     }
 }
 
-impl Display for FailingObjectStore {
+impl Display for FailingStorage {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FailingObjectStore({})", self.inner)
+        write!(f, "FailingStorage({})", self.inner)
     }
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for FailingObjectStore {
+impl StorageBackend for FailingStorage {
     async fn put_opts(
         &self,
         location: &Path,
@@ -342,6 +314,11 @@ impl OSObjectStore for FailingObjectStore {
             self.controls
                 .blob_put_attempts
                 .fetch_add(1, Ordering::SeqCst);
+            let held_blob = self.controls.held_blob_put.lock().unwrap().take();
+            if let Some((entered, release)) = held_blob {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             if self.controls.block_blob_puts.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -407,9 +384,7 @@ impl OSObjectStore for FailingObjectStore {
                 barriers
                     .iter()
                     .position(|barrier| match (&barrier.request, &options.range) {
-                        (HeldGet::RangeStart(start), Some(GetRange::Bounded(range))) => {
-                            *start == range.start
-                        }
+                        (HeldGet::RangeStart(start), Some(range)) => *start == range.start,
                         (HeldGet::FullObject(path), None) => path == location,
                         _ => false,
                     })
@@ -457,60 +432,45 @@ impl OSObjectStore for FailingObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, opts).await
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        let failure = self
-            .controls
-            .manifest_rename_failure
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(path, _)| path == to)
-            .map(|(_, failure)| *failure);
-        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
-            self.inner.rename_opts(from, to, opts).await?;
-        }
-        if failure.is_some() {
-            self.controls
-                .manifest_rename_failures
-                .fetch_add(1, Ordering::SeqCst);
-            return Err(object_store::Error::Generic {
-                store: "failing-test-store",
-                source: "injected shard manifest rename failure".into(),
-            });
-        }
-        Ok(())
+        self.inner.rename_opts(from, to, opts).await
     }
 }
 
-/// `ObjectStoreParams` carrying the observable store wrapper, plus the controls
+/// `StorageParams` carrying the observable store wrapper, plus the controls
 /// to drive and inspect it. Open a dataset with these and every store resolved
 /// *from these params* — the base and any derived URI they are threaded to —
 /// reports its traffic back through the controls.
-pub fn observable_store_params() -> (ObjectStoreParams, Arc<FailControls>) {
+pub fn observable_store_params() -> (StorageParams, Arc<FailControls>) {
     let controls = Arc::new(FailControls::default());
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(FailingWrapper {
+    let params = StorageParams {
+        backend_wrappers: vec![Arc::new(FailingWrapper {
             controls: controls.clone(),
-        })),
+        })],
         ..Default::default()
     };
     (params, controls)
 }
 
-/// Build an in-memory `ObjectStore` whose WAL-entry writes can be failed on
+/// Build an in-memory `Storage` whose WAL-entry writes can be failed on
 /// demand. Returns the store, its base path, and the shared controls.
-pub async fn failing_memory_store() -> (Arc<ObjectStore>, Path, Arc<FailControls>) {
+pub async fn failing_memory_store() -> (Arc<Storage>, Path, Arc<FailControls>) {
     let (params, controls) = observable_store_params();
-    let (store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        "memory:///",
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), "memory:///", &params)
+            .await
+            .unwrap();
     (store, base, controls)
 }

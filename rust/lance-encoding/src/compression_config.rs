@@ -143,7 +143,11 @@ impl CompressionParams {
         }
     }
 
-    /// Get effective parameters for a field (merging type params and column params)
+    /// Apply the type defaults and then one matching column rule.
+    ///
+    /// An exact name wins. Among patterns with a single `*`, the one with the
+    /// most literal characters wins, with ties going to the lexicographically
+    /// greatest pattern.
     pub fn get_field_params(
         &self,
         field_name: &str,
@@ -157,18 +161,15 @@ impl CompressionParams {
             params.merge(type_params);
         }
 
-        // Apply column-level parameters (highest priority)
-        // First check exact match
-        if let Some(col_params) = self.columns.get(field_name) {
+        let column_params = self.columns.get(field_name).or_else(|| {
+            self.columns
+                .iter()
+                .filter(|(pattern, _)| matches_pattern(field_name, pattern))
+                .max_by_key(|(pattern, _)| (pattern.chars().count(), pattern.as_str()))
+                .map(|(_, params)| params)
+        });
+        if let Some(col_params) = column_params {
             params.merge(col_params);
-        } else {
-            // Check pattern matching
-            for (pattern, col_params) in &self.columns {
-                if matches_pattern(field_name, pattern) {
-                    params.merge(col_params);
-                    break; // Use first matching pattern
-                }
-            }
         }
 
         params
@@ -404,30 +405,29 @@ mod tests {
         assert_eq!(field_params.rle_threshold, Some(0.3)); // From column (overrides type)
     }
 
-    #[test]
-    fn test_exact_match_priority() {
+    #[rstest::rstest]
+    #[case::exact("feature_id", "feature_id", "feature*_id")]
+    #[case::catch_all("feature_id", "feature_*", "*")]
+    #[case::suffix("feature_id", "*_id", "f*")]
+    #[case::infix("feature_id", "feat*_id", "feat*")]
+    #[case::tie("feature_id", "fea*", "*_id")]
+    #[case::unicode("🦀id", "*id", "🦀*")]
+    fn test_column_match_priority(#[case] name: &str, #[case] winner: &str, #[case] other: &str) {
         let mut params = CompressionParams::new();
+        let expected = CompressionFieldParams {
+            compression: Some("zstd".into()),
+            minichunk_size: Some(64 * 1024),
+            ..Default::default()
+        };
+        let fallback = CompressionFieldParams {
+            compression: Some("lz4".into()),
+            minichunk_size: Some(4 * 1024),
+            rle_threshold: Some(0.5),
+            ..Default::default()
+        };
+        params.columns.insert(winner.into(), expected.clone());
+        params.columns.insert(other.into(), fallback);
 
-        // Add pattern
-        params.columns.insert(
-            "*_id".to_string(),
-            CompressionFieldParams {
-                compression: Some("lz4".to_string()),
-                ..Default::default()
-            },
-        );
-
-        // Add exact match
-        params.columns.insert(
-            "user_id".to_string(),
-            CompressionFieldParams {
-                compression: Some("zstd".to_string()),
-                ..Default::default()
-            },
-        );
-
-        // Exact match should win
-        let field_params = params.get_field_params("user_id", &DataType::Int32);
-        assert_eq!(field_params.compression, Some("zstd".to_string()));
+        assert_eq!(params.get_field_params(name, &DataType::Int64), expected);
     }
 }

@@ -30,7 +30,7 @@ When you read JSON data back from Lance, it's automatically converted to Arrow's
 
 ## JSON Functions
 
-Lance provides a comprehensive set of JSON functions for querying and filtering JSON data. These functions can be used in filter expressions with methods like `to_table()`, `scanner()`, and SQL queries through DataFusion integration.
+Lance provides a comprehensive set of JSON functions for querying and filtering JSON data. These functions can be used in both filter and projection expressions with methods like `to_table()`, `scanner()`, and SQL queries through DataFusion integration.
 
 ### Data Access Functions
 
@@ -54,6 +54,10 @@ result = dataset.to_table(
 !!! note
     `json_extract` returns values in JSON format. String values include quotes (e.g., `"Alice"`), 
     numbers are returned as-is (e.g., `30`), and booleans as `true`/`false`.
+
+Filter and projection expressions also accept `data.user.name` and
+`data['user']['name']` as shorthand for `json_extract(data, '$.user.name')`.
+SQL queries (`dataset.sql()`) and array positions still need `json_extract`.
 
 #### json_get
 
@@ -442,6 +446,53 @@ complex_projects = dataset.to_table(
 )
 ```
 
+### Projecting JSON Fields
+
+You can use JSON functions in the `columns` dictionary of `to_table()` or `scanner()` to project extracted fields as output columns, optionally combined with a `filter`:
+
+```python
+import json
+import lance
+import pyarrow as pa
+
+records = pa.table({
+    "id": [1, 2, 3],
+    "data": pa.array([
+        json.dumps({"name": "Alice", "age": 30, "user": {"city": "New York"}}),
+        json.dumps({"name": "Bob", "age": 25, "user": {"city": "London"}}),
+        json.dumps({"name": "Carol", "age": 35, "user": {"city": "Tokyo"}}),
+    ], type=pa.json_()),
+})
+
+lance.write_dataset(records, "people.lance")
+dataset = lance.dataset("people.lance")
+
+# Project typed fields using json_get_* and json_extract_*
+result = dataset.to_table(
+    columns={
+        "id": "id",
+        "name": "json_get_string(data, 'name')",
+        "age": "json_get_int(data, 'age')",
+        "city": "json_extract_string(data, '$.user.city')",
+    },
+    filter="json_get_int(data, 'age') >= 30",
+)
+# result columns: id (int64), name (string), age (int64), city (string)
+# rows: Alice (30, "New York"), Carol (35, "Tokyo")
+
+# Project serialized JSON text with json_extract
+json_text = dataset.to_table(
+    columns={"city_json": "json_extract(data, '$.user.city')"}
+)
+# city_json: ['"New York"', '"London"', '"Tokyo"']
+```
+
+!!! note
+    Use `json_get_*` or `json_extract_*` in projections when you want native typed columns
+    (`string`, `int64`, `double`, or `bool`). `json_extract` returns serialized JSON text
+    (including surrounding quotes for strings), while `json_get` returns raw JSONB binary
+    bytes intended for chaining into nested lookups.
+
 ## Performance Considerations
 
 1. **Choose the right function**: Use `json_get_*` functions for direct field access and type conversion; use `json_extract` for complex JSONPath queries.
@@ -458,4 +509,3 @@ All JSON functions are available when using Lance with Apache DataFusion for SQL
 
 - JSONPath support follows standard JSONPath syntax but may not support all advanced features
 - Large JSON documents may impact query performance
-- JSON functions are currently only available for filtering, not for projection in query results

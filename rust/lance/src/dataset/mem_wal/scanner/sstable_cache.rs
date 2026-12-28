@@ -24,10 +24,30 @@ use std::sync::Arc;
 
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
+use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::{Dataset, DatasetBuilder};
 use crate::session::Session;
+
+/// Build a [`DatasetBuilder`] configured to open an SSTable at `uri`.
+///
+/// Shares the base dataset's providers and credentials with the SSTable.
+pub fn sstable_dataset_builder(
+    uri: &str,
+    session: Option<Arc<Session>>,
+    store_params: Option<StorageParams>,
+) -> DatasetBuilder {
+    let derived = store_params.as_ref().map(derived_store_params);
+    let mut builder = DatasetBuilder::from_uri(uri);
+    if let Some(session) = session {
+        builder = builder.with_session(session);
+    }
+    if let Some(params) = derived {
+        builder = builder.with_store_params(params);
+    }
+    builder
+}
 
 /// Cache of opened SSTable datasets, keyed by resolved path.
 ///
@@ -47,7 +67,7 @@ use crate::session::Session;
 /// `StorageOptionsAccessor` and re-resolves per request, so a cached handle
 /// never carries expired credentials. What this does assume is that a given
 /// path is only ever served under one store configuration. Serving one table
-/// through a single cache under two different `ObjectStoreParams` would hand
+/// through a single cache under two different `StorageParams` would hand
 /// every caller the store the first one opened with.
 pub struct SsTableCache {
     // `moka`'s async cache gives a bounded size plus single-flight
@@ -83,18 +103,14 @@ impl SsTableCache {
         &self,
         path: &str,
         session: Option<Arc<Session>>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Arc<Dataset>> {
         self.inner
             .try_get_with(path.to_string(), async move {
-                let mut builder = DatasetBuilder::from_uri(path);
-                if let Some(session) = session {
-                    builder = builder.with_session(session);
-                }
-                if let Some(store_params) = store_params {
-                    builder = builder.with_store_params(store_params);
-                }
-                builder.load().await.map(Arc::new)
+                sstable_dataset_builder(path, session, store_params)
+                    .load()
+                    .await
+                    .map(Arc::new)
             })
             .await
             // `try_get_with` hands losing racers an `Arc<Error>`; the original
@@ -140,7 +156,7 @@ pub trait DatasetCache: Send + Sync + std::fmt::Debug {
         &self,
         path: &str,
         session: Option<Arc<Session>>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Arc<Dataset>>;
 
     /// Drop cached entries whose path is not in `live_paths`. Async so an
@@ -156,7 +172,7 @@ impl DatasetCache for SsTableCache {
         &self,
         path: &str,
         session: Option<Arc<Session>>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Arc<Dataset>> {
         Self::get_or_open(self, path, session, store_params).await
     }
@@ -200,7 +216,7 @@ pub trait SsTableWarmer: Send + Sync + std::fmt::Debug {
 pub async fn open_sstable(
     path: &str,
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     cache: Option<&Arc<dyn DatasetCache>>,
     warmer: Option<&Arc<dyn SsTableWarmer>>,
 ) -> Result<Arc<Dataset>> {
@@ -210,16 +226,11 @@ pub async fn open_sstable(
                 .get_or_open(path, session.cloned(), store_params.cloned())
                 .await?
         }
-        None => {
-            let mut builder = DatasetBuilder::from_uri(path);
-            if let Some(session) = session {
-                builder = builder.with_session(session.clone());
-            }
-            if let Some(store_params) = store_params {
-                builder = builder.with_store_params(store_params.clone());
-            }
-            Arc::new(builder.load().await?)
-        }
+        None => Arc::new(
+            sstable_dataset_builder(path, session.cloned(), store_params.cloned())
+                .load()
+                .await?,
+        ),
     };
     if let Some(warmer) = warmer {
         let warmer = Arc::clone(warmer);
@@ -279,7 +290,7 @@ impl DatasetCache for RunOnOpen {
         &self,
         path: &str,
         session: Option<Arc<Session>>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Arc<Dataset>> {
         let open = self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if open == self.run_on {

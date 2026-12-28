@@ -36,6 +36,9 @@ mod intersection;
 mod maxscore;
 mod phrase;
 mod posting;
+mod posting_reuse;
+pub(super) mod reqopt;
+mod wide_window;
 
 pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
@@ -59,6 +62,7 @@ pub(super) use posting::{
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
+use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
 
@@ -133,27 +137,100 @@ impl BulkAndMode {
     }
 }
 
-fn bulk_and_mode_from_env() -> BulkAndMode {
-    match std::env::var("LANCE_FTS_BULK_AND") {
-        Ok(value) => BulkAndMode::parse(&value).unwrap_or_else(|| {
+fn parse_tri_state_env<T: Copy + Debug>(
+    var_name: &str,
+    default: T,
+    parse: fn(&str) -> Option<T>,
+) -> T {
+    match std::env::var(var_name) {
+        Ok(value) => parse(&value).unwrap_or_else(|| {
             log::warn!(
-                "Invalid LANCE_FTS_BULK_AND value {value:?}; expected auto, on/1, or off/0; \
-                 falling back to auto"
+                "Invalid {var_name} value {value:?}; expected auto, on/1, or off/0; \
+                 falling back to {default:?}"
             );
-            BulkAndMode::Auto
+            default
         }),
-        Err(std::env::VarError::NotPresent) => BulkAndMode::Auto,
+        Err(std::env::VarError::NotPresent) => default,
         Err(std::env::VarError::NotUnicode(value)) => {
             log::warn!(
-                "Invalid non-Unicode LANCE_FTS_BULK_AND value {value:?}; expected auto, on/1, \
-                 or off/0; falling back to auto"
+                "Invalid non-Unicode {var_name} value {value:?}; expected auto, on/1, \
+                 or off/0; falling back to {default:?}"
             );
-            BulkAndMode::Auto
+            default
         }
     }
 }
 
-static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(bulk_and_mode_from_env);
+static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(|| {
+    parse_tri_state_env("LANCE_FTS_BULK_AND", BulkAndMode::Auto, BulkAndMode::parse)
+});
+
+// Wide-window routing for bulk AND / phrase conjunctions.
+//
+// `LANCE_FTS_WIDE_WINDOW` is the single process-wide migration switch and
+// accepts `auto` (default), `on`/`1`, or `off`/`0`:
+// - `auto`: opens wide windows whenever the densest physical follower has at
+//   least 4x the lead's postings and a lead block spans multiple follower
+//   blocks (`wide_auto_gate`).
+// - `off`/`0`: single-parameter legacy narrow-window fallback; disables wide
+//   windows for all queries so callers can roll back without code changes.
+// - `on`/`1`: opens wide windows for every wide-eligible query while preserving
+//   every safety boundary (`2..=16` logical clauses with `>= 2` distinct
+//   physical postings, no `search_after` pagination, no memory reservation, no
+//   grouped terms, and compressed postings only). Ineligible queries stay on
+//   the legacy narrow path.
+//
+// Migration and cleanup plan (1-2 releases):
+// 1. Ship `LANCE_FTS_WIDE_WINDOW` with default `auto` while wide-window
+//    performance on near-density queries closes the gap to legacy narrow.
+// 2. Once wide windows meet parity across balanced and skewed workloads, flip
+//    the default to `on` and retain `LANCE_FTS_WIDE_WINDOW=off` for 1-2
+//    releases as the rollback fallback without deleting legacy narrow code.
+// 3. After a clean release cycle with no rollback demand, remove legacy narrow
+//    routing for wide-eligible queries (retaining narrow only for ineligible
+//    queries: `>16` clauses, `search_after`, memory reservation, and groups)
+//    and deprecate `LANCE_FTS_WIDE_WINDOW`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WideWindowMode {
+    Off,
+    #[default]
+    Auto,
+    On,
+}
+
+impl WideWindowMode {
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if value.eq_ignore_ascii_case("on") || value == "1" {
+            Some(Self::On)
+        } else if value.eq_ignore_ascii_case("off") || value == "0" {
+            Some(Self::Off)
+        } else {
+            None
+        }
+    }
+}
+
+static WIDE_WINDOW_MODE: LazyLock<WideWindowMode> = LazyLock::new(|| {
+    parse_tri_state_env(
+        "LANCE_FTS_WIDE_WINDOW",
+        WideWindowMode::Auto,
+        WideWindowMode::parse,
+    )
+});
+
+/// Test-only override of the bulk conjunction's wide window: `Off` never
+/// opens it, `Always` opens it for every window, `Auto` follows the gate.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WideOverride {
+    Off,
+    #[default]
+    Auto,
+    Always,
+}
 
 struct HeadPosting {
     // Iterators that are already positioned on or after the next candidate doc.
@@ -254,6 +331,29 @@ struct AndWindowStats {
     member_catch_ups: usize,
     // Groups whose members a window read for a split, past the zero-bound test.
     groups_read_for_a_split: usize,
+    // Bulk windows a group's split skipped for want of an essential document.
+    group_windows_without_essential: usize,
+    // Members a group window moved to the shared documents instead of reading.
+    group_members_probed: usize,
+    // Members a group window's split left unread, summed over the windows.
+    group_members_non_essential: usize,
+    // Documents a group window's pass B took up.
+    group_window_documents: usize,
+    // Group windows under a floor that skipped the split test, and how many
+    // had when the first window split.
+    group_windows_split_test_skipped: usize,
+    split_tests_skipped_before_a_split: Option<usize>,
+    // Bulk windows a group's union ended early at one block's worth.
+    group_union_cuts: usize,
+    // Bulk windows under a floor that are ineligible for frequency pruning
+    // (e.g., grouped lead or unsplit single-clause window).
+    windows_floor_unpruned: usize,
+    wide_windows: usize,
+    // Gated windows whose narrow end already reaches the lead block end.
+    wide_fit_windows: usize,
+    // Follower blocks skipped because no candidate in them can compete.
+    wide_blocks_skipped: usize,
+    wide_lead_freq_decodes: usize,
 }
 
 impl Eq for TailPosting {}
@@ -349,6 +449,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    // Resolved once at `Wand::new` from `WIDE_WINDOW_MODE` so hot window loops
+    // never touch the process environment.
+    wide_window_mode: WideWindowMode,
     // Test-only override for comparing MaxScore and classic disjunction WAND
     // without mutating the process-wide environment.
     use_maxscore_override: Option<bool>,
@@ -389,7 +492,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
 /// bit-max) so it stays correct for negative scores -- BM25 idf can go negative.
-fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+    if !val.is_finite() {
+        return;
+    }
     let mut cur = slot.load(Ordering::Relaxed);
     while val > f32::from_bits(cur) {
         match slot.compare_exchange_weak(cur, val.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
@@ -504,6 +610,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            wide_window_mode: *WIDE_WINDOW_MODE,
             use_maxscore_override: None,
             #[cfg(test)]
             portable_merge_kernels: false,
@@ -583,6 +690,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Test hook: force the bulk conjunction's wide window on or off.
+    #[cfg(test)]
+    fn with_bulk_and_wide(mut self, wide: WideOverride) -> Self {
+        self.wide_window_mode = match wide {
+            WideOverride::Off => WideWindowMode::Off,
+            WideOverride::Auto => WideWindowMode::Auto,
+            WideOverride::Always => WideWindowMode::On,
+        };
+        self
+    }
+
+    /// Test hook: configure the production `WideWindowMode` without mutating
+    /// process-wide environment variables.
+    #[cfg(test)]
+    fn with_wide_window_mode(mut self, mode: WideWindowMode) -> Self {
+        self.wide_window_mode = mode;
+        self
+    }
+
     /// Test hook: force MaxScore on or off so parity tests can compare MaxScore
     /// and classic WAND disjunctions within one process.
     #[cfg(test)]
@@ -630,10 +756,30 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// Configure exact `(score DESC, _rowaddr ASC)` search-after pagination,
     /// forcing [`CompetitiveFloorMode::Inclusive`] so equal-score ties are
     /// never pruned by WAND, MaxScore, or BulkConjunction kernels.
-    pub(crate) fn with_search_after(mut self, config: SearchAfterConfig<'a>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn with_search_after(self, config: SearchAfterConfig<'a>) -> Self {
+        self.with_search_after_monotonic(config, false)
+    }
+
+    /// Configure exact `(score DESC, rank_key ASC)` search, allowing local
+    /// [`CompetitiveFloorMode::Exclusive`] pruning when `monotonic_local_rank_key`
+    /// proves that ascending `doc_id` implies strictly increasing final rank key
+    /// within this partition. Cross-partition sibling floors remain
+    /// [`CompetitiveFloorMode::Inclusive`] via `update_threshold` and
+    /// `raise_to_shared_floor`.
+    pub(crate) fn with_search_after_monotonic(
+        mut self,
+        config: SearchAfterConfig<'a>,
+        monotonic_local_rank_key: bool,
+    ) -> Self {
+        let mode = if monotonic_local_rank_key {
+            CompetitiveFloorMode::Exclusive
+        } else {
+            CompetitiveFloorMode::Inclusive
+        };
         self.search_after = Some(config);
-        self.floor_mode = CompetitiveFloorMode::Inclusive;
-        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self.floor_mode = mode;
+        self.requested_floor_mode = mode;
         self
     }
 
@@ -772,13 +918,41 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Top-k conjunctions (AND and phrase) over compressed lists use the
         // bulk path: the same block-max window pruning, but candidates come
         // from a slice-level merge over decompressed blocks instead of per-doc
-        // `next()` leapfrogging through boxed iterators.
+        // `next()` leapfrogging through boxed iterators. An AND or a phrase
+        // may hold one same-position group of two members beside other clauses
+        // (an identifier and its subword under `preserve_original`, or a fuzzy
+        // term with two expansions), which the bulk path reads through its
+        // members.
+        // An AND of same-position groups only, such as fuzzy terms or
+        // identifiers under `preserve_original`, streams each group's members
+        // into a window accumulator instead. Its window skip rejects only
+        // documents the per-document rule rejects when no member weighs below
+        // zero (an idf from drifted statistics can).
+        let is_group_window = self.operator == Operator::And
+            && params.phrase_slop.is_none()
+            && self.lead.len() >= 2
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (2..=MAX_WINDOW_GROUP_MEMBERS).contains(&posting.group_members().len())
+                    && (posting.group_members().iter()).all(|member| member.query_weight >= 0.0)
+            });
         if self.operator == Operator::And
             && !self.lead.is_empty()
-            && self
-                .lead
-                .iter()
-                .all(|posting| posting.is_compressed() && !posting.has_grouped_terms())
+            && self.lead.iter().all(|posting| {
+                posting.is_compressed()
+                    && (!posting.has_grouped_terms()
+                        || posting.group_members().len() == 2
+                        || is_group_window)
+            })
+            && (!self.has_grouped_terms
+                || is_group_window
+                || (self.lead.len() >= 2
+                    && self
+                        .lead
+                        .iter()
+                        .filter(|posting| posting.has_grouped_terms())
+                        .count()
+                        == 1))
             && {
                 let mode = self
                     .bulk_and_mode_override
@@ -792,6 +966,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             {
                 self.bulk_and_searches += 1;
+            }
+            if is_group_window {
+                return self.and_group_window_search(params, metrics);
             }
             return self.and_bulk_search(params, metrics);
         }

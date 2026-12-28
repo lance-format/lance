@@ -15,12 +15,14 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_encoding::constants::COMPRESSION_META_KEY;
 use lance_file::version::LanceFileVersion;
-use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+use lance_io::read_budget::{DEFAULT_MIN_UNIT_BYTES, QueryId, ReadMemoryBudget};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rstest::rstest;
 
-use super::dataset_read_budget::{assert_released, open, read_all, with_io_stats, within};
+use super::dataset_read_budget::{
+    SMALL_UNIT_BYTES, assert_released, open, open_with_min_unit, read_all, with_io_stats, within,
+};
 use crate::Dataset;
 use crate::dataset::WriteParams;
 use crate::dataset::fragment::FragReadConfig;
@@ -45,6 +47,16 @@ enum Uneven {
 }
 
 impl Uneven {
+    /// The smallest unit to read [`SHAPES`] in. Long outliers keep their
+    /// default size and units: at a sixteenth, either too few rows would hold
+    /// an outlier or the 300-byte values would shrink into another encoding.
+    fn min_unit_bytes(self) -> u64 {
+        match self {
+            Self::LongOutliers => DEFAULT_MIN_UNIT_BYTES,
+            _ => SMALL_UNIT_BYTES,
+        }
+    }
+
     fn values(self, rows: usize) -> (StringArray, HashMap<String, String>) {
         let mut rng = StdRng::seed_from_u64(7);
         let mut text = |len: usize| -> String {
@@ -164,15 +176,16 @@ async fn read_budgeted_units(dataset: &Arc<Dataset>, units: u64) -> Vec<(u64, u6
 }
 
 /// Shapes whose bytes per row are even, uneven, or decode to many times their
-/// size, in the file versions that lay them out differently.
+/// size, in the file versions that lay them out differently. Most are a
+/// sixteenth of a few MB, read in units a sixteenth of the default.
 const SHAPES: [(LanceFileVersion, Uneven, usize); 8] = [
-    (LanceFileVersion::V2_2, Uneven::Even, 16 * 1024),
-    (LanceFileVersion::V2_2, Uneven::MostlyNull, 64 * 1024),
-    (LanceFileVersion::V2_2, Uneven::ClusteredNulls, 32 * 1024),
+    (LanceFileVersion::V2_2, Uneven::Even, 1024),
+    (LanceFileVersion::V2_2, Uneven::MostlyNull, 4 * 1024),
+    (LanceFileVersion::V2_2, Uneven::ClusteredNulls, 2 * 1024),
     (LanceFileVersion::V2_2, Uneven::LongOutliers, 2 * 1024),
-    (LanceFileVersion::V2_2, Uneven::CompressibleText, 8 * 1024),
-    (LanceFileVersion::V2_3, Uneven::MostlyNull, 64 * 1024),
-    (LanceFileVersion::V2_3, Uneven::ClusteredNulls, 32 * 1024),
+    (LanceFileVersion::V2_2, Uneven::CompressibleText, 512),
+    (LanceFileVersion::V2_3, Uneven::MostlyNull, 4 * 1024),
+    (LanceFileVersion::V2_3, Uneven::ClusteredNulls, 2 * 1024),
     (LanceFileVersion::V2_3, Uneven::LongOutliers, 2 * 1024),
 ];
 
@@ -216,11 +229,12 @@ async fn test_budgeted_reads_of_uneven_shapes(
     shape: (LanceFileVersion, Uneven, usize),
 ) {
     let (version, shape, rows) = shape;
+    let min_unit_bytes = shape.min_unit_bytes();
     let dir = TempStrDir::default();
     write_fragments(&dir, version, shape, rows, None).await;
     let expected = read_all(&open(&dir, None).await, 1024, rows as u64).await;
-    for limit in [1, 4 * 1024 * 1024] {
-        let dataset = open(&dir, Some(limit)).await;
+    for limit in [1, 4 * min_unit_bytes] {
+        let dataset = open_with_min_unit(&dir, limit, min_unit_bytes).await;
         let actual = within(300, read_all(&dataset, 1024, rows as u64)).await;
         assert_eq!(actual, expected, "{version:?} {shape:?} limit {limit}");
         assert_released(&dataset);

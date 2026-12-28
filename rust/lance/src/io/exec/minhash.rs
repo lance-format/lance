@@ -266,11 +266,12 @@ impl ExecutionPlan for MinHashSearchExec {
                 &prefilter_source,
                 dataset,
                 &segments,
-                PreFilterMasks {
-                    overlay_block,
-                    external_mask,
-                },
+                PreFilterMasks::row_ids(overlay_block, external_mask),
                 &metrics,
+                // MinHash translates each segment's stored addresses into row
+                // ids as it collects hits, so the mask belongs in row-id
+                // domain (see `segment_row_addr_to_row_id`).
+                false,
             )?;
             pre_filter.wait_for_ready().await?;
             let mask = pre_filter.mask();
@@ -365,8 +366,9 @@ async fn segment_row_addr_to_row_id(
     let fragment_ids = match &segment.fragment_bitmap {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
         None => dataset
-            .manifest
-            .fragments
+            .table_view()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect(),
@@ -908,6 +910,62 @@ mod tests {
         assert_eq!(fast, vec![0, 3, 1]);
     }
 
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_minhash_search_prunes_disjoint_segments(#[case] stable_row_ids: bool) {
+        let records = batch(0, &[BASE, BASE, BASE]);
+        let reader = RecordBatchIterator::new(vec![Ok(records)], schema());
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragments = dataset.fragments().as_ref().clone();
+        assert_eq!(fragments.len(), 3);
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+            .with_params(&serde_json::json!({"num_hashes": 64, "num_bands": 16}));
+        let mut segments = Vec::new();
+        for fragment in &fragments[..2] {
+            segments.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::MinHashLsh, &params)
+                    .name("text_idx".into())
+                    .fragments(vec![fragment.id as u32])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+        dataset
+            .commit_existing_index_segments("text_idx", "text", segments)
+            .await
+            .unwrap();
+
+        let explained = plan(&dataset, |_| {}).await;
+        assert!(explained.contains("limit=4, segments=2"), "{explained}");
+        let scope = vec![fragments[1].clone(), fragments[2].clone()];
+        let explained = plan(&dataset, |scan| {
+            scan.with_fragments(scope.clone());
+        })
+        .await;
+        assert!(explained.contains("limit=4, segments=1"), "{explained}");
+        assert!(explained.contains("MinHashFlatSearch"), "{explained}");
+        let found = hits(&dataset, BASE, 4, |scan| {
+            scan.with_fragments(scope);
+        })
+        .await
+        .unwrap();
+        assert_eq!(found, vec![(1, 0.0), (2, 0.0)]);
+    }
+
     #[tokio::test]
     async fn test_minhash_search_applies_external_mask_before_flat_top_k() {
         // Two exact copies of BASE land in an unindexed fragment; with limit 1
@@ -1039,5 +1097,45 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("deleted rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_segment_row_addr_to_row_id_after_manifest_replacement() {
+        use crate::index::loading::DatasetIndexInternalExt;
+        use lance_core::utils::address::RowAddress;
+        use lance_index::metrics::NoOpMetricsCollector;
+
+        let mut old_ds = indexed_dataset_with(true).await;
+        let mut segment = old_ds
+            .load_indices_by_name("text_idx")
+            .await
+            .unwrap()
+            .remove(0);
+        let index = old_ds
+            .open_scalar_index("text", &segment.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(index.results_are_row_addresses());
+        segment.fragment_bitmap = None;
+
+        let mut new_ds = old_ds.clone();
+        let extra = batch(100, &[BASE, "extra doc for replaced manifest"]);
+        new_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale (0..3).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let to_row_id = super::segment_row_addr_to_row_id(&old_ds, index.as_ref(), &segment)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(to_row_id(u64::from(RowAddress::new_from_parts(3, 0))).is_some());
     }
 }

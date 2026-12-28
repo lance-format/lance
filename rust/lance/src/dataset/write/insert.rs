@@ -59,6 +59,7 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_preassigned_data_file_name(
         mut self,
         preassigned_data_file_name: impl Into<String>,
@@ -137,6 +138,25 @@ impl<'a> InsertBuilder<'a> {
         dataset
     }
 
+    /// Write partitions of one input in parallel and publish one overwrite.
+    #[doc(hidden)]
+    pub async fn execute_overwrite_partitions<S: StreamingWriteSource>(
+        &self,
+        first: S,
+        remaining: Vec<S>,
+    ) -> Result<Dataset> {
+        let (params, session) = self.runtime_params();
+        let table = Box::pin(
+            self.runtime_builder(&params, &session)
+                .execute_overwrite_partitions(
+                    DataFusionWriteSource(first),
+                    remaining.into_iter().map(DataFusionWriteSource).collect(),
+                ),
+        )
+        .await?;
+        Ok(Dataset::from_committed_table(table, session))
+    }
+
     /// Write data files and return the physical [`WrittenFragments`] without
     /// wrapping them in a [`Transaction`].
     pub async fn write_uncommitted_fragments(
@@ -151,6 +171,18 @@ impl<'a> InsertBuilder<'a> {
         .await
     }
 
+    pub(crate) async fn write_uncommitted_fragments_with_artifacts(
+        &self,
+        data: Vec<RecordBatch>,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_with_artifacts(data),
+        )
+        .await
+    }
+
     /// Write data files from a stream and return the physical
     /// [`WrittenFragments`] without wrapping them in a [`Transaction`].
     pub async fn write_uncommitted_fragments_stream(
@@ -161,6 +193,18 @@ impl<'a> InsertBuilder<'a> {
         Box::pin(
             self.runtime_builder(&params, &session)
                 .write_uncommitted_fragments_stream(DataFusionWriteSource(source)),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_uncommitted_fragments_stream_with_artifacts(
+        &self,
+        source: impl StreamingWriteSource,
+    ) -> Result<(WrittenFragments, super::CommitArtifacts)> {
+        let (params, session) = self.runtime_params();
+        Box::pin(
+            self.runtime_builder(&params, &session)
+                .write_uncommitted_fragments_stream_with_artifacts(DataFusionWriteSource(source)),
         )
         .await
     }
@@ -1024,7 +1068,7 @@ mod test {
     async fn dir_entries(dataset: &Dataset, subdir: &str) -> Vec<String> {
         let mut entries = dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.table_state.base.clone().join(subdir))
             .await
             .unwrap();
@@ -1348,6 +1392,10 @@ mod test {
                     row_id_meta: fragment.row_id_meta,
                     last_updated_at_version_meta: fragment.last_updated_at_version_meta,
                     created_at_version_meta: fragment.created_at_version_meta,
+                    clustering_id: fragment
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(fragment.metadata),
                     data_change: true,
                 },
             )));

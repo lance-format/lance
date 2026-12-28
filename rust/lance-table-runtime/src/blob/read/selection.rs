@@ -85,6 +85,57 @@ impl Table {
         self.take_blobs_by_addresses(&addresses, column).await
     }
 
+    /// Locate blobs from descriptors already read from `column`.
+    ///
+    /// The take methods return one blob per row, so they cannot reach the
+    /// items of a list of blobs. Scan such a column as descriptors, flatten
+    /// its items, and pass each one with the address of the row that holds
+    /// it. `column` is the path of the blob field itself, such as
+    /// `images.item`. Only blob v2 descriptors are located.
+    ///
+    /// The result follows `descriptions`: a null descriptor returns `None`.
+    ///
+    /// ```
+    /// # use arrow_array::{Array, StructArray};
+    /// # use lance_table_runtime::Table;
+    /// # async fn example(
+    /// #     table: &Table,
+    /// #     items: &StructArray,
+    /// #     row_addrs: &[u64],
+    /// # ) -> lance_core::Result<()> {
+    /// let handles = table.locate_blobs("images.item", items, row_addrs).await?;
+    /// assert_eq!(handles.len(), items.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn locate_blobs(
+        &self,
+        column: impl AsRef<str>,
+        descriptions: &StructArray,
+        row_addrs: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        let column = column.as_ref();
+        let field_id = validate_blob_column(self.schema(), column)?;
+        if descriptions.len() != row_addrs.len() {
+            return Err(Error::invalid_input(format!(
+                "locate_blobs got {} descriptors of column '{column}' and {} row addresses",
+                descriptions.len(),
+                row_addrs.len()
+            )));
+        }
+        if descriptions.is_empty() {
+            return Ok(Vec::new());
+        }
+        match blob_version_from_descriptions(descriptions)? {
+            BlobVersion::V1 => Err(Error::invalid_input(format!(
+                "locate_blobs needs blob v2 descriptors; column '{column}' stores blob v1"
+            ))),
+            BlobVersion::V2 => {
+                collect_blob_v2_descriptor_files(self, field_id, descriptions, row_addrs).await
+            }
+        }
+    }
+
     async fn take_blob_handles(
         &self,
         selection: TakeSelection<'_>,

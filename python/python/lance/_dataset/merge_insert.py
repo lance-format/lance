@@ -7,48 +7,35 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, TypedDict
 
-import pyarrow as pa
-
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
-from .scanner import _check_non_negative
+from .scanner import _check_non_negative, _contains_blob_field
 
 if TYPE_CHECKING:
     from datetime import timedelta
+
+    import pyarrow as pa
 
     from .. import mem_wal
     from ..types import ReaderLike
     from .transaction import Transaction
 
 
-def _type_contains_blob_v2(data_type: pa.DataType) -> bool:
-    if isinstance(data_type, pa.ExtensionType):
-        return data_type.extension_name == "lance.blob.v2"
-    if pa.types.is_struct(data_type):
-        return any(
-            _type_contains_blob_v2(data_type.field(index).type)
-            for index in range(data_type.num_fields)
-        )
-    if (
-        pa.types.is_list(data_type)
-        or pa.types.is_large_list(data_type)
-        or pa.types.is_fixed_size_list(data_type)
-    ):
-        return _type_contains_blob_v2(data_type.value_type)
-    if pa.types.is_map(data_type):
-        return _type_contains_blob_v2(data_type.item_type)
-    return False
-
-
-def _is_native_dataset_source(data_obj: ReaderLike) -> bool:
+def _is_native_dataset_source(
+    data_obj: ReaderLike, schema: Optional[pa.Schema] = None
+) -> bool:
     """Whether a merge can use the Lance dataset handle without a Python scanner."""
     # Local import: ``lance.dataset`` imports this module.
     from ..dataset import LanceDataset
 
+    # The native handle reads the source as stored, so a requested schema
+    # needs the scanner path, which casts the source to it.
     return (
-        type(data_obj) is LanceDataset
+        schema is None
+        and type(data_obj) is LanceDataset
         and not data_obj._default_scan_options
-        and not any(_type_contains_blob_v2(field.type) for field in data_obj._ds.schema)
+        # The native handle would read where each blob is stored, not its value.
+        and not any(_contains_blob_field(field) for field in data_obj._ds.schema)
     )
 
 
@@ -170,13 +157,20 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
 
+        Raises
+        ------
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this merge. If ``retryable``
+            is true, call :meth:`LanceDataset.checkout_latest` on the target
+            dataset and rebuild the merge before trying again.
+
         Notes
         -----
         Repeatable sources provide fresh readers for conflict retries.
         Keep external source files unchanged until the operation finishes.
         Sources without a repeatability contract retain the replay buffer.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -209,7 +203,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             The schema of the data.  This only needs to be supplied whenever the data
             source is some kind of generator.
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_uncommitted_dataset(
                 data_obj._ds
             )
@@ -233,6 +227,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         any rows that match both the source table and the target table will be
         updated.  The rows from the target table will be removed and the rows
         from the source table will be added.
+
+        A partial struct updates only the supplied children of a matched row.
+        To clear the struct itself, pass a null struct with all its children
+        in the source schema. A partial struct that omits a non-nullable child
+        cannot update a row whose struct is null, so supply every child of the
+        struct for such rows.
 
         An optional condition may be specified.  This should be an SQL filter
         and, if present, then only matched rows that also satisfy this filter will
@@ -310,11 +310,10 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         Set the timeout used to limit retries.
 
-        This is the maximum time to spend on the operation before giving up. At
-        least one attempt will be made, regardless of how long it takes to complete.
-        Subsequent attempts will be cancelled once this timeout is reached. If
-        the timeout has been reached during the first attempt, the operation
-        will be cancelled immediately before making a second attempt.
+        The first attempt is always allowed to finish. If it uses the whole
+        budget, no further attempt is made. On later attempts the timeout limits
+        execution and backoff. Once a commit starts, it finishes and returns its
+        result even if the timeout expires.
 
         The default is 30 seconds.
         """
@@ -409,8 +408,8 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             raises if the merge cannot be expressed that way, which requires
             updating matched rows only (no inserts, no matched deletes, no
             delete-by-source) with a source that omits at least one dataset
-            column, carries at least one column besides the join key, and
-            carries no blob column.
+            column or struct field, carries at least one column besides the
+            join key, and carries no blob column.
 
         Returns
         -------
@@ -508,13 +507,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan()  # Uses dataset schema
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              CooperativeExec
                 LanceRead: uri=test_dataset/data, projection=[id], ...
-                RepartitionExec: ...
-                  ProjectionExec: expr=[..., true as __merge_source_sentinel]
-                    StreamingTableExec: partition_sizes=1, ...
+              ProjectionExec: expr=[..., true as __merge_source_sentinel]
+                StreamingTableExec: partition_sizes=1, ...
         <BLANKLINE>
 
         This is always the streaming shape. `explain_plan` receives a schema rather
@@ -533,10 +531,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> plan = builder.explain_plan(source_schema, verbose=True)
         >>> print(plan) # doctest: +ELLIPSIS
         MergeInsert: on=[id], when_matched=UpdateAll, when_not_matched=InsertAll, ...
-          CoalescePartitionsExec
-            ProjectionExec: expr=[...]
-              HashJoinExec: mode=CollectLeft, join_type=Right, ...
-                ...
+          ProjectionExec: expr=[...]
+            HashJoinExec: mode=CollectLeft, join_type=Right, ...
+              ...
         """
         return super(MergeInsertBuilder, self).explain_plan(schema, verbose=verbose)
 
@@ -596,13 +593,12 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> analysis = builder.analyze_plan(new_data)
         >>> print(analysis) # doctest: +ELLIPSIS
             MergeInsert: elapsed=..., on=[id], ..., metrics=[..., bytes_written=..., ...]
-              CoalescePartitionsExec, elapsed=..., metrics=[output_rows=..., elapsed_compute=...]
-                ProjectionExec: elapsed=..., expr=[...], metrics=[...]
-                  RepartitionExec: ...
-                    HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
-                      LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
-                      ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
-                        DataSourceExec: ..., metrics=[]
+              ProjectionExec: elapsed=..., expr=[...], metrics=[...]
+                HashJoinExec: elapsed=..., mode=CollectLeft, join_type=Right, ...
+                  CooperativeExec, elapsed=..., metrics=[]
+                    LanceRead: elapsed=..., ..., metrics=[..., bytes_read=..., ...]
+                  ProjectionExec: elapsed=..., expr=[..., true as __merge_source_sentinel], metrics=[...]
+                    DataSourceExec: ..., metrics=[]
 
         The reported plan follows how the source was passed. `new_data` above is a
         `pa.Table`, so it is wrapped in an in-memory table that reports exact
@@ -634,7 +630,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         - task_wait_time: time spent waiting for scheduled I/O
         - decode_time: time spent decoding, summed over concurrent decode tasks
         """  # noqa: E501
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).analyze_plan_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":
@@ -693,7 +689,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         >>> ds.count_rows()
         2
         """
-        if _is_native_dataset_source(data_obj):
+        if _is_native_dataset_source(data_obj, schema):
             return super()._analyze_plan_report_dataset(data_obj._ds)
         source = _coerce_source(data_obj, schema)
         if source.mode == "replayable":

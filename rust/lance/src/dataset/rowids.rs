@@ -16,7 +16,8 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{
-    NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection, RowAddrTreeMap,
+    MaskDomain, NullableRowAddrMask, NullableRowAddrSet, RowAddrMask, RowAddrSelection,
+    RowAddrTreeMap,
 };
 use lance_table::{
     format::{Fragment, RowDatasetVersionSequence, RowIdMeta},
@@ -130,7 +131,7 @@ pub fn load_row_id_sequences<'a>(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
 }
 
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
@@ -620,7 +621,7 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
 ) -> Result<RowAddrTreeMap> {
     let max_batch_fragments = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
@@ -701,20 +702,77 @@ pub(crate) async fn translate_row_id_mask_to_row_addrs(
     }
 }
 
-/// Plain-[`RowAddrMask`] (post-`drop_nulls`) sibling of
-/// [`translate_row_id_mask_to_row_addrs`], for finalizing an
-/// [`lance_select::IndexExprResult`] to row-address domain.
-pub(crate) async fn translate_row_id_plain_mask_to_row_addrs(
+/// Translate a plain (post-`drop_nulls`) mask from the other domain into
+/// `target`.
+///
+/// Only the rows the mask names are looked up, and its polarity is kept. A
+/// named row with no live counterpart in `target` (deleted, or a row id that
+/// never existed) is dropped. Callers skip this when the mask is already in
+/// `target` or the dataset has no stable row ids, where the domains coincide.
+pub(crate) async fn translate_mask_to_domain(
     dataset: &Dataset,
-    mask: RowAddrMask,
+    mask: &RowAddrMask,
+    target: MaskDomain,
 ) -> Result<RowAddrMask> {
-    match mask {
-        RowAddrMask::AllowList(set) => Ok(RowAddrMask::AllowList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
-        )),
-        RowAddrMask::BlockList(set) => Ok(RowAddrMask::BlockList(
-            translate_row_id_treemap_to_row_addrs(dataset, &set).await?,
-        )),
+    let (rows, is_allow_list) = match mask {
+        RowAddrMask::AllowList(rows) => (rows, true),
+        RowAddrMask::BlockList(rows) => (rows, false),
+    };
+    let rows = match target {
+        MaskDomain::RowAddress => translate_row_id_treemap_to_row_addrs(dataset, rows).await?,
+        MaskDomain::RowId => translate_addr_treemap_to_row_ids(dataset, rows).await?,
+    };
+    Ok(if is_allow_list {
+        RowAddrMask::AllowList(rows)
+    } else {
+        RowAddrMask::BlockList(rows)
+    })
+}
+
+/// A row mask together with the domain its entries are in.
+///
+/// Stable row ids and physical row addresses share one container
+/// ([`RowAddrMask`]) and are different numbers for the same row, so combining
+/// two masks from different domains silently selects unrelated rows. Carrying
+/// the domain beside the mask lets the code that combines them translate only
+/// where the domains really differ, instead of assuming a convention.
+#[derive(Debug, Clone)]
+pub(crate) struct DomainMask {
+    pub mask: Arc<RowAddrMask>,
+    pub domain: MaskDomain,
+}
+
+impl DomainMask {
+    pub(crate) fn row_ids(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            mask,
+            domain: MaskDomain::RowId,
+        }
+    }
+
+    pub(crate) fn row_addrs(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            mask,
+            domain: MaskDomain::RowAddress,
+        }
+    }
+
+    /// The mask expressed in `target`, translated only if it has to be.
+    ///
+    /// Without stable row ids a row id is its address, so the mask is returned
+    /// as it is whatever it was tagged. Otherwise it goes through
+    /// [`translate_mask_to_domain`].
+    pub(crate) async fn into_domain(
+        self,
+        dataset: &Dataset,
+        target: MaskDomain,
+    ) -> Result<Arc<RowAddrMask>> {
+        if self.domain == target || !dataset.manifest.uses_stable_row_ids() {
+            return Ok(self.mask);
+        }
+        Ok(Arc::new(
+            translate_mask_to_domain(dataset, &self.mask, target).await?,
+        ))
     }
 }
 
@@ -901,6 +959,10 @@ impl FragmentRowIdLookup {
     }
 }
 
+/// The translation from a stored physical row address to its row id, as
+/// [`live_row_addr_to_row_id_lookup`] builds it.
+pub(crate) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
+
 /// Builds a synchronous lookup, for the rows of `fragment_ids`, that a caller
 /// can use one address at a time (e.g. inside a scoring loop) instead of as a
 /// batch. This function itself is still async: it awaits loading every
@@ -931,7 +993,7 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
             let deletion_vector = fragment.get_deletion_vector().await?;
             Result::Ok((fragment_id, sequence, deletion_vector))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
     let fragments: std::collections::HashMap<_, _> = loaded
@@ -976,7 +1038,7 @@ mod test {
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_datagen::Dimension;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use std::collections::HashMap;
     use std::collections::HashSet;
 
@@ -1276,7 +1338,7 @@ mod test {
 
         // A cold index build should leave the sequence cache empty.
         let mut dataset = Dataset::open(dir.as_str()).await?;
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let before = get_row_id_index(&dataset).await?.unwrap();
         let fragments = &dataset.manifest().fragments;
         assert_eq!(fragments.len(), 3);
@@ -1353,8 +1415,8 @@ mod test {
         let failing = Arc::new(FailingProxyStore::new());
         let dataset = DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1362,7 +1424,7 @@ mod test {
             .load()
             .await
             .unwrap();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let visibility = IndexVisibility::from_physical_rows(
             Arc::new(dataset),
             HashMap::from([(fragment_id, [1, 2, 3].into_iter().collect())]),
@@ -1414,8 +1476,8 @@ mod test {
         );
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing_store.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing_store.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2208,11 +2270,11 @@ mod test {
             .await
             .unwrap();
         let ids = result["i"].as_any().downcast_ref::<Int32Array>().unwrap();
-        let id_set = ids.values().iter().cloned().collect::<HashSet<_>>();
+        let id_set = ids.values().iter().copied().collect::<HashSet<_>>();
         let expected: Vec<i32> = (0..60)
             .filter(|&i| i != 2 && i != 3 && i != 5 && i != 9)
             .collect();
-        assert_eq!(id_set, expected.iter().cloned().collect::<HashSet<_>>());
+        assert_eq!(id_set, expected.iter().copied().collect::<HashSet<_>>());
 
         // get the row_id where i == 15
         let mut scan = dataset.scan();

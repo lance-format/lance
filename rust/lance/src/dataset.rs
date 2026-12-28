@@ -4,7 +4,7 @@
 //! Lance Dataset
 //!
 
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, StructArray};
 use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -25,11 +25,12 @@ use lance_datafusion::projection::ProjectionPlan;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::versions as file_versions;
 use lance_index::{IndexType, progress::IndexBuildProgress};
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, StorageOptionsProvider, WrappingObjectStore,
-};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::BackendWrapper;
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, Storage, StorageOptions, StorageOptionsAccessor,
+    StorageOptionsProvider, StorageParams,
+};
 use lance_io::utils::CachedFileSize;
 use lance_namespace::LanceNamespace;
 use lance_table::format::{
@@ -42,12 +43,14 @@ use lance_table::io::commit::{
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
+use lance_io::storage::Path;
 use lance_table::io::manifest::read_manifest;
 use lance_table_runtime::base::has_any_entry;
 pub(crate) use lance_table_runtime::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use lance_table_runtime::{Table, TableState, TableView};
-pub use lance_table_runtime::{Version, VersionRef, VersionTransaction};
-use object_store::path::Path;
+pub use lance_table_runtime::{
+    TransactionHistoryPage, TransactionSummary, Version, VersionRef, VersionTransaction,
+};
 use rand::{Rng, seq::index::sample as sample_indices};
 use roaring::RoaringBitmap;
 use rowids::get_row_id_index;
@@ -64,6 +67,7 @@ pub(crate) mod blob;
 pub(crate) use lance_table_runtime::branch_location;
 pub mod builder;
 pub mod cleanup;
+pub mod clone_preview;
 pub mod compaction_stats;
 mod data_file;
 pub mod deletions;
@@ -92,7 +96,9 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
-pub use staged::{StagedCommitBuilder, StagedTransaction};
+pub use staged::{
+    StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
+};
 
 /// Transaction definitions for updating datasets
 ///
@@ -155,7 +161,7 @@ use crate::{Error, Result};
 pub use blob::{
     BlobFile, BlobRangeRequest, BlobReadRange, BlobV2BatchRewritePlan, ReadBlob, ReadBlobRange,
     ReadBlobRangesBuilder, ReadBlobRangesStream, ReadBlobsBuilder, ReadBlobsStream,
-    preserve_managed_descriptors,
+    prepare_blob_descriptors_for_target, preserve_managed_descriptors,
 };
 pub use lance_core::ROW_ID;
 use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
@@ -181,8 +187,8 @@ pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResul
 #[allow(deprecated)]
 pub use write::{
     AutoCleanupParams, CommitBuilder, DEFAULT_COMMIT_TIMEOUT, DeleteBuilder, DeleteResult,
-    ExternalBlobMode, InsertBuilder, UncommittedDelete, WriteDestination, WriteMode, WriteParams,
-    WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
+    ExternalBlobMode, InsertBuilder, ReadSnapshot, UncommittedDelete, WriteDestination, WriteMode,
+    WriteParams, WriteProgressFn, WriteStats, WrittenFragments, write_fragments,
 };
 
 const DEFAULT_MAX_STREAM_COPY_PARALLELISM: usize = 4;
@@ -229,6 +235,28 @@ fn deep_clone_copy_parallelism(
     }
 }
 
+/// Bound concurrent deep-clone copies from `source` to `target`.
+fn deep_clone_copy_parallelism_for_stores(source: &Storage, target: &Storage) -> Result<usize> {
+    // Provider-native copy can fall back to streaming for large objects, so every
+    // non-direct-local transfer stays within the bounded file-copy window.
+    let uses_streaming_copy = !(source.has_direct_local_paths() && target.has_direct_local_paths());
+    let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
+        Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(value)) => {
+            return Err(Error::invalid_input(format!(
+                "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
+                 integer, got {value:?}"
+            )));
+        }
+    };
+    Ok(deep_clone_copy_parallelism(
+        source.io_parallelism(),
+        uses_streaming_copy,
+        stream_copy_parallelism,
+    ))
+}
+
 // We default to 6GB for the index cache, since indices are often large but
 // worth caching.
 pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
@@ -236,6 +264,12 @@ pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
 // so this should be enough for a few hundred columns. Other metadata is much
 // smaller.
 pub use lance_table_runtime::session::DEFAULT_METADATA_CACHE_SIZE;
+
+struct DeepClonePlan {
+    /// Destination-relative key, source key and source base ID.
+    paths: Vec<(Path, Path, Option<u32>)>,
+    indices: Vec<IndexMetadata>,
+}
 
 /// Lance Dataset
 ///
@@ -266,6 +300,12 @@ pub struct Dataset {
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
     pub(crate) staged_indices: Option<Arc<staged::StagedIndices>>,
+}
+
+impl<'a> From<&'a Dataset> for TableView<'a> {
+    fn from(dataset: &'a Dataset) -> Self {
+        dataset.table_view()
+    }
 }
 
 impl std::fmt::Debug for Dataset {
@@ -299,7 +339,7 @@ pub struct ReadParams {
     /// This is useful for sharing the same session across multiple datasets.
     pub session: Option<Arc<Session>>,
 
-    pub store_options: Option<ObjectStoreParams>,
+    pub store_params: Option<StorageParams>,
 
     /// If present, dataset will use this to resolve the latest version
     ///
@@ -314,9 +354,6 @@ pub struct ReadParams {
     ///
     /// If this is not set then a default behavior is chosen that is appropriate for the
     /// filesystem.
-    ///
-    /// If a custom object store is provided (via store_params.object_store) then this
-    /// must also be provided.
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 
     /// File reader options to use when reading data files.
@@ -399,7 +436,7 @@ impl Default for ReadParams {
             index_cache_size_bytes: DEFAULT_INDEX_CACHE_SIZE,
             metadata_cache_size_bytes: DEFAULT_METADATA_CACHE_SIZE,
             session: None,
-            store_options: None,
+            store_params: None,
             commit_handler: None,
             file_reader_options: None,
             allow_external_blob_outside_bases: false,
@@ -428,7 +465,7 @@ pub struct DatasetRuntimeConfig {
     /// consults this accessor.
     pub storage_options_accessor: Option<Arc<StorageOptionsAccessor>>,
     /// Explicit per-base bindings to merge. Caller entries win over inherited ones.
-    pub base_store_params: HashMap<String, ObjectStoreParams>,
+    pub base_store_params: HashMap<String, StorageParams>,
     /// Override whether unregistered External Blobs (`base_id = 0`) and ungranted
     /// cross-store registered bases may be read.
     pub allow_external_blob_outside_bases: Option<bool>,
@@ -572,7 +609,9 @@ impl Dataset {
         }
     }
 
-    pub(crate) fn table_view(&self) -> TableView<'_> {
+    /// Borrow the checked-out table for bindings.
+    #[doc(hidden)]
+    pub fn table_view(&self) -> TableView<'_> {
         TableView::new(&self.table_state, &self.manifest, &self.refs)
     }
 
@@ -622,11 +661,23 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
-        // Drop any cached live index references tied to the previous snapshot.
+        self.reset_snapshot_caches();
+        self.staged_indices = None;
+    }
+
+    /// Adopt the snapshot `table` was advanced to, dropping state derived from
+    /// the previous one.
+    pub(crate) fn set_table(&mut self, table: Table) {
+        (self.table_state, self.manifest, self.refs) = table.into_parts();
+        self.reset_snapshot_caches();
+    }
+
+    /// Drop cached live index references, full-text coverage proofs and the
+    /// filter schema, which all describe a single snapshot.
+    fn reset_snapshot_caches(&mut self) {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
         self.filter_schema = Default::default();
-        self.staged_indices = None;
     }
 
     /// Check out the latest version of the branch.
@@ -653,8 +704,8 @@ impl Dataset {
     /// Use [`Self::force_delete_branch`] to explicitly clean up the leftover data before
     /// retrying. If cloning fails or is interrupted, the name remains reserved: the
     /// clone may have succeeded, and releasing the reservation cannot atomically
-    /// verify that it still belongs to this attempt. Use [`Self::force_delete_branch`]
-    /// to explicitly remove a failed creation before retrying.
+    /// verify that it still belongs to this attempt. See [`Self::force_delete_branch`]
+    /// for cleanup once the outcome is known.
     ///
     /// `"main"` is reserved for the default branch and cannot be used as a new branch name.
     /// A segment after the first cannot be a reserved dataset directory.
@@ -680,7 +731,7 @@ impl Dataset {
         &mut self,
         branch: &str,
         version: impl Into<refs::Ref>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Self> {
         self.create_branch_with_metadata(branch, version, store_params, HashMap::new())
             .await
@@ -692,15 +743,27 @@ impl Dataset {
         &mut self,
         branch: &str,
         version: impl Into<refs::Ref>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
+        metadata: HashMap<String, String>,
+    ) -> Result<Self> {
+        self.create_branch_from_ref(branch, Some(version.into()), store_params, metadata)
+            .await
+    }
+
+    /// Create a branch from the checkout when the binding omits the selector.
+    #[doc(hidden)]
+    pub async fn create_branch_from_ref(
+        &mut self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        store_params: Option<StorageParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
         let reservation = self
             .table_view()
-            .reserve_branch_with_metadata(branch, version, metadata)
+            .reserve_branch_from_ref(branch, version, metadata)
             .await?;
-        // The reservation was just written, so skip complete_branch's ref reread.
-        self.clone_reserved_branch(reservation, store_params).await
+        self.complete_branch(reservation, store_params).await
     }
 
     /// Reserve a branch name at an exact source version without creating the branch dataset.
@@ -743,55 +806,22 @@ impl Dataset {
     /// This is the second phase of [`Self::create_branch`]. Because a reservation can be held
     /// across other work, it first rereads the branch metadata and refuses to clone if the
     /// reservation was deleted ([`Error::RefNotFound`]) or the name was deleted and reserved
-    /// again ([`Error::RefConflict`]). That check is not atomic with the clone commit.
+    /// again ([`Error::RefConflict`]). Cooperating writers cannot delete the reservation
+    /// between validation and the clone commit.
     ///
     /// The clone commits through this dataset's object store and commit handler, so any
     /// handle of the same dataset can complete the reservation. `store_params` defaults to
     /// this dataset's store parameters. As with [`Self::create_branch`], a failed or
-    /// interrupted clone keeps the reservation because the clone may have succeeded. Use
-    /// [`Self::force_delete_branch`] to remove the failed creation before retrying.
+    /// interrupted clone keeps the reservation because the clone may have succeeded.
+    /// See [`Self::force_delete_branch`] for cleanup once the outcome is known.
     pub async fn complete_branch(
         &self,
         reservation: BranchReservation,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Self> {
-        let branch = reservation.branch();
-        let contents = self
-            .branches()
-            .get(branch)
-            .await
-            .map_err(|error| match error {
-                Error::RefNotFound { .. } => Error::RefNotFound {
-                    message: format!("branch {branch} was deleted after it was reserved"),
-                },
-                error => error,
-            })?;
-        if &contents.identifier != reservation.identifier() {
-            return Err(Error::RefConflict {
-                message: format!("branch {branch} was deleted and recreated after it was reserved"),
-            });
-        }
-        self.clone_reserved_branch(reservation, store_params).await
-    }
-
-    async fn clone_reserved_branch(
-        &self,
-        reservation: BranchReservation,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Result<Self> {
-        let branch = reservation.branch();
-        let source_branch = reservation.source_branch();
-        let source_version = reservation.source_version();
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let source_location = self.branch_location().find_branch(source_branch)?;
-        let clone_op = Operation::Clone {
-            is_shallow: true,
-            ref_name: source_branch.map(ToOwned::to_owned),
-            ref_version: source_version,
-            ref_path: source_location.uri,
-            branch_name: Some(branch.to_owned()),
-        };
-        let transaction = Transaction::new(source_version, clone_op, None);
+        let branch_location = self
+            .branch_location()
+            .find_branch(Some(reservation.branch()))?;
 
         let mut branch_ds = CommitBuilder::new(WriteDestination::Uri(branch_location.uri.as_str()))
             // Fall back to the dataset's own store params
@@ -805,12 +835,12 @@ impl Dataset {
                 ),
             )
             .with_base_store_params(self.table_state.base_store_params.as_deref().cloned())
-            .with_object_store(self.table_state.object_store.clone())
-            .with_source_store(self.table_state.object_store.clone())
+            .with_storage(self.table_state.storage.clone())
+            .with_source_store(self.table_state.storage.clone())
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .execute(transaction)
+            .execute_branch_clone(self.branches(), &reservation)
             .await?;
         branch_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
@@ -831,7 +861,9 @@ impl Dataset {
     }
 
     /// Delete the branch even if the BranchContents is not found.
-    /// This could be useful when we have zombie branches and want to clean them up immediately.
+    /// An outstanding operation still blocks deletion. If a clone may be in flight,
+    /// stop writers and verify its outcome before removing any abandoned intent
+    /// reported by the conflict.
     pub async fn force_delete_branch(&mut self, branch: &str) -> Result<()> {
         self.branches().delete(branch, true).await
     }
@@ -842,17 +874,17 @@ impl Dataset {
 
     #[cfg(test)]
     pub(crate) async fn load_manifest(
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_location: &ManifestLocation,
         uri: &str,
         session: &Session,
     ) -> Result<Manifest> {
-        Table::load_manifest(object_store, manifest_location, uri, &session.table_session).await
+        Table::load_manifest(storage, manifest_location, uri, &session.table_session).await
     }
 
     /// Write to or Create a [Dataset] with a stream of [RecordBatch]s.
     ///
-    /// `dest` can be a `&str`, `object_store::path::Path` or `Arc<Dataset>`.
+    /// `dest` can be a `&str`, `lance_io::storage::Path` or `Arc<Dataset>`.
     ///
     /// Returns the newly created [`Dataset`].
     /// Or Returns [Error] if the dataset already exists.
@@ -983,7 +1015,7 @@ impl Dataset {
                     ));
 
                     let existing_params = write_params.store_params.take().unwrap_or_default();
-                    write_params.store_params = Some(ObjectStoreParams {
+                    write_params.store_params = Some(StorageParams {
                         storage_options_accessor: Some(accessor),
                         ..existing_params
                     });
@@ -1049,7 +1081,7 @@ impl Dataset {
                     ));
 
                     let existing_params = write_params.store_params.take().unwrap_or_default();
-                    write_params.store_params = Some(ObjectStoreParams {
+                    write_params.store_params = Some(StorageParams {
                         storage_options_accessor: Some(accessor),
                         ..existing_params
                     });
@@ -1122,6 +1154,58 @@ impl Dataset {
         self.table_view().branch_identifier().await
     }
 
+    /// Identify the opened version, to pass to [`CommitBuilder::with_read_snapshot`].
+    ///
+    /// The commit then fails if the table or branch was deleted and recreated
+    /// under the same name since it was read. A [`ReadSnapshot`] can be
+    /// serialized, so one process can read and another can commit.
+    ///
+    /// On a branch other than main, this reads the manifest and the branch
+    /// metadata again, in case the branch was recreated while it was opened.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidInput`] for a detached version, and for the main branch
+    ///   of a table that has neither a table UUID (see [`Self::uuid`]) nor a
+    ///   transaction file.
+    /// - [`Error::RefNotFound`] if the opened branch was deleted or recreated.
+    /// - [`Error::VersionNotFound`] if the opened version of a branch was removed.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::CommitBuilder;
+    /// # use lance::dataset::transaction::{Operation, Transaction};
+    /// # async fn commit(dataset: Dataset, operation: Operation) -> Result<Dataset> {
+    /// let snapshot = dataset.read_snapshot().await?;
+    /// let transaction = Transaction::new(snapshot.version(), operation, None);
+    /// CommitBuilder::new(Arc::new(dataset))
+    ///     .with_read_snapshot(snapshot)
+    ///     .execute(transaction)
+    ///     .await
+    /// # }
+    /// ```
+    pub async fn read_snapshot(&self) -> Result<ReadSnapshot> {
+        self.table_view().read_snapshot().await
+    }
+
+    /// The persistent UUID shared by all versions and branches, or `None`
+    /// if the table was created without one. Independent clones of an enabled
+    /// table get their own UUID.
+    /// This reads the opened snapshot without accessing storage.
+    ///
+    /// ```
+    /// # use lance::Dataset;
+    /// # fn example(dataset: &Dataset, other: &Dataset) {
+    /// if let (Some(a), Some(b)) = (dataset.uuid(), other.uuid()) {
+    ///     let same_table = a == b;
+    /// }
+    /// # }
+    /// ```
+    pub fn uuid(&self) -> Option<Uuid> {
+        self.manifest().table_uuid
+    }
+
     /// Get the full manifest of the dataset version.
     pub fn manifest(&self) -> &Manifest {
         self.table_view().manifest()
@@ -1192,8 +1276,8 @@ impl Dataset {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// On the main branch, the held version uses the in-memory manifest without
-    /// looking up its location. On a named branch, even the held version is
+    /// On the main branch, a stored manifest with a strong ETag can serve
+    /// the held version directly. On a named branch, even the held version is
     /// resolved again. A manifest cached with that location's ETag can be reused.
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Dataset`, decodes no `IndexSection`, and writes no session cache entries.
@@ -1206,7 +1290,8 @@ impl Dataset {
     /// describe the same publication. Recreating the branch invalidates these reads.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up) or the handle's branch has been deleted and recreated.
+    /// been cleaned up), its table UUID differs, or the branch was recreated.
+    /// Without table UUIDs, earlier versions lack this replacement check.
     ///
     /// # Example
     ///
@@ -1245,6 +1330,44 @@ impl Dataset {
         self.table_view().read_transaction_by_version(version).await
     }
 
+    /// Audit retained transactions on this branch, newest first.
+    ///
+    /// The first page starts at the checked-out attached version. Pass the last
+    /// version as the exclusive `before_version` on the same handle to resume.
+    /// The bound cannot exceed the checked-out version plus one. Zero `limit`
+    /// performs no I/O. Each page lists history anew, so cleanup can change
+    /// later pages or cause a read error.
+    ///
+    /// Gaps are inclusive ranges of unlisted numbers below the bound through
+    /// the last entry, extending to 1 only on a short page (including an empty
+    /// page). They do not establish why a number is absent. Use this for audit,
+    /// never for replay. Only requested transaction properties are returned.
+    /// Missing or unreadable referenced records fail the page.
+    ///
+    /// ```no_run
+    /// # use lance_core::Result;
+    /// # use lance::Dataset;
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let keys = ["job_id".to_owned()];
+    /// let page = ds.transaction_history(10, None, &keys).await?;
+    /// if let Some(last) = page.entries.last() {
+    ///     let next = ds.transaction_history(10, Some(last.version), &keys).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn transaction_history(
+        &self,
+        limit: usize,
+        before_version: Option<u64>,
+        property_keys: &[String],
+    ) -> Result<TransactionHistoryPage> {
+        self.ensure_published()?;
+        self.table_view()
+            .transaction_history(limit, before_version, property_keys)
+            .await
+    }
+
     /// List transactions for the dataset, up to a maximum number.
     ///
     /// This method iterates through dataset versions, starting from the current version,
@@ -1270,16 +1393,26 @@ impl Dataset {
 
     /// Restore the currently checked out version of the dataset as the latest version.
     pub async fn restore(&mut self) -> Result<()> {
+        self.restore_with_transaction_properties(None).await
+    }
+
+    /// Restore the currently checked out version of the dataset as the latest version,
+    /// attaching optional transaction properties to the restore commit.
+    pub async fn restore_with_transaction_properties(
+        &mut self,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let (latest_manifest, _) = self.latest_manifest().await?;
         let latest_version = latest_manifest.version;
 
-        let transaction = Transaction::new(
+        let transaction = TransactionBuilder::new(
             latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
 
         self.apply_commit(transaction, &Default::default(), &Default::default())
             .await?;
@@ -1318,13 +1451,26 @@ impl Dataset {
     /// }
     /// ```
     pub async fn restore_from(&mut self, expected_latest_version: u64) -> Result<()> {
-        let transaction = Transaction::new(
+        self.restore_from_with_transaction_properties(expected_latest_version, None)
+            .await
+    }
+
+    /// Restore the currently checked out version if `expected_latest_version`
+    /// is still the dataset's latest version, attaching optional transaction
+    /// properties to the restore commit.
+    pub async fn restore_from_with_transaction_properties(
+        &mut self,
+        expected_latest_version: u64,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        let transaction = TransactionBuilder::new(
             expected_latest_version,
             Operation::Restore {
                 version: self.manifest.version,
             },
-            None,
-        );
+        )
+        .transaction_properties(transaction_properties.map(Arc::new))
+        .build();
         self.apply_commit_with_expected_latest_version(
             transaction,
             &Default::default(),
@@ -1399,7 +1545,8 @@ impl Dataset {
     ///
     /// # Returns
     ///
-    /// * `RemovalStats` - Statistics about the removal operation
+    /// * `RemovalStats` - Statistics only. To observe warnings about skipped blob
+    ///   deletions, use [`Self::cleanup`] and [`CleanupOperation::execute_with_report`].
     #[instrument(level = "debug", skip(self))]
     pub fn cleanup_with_policy(
         &self,
@@ -1413,7 +1560,18 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version.
+    /// detached version. The checked-out commit must still exist. Without a
+    /// transaction file, a main table UUID or a stored record identity, cleanup
+    /// requires a stored manifest with an unchanged strong ETag. Reopen
+    /// the dataset if the handle lacks that token. On stores without strong ETags,
+    /// run cleanup from a commit written with transaction files enabled.
+    ///
+    /// Serialize same-path drop and recreation with cleanup and version expiry.
+    /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -1423,7 +1581,7 @@ impl Dataset {
         base_uri: WriteDestination<'_>,
         operation: Operation,
         read_version: Option<u64>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
         commit_handler: Option<Arc<dyn CommitHandler>>,
         session: Arc<Session>,
         enable_v2_manifest_paths: bool,
@@ -1503,7 +1661,7 @@ impl Dataset {
         dest: impl Into<WriteDestination<'_>>,
         operation: Operation,
         read_version: Option<u64>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
         commit_handler: Option<Arc<dyn CommitHandler>>,
         session: Arc<Session>,
         enable_v2_manifest_paths: bool,
@@ -1533,7 +1691,7 @@ impl Dataset {
         dest: impl Into<WriteDestination<'_>>,
         operation: Operation,
         read_version: Option<u64>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
         commit_handler: Option<Arc<dyn CommitHandler>>,
         session: Arc<Session>,
         enable_v2_manifest_paths: bool,
@@ -1615,7 +1773,7 @@ impl Dataset {
         // Keep the retry and rebase state machine out of every caller's future.
         let (manifest, manifest_location) = Box::pin(commit_transaction(
             self,
-            self.table_state.object_store.as_ref(),
+            self.table_state.storage.as_ref(),
             self.table_state.commit_handler.as_ref(),
             &transaction,
             options,
@@ -1687,16 +1845,15 @@ impl Dataset {
             .await
     }
 
-    /// Take rows with a maximum number of active fragment-reader data reads in the primary base.
+    /// Take rows with a concurrency limit for primary-base data reads and
+    /// deletion-vector loads used to resolve row offsets.
     ///
     /// Current-format primary-base data and overlay files opened through the
     /// fragment reader share one scheduler with this request ceiling, and
-    /// fragment-reader fanout is capped at `min(store_parallelism, io_parallelism)`.
-    /// This does not increase fragment-reader fanout above the store default, so
-    /// actual concurrency may be lower. Legacy v1 files, additional-base
-    /// schedulers, and auxiliary metadata or lineage reads (such as deletion
-    /// vectors and spilled row-ID or row-version sequences) keep their existing
-    /// schedulers. It must be greater than zero.
+    /// fragment-reader fanout and row-offset deletion-vector loads are each
+    /// capped at `min(store_parallelism, io_parallelism)`. Legacy v1 files,
+    /// additional-base data reads, and other auxiliary metadata or lineage
+    /// reads use their own schedulers. The limit must be greater than zero.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -1800,6 +1957,19 @@ impl Dataset {
         TakeBuilder::try_new_from_ids(self.clone(), row_ids.to_vec(), projection.into())
     }
 
+    /// Create a [`TakeBuilder`] for selecting rows by physical row addresses (`_rowaddr`).
+    pub fn take_by_addresses_builder(
+        self: &Arc<Self>,
+        row_addrs: &[u64],
+        projection: impl Into<ProjectionRequest>,
+    ) -> Result<TakeBuilder> {
+        TakeBuilder::try_new_from_address_projection(
+            self.clone(),
+            row_addrs.to_vec(),
+            projection.into(),
+        )
+    }
+
     /// Take [BlobFile] by row IDs.
     ///
     /// The returned vector has one element per row ID. Null blob values are
@@ -1867,32 +2037,52 @@ impl Dataset {
             .await
     }
 
-    /// Scan every row of this dataset with its blob v2 columns as values another
+    /// Locate [BlobFile]s from blob v2 descriptors already read from `column`.
+    ///
+    /// The take methods return one blob per row, so they cannot reach the
+    /// items of a list of blobs. Scan such a column as descriptors with
+    /// `with_row_address()`, flatten its items, and pass each one with the
+    /// address of the row that holds it. `column` is the path of the blob
+    /// field itself, such as `images.item`. The result follows
+    /// `descriptions`, with `None` for a null descriptor.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, StructArray};
+    /// # use lance::dataset::Dataset;
+    /// # use lance::Result;
+    /// # async fn example(
+    /// #     dataset: Arc<Dataset>,
+    /// #     items: &StructArray,
+    /// #     row_addrs: &[u64],
+    /// # ) -> Result<()> {
+    /// let blobs = dataset.locate_blobs("images.item", items, row_addrs).await?;
+    /// assert_eq!(blobs.len(), items.len());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn locate_blobs(
+        self: &Arc<Self>,
+        column: impl AsRef<str>,
+        descriptions: &StructArray,
+        row_addrs: &[u64],
+    ) -> Result<Vec<Option<BlobFile>>> {
+        self.table_view()
+            .to_table()
+            .locate_blobs(column, descriptions, row_addrs)
+            .await
+    }
+
+    /// Scan every row of this dataset with its blobs as values another
     /// dataset can be written from: the payload bytes of every blob this dataset
     /// stores, and an External blob's absolute URI and byte range, at any depth.
     ///
-    /// Each batch holds the payloads of its blobs in memory.
+    /// Give the other dataset storage options that find the same stores: this does not
+    /// check that an External blob's URI means the same object there.
+    /// [`Scanner::try_into_logical_blob_stream`] refuses External blobs, and it can copy
+    /// part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
-        let mut scan = self.scan();
-        scan.with_row_address();
-        let batches = scan.try_into_stream().await?;
-        let plan = Arc::new(blob::BlobV2BatchRewritePlan::try_new(
-            self.schema(),
-            lance_io::stream::RecordBatchStream::schema(&batches).as_ref(),
-            false,
-            false,
-        )?);
-        let schema = plan.output_schema().clone();
-        let dataset = self.clone();
-        let batches = batches
-            .and_then(move |batch| {
-                let (plan, dataset) = (plan.clone(), dataset.clone());
-                async move { plan.transform_batch(&dataset, batch).await }
-            })
-            .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)));
-        Ok(DatasetRecordBatchStream::new(Box::pin(
-            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
-        )))
+        self.scan().logical_blob_stream(false).await
     }
 
     /// Take [BlobFile] by row indices (offsets in the dataset).
@@ -2155,15 +2345,14 @@ impl Dataset {
     /// path bound through [`DatasetBuilder::with_base_store_params`], or inherited
     /// from the dataset a shallow clone was taken from, keeps reading through its
     /// own store.
-    pub fn with_object_store(
-        &self,
-        object_store: Arc<ObjectStore>,
-        store_params: Option<ObjectStoreParams>,
-    ) -> Self {
+    pub fn with_storage(&self, storage: Arc<Storage>, store_params: Option<StorageParams>) -> Self {
         let mut cloned = self.clone();
-        cloned
-            .table_state
-            .set_object_store(object_store, store_params);
+        cloned.table_state.set_storage(storage, store_params);
+        cloned.opened_vector_indices = Arc::default();
+        cloned.refs.rebind(
+            cloned.table_state.storage.clone(),
+            cloned.table_state.commit_handler.clone(),
+        );
         cloned
     }
 
@@ -2207,6 +2396,7 @@ impl Dataset {
                 .reconfigure_session(&ds.manifest, session.table_session.clone())
                 .await;
             ds.session = session;
+            ds.opened_vector_indices = Arc::default();
         }
 
         let mut store_params = ds.table_state.store_params.as_deref().cloned();
@@ -2226,41 +2416,36 @@ impl Dataset {
             // (possibly expiring) credentials. Rebuild through the handle's
             // session registry so the new accessor, and every other params-bound
             // setting, reach the backend that serves primary metadata, refs, and
-            // commits. Explicit base bindings stay untouched; `with_object_store`
+            // commits. Explicit base bindings stay untouched; `with_storage`
             // drops the derived fallback cache so bases are re-resolved from their
             // own bindings, or from the new default params when they have none,
             // instead of keeping the replaced stores.
             let params = store_params.clone().unwrap_or_default();
-            let (object_store, _) = ObjectStore::from_uri_and_params_for_authorized_read(
+            let (storage, _) = Storage::from_uri_and_params_for_authorized_read(
                 ds.session.store_registry(),
                 &ds.table_state.uri,
                 &params,
             )
             .await?;
-            ds = ds.with_object_store(object_store, Some(params));
+            ds = ds.with_storage(storage, Some(params));
         } else if let Some(block_size) = config.block_size {
             let params = store_params.unwrap_or_default();
-            ds = ds.with_object_store(
-                Arc::new(ds.table_state.object_store.with_block_size(block_size)),
+            ds = ds.with_storage(
+                Arc::new(ds.table_state.storage.with_block_size(block_size)),
                 Some(params),
             );
         } else if store_params.is_some() {
             ds.table_state.store_params = store_params.map(Box::new);
         }
 
-        let commit_handler_replaced = config.commit_handler.is_some();
-        if commit_handler_replaced {
+        if config.commit_handler.is_some() {
             ds.table_state.commit_handler = ds
                 .table_state
                 .resolve_commit_handler(config.commit_handler.as_ref())?;
             ds.table_state.clear_loaded_index_metadata();
-        }
-        if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
-            // Refs binds the primary store and commit handler when it is built.
-            ds.refs = Refs::new(
-                ds.table_state.object_store.clone(),
+            ds.refs.rebind(
+                ds.table_state.storage.clone(),
                 ds.table_state.commit_handler.clone(),
-                ds.branch_location(),
             );
         }
 
@@ -2273,7 +2458,8 @@ impl Dataset {
                 .unwrap_or_default();
             base_store_params.extend(config.base_store_params);
             ds.table_state.base_store_params = Some(Arc::new(base_store_params));
-            ds.table_state.clear_base_object_stores();
+            ds.table_state.clear_base_stores();
+            ds.opened_vector_indices = Arc::default();
         }
         if let Some(allow) = config.allow_external_blob_outside_bases {
             ds.table_state.allow_external_blob_outside_bases = allow;
@@ -2288,11 +2474,11 @@ impl Dataset {
     /// The returned dataset uses the wrappers for the already-open primary object
     /// store and appends the same wrappers to the dataset-level and base-specific
     /// object store params used when additional base stores are opened later.
-    pub fn with_object_store_wrappers(
+    pub fn with_backend_wrappers(
         &self,
-        wrappers: impl IntoIterator<Item = Arc<dyn WrappingObjectStore>>,
+        wrappers: impl IntoIterator<Item = Arc<dyn BackendWrapper>>,
     ) -> Self {
-        let table = self.table_view().with_object_store_wrappers(wrappers);
+        let table = self.table_view().with_backend_wrappers(wrappers);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
     }
 
@@ -2326,7 +2512,7 @@ impl Dataset {
     pub(crate) fn store_params_for_base(
         &self,
         base_path: Option<&lance_table::format::BasePath>,
-    ) -> ObjectStoreParams {
+    ) -> StorageParams {
         self.table_state.store_params_for_base(base_path)
     }
 
@@ -2349,7 +2535,7 @@ impl Dataset {
     /// Returns the storage options provider used when opening this dataset, if any.
     pub fn storage_options_provider(
         &self,
-    ) -> Option<Arc<dyn lance_io::object_store::StorageOptionsProvider>> {
+    ) -> Option<Arc<dyn lance_io::storage::StorageOptionsProvider>> {
         self.table_state.storage_options_provider()
     }
 
@@ -2425,7 +2611,7 @@ impl Dataset {
     pub async fn resolve_data_file_location(
         &self,
         data_file: &DataFile,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
+    ) -> Result<(Arc<Storage>, Path)> {
         self.table_view()
             .resolve_data_file_location(data_file)
             .await
@@ -2446,15 +2632,15 @@ impl Dataset {
     /// * `base_id` - The base path ID if the file is outside the dataset directory.
     pub async fn create_data_file(&self, path: &str, base_id: Option<u32>) -> Result<DataFile> {
         let data_dir = self.data_file_dir_for_base(base_id)?;
-        let object_store = self.object_store(base_id).await?;
-        let filepath = DataFile::resolve_path(data_dir, path, &object_store);
+        let storage = self.storage(base_id).await?;
+        let filepath = DataFile::resolve_path(data_dir, path, &storage);
 
         // Get file size
-        let file_size = object_store.size(&filepath).await?;
+        let file_size = storage.size(&filepath).await?;
 
         // Read file metadata
         let scheduler = ScanScheduler::new(
-            object_store.clone(),
+            storage.clone(),
             SchedulerConfig::new(2 * 1024 * 1024 * 1024),
         );
         let file = scheduler
@@ -2657,14 +2843,14 @@ impl Dataset {
     ///
     /// Pass `None` to get the primary dataset object store. Pass `Some(base_id)`
     /// when resolving a file whose metadata references an additional base.
-    pub async fn object_store(&self, base_id: Option<u32>) -> Result<Arc<ObjectStore>> {
-        self.table_view().object_store(base_id).await
+    pub async fn storage(&self, base_id: Option<u32>) -> Result<Arc<Storage>> {
+        self.table_view().storage(base_id).await
     }
 
-    /// The `ObjectStoreParams` this dataset was opened with, or `None` when
+    /// The `StorageParams` this dataset was opened with, or `None` when
     /// opened without explicit params. Lets a caller re-open a derived path
     /// (e.g. a MemWAL SSTable) with the same store this dataset used.
-    pub fn store_params(&self) -> Option<&ObjectStoreParams> {
+    pub fn store_params(&self) -> Option<&StorageParams> {
         self.table_state.store_params.as_deref()
     }
 
@@ -2704,21 +2890,18 @@ impl Dataset {
     pub fn with_allow_external_blob_outside_bases(&self, allow: bool) -> Result<Self> {
         let mut cloned = self.clone();
         cloned.table_state.allow_external_blob_outside_bases = allow;
-        cloned.table_state.clear_base_object_stores();
+        cloned.table_state.clear_base_stores();
         cloned.table_state.validate_base_paths(&cloned.manifest)?;
         Ok(cloned)
     }
 
-    pub(crate) async fn object_store_for_index(
-        &self,
-        index: &IndexMetadata,
-    ) -> Result<Arc<ObjectStore>> {
-        self.object_store(index.base_id).await
+    pub(crate) async fn storage_for_index(&self, index: &IndexMetadata) -> Result<Arc<Storage>> {
+        self.storage(index.base_id).await
     }
 
     /// This table as a reader of `manifest`, another manifest of it, sees its
     /// files: through that manifest's base paths, with base stores opened
-    /// afresh when those differ, since `base_object_stores` caches by id alone.
+    /// afresh when those differ, since `base_stores` caches by id alone.
     pub(crate) fn with_manifest_view(&self, manifest: Arc<Manifest>) -> Self {
         let table = self.table_view().with_manifest_view(manifest);
         Self::from_table_with_index_cache(table, self.session.clone(), self.index_cache.clone())
@@ -2769,13 +2952,17 @@ impl Dataset {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.table_state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Return the highest retained version ID on the current branch whose commit
     /// timestamp is strictly earlier than `cutoff`.
     ///
-    /// Detached versions and manifests removed during the lookup are skipped.
+    /// Detached versions are skipped. Storage listings skip manifests removed
+    /// during lookup. Independently managed tables prefer registered versions
+    /// and use storage for gaps and history predating registration. A missing
+    /// or staged registered manifest is an error. Keep the table registration
+    /// stable through lookup and checkout.
     /// Returns `None` if no retained version qualifies. Concurrent cleanup can
     /// also remove the returned version before it is checked out.
     /// Returns [`Error::RefNotFound`] if the handle's branch has been deleted or
@@ -2814,6 +3001,40 @@ impl Dataset {
         Ok(version)
     }
 
+    /// Open the highest retained version matching an embedder's timestamp predicate.
+    /// The table registration must remain stable throughout lookup and checkout.
+    #[doc(hidden)]
+    pub async fn checkout_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<Self>, E>> {
+        let mut selected = None;
+        let version = self
+            .version_as_of_matching(|timestamp| {
+                selected = Some(timestamp);
+                matches_timestamp(timestamp)
+            })
+            .await?;
+        let version = match version {
+            Ok(Some(version)) => version,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+
+        // The main branch has no generation identifier. A replacement can
+        // reuse a version number between the comparison and numbered lookup.
+        let snapshot = self.checkout_version(version).await?;
+        if snapshot.uuid() != self.uuid()
+            || snapshot.version_id() != version
+            || Some(snapshot.manifest().timestamp()) != selected
+        {
+            return Err(Error::VersionNotFound {
+                message: format!("version {version} changed during as-of checkout"),
+            });
+        }
+        Ok(Ok(Some(snapshot)))
+    }
+
     /// Get one page of versions in the current version history.
     ///
     /// Versions are ordered ascending by version, or descending when `descending`
@@ -2839,8 +3060,42 @@ impl Dataset {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.table_state
+        self.table_view()
             .versions_with_options(offset, limit, descending)
+            .await
+    }
+
+    /// Read retained versions strictly below `before_version`, newest first.
+    ///
+    /// Pass the last version of a descending page on the same handle. Newer
+    /// commits do not shift the next page. The boundary need not still exist.
+    /// This is a numeric bound, not a snapshot or a token for another handle.
+    /// Cleanup may remove versions or cause a read error during the call.
+    ///
+    /// To start at the checked-out snapshot, pass its version plus one.
+    /// Registered snapshots take precedence over storage-only history.
+    /// Only returned manifests are read. Each call starts a fresh listing and
+    /// can revisit newer entries. V1 and unordered stores list the full history.
+    /// `None` returns all matches. A zero limit performs no I/O.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(ds: &Dataset) -> Result<()> {
+    /// let first = ds.versions_before(ds.version().version + 1, Some(10)).await?;
+    /// if let Some(last) = first.last() {
+    ///     let next = ds.versions_before(last.version, Some(10)).await?;
+    ///     assert!(next.iter().all(|v| v.version < last.version));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_before(
+        &self,
+        before_version: u64,
+        limit: Option<usize>,
+    ) -> Result<Vec<Version>> {
+        self.table_view()
+            .versions_before(before_version, limit)
             .await
     }
 
@@ -2849,7 +3104,7 @@ impl Dataset {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.table_state.count_versions().await
+        self.table_view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -2860,7 +3115,7 @@ impl Dataset {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.table_state.version_refs().await
+        self.table_view().version_refs().await
     }
 
     /// List all detached manifest locations.
@@ -3095,7 +3350,7 @@ impl Dataset {
             })
             .collect::<Vec<_>>();
         let dvs = stream::iter(dv_futs)
-            .buffered(self.table_state.object_store.io_parallelism())
+            .buffered(self.table_state.storage.io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
 
@@ -3178,6 +3433,12 @@ impl Dataset {
             .collect())
     }
 
+    /// [`Self::filter_deleted_ids`] for row addresses, which name a physical
+    /// slot directly and so need no row-id lookup.
+    pub(crate) async fn filter_deleted_addresses(&self, addrs: &[u64]) -> Result<Vec<u64>> {
+        self.filter_addr_or_ids(addrs, addrs).await
+    }
+
     pub(crate) async fn filter_deleted_ids(&self, ids: &[u64]) -> Result<Vec<u64>> {
         let (ids, addresses) = if let Some(row_id_index) = get_row_id_index(self).await? {
             // Ids absent from the deletion-aware index are deleted; drop
@@ -3206,7 +3467,7 @@ impl Dataset {
     pub async fn num_small_files(&self, max_rows_per_group: usize) -> usize {
         futures::stream::iter(self.get_fragments())
             .map(|f| async move { f.physical_rows().await })
-            .buffered(self.table_state.object_store.io_parallelism())
+            .buffered(self.table_state.storage.io_parallelism())
             .try_filter(|row_count| futures::future::ready(*row_count < max_rows_per_group))
             .count()
             .await
@@ -3254,7 +3515,7 @@ impl Dataset {
         // All fragments have equal lengths
         futures::stream::iter(self.get_fragments())
             .map(|f| async move { f.validate().await })
-            .buffer_unordered(self.table_state.object_store.io_parallelism())
+            .buffer_unordered(self.table_state.storage.io_parallelism())
             .try_collect::<Vec<()>>()
             .await?;
 
@@ -3339,11 +3600,7 @@ impl Dataset {
     /// # tokio::runtime::Runtime::new().unwrap().block_on(fut);
     /// ```
     pub async fn migrate_manifest_paths_v2(&mut self) -> Result<()> {
-        migrate_scheme_to_v2(
-            self.table_state.object_store.as_ref(),
-            &self.table_state.base,
-        )
-        .await?;
+        migrate_scheme_to_v2(self.table_state.storage.as_ref(), &self.table_state.base).await?;
         // We need to re-open.
         let latest_version = self.latest_version_id().await?;
         *self = self.checkout_version(latest_version).await?;
@@ -3486,7 +3743,7 @@ impl Dataset {
     async fn ensure_clone_target_absent(
         commit_handler: &dyn CommitHandler,
         target_base: &Path,
-        target_store: &ObjectStore,
+        target_store: &Storage,
         target_path: &str,
     ) -> Result<()> {
         match commit_handler
@@ -3499,13 +3756,24 @@ impl Dataset {
         }
     }
 
+    async fn checkout_clone_source(&self, version: impl Into<refs::Ref>) -> Result<Self> {
+        let source = self.checkout_version(version).await?;
+        refs::ensure_clone_source_attached(source.manifest.version)?;
+        self.table_view()
+            .validate_clone_source(source.table_view())
+            .await?;
+        ensure_can_write_manifest(&source.manifest)?;
+        Ok(source)
+    }
+
     /// Shallow clone the target version into a new dataset at target_path.
     /// 'target_path': the uri string to clone the dataset into.
     /// 'version': the version cloned from, could be a version number or tag.
     /// 'store_params': the object store params to use for the new dataset.
     /// The source cannot be a detached version: it is not part of the dataset's history.
     /// Restore it first to clone or branch from it.
-    /// A stale handle cannot clone a replacement of its own branch.
+    /// A stale handle cannot clone a replacement of its own branch. A change in
+    /// table UUID or in the held snapshot returns [`Error::RefConflict`].
     ///
     /// The returned handle retains the source's store parameters for shared files.
     /// When reopening a clone across stores, supply the source parameters with
@@ -3514,35 +3782,23 @@ impl Dataset {
         &mut self,
         target_path: &str,
         version: impl Into<refs::Ref>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
     ) -> Result<Self> {
-        let source = self.checkout_version(version).await?;
+        let source = self.checkout_clone_source(version).await?;
         let version_number = source.manifest.version;
-        refs::ensure_clone_source_attached(version_number)?;
 
         let store_params = match store_params {
             Some(params) => params,
-            None => {
-                let mut params = self
-                    .table_state
-                    .store_params
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_default();
-                // Inherit the custom store, but not its source dataset location.
-                #[allow(deprecated)]
-                if let Some((_, location)) = params.object_store.as_mut() {
-                    *location = lance_io::object_store::uri_to_url(target_path)?;
-                }
-                params
-            }
+            None => self
+                .table_state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default(),
         };
-        let (target_store, _) = ObjectStore::from_uri_and_params(
-            self.session.store_registry(),
-            target_path,
-            &store_params,
-        )
-        .await?;
+        let (target_store, _) =
+            Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
+                .await?;
 
         // Prevent cloning into an existing target dataset (parity with
         // `deep_clone`) before anything is written there: a tagged clone
@@ -3553,7 +3809,7 @@ impl Dataset {
         // here" permits the clone; see `ensure_clone_target_absent`.
         // CommitBuilder extracts its path from the URI when given an explicit store.
         let target_base =
-            ObjectStore::extract_path_from_uri(self.session.store_registry(), target_path)?;
+            Storage::extract_path_from_uri(self.session.store_registry(), target_path)?;
         Self::ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
             &target_base,
@@ -3574,7 +3830,7 @@ impl Dataset {
 
         let builder = CommitBuilder::new(WriteDestination::Uri(target_path))
             .with_store_params(store_params)
-            .with_object_store(target_store)
+            .with_storage(target_store)
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format());
@@ -3602,6 +3858,7 @@ impl Dataset {
     }
 
     /// Deep clone the target version into a new dataset at target_path.
+    /// The source must pass the same identity checks as [`Self::shallow_clone`].
     /// This copies all relevant dataset files (data files, deletion files, and
     /// index files) into the target dataset with bounded memory use.
     ///
@@ -3627,29 +3884,58 @@ impl Dataset {
     ///
     /// Object-store streaming defaults to at most four concurrent file copies;
     /// `LANCE_DEEP_CLONE_STREAM_CONCURRENCY` overrides that limit for this operation.
+    /// The same bound applies to Managed Blob copies.
     pub async fn deep_clone(
         &mut self,
         target_path: &str,
         version: impl Into<refs::Ref>,
-        store_params: Option<ObjectStoreParams>,
+        store_params: Option<StorageParams>,
+    ) -> Result<Self> {
+        self.deep_clone_with_resume(target_path, version, store_params, false)
+            .await
+    }
+
+    /// Deep clone a snapshot, optionally reusing completed copies after interruption.
+    ///
+    /// Resume currently requires a native local destination, a source with a
+    /// persisted transaction identity, and no managed blobs or external bases.
+    /// Incomplete destinations are not published. Retry the same snapshot and
+    /// target; ordinary deep clone discards any resume receipts.
+    pub async fn deep_clone_with_resume(
+        &mut self,
+        target_path: &str,
+        version: impl Into<refs::Ref>,
+        store_params: Option<StorageParams>,
+        resume: bool,
     ) -> Result<Self> {
         use futures::StreamExt;
 
-        // Resolve source dataset and its manifest using checkout_version
-        let src_ds = self.checkout_version(version).await?;
-        // Before any file is copied into the target.
-        refs::ensure_clone_source_attached(src_ds.manifest.version)?;
-        ensure_can_write_manifest(&src_ds.manifest)?;
+        let src_ds = self.checkout_clone_source(version).await?;
         let store_params = store_params.unwrap_or_default();
-        let (target_store, target_base) = ObjectStore::from_uri_and_params(
-            self.session.store_registry(),
-            target_path,
-            &store_params,
-        )
-        .await?;
+        let (target_store, target_base) =
+            Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
+                .await?;
+        let resume_snapshot = if resume {
+            if !target_store.is_local()
+                || src_ds.manifest.has_managed_blobs()
+                || !src_ds.manifest.base_paths.is_empty()
+            {
+                return Err(Error::invalid_input(
+                    "Deep clone resume requires a native local target and a source without managed blobs or external bases",
+                ));
+            }
+            let transaction = src_ds.manifest.transaction_file.as_ref().ok_or_else(|| {
+                Error::invalid_input(
+                    "Deep clone resume requires a persisted source transaction identity",
+                )
+            })?;
+            Some(format!("{}:{transaction}", src_ds.manifest.version))
+        } else {
+            None
+        };
         // Resolve file keys for both backends and validate the tagged FRI
         // history before copying anything into the target.
-        let src_paths = src_ds.collect_paths(&target_store).await?;
+        let plan = src_ds.plan_deep_clone(&target_store).await?;
 
         // Prevent cloning into an existing target dataset. Only a definitive
         // "no dataset here" permits the clone; see
@@ -3666,37 +3952,32 @@ impl Dataset {
         // initial publication before touching files under those names.
         #[cfg(all(test, target_os = "linux"))]
         tests::pause_initial_deep_clone().await;
-        let initial_history_lock = InitialHistoryLock::for_deep_clone(
+        let initial_history_lock = InitialHistoryLock::for_deep_clone_with_resume(
             self.table_state.commit_handler.as_ref(),
             &target_store,
             &target_base,
             target_path,
+            resume_snapshot,
         )
         .await?;
+        if resume && initial_history_lock.is_none() {
+            return Err(Error::invalid_input(
+                "Deep clone resume requires a supported native local publication lock",
+            ));
+        }
 
-        let configured_io_parallelism = src_ds.table_state.object_store.io_parallelism();
-        // Provider-native copy can fall back to streaming for large objects, so every
-        // non-direct-local transfer stays within the bounded file-copy window.
-        let uses_streaming_copy = !(src_ds.table_state.object_store.has_direct_local_paths()
-            && target_store.has_direct_local_paths());
-        let stream_copy_parallelism = match std::env::var("LANCE_DEEP_CLONE_STREAM_CONCURRENCY") {
-            Ok(value) => Some(parse_deep_clone_stream_concurrency(&value)?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(value)) => {
-                return Err(Error::invalid_input(format!(
-                    "LANCE_DEEP_CLONE_STREAM_CONCURRENCY must be valid UTF-8 and a positive \
-                     integer, got {value:?}"
-                )));
-            }
-        };
         // Limit the number of concurrently buffered transfers by default while
         // preserving efficient local copies and the operation-specific override.
-        let io_parallelism = deep_clone_copy_parallelism(
-            configured_io_parallelism,
-            uses_streaming_copy,
-            stream_copy_parallelism,
-        );
-        let copy_futures = src_paths
+        let io_parallelism =
+            deep_clone_copy_parallelism_for_stores(&src_ds.table_state.storage, &target_store)?;
+        #[cfg(all(test, unix))]
+        let io_parallelism = if std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER").is_some() {
+            1
+        } else {
+            io_parallelism
+        };
+        let copy_futures = plan
+            .paths
             .iter()
             .map(|(relative_path, source_path, base_id)| {
                 let source = &src_ds;
@@ -3705,7 +3986,7 @@ impl Dataset {
                 target_path.extend(relative_path.parts());
                 let lock = initial_history_lock.as_ref();
                 async move {
-                    let source_store = source.object_store(*base_id).await?;
+                    let source_store = source.storage(*base_id).await?;
                     InitialHistoryLock::copy_file(
                         lock,
                         &source_store,
@@ -3713,7 +3994,13 @@ impl Dataset {
                         &target_store,
                         &target_path,
                     )
-                    .await
+                    .await?;
+                    #[cfg(all(test, unix))]
+                    if let Some(marker) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER") {
+                        std::fs::write(marker, relative_path.to_string())?;
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
                 }
             })
             .collect::<Vec<_>>();
@@ -3738,23 +4025,25 @@ impl Dataset {
         let txn = Transaction::new(ref_version, clone_op, None);
         let builder = CommitBuilder::new(WriteDestination::Uri(target_path))
             .with_store_params(store_params)
-            .with_object_store(target_store)
-            .with_source_store(src_ds.table_state.object_store.clone())
+            .with_storage(target_store)
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .with_deep_clone_files_copied();
-        let managed_blob_source = src_ds
-            .manifest
-            .has_managed_blobs()
-            .then(|| src_ds.table_view().to_table());
+            .with_deep_clone_indices(&plan.indices);
+        let source_table = src_ds.table_view().to_table();
+        let resume_guard = if resume {
+            initial_history_lock.clone()
+        } else {
+            None
+        };
         let mut new_ds = builder
-            .execute_with_initial_history_lock(
-                txn,
-                initial_history_lock,
-                managed_blob_source.as_ref(),
-            )
+            .execute_with_initial_history_lock(txn, initial_history_lock, Some(&source_table))
             .await?;
+        if let Some(guard) = resume_guard
+            && let Err(error) = guard.finish_clone_resume().await
+        {
+            tracing::warn!(%error, "Failed to remove receipts after publishing deep clone");
+        }
         if !new_ds.manifest.base_paths.is_empty() {
             new_ds.table_state.base_store_params = Some(Arc::new(
                 new_ds
@@ -3770,19 +4059,16 @@ impl Dataset {
         Ok(new_ds)
     }
 
-    /// Collect the destination-relative key, source key and source base ID.
-    async fn collect_paths(
-        &self,
-        target_store: &ObjectStore,
-    ) -> Result<Vec<(Path, Path, Option<u32>)>> {
+    async fn plan_deep_clone(&self, target_store: &Storage) -> Result<DeepClonePlan> {
         let view = self.table_view();
         let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
-        for fragment in self.manifest.fragments.iter() {
+        let fragments = view.load_all_fragments().await?;
+        for fragment in fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
-                let store = view.object_store(data_file.base_id).await?;
+                let store = view.storage(data_file.base_id).await?;
                 file_paths.push((
                     data_file.path_in(target_data_dir.clone(), target_store),
                     data_file.path_in(data_dir.clone(), &store),
@@ -3805,7 +4091,7 @@ impl Dataset {
                 let relative_blob_dir = format!("{DATA_DIR}/{data_file_key}");
                 let blob_dir = data_dir.join(data_file_key);
                 if blob_dirs.insert((data_file.base_id, blob_dir.clone())) {
-                    let mut stream = store.read_dir_all(&blob_dir, None);
+                    let mut stream = store.list(Some(&blob_dir));
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
@@ -3857,8 +4143,8 @@ impl Dataset {
             }
             let index_dir = view.indice_files_dir(index)?;
             let index_root = index_dir.join(index.uuid.to_string());
-            let store = view.object_store(index.base_id).await?;
-            let mut stream = store.read_dir_all(&index_root, None);
+            let store = view.storage(index.base_id).await?;
+            let mut stream = store.list(Some(&index_root));
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
                     file_paths.push((
@@ -3883,13 +4169,17 @@ impl Dataset {
                 )));
             }
         }
-        Ok(file_paths)
+        Ok(DeepClonePlan {
+            paths: file_paths,
+            indices,
+        })
     }
 
     /// Run a SQL query against the dataset.
     /// The underlying SQL engine is DataFusion.
     /// Please refer to the DataFusion documentation for supported SQL syntax.
-    /// The [`hybrid`](crate::dataset::udtf::HybridQueryUDTF) table function searches this snapshot.
+    /// The [`vector_search`](crate::dataset::udtf::VectorQueryUDTF) and
+    /// [`hybrid`](crate::dataset::udtf::HybridQueryUDTF) table functions search this snapshot.
     pub fn sql(&self, sql: &str) -> SqlQueryBuilder {
         SqlQueryBuilder::new(self.clone(), sql)
     }
@@ -3916,25 +4206,75 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// A reader, a UDF or a SQL expression can also add a child to a stored
+    /// `list<struct>` column. The new lists must have the same length as the
+    /// stored lists in every row. If all stored lists or all new lists of a
+    /// fragment are null, the others can have items only if the null side has no
+    /// required (non-nullable) field in them.
+    ///
+    /// A child can be added to a stored struct as well. In a row where the stored
+    /// struct is null and the new one is not, a required field of the stored struct
+    /// would have no value, so the new struct has to be null there too. The same
+    /// holds the other way round for a required new field, and for a struct in a
+    /// list. Making the required field nullable with [`Self::alter_columns`] before
+    /// the child is added lifts the limit.
+    ///
+    /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
         read_columns: Option<Vec<String>>,
         batch_size: Option<u32>,
     ) -> Result<()> {
-        schema_evolution::add_columns(self, transforms, read_columns, batch_size).await
+        self.add_columns_with_transaction_properties(transforms, read_columns, batch_size, None)
+            .await
+    }
+
+    /// Append new columns to the dataset, attaching optional transaction properties.
+    pub async fn add_columns_with_transaction_properties(
+        &mut self,
+        transforms: NewColumnTransform,
+        read_columns: Option<Vec<String>>,
+        batch_size: Option<u32>,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::add_columns(
+            self,
+            transforms,
+            read_columns,
+            batch_size,
+            transaction_properties,
+        )
+        .await
     }
 
     /// Modify columns in the dataset, changing their name, type, or nullability.
     ///
     /// If only changing the name or nullability of a column, this is a zero-copy
     /// operation and any indices will be preserved. If changing the type of a
-    /// column, the data for that column will be rewritten and any indices will
-    /// be dropped. The old column data will not be immediately deleted. To remove
+    /// column, the data for that column will be rewritten. A cast is refused
+    /// while an index depends on the column, on a field nested inside it, or on
+    /// a column that contains it: drop the index first and build it again after
+    /// the cast. The old column data will not be immediately deleted. To remove
     /// it, call [optimize::compact_files()] and then
     /// [cleanup::cleanup_old_versions()] on the dataset.
+    ///
+    /// A field under a column with an Arrow extension type cannot be renamed,
+    /// because the extension type fixes the column's storage layout. A map
+    /// column's `entries` and `key` fields must stay non-nullable.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
-        schema_evolution::alter_columns(self, alterations).await
+        self.alter_columns_with_transaction_properties(alterations, None)
+            .await
+    }
+
+    /// Modify columns in the dataset, attaching optional transaction properties.
+    pub async fn alter_columns_with_transaction_properties(
+        &mut self,
+        alterations: &[ColumnAlteration],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
+        schema_evolution::alter_columns(self, alterations, transaction_properties).await
     }
 
     /// Remove columns from the dataset.
@@ -3944,21 +4284,36 @@ impl Dataset {
     /// call [optimize::compact_files()] to rewrite the data without the removed columns and
     /// then call [cleanup::cleanup_old_versions()] to remove the old files.
     /// The schema a [`Self::drop_columns`] of `columns` would project to,
-    /// with every validation that drop performs and no mutation of its own.
+    /// validated against the manifest without modifying the dataset.
     ///
     /// For a caller that must not write anything until the whole projection
     /// is known to be valid against this revision.
     ///
-    /// The one check left to [`Self::drop_columns`] is its refusal to drop a
-    /// primary key column on a table with a MemWAL attached, which needs an
-    /// index read.
+    /// A field under a column with an Arrow extension type cannot be dropped
+    /// while the column stays, because the extension type fixes the column's
+    /// storage layout. Drop the whole column instead. Likewise, dropping a map
+    /// column's `key`, `value`, or the only field of a key or value struct is
+    /// rejected while the map stays; drop the whole map or `entries` instead.
+    ///
+    /// [`Self::drop_columns`] also checks the MemWAL index before committing.
+    /// It refuses to drop primary keys or columns used for sharding.
     pub fn plan_drop_columns(&self, columns: &[&str]) -> Result<Schema> {
         schema_evolution::plan_drop_columns(self, columns)
     }
 
     pub async fn drop_columns(&mut self, columns: &[&str]) -> Result<()> {
+        self.drop_columns_with_transaction_properties(columns, None)
+            .await
+    }
+
+    /// Remove columns from the dataset, attaching optional transaction properties.
+    pub async fn drop_columns_with_transaction_properties(
+        &mut self,
+        columns: &[&str],
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_DROPPING_COLUMN_EVENT, uri = &self.table_state.uri, columns = columns.join(","));
-        schema_evolution::drop_columns(self, columns).await
+        schema_evolution::drop_columns(self, columns, transaction_properties).await
     }
 
     /// Drop columns from the dataset and return updated dataset. Note that this
@@ -3976,8 +4331,9 @@ impl Dataset {
         stream: Box<dyn RecordBatchReader + Send>,
         left_on: &str,
         right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
     ) -> Result<()> {
-        merge_join::merge_dataset(self, stream, left_on, right_on).await
+        merge_join::merge_dataset(self, stream, left_on, right_on, transaction_properties).await
     }
 
     /// Merge this dataset with another arrow Table / Dataset, and returns a new version of dataset.
@@ -4006,8 +4362,22 @@ impl Dataset {
         left_on: &str,
         right_on: &str,
     ) -> Result<()> {
+        self.merge_with_transaction_properties(stream, left_on, right_on, None)
+            .await
+    }
+
+    /// Merge another stream of record batches into this dataset, attaching optional
+    /// transaction properties to the merge commit.
+    pub async fn merge_with_transaction_properties(
+        &mut self,
+        stream: impl RecordBatchReader + Send + 'static,
+        left_on: &str,
+        right_on: &str,
+        transaction_properties: Option<HashMap<String, String>>,
+    ) -> Result<()> {
         let stream = Box::new(stream);
-        self.merge_impl(stream, left_on, right_on).await
+        self.merge_impl(stream, left_on, right_on, transaction_properties)
+            .await
     }
 
     /// Build independent segments with [`crate::index::CreateIndexBuilder::execute_uncommitted`],
@@ -4072,6 +4442,11 @@ impl Dataset {
     ///
     /// Returns the updated metadata map after the operation.
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4105,6 +4480,11 @@ impl Dataset {
     ///
     /// Returns the updated config map after the operation.
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4136,6 +4516,9 @@ impl Dataset {
     /// This sets writer flag `FLAG_INDEX_MINOR_VERSIONS`, which is never cleared:
     /// writers from before minor versions existed can no longer commit to the
     /// table. Call it once every writer of the table is new enough.
+    ///
+    /// This is a config update, so a concurrent commit can make it fail as it
+    /// can make [`Self::update_config`] fail.
     pub async fn start_tracking_index_minor_versions(&mut self) -> Result<()> {
         self.update_config([(lance_table::feature_flags::INDEX_MINOR_VERSIONS_KEY, "true")])
             .await?;
@@ -4149,6 +4532,11 @@ impl Dataset {
     /// Use `.replace()` to replace the entire schema metadata map instead of merging.
     ///
     /// Returns the updated schema metadata map after the operation.
+    ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -4191,6 +4579,11 @@ impl Dataset {
 
     /// Update field metadata
     ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
+    ///
     /// ```
     /// # use lance::{Dataset, Result};
     /// # use lance::dataset::transaction::UpdateMapEntry;
@@ -4225,6 +4618,11 @@ impl Dataset {
     }
 
     /// Update field metadata
+    ///
+    /// A concurrent commit can make this fail with
+    /// [`crate::Error::RetryableCommitConflict`] or
+    /// [`crate::Error::IncompatibleTransaction`]. Reload the dataset and apply
+    /// the update again.
     pub async fn replace_field_metadata(
         &mut self,
         new_values: impl IntoIterator<Item = (u32, HashMap<String, String>)>,
@@ -4266,7 +4664,7 @@ impl DatasetTakeRows for Dataset {
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn write_manifest_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     manifest: &mut Manifest,
@@ -4278,7 +4676,7 @@ pub(crate) async fn write_manifest_file(
 ) -> std::result::Result<ManifestLocation, lance_table::io::commit::CommitError> {
     let hook = crate::io::commit::LanceCommitHook::new(Arc::default());
     lance_table_runtime::commit::write_manifest_file(
-        object_store,
+        storage,
         commit_handler,
         base_path,
         manifest,
@@ -4295,6 +4693,10 @@ pub(crate) async fn write_manifest_file(
 impl Projectable for Dataset {
     fn schema(&self) -> &Schema {
         self.schema()
+    }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        self.manifest.supports_list_element_pruning()
     }
 }
 
@@ -4338,20 +4740,20 @@ const NAMESPACE_TABLE_MARKERS: &[&str] = &[".lance-reserved", ".lance-deregister
 /// This cannot protect files that another dataset references through `base_paths`;
 /// shallow-clone sources still need the reference tracking discussed in
 /// [#7514](https://github.com/lance-format/lance/issues/7514).
-pub async fn validate_dataset_root_for_drop(object_store: &ObjectStore, base: &Path) -> Result<()> {
-    if holds_readable_manifest(object_store, base).await? {
+pub async fn validate_dataset_root_for_drop(storage: &Storage, base: &Path) -> Result<()> {
+    if holds_readable_manifest(storage, base).await? {
         return Ok(());
     }
 
     for marker in NAMESPACE_TABLE_MARKERS {
-        if object_store.exists(&base.clone().join(*marker)).await? {
+        if storage.exists(&base.clone().join(*marker)).await? {
             return Ok(());
         }
     }
 
     // Rejecting a path that holds nothing would replace the not-found error callers
     // already handle, and `ignore_not_found` relies on, with a different error kind.
-    if !has_any_entry(object_store, base).await? {
+    if !has_any_entry(storage, base).await? {
         return Ok(());
     }
 
@@ -4370,23 +4772,23 @@ pub async fn validate_dataset_root_for_drop(object_store: &ObjectStore, base: &P
 ///
 /// Returns on the first manifest that reads, so a real dataset costs one listing plus one
 /// manifest read no matter how many versions it has.
-async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Result<bool> {
-    let mut entries = object_store.list(Some(base.clone().join(VERSIONS_DIR)));
+async fn holds_readable_manifest(storage: &Storage, base: &Path) -> Result<bool> {
+    let mut entries = storage.list(Some(&base.clone().join(VERSIONS_DIR)));
     loop {
         let meta = match entries.try_next().await {
             Ok(Some(meta)) => meta,
             Ok(None) => return Ok(false),
             // Local filesystems report a missing directory as an error where object stores
             // return an empty listing. Neither holds a manifest.
-            Err(e) if e.is_not_found() => return Ok(false),
-            Err(e) => return Err(e),
+            Err(lance_io::storage::Error::NotFound { .. }) => return Ok(false),
+            Err(e) => return Err(e.into()),
         };
 
         if !is_manifest_location(&meta) {
             continue;
         }
 
-        match read_manifest(object_store, &meta.location, Some(meta.size)).await {
+        match read_manifest(storage, &meta.location, Some(meta.size)).await {
             Ok(_) => return Ok(true),
             // A file that only looks like a manifest proves nothing, so keep looking
             // rather than authorizing the delete. The reason is logged because a read
@@ -4401,7 +4803,7 @@ async fn holds_readable_manifest(object_store: &ObjectStore, base: &Path) -> Res
 }
 
 /// Whether `meta` names a manifest, using the same parsing that manifest discovery uses.
-fn is_manifest_location(meta: &object_store::ObjectMeta) -> bool {
+fn is_manifest_location(meta: &lance_io::storage::ObjectMeta) -> bool {
     if ManifestLocation::try_from(meta.clone()).is_ok() {
         return true;
     }

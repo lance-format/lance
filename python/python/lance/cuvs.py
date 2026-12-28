@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from importlib import import_module
+from pathlib import Path
 
 import pyarrow as pa
+
+logger = logging.getLogger(__name__)
 
 
 def is_cuvs_accelerator(accelerator: object) -> bool:
@@ -35,20 +40,43 @@ def _require_lance_cuvs():
     return backend
 
 
+def _direct_io_uri(dataset_uri: str) -> str:
+    """Return the ``file+direct://`` form of a local dataset URI.
+
+    Plain paths are converted to escaped file URIs first, so characters such as
+    ``#``, ``?`` and ``%`` keep selecting the same dataset. ``file://`` URIs are
+    already escaped and are only re-schemed. Non-local datasets are returned
+    unchanged with a warning, because O_DIRECT reads apply to local files only.
+    """
+    if dataset_uri.startswith("file+direct://"):
+        return dataset_uri
+    if dataset_uri.startswith("file://"):
+        file_uri = dataset_uri
+    elif "://" in dataset_uri:
+        logger.warning(
+            "cuvs_direct_io=True is ignored for the non-local dataset %s",
+            dataset_uri,
+        )
+        return dataset_uri
+    else:
+        file_uri = Path(os.path.abspath(dataset_uri)).as_uri()
+    return "file+direct://" + file_uri[len("file://") :]
+
+
 def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwargs):
     try:
         return getattr(backend, api)(
             dataset_uri, column, dataset_version=version, **kwargs
         )
     except TypeError as exc:
-        message = f"{api}() got an unexpected keyword argument 'dataset_version'"
-        if not str(exc).endswith(message):
-            raise
-        raise ImportError(
-            "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
-            "this Lance build. The backend must accept 'dataset_version' to read "
-            "the dataset snapshot being indexed."
-        ) from exc
+        unexpected = f"{api}() got an unexpected keyword argument"
+        if str(exc).endswith(f"{unexpected} 'dataset_version'"):
+            raise ImportError(
+                "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
+                "this Lance build. The backend must accept 'dataset_version' to read "
+                "the dataset snapshot being indexed."
+            ) from exc
+        raise
 
 
 def _validate_model_array(
@@ -108,6 +136,7 @@ def build_vector_index_on_cuvs(
     batch_size: int,
     filter_nan: bool,
     storage_options: dict[str, str] | None,
+    direct_io: bool = False,
 ) -> tuple[str, pa.FixedSizeListArray, pa.FixedSizeListArray]:
     """Encode a snapshot and return its artifact URI, IVF centroids and PQ codebook.
 
@@ -123,8 +152,15 @@ def build_vector_index_on_cuvs(
     ``artifact_uri`` scratch directory before returning. Lance owns the directory,
     keeps it available through native finalization and removes it when that call
     finishes or the build fails.
+
+    ``direct_io`` asks the backend to read the dataset with O_DIRECT. Lance
+    does this by handing the backend a ``file+direct://`` dataset URI, so the
+    backend must register that scheme (recent ``pylance-cuvs`` backends do).
+    The artifact and the later merge keep their buffered stores.
     """
     backend = _require_lance_cuvs()
+    if direct_io:
+        dataset_uri = _direct_io_uri(dataset_uri)
     training = _call_with_dataset_version(
         backend,
         "train_ivf_pq",

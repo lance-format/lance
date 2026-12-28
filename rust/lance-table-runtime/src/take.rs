@@ -24,19 +24,20 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
-use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
 use lance_select::bitmap_to_ranges;
 use lance_table::format::Fragment;
 use lance_table::rowids::compute_row_offset_array;
+use roaring::RoaringBitmap;
 
 use crate::fragment::{BaseSchedulers, FragmentReadContext};
 use crate::rowids::resolve_take_row_ids;
 use crate::{FragReadConfig, FragmentReader, Table, TableView};
 
 #[doc(hidden)]
-pub use offsets::row_offsets_to_row_addresses;
+pub use offsets::{RowOffsetLookup, row_offsets_to_row_addresses};
 pub use projection::TakeProjection;
 
 /// Select rows within the checked-out snapshot.
@@ -80,10 +81,11 @@ pub struct TakeOptions {
     pub ignore_deletions: bool,
     /// How to handle stable IDs that do not resolve to a physical address.
     pub missing_row_policy: MissingRowPolicy,
-    /// Cap primary-base data read concurrency for current-format files.
+    /// Cap current-format data reads on the primary base and deletion-vector
+    /// loads when converting logical row offsets to physical addresses.
     ///
     /// By default the object store chooses the limit. Additional bases, legacy
-    /// data files, and auxiliary metadata reads use their own schedulers.
+    /// data files, and other auxiliary metadata reads use their own schedulers.
     pub io_parallelism: Option<NonZeroU32>,
 }
 
@@ -285,9 +287,18 @@ impl<'a> TableView<'a> {
         if selection.is_empty() {
             return Ok(None);
         }
+        let store = &self.state.storage;
+        let store_io_parallelism = store.io_parallelism();
+        let fragment_concurrency = options
+            .io_parallelism
+            .map_or(store_io_parallelism, |limit| {
+                store_io_parallelism.min(limit.get() as usize)
+            });
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                let row_addrs = self.row_offsets_to_row_addresses(indices).await?;
+                let row_addrs = self
+                    .row_offsets_to_row_addresses(indices, fragment_concurrency)
+                    .await?;
                 if let Some(position) = row_addrs
                     .iter()
                     .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
@@ -323,23 +334,19 @@ impl<'a> TableView<'a> {
         const MAX_AUTO_MULTI_FRAG_IO_PARALLELISM: usize = 1024;
         const MAX_AUTO_MULTI_FRAG_SCALE: usize = 16;
 
-        let store = &self.state.object_store;
-        let mut fragment_concurrency = store.io_parallelism();
         let config = SchedulerConfig::max_bandwidth(store);
         let scan_scheduler = match options.io_parallelism {
             Some(io_parallelism) => {
-                fragment_concurrency = fragment_concurrency.min(io_parallelism.get() as usize);
                 ScanScheduler::new_with_io_parallelism(store.clone(), config, io_parallelism)
             }
             None => {
                 // Only auto-scale multi-fragment cloud IOPs when the store is
                 // running at its unmodified cloud default parallelism. Any
                 // user override (such as `LANCE_IO_THREADS=1/2/4` or
-                // `ObjectStoreParams::io_parallelism`) or sub-default store
+                // `StorageParams::io_parallelism`) or sub-default store
                 // keeps `ScanScheduler::new(store, config)` so neither global
                 // nor per-file concurrency can exceed the configured cap, even
                 // when fragment workloads are unbalanced.
-                let store_io_parallelism = store.io_parallelism();
                 let default_io_parallelism = store.default_io_parallelism();
                 let active_fragments =
                     count_distinct_fragments(&row_addrs, MAX_AUTO_MULTI_FRAG_SCALE)
@@ -371,11 +378,11 @@ impl<'a> TableView<'a> {
             .with_scan_scheduler(scan_scheduler)
             .with_base_schedulers(BaseSchedulers::max_bandwidth());
 
-        let physical_schema = Arc::new(projection.to_bare_schema());
+        let physical_schema = projection.to_bare_schema();
         let mut batch = self
             .take_addresses(
                 &row_addrs,
-                physical_schema,
+                &physical_schema,
                 read_config,
                 fragment_concurrency,
                 io_stats,
@@ -393,7 +400,13 @@ impl<'a> TableView<'a> {
 
             let row_addr_col = UInt64Array::from(row_addrs.into_owned());
             if with_row_offset && batch.column_by_name(ROW_OFFSET).is_none() {
-                let offsets = self.fragment_row_offsets().await?;
+                // Only fragments holding taken rows need their deletion vectors.
+                let fragment_ids = row_addr_col
+                    .values()
+                    .iter()
+                    .map(|&addr| RowAddress::new_from_u64(addr).fragment_id())
+                    .collect::<RoaringBitmap>();
+                let offsets = self.fragment_row_offsets(Some(&fragment_ids)).await?;
                 let row_offset_col = compute_row_offset_array(&row_addr_col, &offsets)?;
                 batch = batch.try_with_column(
                     Field::new(ROW_OFFSET, DataType::UInt64, false),
@@ -444,7 +457,7 @@ impl<'a> TableView<'a> {
     async fn take_addresses(
         &self,
         row_addrs: &[u64],
-        schema: Arc<Schema>,
+        schema: &Schema,
         config: FragReadConfig,
         concurrency: usize,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
@@ -459,19 +472,27 @@ impl<'a> TableView<'a> {
         }
         if contiguous {
             let fragment_id = first.fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
-                    row_addrs[0]
-                ))
-            })?;
+            let metadata = self
+                .load_fragment(u64::from(fragment_id))
+                .await?
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "rowaddr start: {} belongs to non-existent fragment: {fragment_id}",
+                        row_addrs[0]
+                    ))
+                })?;
             if let Some(io_stats) = io_stats.as_ref() {
                 io_stats.record_fragments_selected(1);
             }
             let read_ctx = self.read_context();
-            let reader =
-                FragmentReader::open_with_io_stats(&read_ctx, metadata, &schema, config, io_stats)
-                    .await?;
+            let reader = FragmentReader::open_with_io_stats(
+                &read_ctx,
+                metadata.as_ref(),
+                schema,
+                config,
+                io_stats,
+            )
+            .await?;
             let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
             let _charge = charge_read(self.state.session.read_budget(), &reader, || {
                 vec![range.clone()]
@@ -491,6 +512,10 @@ impl<'a> TableView<'a> {
         let mut unique = row_addrs.to_vec();
         unique.sort_unstable();
         unique.dedup();
+        // The reorder below matches rows by their returned _rowaddr values, so
+        // the column is force-enabled here even when the caller did not ask for
+        // it; remember whether it was requested so it can be dropped afterwards.
+        let row_addr_requested = config.with_row_address;
         let batch = self
             .take_fragment_groups(
                 &unique,
@@ -504,9 +529,14 @@ impl<'a> TableView<'a> {
 
         // Some rows may have been deleted. Reorder using returned addresses
         // and restore duplicates from the original request.
+        let row_addr_index = batch
+            .schema_ref()
+            .fields()
+            .iter()
+            .position(|field| field.name() == ROW_ADDR)
+            .ok_or_else(|| Error::internal("_rowaddr column not found"))?;
         let returned = batch
-            .column_by_name(ROW_ADDR)
-            .ok_or_else(|| Error::internal("_rowaddr column not found"))?
+            .column(row_addr_index)
             .as_primitive::<UInt64Type>()
             .values();
         let positions: HashMap<u64, u64> = returned
@@ -522,73 +552,128 @@ impl<'a> TableView<'a> {
 
         // Arrow's take kernel does not handle empty structs.
         let reordered = take_struct_array(&batch.into(), &indices)?;
-        Ok(reordered.into())
+        let mut result: RecordBatch = reordered.into();
+        if !row_addr_requested {
+            // Keep the output schema independent of the requested address
+            // order: the sorted and contiguous paths never return _rowaddr.
+            result.remove_column(row_addr_index);
+        }
+        Ok(result)
     }
 
     async fn take_fragment_groups(
         &self,
         sorted_addrs: &[u64],
-        schema: Arc<Schema>,
+        schema: &Schema,
         config: FragReadConfig,
         concurrency: usize,
         reorder: bool,
         io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<RecordBatch> {
+        if sorted_addrs.is_empty() {
+            return Err(Error::internal("No fragments resolved for a nonempty take"));
+        }
+
         // Share a single commit-free read context across every fragment read.
-        let read_ctx = Arc::new(self.read_context());
-        let mut groups = Vec::new();
-        for addresses in sorted_addrs.chunk_by(|a, b| {
-            RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
-        }) {
-            let fragment_id = RowAddress::from(addresses[0]).fragment_id();
-            let metadata = self.find_fragment(u64::from(fragment_id)).ok_or_else(|| {
-                if reorder {
-                    Error::invalid_input(format!(
-                        "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
-                    ))
-                } else {
-                    Error::invalid_input(format!(
-                        "rowaddr {} belongs to non-existent fragment: {fragment_id}", addresses[0]
-                    ))
-                }
-            })?;
-            let offsets = addresses
+        let read_ctx = self.read_context();
+        let read_budget = self.state.session.read_budget();
+        let first_fragment_id = RowAddress::from(sorted_addrs[0]).fragment_id();
+        let last_fragment_id = RowAddress::from(sorted_addrs[sorted_addrs.len() - 1]).fragment_id();
+        if first_fragment_id == last_fragment_id {
+            let metadata = self
+                .load_fragment(u64::from(first_fragment_id))
+                .await?
+                .ok_or_else(|| {
+                    missing_fragment_error(sorted_addrs[0], first_fragment_id, reorder)
+                })?;
+            if let Some(io_stats) = io_stats.as_ref() {
+                io_stats.record_fragments_selected(1);
+            }
+            let offsets = sorted_addrs
                 .iter()
                 .map(|&address| RowAddress::from(address).row_offset())
                 .collect();
-            groups.push((metadata.clone(), offsets));
-        }
-        if let Some(io_stats) = io_stats.as_ref() {
-            io_stats.record_fragments_selected(groups.len());
+            let (batch, _charge) = read_fragment(
+                &read_ctx,
+                metadata.as_ref(),
+                offsets,
+                schema,
+                config.with_reader_priority(0),
+                io_stats,
+                read_budget,
+            )
+            .await?;
+            return Ok(batch);
         }
 
-        let read_budget = self.state.session.read_budget().cloned();
-        let (batches, _charges): (Vec<RecordBatch>, Vec<Option<Reservation>>) =
-            futures::stream::iter(groups.into_iter().enumerate())
-                .map(|(group_idx, (fragment, offsets))| {
-                    read_fragment(
-                        read_ctx.clone(),
-                        fragment,
-                        offsets,
-                        schema.clone(),
-                        config
-                            .clone()
-                            .with_reader_priority(u32::try_from(group_idx).unwrap_or(u32::MAX)),
-                        io_stats.clone(),
-                        read_budget.clone(),
-                    )
-                })
-                .buffered(concurrency)
-                .try_collect::<Vec<_>>()
-                .await?
-                .into_iter()
-                .unzip();
+        let mut chunks = Vec::new();
+        let mut fragment_ids = Vec::new();
+        for addresses in sorted_addrs.chunk_by(|a, b| {
+            RowAddress::from(*a).fragment_id() == RowAddress::from(*b).fragment_id()
+        }) {
+            chunks.push(addresses);
+            fragment_ids.push(u64::from(RowAddress::from(addresses[0]).fragment_id()));
+        }
+        let resolved = self.load_fragments(&fragment_ids).await?;
+        drop(fragment_ids);
+        if resolved.len() != chunks.len() {
+            return Err(Error::internal(format!(
+                "load_fragments returned {} entries for {} requested fragments",
+                resolved.len(),
+                chunks.len()
+            )));
+        }
+
+        let fragments: Vec<&Fragment> = chunks
+            .iter()
+            .zip(&resolved)
+            .map(|(addresses, metadata)| {
+                let fragment_id = RowAddress::from(addresses[0]).fragment_id();
+                metadata
+                    .as_deref()
+                    .ok_or_else(|| missing_fragment_error(addresses[0], fragment_id, reorder))
+            })
+            .collect::<Result<_>>()?;
+        if let Some(io_stats) = io_stats.as_ref() {
+            io_stats.record_fragments_selected(fragments.len());
+        }
+
+        let mut batches = Vec::with_capacity(fragments.len());
+        let mut charges = Vec::with_capacity(if read_budget.is_some() {
+            fragments.len()
+        } else {
+            0
+        });
+        // Stream by index so offsets are materialized lazily within the buffered
+        // concurrency window and borrowed references stay out of stream::Map's input.
+        let mut reads = futures::stream::iter(0..fragments.len())
+            .map(|group_idx| {
+                let offsets = chunks[group_idx]
+                    .iter()
+                    .map(|&address| RowAddress::from(address).row_offset())
+                    .collect();
+                read_fragment(
+                    &read_ctx,
+                    fragments[group_idx],
+                    offsets,
+                    schema,
+                    config
+                        .clone()
+                        .with_reader_priority(u32::try_from(group_idx).unwrap_or(u32::MAX)),
+                    io_stats.clone(),
+                    read_budget,
+                )
+            })
+            .buffered(concurrency);
+        while let Some((batch, charge)) = reads.try_next().await? {
+            batches.push(batch);
+            if let Some(charge) = charge {
+                charges.push(charge);
+            }
+        }
         let first = batches
             .first()
             .ok_or_else(|| Error::internal("No fragments resolved for a nonempty take"))?;
-        if batches.len() == 1 {
-            return Ok(first.clone());
-        }
         Ok(concat_batches(first.schema_ref(), &batches)?)
     }
 }
@@ -630,22 +715,34 @@ async fn charge_read(
     ))
 }
 
+fn missing_fragment_error(row_addr: u64, fragment_id: u32, reorder: bool) -> Error {
+    if reorder {
+        Error::invalid_input(format!(
+            "Unknown fragment id {fragment_id} in fragment filter; not part of the current dataset version"
+        ))
+    } else {
+        Error::invalid_input(format!(
+            "rowaddr {row_addr} belongs to non-existent fragment: {fragment_id}"
+        ))
+    }
+}
+
 // Spell out the Send bound for callers buffering reads across fragments.
 #[allow(clippy::manual_async_fn)]
-fn read_fragment(
-    read_ctx: Arc<FragmentReadContext>,
-    fragment: Fragment,
+fn read_fragment<'a>(
+    read_ctx: &'a FragmentReadContext,
+    fragment: &'a Fragment,
     offsets: Vec<u32>,
-    schema: Arc<Schema>,
+    schema: &'a Schema,
     config: FragReadConfig,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    read_budget: Option<Arc<ReadMemoryBudget>>,
-) -> impl Future<Output = Result<(RecordBatch, Option<Reservation>)>> + Send {
+    read_budget: Option<&'a Arc<ReadMemoryBudget>>,
+) -> impl Future<Output = Result<(RecordBatch, Option<Reservation>)>> + Send + use<'a> {
     async move {
         let reader =
-            FragmentReader::open_with_io_stats(&read_ctx, &fragment, &schema, config, io_stats)
+            FragmentReader::open_with_io_stats(read_ctx, fragment, schema, config, io_stats)
                 .await?;
-        let charge = charge_read(read_budget.as_ref(), &reader, || {
+        let charge = charge_read(read_budget, &reader, || {
             bitmap_to_ranges(&offsets.iter().copied().collect())
         })
         .await?;

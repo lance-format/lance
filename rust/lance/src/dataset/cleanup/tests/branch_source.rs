@@ -140,20 +140,14 @@ async fn cleanup_keeps_files_read_by_legacy_branches() {
     // Lance 2.x and earlier write branch files with neither `identifier` nor `metadata`.
     for name in ["legacy", "legacy/child"] {
         let path = branch_contents_path(&main.table_state.base, name);
-        let mut contents: serde_json::Value = serde_json::from_slice(
-            &main
-                .table_state
-                .object_store
-                .read_one_all(&path)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
+        let mut contents: serde_json::Value =
+            serde_json::from_slice(&main.table_state.storage.read_one_all(&path).await.unwrap())
+                .unwrap();
         let contents_map = contents.as_object_mut().unwrap();
         contents_map.remove("identifier");
         contents_map.remove("metadata");
         main.table_state
-            .object_store
+            .storage
             .put(&path, &serde_json::to_vec(&contents).unwrap())
             .await
             .unwrap();
@@ -223,8 +217,7 @@ async fn cleanup_preserves_child_after_source_manifest_failure(
     } else {
         parent
             .table_state
-            .object_store
-            .inner
+            .storage
             .delete(&source_manifest)
             .await
             .unwrap();
@@ -301,14 +294,14 @@ async fn version_only_cleanup_does_not_read_branch_source_manifests() {
     // A version-only policy decides expiry from the version number alone, so
     // the source manifest is not read here.
     let expiring_sources = by_version_task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&by_version_task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&by_version_task), None)
         .await
         .unwrap();
     assert_eq!(expiring_sources, HashSet::from([1]));
 
     // A commit-time policy needs the manifest's timestamp, so it still reads.
     let error = timed_task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&timed_task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&timed_task), None)
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "branch source manifest read");
@@ -352,7 +345,7 @@ async fn cascading_version_only_cleanup_still_reads_branch_source() {
     // manifest, so a version-only policy keeps the read and the error aborts
     // cleanup before anything is removed.
     let error = task
-        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task))
+        .expiring_branch_sources(&referenced_branches, &legacy_expiry(&task), None)
         .await
         .unwrap_err();
     assert_contains!(error.to_string(), "branch source manifest read");

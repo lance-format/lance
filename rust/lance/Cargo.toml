@@ -20,6 +20,7 @@ no-default-features = true
 ignored = ["tracing-chrome"]
 
 [dependencies]
+tempfile.workspace = true
 arc-swap = { workspace = true }
 async-channel.workspace = true
 lance-arrow = { workspace = true }
@@ -70,7 +71,6 @@ itertools.workspace = true
 moka.workspace = true
 metrics = { workspace = true, optional = true }
 num-traits.workspace = true
-object_store = { workspace = true }
 pin-project.workspace = true
 prost.workspace = true
 prost-types.workspace = true
@@ -129,7 +129,6 @@ lance-index = { workspace = true, features = ["test-oracle"] }
 tracing-subscriber = { version = "0.3.17", features = ["env-filter"] }
 tracing-mock.workspace = true
 env_logger.workspace = true
-tempfile.workspace = true
 test-log.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-chrome = "0.7.1"
@@ -182,8 +181,8 @@ tencent = ["lance-io/tencent", "lance-table-runtime/tencent"]
 goosefs = ["lance-io/goosefs", "lance-table-runtime/goosefs"]
 tos = ["lance-io/tos", "lance-table-runtime/tos"]
 huggingface = ["lance-io/huggingface", "lance-table-runtime/huggingface"]
-# Publish object store, memory and cleanup metrics via the `metrics` crate.
-metrics = ["dep:metrics", "lance-core/metrics", "lance-io/metrics"]
+# Publish object store, memory, cleanup and manifest commit metrics.
+metrics = ["dep:metrics", "lance-core/metrics", "lance-io/metrics", "lance-table-runtime/metrics"]
 geo = ["dep:lance-geo", "lance-datafusion/geo"]
 # Enable slow integration tests (disabled by default in CI)
 slow_tests = []
@@ -288,6 +287,10 @@ harness = false
 
 [[bench]]
 name = "fts_search"
+harness = false
+
+[[bench]]
+name = "minimum_should_match"
 harness = false
 
 [[bench]]

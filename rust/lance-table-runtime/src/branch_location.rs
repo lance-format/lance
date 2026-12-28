@@ -3,7 +3,7 @@
 
 use crate::refs::Branches;
 use lance_core::{Error, Result};
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 pub const BRANCH_DIR: &str = "tree";
 
@@ -28,6 +28,15 @@ impl BranchLocation {
         } else {
             Ok(self.clone())
         }
+    }
+
+    pub(crate) fn same_root(&self, other: &Self) -> Result<bool> {
+        let left = self.find_main()?;
+        let right = other.find_main()?;
+        // A branch round trip can drop a trailing slash. Compare the directory
+        // URIs with the separator before any query, just as find_branch does.
+        Ok(left.path == right.path
+            && Self::join_str(&left.uri, "")? == Self::join_str(&right.uri, "")?)
     }
 
     /// The table root uri of a dataset opened at `uri` on `branch` (`None`
@@ -178,7 +187,7 @@ impl BranchLocation {
 mod tests {
     use crate::branch_location::BranchLocation;
     use lance_core::utils::tempfile::TempStdDir;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use rstest::rstest;
     use std::fs;
     use std::path::PathBuf;
@@ -330,6 +339,14 @@ mod tests {
         assert_eq!(main.uri, "s3+ddb://bucket/table.lance?ddbTableName=t");
         assert_eq!(main.path.as_ref(), "bucket/table.lance");
         assert_eq!(main.branch, None);
+
+        let mut reopened = location;
+        reopened.uri = "s3+ddb://bucket/table.lance/?ddbTableName=t".into();
+        assert!(reopened.same_root(&dev).unwrap());
+        reopened.uri.push('/');
+        assert!(!reopened.same_root(&dev).unwrap());
+        reopened.uri = "s3+ddb://other/table.lance?ddbTableName=t".into();
+        assert!(!reopened.same_root(&dev).unwrap());
     }
 
     #[test]

@@ -420,6 +420,14 @@ fn error_to_response(err: Error) -> Response {
                 (StatusCode::INTERNAL_SERVER_ERROR, Json(resp)).into_response()
             }
         }
+        // An operation the backend does not implement, such as a trait
+        // default, so a client can tell it apart from a failure.
+        Error::NotSupported { source, .. } => error_to_response(
+            NamespaceError::Unsupported {
+                message: source.to_string(),
+            }
+            .into(),
+        ),
         _ => {
             let mut resp = ErrorResponse::new(18);
             resp.error = Some(err.to_string());
@@ -1754,6 +1762,30 @@ mod tests {
         assert_eq!(
             merge_insert_on_params(Some("on=%60a.b%60&on=nested.leaf")),
             Some(vec!["`a.b`".to_string(), "nested.leaf".to_string()])
+        );
+    }
+
+    /// The status and error code a client receives for `err`.
+    async fn status_and_code(err: Error) -> (StatusCode, i64) {
+        let response = error_to_response(err);
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, body["code"].as_i64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_not_supported_is_not_an_internal_error() {
+        assert_eq!(
+            status_and_code(Error::not_supported("list_tables not implemented")).await,
+            (StatusCode::NOT_ACCEPTABLE, 0)
+        );
+        // Any other error the backend raises is still an internal one.
+        assert_eq!(
+            status_and_code(Error::io("disk failed")).await,
+            (StatusCode::INTERNAL_SERVER_ERROR, 18)
         );
     }
 
@@ -3139,6 +3171,214 @@ mod tests {
                 err_msg.contains("Root namespace cannot be dropped"),
                 "Error should be 'Root namespace cannot be dropped', got: {}",
                 err_msg
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_drop_table_preserves_id_boundaries() {
+            let fixture = RestServerFixture::new().await;
+            let client = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+            client
+                .create_namespace(CreateNamespaceRequest {
+                    id: Some(vec!["a".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let nested = vec!["a".into(), "b".into()];
+            let literal = vec!["a$b".into()];
+            for id in [&nested, &literal] {
+                client
+                    .create_table(
+                        CreateTableRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        },
+                        create_test_arrow_data(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let result = fixture
+                .namespace
+                .drop_table(DropTableRequest {
+                    id: Some(literal.clone()),
+                    ..Default::default()
+                })
+                .await;
+            for id in [literal, nested] {
+                let exists = client
+                    .table_exists(TableExistsRequest {
+                        id: Some(id.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                assert!(
+                    exists.is_ok(),
+                    "drop_table returned {result:?}, table {id:?}: {exists:?}"
+                );
+            }
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+            let message = error.to_string();
+            assert!(message.contains("a$b"), "got: {message}");
+            assert!(message.contains('$'), "got: {message}");
+            assert!(
+                !fixture
+                    .backend
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(op, _, _)| *op == "drop_table"),
+                "drop_table must not reach the backend"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_root_namespace_with_default_and_custom_delimiter() {
+            let fixture = RestServerFixture::new().await;
+            let custom = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+
+            for client in [&fixture.namespace, &custom] {
+                let namespaces = client
+                    .list_namespaces(ListNamespacesRequest {
+                        id: Some(vec![]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(namespaces.namespaces.is_empty());
+
+                let tables = client
+                    .list_tables(ListTablesRequest {
+                        id: Some(vec![]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert!(tables.tables.is_empty());
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_drop_table_preserves_multi_char_delimiter_boundaries() {
+            let fixture = RestServerFixture::new().await;
+            let colon = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter(":")
+                .build();
+            let dunder = RestNamespaceBuilder::new(url(&fixture.server_handle))
+                .delimiter("__")
+                .build();
+            for ns in ["sales", "sales_"] {
+                colon
+                    .create_namespace(CreateNamespaceRequest {
+                        id: Some(vec![ns.into()]),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let target = vec!["sales".into(), "_daily".into()];
+            let colliding = vec!["sales_".into(), "daily".into()];
+            let single = vec!["a".into()];
+            for id in [&target, &colliding, &single] {
+                colon
+                    .create_table(
+                        CreateTableRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        },
+                        create_test_arrow_data(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            let err = dunder
+                .drop_table(DropTableRequest {
+                    id: Some(colliding.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+            let err = fixture
+                .namespace
+                .drop_table(DropTableRequest {
+                    id: Some(vec!["a".into(), "".into()]),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                lance_core::Error::Namespace { ref source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::InvalidInput { .. }))
+            ));
+
+            for id in [&target, &colliding, &single] {
+                assert!(
+                    colon
+                        .table_exists(TableExistsRequest {
+                            id: Some(id.clone()),
+                            ..Default::default()
+                        })
+                        .await
+                        .is_ok(),
+                    "table {id:?} must still exist after rejected drop_table calls"
+                );
+            }
+            assert!(
+                !fixture
+                    .backend
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(op, _, _)| *op == "drop_table"),
+                "rejected drop_table calls must not reach the backend"
+            );
+
+            dunder
+                .drop_table(DropTableRequest {
+                    id: Some(target.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(
+                colon
+                    .table_exists(TableExistsRequest {
+                        id: Some(target),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_err()
+            );
+            assert!(
+                colon
+                    .table_exists(TableExistsRequest {
+                        id: Some(colliding),
+                        ..Default::default()
+                    })
+                    .await
+                    .is_ok()
             );
         }
 

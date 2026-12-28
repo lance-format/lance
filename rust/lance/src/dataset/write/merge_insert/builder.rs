@@ -50,11 +50,10 @@ impl MergeInsertBuilder {
             primary_key
                 .iter()
                 .map(|field| {
-                    let path = schema.field_path(field.id)?;
                     if field.parent_id >= 0 {
-                        return Err(nested_key(&path));
+                        return Err(nested_key(&schema.field_path(field.id)?));
                     }
-                    Ok(path)
+                    Ok(field.name.clone())
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -63,6 +62,11 @@ impl MergeInsertBuilder {
             let mut columns = on
                 .iter()
                 .map(|path| {
+                    // A column's own name wins, as it does in a scan. As a path, a
+                    // name with a backtick is invalid or names another column.
+                    if let Some(field) = schema.fields.iter().find(|field| &field.name == path) {
+                        return Ok(field);
+                    }
                     let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Merge insert key column '{path}' does not exist in schema"
@@ -118,6 +122,10 @@ impl MergeInsertBuilder {
             transaction_properties: None,
             runtime_env: None,
         })
+    }
+
+    pub(in crate::dataset) fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
     }
 
     /// Specify what should happen when a target row matches a row in the source.
@@ -307,10 +315,11 @@ impl MergeInsertBuilder {
     /// does for an insert.
     ///
     /// Every path that writes rows applies them: file size limits, file writer
-    /// options, store parameters, progress, the Blob pack size and external
-    /// Blob handling. With `allow_external_blob_outside_bases`, an external
-    /// Blob URI the source supplies outside the dataset's registered bases is
-    /// stored as an absolute reference instead of being refused.
+    /// options, store parameters, progress, `overlap_data_manifest_write`, the
+    /// Blob pack size and external Blob handling. With
+    /// `allow_external_blob_outside_bases`, an external Blob URI the source
+    /// supplies outside the dataset's registered bases is stored as an absolute
+    /// reference instead of being refused.
     ///
     /// The file version and the bases new files go to are set on this builder
     /// ([`Self::data_storage_version`], [`Self::target_bases`] and its
@@ -424,6 +433,14 @@ impl MergeInsertBuilder {
         self
     }
 
+    pub(in crate::dataset) fn params(&self) -> &MergeInsertParams {
+        &self.params
+    }
+
+    pub(in crate::dataset) fn write_params(&self) -> &WriteParams {
+        &self.write_params
+    }
+
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
@@ -476,6 +493,8 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
+            staged_context: None,
+            pending_data_uploads: None,
         })
     }
 }

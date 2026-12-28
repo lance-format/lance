@@ -85,6 +85,14 @@ fn test_record_put() {
     assert_eq!(snapshot.put_count, 2);
     assert_eq!(snapshot.put_time, Duration::from_millis(30));
     assert_eq!(snapshot.avg_put_latency(), Some(Duration::from_millis(15)));
+
+    // Periodic summaries can sample a long-lived writer at this exact count.
+    stats.put_count.store(1 << 32, Ordering::Relaxed);
+    stats.put_time_nanos.store(9 << 32, Ordering::Relaxed);
+    assert_eq!(
+        stats.snapshot().avg_put_latency(),
+        Some(Duration::from_nanos(9))
+    );
 }
 
 #[test]

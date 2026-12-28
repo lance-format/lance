@@ -1,39 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Append-only staged transactions.
+//! Experimental staged transactions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use datafusion::prelude::Expr;
+use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::StreamingWriteSource;
-use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_file::version::ConcreteFileVersion;
+use lance_table::format::{Fragment, IndexMetadata, Manifest, RowIdMeta, is_detached_version};
 use lance_table::io::commit::{CommitHandler, ManifestLocation};
-use lance_table::transaction::StagedChanges;
+use lance_table::rowids::read_row_ids;
+use lance_table::transaction::action::{RowSelection, SelectedRows};
+use lance_table::transaction::{StagedChanges, StagedStep};
+use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions};
 use uuid::Uuid;
 
-use super::write::WrittenFragments;
-use super::{CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, WriteMode, WriteParams};
+use super::write::{CommitArtifacts, DeleteBuilder, TargetBaseInfo, WrittenFragments};
+use super::{
+    CommitBuilder, InsertBuilder, ManifestBuildConfig, Scanner, UpdateJob, WriteMode, WriteParams,
+};
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
-pub use lance_table::format::STAGED_VERSION;
+mod merge_insert;
+mod update;
 
-/// An experimental append transaction committed as one dataset version.
+pub use lance_table::format::STAGED_VERSION;
+pub use merge_insert::StagedMergeInsertBuilder;
+pub use update::StagedUpdateBuilder;
+
+/// An experimental staged transaction committed as one dataset version.
 ///
-/// Each append sees the base plus the appends before it. Appends that have not
-/// been scanned can rebase over concurrent commits, though a concurrent legacy
-/// `Append` still conflicts until `CompositeOperation` rebases over it.
-/// [`Self::scan`] pins the
-/// base, and [`Self::commit`] then requires that version to still be the
-/// latest, so the row ids and addresses the scanner returned stay valid. That
-/// commit gets one attempt. A commit with no staged appends returns the base
-/// snapshot and does not check for a newer version. Retries reuse the files
-/// already written.
+/// Supports appending, deleting, updating, and merge-inserting rows against the
+/// staged table view built by preceding steps in the same transaction. Appends
+/// that have not been scanned can rebase over concurrent commits, though a
+/// concurrent legacy `Append` still conflicts until `CompositeOperation` rebases
+/// over it. [`Self::scan`], [`Self::delete`], [`Self::update`], and
+/// [`Self::merge_insert`] pin or assert against read state where needed so
+/// concurrent commits cannot invalidate staged reads. A commit with no staged
+/// steps returns the base dataset and does not check for a newer version.
 ///
-/// A failed append leaves the previous snapshot in place. Aborting or dropping
+/// A failed step leaves the previous staged view in place. Aborting or dropping
 /// the transaction deletes nothing, so an earlier scanner can finish. Nothing
 /// protects the uncommitted files from cleanup. `delete_unverified` removes
 /// them, and any cleanup removes a staged file older than seven days. A later
@@ -131,6 +144,9 @@ impl StagedCommitBuilder {
         if requires_original_version {
             commit = commit.with_expected_latest_version(base.manifest.version);
         }
+        if !state.artifacts.is_empty() {
+            commit = commit.with_artifacts(state.artifacts);
+        }
         commit.execute(transaction).await
     }
 }
@@ -142,6 +158,7 @@ struct StagedState {
     /// `base` and advances when a staged step changes the effective write
     /// schema (for example, legacy blob promotion).
     append_base: Arc<Dataset>,
+    artifacts: CommitArtifacts,
 }
 
 pub struct StagedIndices {
@@ -217,6 +234,7 @@ impl Dataset {
                 changes,
                 staged_dataset: None,
                 append_base: base.clone(),
+                artifacts: CommitArtifacts::new(),
             },
             base,
         })
@@ -299,11 +317,11 @@ impl StagedTransaction {
     ) -> Result<()> {
         self.validate_append_params(params)?;
         let target = self.append_dataset()?;
-        let written = InsertBuilder::new(target)
+        let (written, artifacts) = InsertBuilder::new(target)
             .with_params(params)
-            .write_uncommitted_fragments(batches)
+            .write_uncommitted_fragments_with_artifacts(batches)
             .await?;
-        self.stage_append(written)
+        self.stage_append(written, artifacts).await
     }
 
     /// Append a stream without collecting it first.
@@ -325,11 +343,80 @@ impl StagedTransaction {
     ) -> Result<()> {
         self.validate_append_params(params)?;
         let target = self.append_dataset()?;
-        let written = InsertBuilder::new(target)
+        let (written, artifacts) = InsertBuilder::new(target)
             .with_params(params)
-            .write_uncommitted_fragments_stream(source)
+            .write_uncommitted_fragments_stream_with_artifacts(source)
             .await?;
-        self.stage_append(written)
+        self.stage_append(written, artifacts).await
+    }
+
+    /// Delete rows matching `predicate` from the current staged table view.
+    ///
+    /// Returns the number of rows deleted.
+    pub async fn delete(&mut self, predicate: impl Into<String>) -> Result<u64> {
+        let predicate = predicate.into();
+        let target = self.staged_dataset()?;
+        let mut filter_scanner = target.scan();
+        filter_scanner.with_row_id();
+        filter_scanner.filter(&predicate)?;
+        let filter_expr = filter_scanner.get_expr_filter()?;
+        let (predicate_field_ids, predicate_pins_base) = filter_expr
+            .as_ref()
+            .map(|expr| predicate_fence_fields(target.schema(), expr))
+            .unwrap_or_default();
+
+        let deletion_options = self.deletion_write_options();
+        let delete_builder = match filter_expr {
+            Some(expr) => DeleteBuilder::from_expr(target, expr),
+            None => DeleteBuilder::new(target, predicate),
+        };
+        let (deletions, num_deleted_rows) = delete_builder
+            .with_deletion_options(deletion_options)
+            .execute_uncommitted_artifacts()
+            .await?;
+        if deletions.is_empty() {
+            return Ok(num_deleted_rows);
+        }
+        let artifacts =
+            CommitArtifacts::new().with_deletion_files(deletions.external_relative_paths());
+        let staged = (|| {
+            let mut step = self.state.changes.step("delete");
+            let fence_selections = committed_deletion_selections(&step, &deletions)?;
+            let pin_base = predicate_pins_base && !fence_selections.is_empty();
+            step.assert_cells_unchanged(predicate_field_ids, fence_selections)?;
+            stage_deletions(&mut step, deletions)?;
+            step.commit()?;
+            if pin_base {
+                self.state.changes.pin_base_version();
+            }
+            Ok(num_deleted_rows)
+        })();
+        self.finalize_step(artifacts, staged).await
+    }
+
+    /// Configure an update operation over the current staged table view.
+    pub fn update(&mut self) -> Result<StagedUpdateBuilder<'_>> {
+        StagedUpdateBuilder::try_new(self)
+    }
+
+    /// Configure a merge-insert operation over the current staged table view.
+    ///
+    /// When `on` is empty, falls back to the table schema's unenforced primary key.
+    /// Rebases over concurrent appends when all fenced columns are assertable and
+    /// carried row lineage stays inline; non-assertable columns, spilled lineage,
+    /// or by-source deletes pin the base version on commit.
+    pub fn merge_insert<I, S>(&mut self, on: I) -> Result<StagedMergeInsertBuilder<'_>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        StagedMergeInsertBuilder::try_new(self, on)
+    }
+
+    pub(super) fn deletion_write_options(&self) -> DeletionWriteOptions {
+        DeletionWriteOptions::default()
+            .with_read_version(self.base_version())
+            .with_explicit_paths_for(self.state.changes.local_fragment_ids())
     }
 
     fn validate_append_params(&self, params: &WriteParams) -> Result<()> {
@@ -361,15 +448,41 @@ impl StagedTransaction {
         Ok(())
     }
 
-    fn stage_append(&mut self, written: WrittenFragments) -> Result<()> {
+    pub(super) async fn finalize_step<T>(
+        &mut self,
+        artifacts: CommitArtifacts,
+        result: Result<T>,
+    ) -> Result<T> {
+        match result {
+            Ok(value) => {
+                self.state.artifacts.extend(artifacts);
+                self.state.staged_dataset = None;
+                Ok(value)
+            }
+            Err(err) => {
+                artifacts
+                    .reclaim(&self.base.table_state.storage, &self.base.table_state.base)
+                    .await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn stage_append(
+        &mut self,
+        written: WrittenFragments,
+        artifacts: CommitArtifacts,
+    ) -> Result<()> {
         if written.fragments.is_empty() {
             return Ok(());
         }
-        self.state
-            .changes
-            .stage_appended_fragments(written.fragments)?;
-        self.state.staged_dataset = None;
-        Ok(())
+        let staged = (|| {
+            let mut step = self.state.changes.step("append");
+            step.add_fragments(written.fragments)?;
+            step.commit()?;
+            Ok(())
+        })();
+        self.finalize_step(artifacts, staged).await
     }
 
     /// Set retries, timeout, properties, or a commit handler, then publish.
@@ -403,6 +516,184 @@ fn append_params() -> WriteParams {
         mode: WriteMode::Append,
         ..Default::default()
     }
+}
+
+pub(super) fn predicate_fence_fields(schema: &LanceSchema, expr: &Expr) -> (Vec<i32>, bool) {
+    let mut field_ids = Vec::new();
+    let mut pins_base_version = false;
+    for col in expr.column_refs() {
+        let name = match col.relation.as_ref() {
+            None => col.name.as_str(),
+            Some(datafusion::common::TableReference::Bare { table }) => table.as_ref(),
+            Some(datafusion::common::TableReference::Partial { schema, .. }) => schema.as_ref(),
+            Some(datafusion::common::TableReference::Full { catalog, .. }) => catalog.as_ref(),
+        };
+        if let Some(id) = schema
+            .resolve_case_insensitive(name)
+            .and_then(|path| path.first().map(|field| field.id))
+        {
+            field_ids.push(id);
+        } else if col.relation.is_none()
+            && (name.eq_ignore_ascii_case(ROW_ID)
+                || name.eq_ignore_ascii_case(ROW_ADDR)
+                || name.eq_ignore_ascii_case(ROW_CREATED_AT_VERSION))
+        {
+            continue;
+        } else {
+            pins_base_version = true;
+        }
+    }
+    (field_ids, pins_base_version)
+}
+
+pub(super) fn committed_deletion_selections(
+    step: &StagedStep<'_>,
+    deletions: &DeletionArtifacts,
+) -> Result<Vec<RowSelection>> {
+    let mut frag_ids: Vec<u64> = deletions
+        .removed_fragment_ids
+        .iter()
+        .copied()
+        .chain(deletions.updated.iter().map(|entry| entry.fragment_id))
+        .filter(|&frag_id| step.fragment_ref(frag_id).committed().is_some())
+        .collect();
+    frag_ids.sort_unstable();
+    frag_ids.dedup();
+    frag_ids
+        .into_iter()
+        .map(|frag_id| {
+            let fragment_id = u32::try_from(frag_id).map_err(|_| {
+                Error::invalid_input(format!(
+                    "Committed fragment id {frag_id} exceeds u32 selection range"
+                ))
+            })?;
+            Ok(RowSelection {
+                fragment_id,
+                rows: SelectedRows::Full,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn stage_deletions(
+    step: &mut StagedStep<'_>,
+    deletions: DeletionArtifacts,
+) -> Result<()> {
+    for frag_id in deletions.removed_fragment_ids {
+        step.remove_fragment(frag_id);
+    }
+    for entry in deletions.updated {
+        if let Some(deletion_file) = entry.deletion_file {
+            step.set_deletion_file(entry.fragment_id, deletion_file)?;
+        }
+    }
+    Ok(())
+}
+
+/// Return local fragment IDs whose rows carry committed stable row IDs (`< base_next_row_id`).
+pub(super) fn local_committed_fragment_ids(
+    fragments: &[Fragment],
+    local_ids: &HashSet<u64>,
+    base_next_row_id: u64,
+) -> Result<HashSet<u64>> {
+    let mut local_committed = HashSet::new();
+    for frag in fragments {
+        if !local_ids.contains(&frag.id) {
+            continue;
+        }
+        match &frag.row_id_meta {
+            Some(RowIdMeta::Inline(bytes)) => {
+                let sequence = read_row_ids(bytes)?;
+                match sequence.row_id_range() {
+                    Some(range) if *range.start() >= base_next_row_id => {}
+                    None => {
+                        local_committed.insert(frag.id);
+                    }
+                    Some(range) if *range.end() < base_next_row_id => {
+                        local_committed.insert(frag.id);
+                    }
+                    Some(range) => {
+                        return Err(Error::invalid_input(format!(
+                            "Staged fragment {} mixes reserved (< {base_next_row_id}) and \
+                             provisional row IDs ({}..={})",
+                            frag.id,
+                            range.start(),
+                            range.end()
+                        )));
+                    }
+                }
+            }
+            Some(RowIdMeta::Column) => {
+                local_committed.insert(frag.id);
+            }
+            None => {}
+        }
+    }
+    Ok(local_committed)
+}
+
+/// `validate_supplied_row_ids` compares raw inline row-ID sequences across fragments added in the
+/// same transaction without subtracting deletion files. When a later step partially deletes or
+/// rewrites a local fragment carrying committed row IDs, copy its untouched live rows into a new
+/// replacement fragment and remove the old local fragment.
+pub(super) async fn carry_over_local_committed_fragments(
+    target: &Arc<Dataset>,
+    local_committed_ids: &HashSet<u64>,
+    deletions: &mut [&mut DeletionArtifacts],
+    write_version: ConcreteFileVersion,
+    write_params: Option<&WriteParams>,
+    target_bases_info: Option<&[TargetBaseInfo]>,
+    artifacts: &mut CommitArtifacts,
+) -> Result<Vec<Fragment>> {
+    if local_committed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut carry_over_frags = Vec::new();
+    let mut rewritten_local_ids = HashSet::new();
+    for del in deletions.iter() {
+        for entry in &del.updated {
+            if local_committed_ids.contains(&entry.fragment_id)
+                && entry.deletion_file.is_some()
+                && rewritten_local_ids.insert(entry.fragment_id)
+            {
+                let mut frag = target
+                    .manifest
+                    .find_present_fragment(entry.fragment_id)
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Staged step touched missing local fragment {}",
+                            entry.fragment_id
+                        ))
+                    })?
+                    .clone();
+                frag.deletion_file = entry.deletion_file.clone();
+                carry_over_frags.push(frag);
+            }
+        }
+    }
+    if carry_over_frags.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut job = UpdateJob::fragment_copy(Arc::clone(target), carry_over_frags, write_version);
+    if let Some(params) = write_params {
+        job = job.with_write_params(params.clone());
+    }
+    if let Some(bases) = target_bases_info {
+        job = job.with_target_bases(bases.to_vec());
+    }
+    let executed = job.execute_uncommitted_with_artifacts().await?;
+    artifacts.extend(executed.commit_artifacts());
+    for del in deletions.iter_mut() {
+        del.updated.retain(|entry| {
+            if rewritten_local_ids.contains(&entry.fragment_id) {
+                del.removed_fragment_ids.push(entry.fragment_id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    Ok(executed.uncommitted.new_fragments)
 }
 
 #[cfg(test)]

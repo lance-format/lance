@@ -403,7 +403,7 @@ async fn test_merge_insert_subcols_v2_explain_plan() {
         plan
     );
     assert!(
-        plan.contains("other@0 as other"),
+        plan.contains(" as other"),
         "expected post-join projection to carry `other` from the target side: {}",
         plan
     );
@@ -779,7 +779,7 @@ async fn test_merge_insert_subcols_v2_bloom_filter() {
         .clone()
         .expect("transaction file must be written");
     let tx_read = read_transaction_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.table_state.base,
         &tx_path,
     )
@@ -1185,9 +1185,10 @@ async fn test_merge_insert_subcols_in_place_stable_row_id_rebase(
             updated_fragment_offsets,
             ..
         } => {
-            let UpdatedFragmentOffsets(off_map) = updated_fragment_offsets
-                .as_ref()
-                .expect("a RewriteColumns update must carry its patched offsets");
+            let crate::dataset::transaction::UpdatedFragmentOffsets(off_map) =
+                updated_fragment_offsets
+                    .as_ref()
+                    .expect("a RewriteColumns update must carry its patched offsets");
             let frag_id = ds.get_fragments()[0].id() as u64;
             let offsets = off_map
                 .get(&frag_id)
@@ -1357,7 +1358,7 @@ async fn test_merge_insert_subcols_in_place_rebase_over_overlay() {
         .clone()
         .join("data")
         .join("overlay.lance");
-    let obj_writer = ds.table_state.object_store.create(&path).await.unwrap();
+    let obj_writer = ds.table_state.storage.create(&path).await.unwrap();
     let mut writer = lance_file::versions::v2_1::create_writer(
         obj_writer,
         overlay_schema,

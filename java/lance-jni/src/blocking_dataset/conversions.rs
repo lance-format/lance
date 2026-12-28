@@ -4,11 +4,10 @@
 use super::{BlockingDataset, NATIVE_DATASET};
 use crate::error::{Error, JavaExceptionClass, Result};
 use crate::ffi::JNIEnvExt;
-use crate::namespace::{BlockingDirectoryNamespace, create_java_lance_namespace};
+use crate::namespace::create_java_lance_namespace;
 use crate::traits::{FromJObjectWithEnv, IntoJava};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JValue};
-use jni::sys::jlong;
 use lance::dataset::Version;
 use lance::table::format::BasePath;
 use lance::table::format::ClusteringDefinition;
@@ -239,12 +238,27 @@ fn is_rest_namespace(env: &mut JNIEnv, namespace_obj: &JObject) -> Result<bool> 
         .map_err(|e| Error::runtime_error(format!("Failed to check instanceof: {}", e)))
 }
 
-/// Get the native handle from a Java LanceNamespace object.
-fn get_native_namespace_handle(env: &mut JNIEnv, namespace_obj: &JObject) -> Result<jlong> {
-    env.call_method(namespace_obj, "getNativeHandle", "()J", &[])
-        .map_err(|e| Error::runtime_error(format!("Failed to call getNativeHandle: {}", e)))?
-        .j()
-        .map_err(|e| Error::runtime_error(format!("getNativeHandle did not return a long: {}", e)))
+/// Ask a Java namespace wrapper for an owned client reference taken under its read lock.
+///
+/// A closed namespace returns 0 instead of throwing: a pending Java exception would be cleared
+/// when the caller's Arrow FFI inputs are released on the error path.
+fn clone_native_namespace_client(
+    env: &mut JNIEnv,
+    namespace_obj: &JObject,
+    type_name: &str,
+) -> Result<Arc<dyn LanceNamespace>> {
+    let client = env
+        .call_method(namespace_obj, "cloneNativeClient", "()J", &[])?
+        .j()?;
+    if client == 0 {
+        return Err(Error::new(
+            format!("{type_name} not initialized or already closed"),
+            JavaExceptionClass::IllegalStateException,
+        ));
+    }
+    // Safety: cloneClientNative returns a pointer from Box::into_raw of this exact type, and
+    // ownership is transferred to us.
+    Ok(*unsafe { Box::from_raw(client as *mut Arc<dyn LanceNamespace>) })
 }
 
 /// Extract namespace and table_id from Java objects into Rust types.
@@ -262,27 +276,9 @@ pub(crate) fn extract_namespace_info(
     }
 
     let namespace_client: Arc<dyn LanceNamespace> = if is_directory_namespace(env, namespace_obj)? {
-        let native_handle = get_native_namespace_handle(env, namespace_obj)?;
-        let dir_namespace_client =
-            unsafe { &*(native_handle as *const BlockingDirectoryNamespace) };
-        dir_namespace_client.inner.clone()
+        clone_native_namespace_client(env, namespace_obj, "DirectoryNamespace")?
     } else if is_rest_namespace(env, namespace_obj)? {
-        // RestNamespace hands over an owned reference taken under its read lock, so a concurrent
-        // close() cannot free the handle before we own the client. A closed namespace returns 0
-        // instead of throwing: a pending Java exception would be cleared when the caller's Arrow
-        // FFI inputs are released on the error path.
-        let client = env
-            .call_method(namespace_obj, "cloneNativeClient", "()J", &[])?
-            .j()?;
-        if client == 0 {
-            return Err(Error::new(
-                "RestNamespace not initialized or already closed".to_string(),
-                JavaExceptionClass::IllegalStateException,
-            ));
-        }
-        // Safety: cloneClientNative returns a pointer from Box::into_raw of this exact type, and
-        // ownership is transferred to us.
-        *unsafe { Box::from_raw(client as *mut Arc<dyn LanceNamespace>) }
+        clone_native_namespace_client(env, namespace_obj, "RestNamespace")?
     } else {
         create_java_lance_namespace(env, namespace_obj)?
     };

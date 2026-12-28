@@ -48,7 +48,7 @@ pub async fn validate_stable_row_ids(table: &Table) -> Result<()> {
             let deletion_vector = fragment.get_deletion_vector().await?;
             Result::Ok((fragment, sequence, deletion_vector))
         })
-        .buffered(table.state.object_store.io_parallelism())
+        .buffered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
 

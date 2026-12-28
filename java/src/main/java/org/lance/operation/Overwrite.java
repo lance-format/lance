@@ -103,6 +103,23 @@ public class Overwrite extends SchemaOperation {
         && initialBasesEqual(initialBases, that.initialBases);
   }
 
+  @Override
+  public int hashCode() {
+    return Objects.hash(
+        super.hashCode(), fragments, configUpsertValues, initialBasesHashCode(initialBases));
+  }
+
+  private static int initialBasesHashCode(Optional<List<BasePath>> bases) {
+    if (bases.isEmpty()) return 0;
+    int result = 1;
+    for (BasePath base : bases.orElseThrow()) {
+      result =
+          31 * result
+              + Objects.hash(base.getId(), base.getName(), base.getPath(), base.isDatasetRoot());
+    }
+    return result;
+  }
+
   private static boolean initialBasesEqual(
       Optional<List<BasePath>> left, Optional<List<BasePath>> right) {
     if (left.isEmpty() || right.isEmpty()) return left.isEmpty() && right.isEmpty();

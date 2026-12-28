@@ -214,7 +214,16 @@ def releases(repo):
 
 # ---------------------------------------------------------------- commits
 def commits(repo, repo_name=REPO, slug_=f"{OWNER}/{REPO}"):
-    raw = git(repo, "log", "HEAD", "--no-merges", "--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d", "--name-only")
+    # Exact renames use object IDs. Similarity checks would fetch historical blobs in filtered clones.
+    raw = git(
+        repo,
+        "log",
+        "HEAD",
+        "--no-merges",
+        "--find-renames=100%",
+        "--format=%x1e%H%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d",
+        "--name-only",
+    )
     out = []
     for rec in raw.split("\x1e")[1:]:
         head, _, files = rec.partition("\x1d")

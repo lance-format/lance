@@ -38,13 +38,15 @@ pub fn is_json_field(field: &ArrowField) -> bool {
 
 /// Check if a field is an Arrow JSON extension field (PyArrow pa.json() type)
 pub fn is_arrow_json_field(field: &ArrowField) -> bool {
-    // Arrow JSON extension type uses Utf8 or LargeUtf8 as storage type
-    (field.data_type() == &DataType::Utf8 || field.data_type() == &DataType::LargeUtf8)
-        && field
-            .metadata()
-            .get(ARROW_EXT_NAME_KEY)
-            .map(|name| name == ARROW_JSON_EXT_NAME)
-            .unwrap_or_default()
+    // Arrow JSON extension type uses Utf8, LargeUtf8 or Utf8View as storage type
+    matches!(
+        field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) && field
+        .metadata()
+        .get(ARROW_EXT_NAME_KEY)
+        .map(|name| name == ARROW_JSON_EXT_NAME)
+        .unwrap_or_default()
 }
 
 /// Check if a field or any of its descendants is a JSON field
@@ -316,8 +318,17 @@ impl TryFrom<&LargeStringArray> for JsonArray {
 fn encode_json_text_array<O: OffsetSizeTrait>(
     array: &GenericStringArray<O>,
 ) -> Result<JsonArray, InvalidJsonValue> {
-    let mut builder = LargeBinaryBuilder::with_capacity(array.len(), array.value_data().len());
-    for (index, value) in array.iter().enumerate() {
+    encode_json_text_values(array.iter(), array.value_data().len())
+}
+
+/// Encodes every JSON text value, or reports the first that is not JSON
+/// along with its row.
+fn encode_json_text_values<'a>(
+    values: impl ExactSizeIterator<Item = Option<&'a str>>,
+    text_len: usize,
+) -> Result<JsonArray, InvalidJsonValue> {
+    let mut builder = LargeBinaryBuilder::with_capacity(values.len(), text_len);
+    for (index, value) in values.enumerate() {
         match value {
             Some(json_str) => {
                 let encoded = encode_json(json_str).map_err(|e| InvalidJsonValue {
@@ -381,8 +392,13 @@ impl TryFrom<ArrayRef> for JsonArray {
                     .expect("DataType::LargeUtf8 array must be LargeStringArray");
                 Self::try_from(large_string_array)
             }
+            DataType::Utf8View => {
+                let view_array = array_ref.as_string_view();
+                encode_json_text_values(view_array.iter(), view_array.total_bytes_len())
+                    .map_err(InvalidJsonValue::into_unlocated_error)
+            }
             dt => Err(ArrowError::InvalidArgumentError(format!(
-                "Unsupported array type for JSON: {:?}. Expected Utf8 or LargeUtf8",
+                "Unsupported array type for JSON: {:?}. Expected Utf8, LargeUtf8 or Utf8View",
                 dt
             ))),
         }
@@ -878,6 +894,10 @@ fn convert_arrow_json_array(
             let json_array = match array.data_type() {
                 DataType::Utf8 => encode_json_text_array(array.as_string::<i32>())?,
                 DataType::LargeUtf8 => encode_json_text_array(array.as_string::<i64>())?,
+                DataType::Utf8View => {
+                    let view_array = array.as_string_view();
+                    encode_json_text_values(view_array.iter(), view_array.total_bytes_len())?
+                }
                 _ => JsonArray::try_from(array.clone())?,
             };
             Ok(Some((
@@ -1565,6 +1585,51 @@ mod tests {
     }
 
     #[test]
+    fn test_convert_json_columns_string_view() {
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        );
+        let json_field =
+            Arc::new(ArrowField::new("data", DataType::Utf8View, true).with_metadata(metadata));
+        assert!(is_arrow_json_field(&json_field));
+        let json_values: ArrayRef = Arc::new(arrow_array::StringViewArray::from(vec![
+            Some(r#"{"name": "a long enough name to be stored out of line"}"#),
+            None,
+        ]));
+
+        // At the top level and inside a struct.
+        let nested = StructArray::new(
+            Fields::from(vec![json_field.clone()]),
+            vec![json_values.clone()],
+            None,
+        );
+        let schema = Arc::new(Schema::new(vec![
+            json_field.as_ref().clone(),
+            ArrowField::new("nested", nested.data_type().clone(), true),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema, vec![json_values, Arc::new(nested) as ArrayRef]).unwrap();
+
+        let converted = convert_json_columns(&batch).unwrap();
+        let nested = converted.column(1).as_struct();
+        for (field, column) in [
+            (converted.schema().field(0).clone(), converted.column(0)),
+            (nested.fields()[0].as_ref().clone(), nested.column(0)),
+        ] {
+            assert!(is_json_field(&field));
+            let values = column.as_binary::<i64>();
+            assert!(
+                try_decode_json(values.value(0))
+                    .unwrap()
+                    .contains("long enough")
+            );
+            assert!(values.is_null(1));
+        }
+    }
+
+    #[test]
     fn test_convert_json_columns_no_json_columns() {
         // Create a batch without JSON columns
         let field = ArrowField::new("text", DataType::Utf8, true);
@@ -1714,7 +1779,7 @@ mod tests {
         let batch = RecordBatch::try_new(schema, vec![Arc::new(int_array) as ArrayRef]).unwrap();
 
         // This should succeed since Int32 doesn't match is_arrow_json_field check
-        // (is_arrow_json_field requires Utf8 or LargeUtf8)
+        // (is_arrow_json_field requires a string storage type)
         let result = convert_json_columns(&batch);
         assert!(result.is_ok());
     }

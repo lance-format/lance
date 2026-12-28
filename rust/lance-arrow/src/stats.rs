@@ -41,6 +41,14 @@
 //!
 //! Fixed-size binary is supported with the same unsigned lexicographic byte order as binary.
 //!
+//! Lance `bfloat16` uses `FixedSizeBinary(2)` storage. Arrays do not carry the
+//! extension name, so [`StatisticsAccumulator::new`] treats that storage as
+//! ordinary fixed-size binary. [`StatisticsAccumulator::new_for_field`] keeps
+//! the `lance.bfloat16` identity, including when that type is the leaf of a
+//! `List`, `LargeList`, or `FixedSizeList`: min and max compare numeric values,
+//! NaNs are excluded from the extrema and counted with the same sign split as
+//! other floats, and updates must go through [`StatisticsAccumulator::update_for_field`].
+//!
 //! In addition, string view and binary view types are supported.
 //!
 //! # Unsupported Types
@@ -54,11 +62,13 @@
 mod nan;
 pub use nan::{NanCounts, count_nans, count_nans_signed};
 
+use crate::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
 use crate::scalar::ArrowScalar;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
-use arrow_array::{Array, ArrayRef};
-use arrow_schema::{ArrowError, DataType};
+use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray};
+use arrow_schema::{ArrowError, DataType, Field};
+use half::bf16;
 
 type Result<T> = std::result::Result<T, ArrowError>;
 
@@ -77,6 +87,9 @@ fn can_have_nan(data_type: &DataType) -> bool {
 #[derive(Debug, Clone)]
 pub struct StatisticsAccumulator {
     data_type: DataType,
+    /// Lance bfloat16 is stored as `FixedSizeBinary(2)`. The storage type alone
+    /// cannot tell that column apart from ordinary two-byte binary.
+    bfloat16: bool,
     min: Option<ArrowScalar>,
     max: Option<ArrowScalar>,
     null_count: u64,
@@ -123,6 +136,7 @@ impl StatisticsAccumulator {
         };
         Self {
             data_type: data_type.clone(),
+            bfloat16: false,
             min: None,
             max: None,
             null_count: 0,
@@ -133,13 +147,106 @@ impl StatisticsAccumulator {
         }
     }
 
-    /// Returns the data type this accumulator expects.
+    /// Create an accumulator for Lance `bfloat16` values.
+    ///
+    /// Storage is `FixedSizeBinary(2)`. Prefer [`Self::new_for_field`] when a
+    /// [`Field`] is available. Updates must use [`Self::update_for_field`],
+    /// because the array itself does not carry the extension name.
+    pub fn new_bfloat16() -> Self {
+        Self {
+            data_type: DataType::FixedSizeBinary(2),
+            bfloat16: true,
+            min: None,
+            max: None,
+            null_count: 0,
+            nan_count: Some(0),
+            negative_nan_count: Some(0),
+            item_nulls: None,
+            buffer_memory: 0,
+        }
+    }
+
+    /// Create an accumulator for `field`.
+    ///
+    /// A Lance `bfloat16` field, or a list whose leaf is Lance `bfloat16`,
+    /// keeps that extension identity. Every other field uses [`Self::new`]
+    /// on the storage [`DataType`].
+    pub fn new_for_field(field: &Field) -> Self {
+        if is_bfloat16_field(field) {
+            Self::new_bfloat16()
+        } else if field_has_bfloat16_leaf(field) {
+            let mut acc = Self::new(field.data_type());
+            acc.bfloat16 = true;
+            acc.nan_count = Some(0);
+            acc.negative_nan_count = Some(0);
+            acc
+        } else {
+            Self::new(field.data_type())
+        }
+    }
+
+    /// Returns the storage data type this accumulator expects.
     pub fn data_type(&self) -> &DataType {
         &self.data_type
     }
 
+    /// Returns true when this accumulator tracks Lance `bfloat16` values,
+    /// including as the leaf of a list.
+    pub fn is_bfloat16(&self) -> bool {
+        self.bfloat16
+    }
+
     /// Update with a new batch of values.
+    ///
+    /// A bfloat16 accumulator rejects this call: the array does not carry the
+    /// extension name, so the update cannot tell bfloat16 storage from plain
+    /// `FixedSizeBinary(2)`. Use [`Self::update_for_field`].
     pub fn update(&mut self, array: &ArrayRef) -> Result<()> {
+        if self.bfloat16 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Type mismatch: expected {BFLOAT16_EXT_NAME}, got {:?}",
+                array.data_type()
+            )));
+        }
+        self.update_storage(array)
+    }
+
+    /// Update with a batch whose [`Field`] still carries extension identity.
+    ///
+    /// Lance `bfloat16` and ordinary `FixedSizeBinary(2)` share a storage type.
+    /// The field extension name is what distinguishes them.
+    pub fn update_for_field(&mut self, array: &ArrayRef, field: &Field) -> Result<()> {
+        if array.data_type() != field.data_type() {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Type mismatch: expected {:?}, got {:?}",
+                field.data_type(),
+                array.data_type()
+            )));
+        }
+        let field_is_bfloat16 = field_has_bfloat16_leaf(field);
+        if self.bfloat16 != field_is_bfloat16 {
+            return Err(ArrowError::InvalidArgumentError(format!(
+                "Type mismatch: expected {}, got {}",
+                self.type_label(),
+                field_type_label(field)
+            )));
+        }
+        if self.bfloat16 {
+            self.update_storage(array)
+        } else {
+            self.update(array)
+        }
+    }
+
+    fn type_label(&self) -> String {
+        if self.bfloat16 {
+            BFLOAT16_EXT_NAME.to_string()
+        } else {
+            format!("{:?}", self.data_type)
+        }
+    }
+
+    fn update_storage(&mut self, array: &ArrayRef) -> Result<()> {
         if array.data_type() != &self.data_type {
             return Err(ArrowError::InvalidArgumentError(format!(
                 "Type mismatch: expected {:?}, got {:?}",
@@ -184,13 +291,21 @@ impl StatisticsAccumulator {
             }
             _ => {
                 if let Some(ref mut nan_count) = self.nan_count {
-                    let counts = count_nans_signed(array);
+                    let counts = if self.bfloat16 {
+                        count_bfloat16_nans(array)
+                    } else {
+                        count_nans_signed(array)
+                    };
                     *nan_count += counts.total;
                     if let Some(ref mut negative) = self.negative_nan_count {
                         *negative += counts.negative;
                     }
                 }
-                let (batch_min, batch_max) = find_min_max(array)?;
+                let (batch_min, batch_max) = if self.bfloat16 {
+                    find_bfloat16_min_max(array)?
+                } else {
+                    find_min_max(array)?
+                };
                 self.update_min(batch_min);
                 self.update_max(batch_max);
                 Ok(())
@@ -242,13 +357,21 @@ impl StatisticsAccumulator {
             }
             _ => {
                 if let Some(ref mut nan_count) = self.nan_count {
-                    let counts = count_nans_signed(item_array);
+                    let counts = if self.bfloat16 {
+                        count_bfloat16_nans(item_array)
+                    } else {
+                        count_nans_signed(item_array)
+                    };
                     *nan_count += counts.total;
                     if let Some(ref mut negative) = self.negative_nan_count {
                         *negative += counts.negative;
                     }
                 }
-                let (batch_min, batch_max) = find_min_max(item_array)?;
+                let (batch_min, batch_max) = if self.bfloat16 {
+                    find_bfloat16_min_max(item_array)?
+                } else {
+                    find_min_max(item_array)?
+                };
                 self.update_min(batch_min);
                 self.update_max(batch_max);
             }
@@ -259,7 +382,7 @@ impl StatisticsAccumulator {
     fn update_min(&mut self, batch_min: Option<ArrowScalar>) {
         if let Some(new_min) = batch_min {
             self.min = Some(match self.min.take() {
-                Some(cur) if cur <= new_min => cur,
+                Some(cur) if self.keeps_current_min(&cur, &new_min) => cur,
                 _ => new_min,
             });
         }
@@ -268,18 +391,37 @@ impl StatisticsAccumulator {
     fn update_max(&mut self, batch_max: Option<ArrowScalar>) {
         if let Some(new_max) = batch_max {
             self.max = Some(match self.max.take() {
-                Some(cur) if cur >= new_max => cur,
+                Some(cur) if self.keeps_current_max(&cur, &new_max) => cur,
                 _ => new_max,
             });
         }
     }
 
+    fn keeps_current_min(&self, current: &ArrowScalar, candidate: &ArrowScalar) -> bool {
+        if self.bfloat16 {
+            bfloat16_scalar_value(current).total_cmp(&bfloat16_scalar_value(candidate))
+                != std::cmp::Ordering::Greater
+        } else {
+            current <= candidate
+        }
+    }
+
+    fn keeps_current_max(&self, current: &ArrowScalar, candidate: &ArrowScalar) -> bool {
+        if self.bfloat16 {
+            bfloat16_scalar_value(current).total_cmp(&bfloat16_scalar_value(candidate))
+                != std::cmp::Ordering::Less
+        } else {
+            current >= candidate
+        }
+    }
+
     /// Merge another accumulator into this one.
     pub fn merge(&mut self, other: &Self) -> Result<()> {
-        if self.data_type != other.data_type {
+        if self.data_type != other.data_type || self.bfloat16 != other.bfloat16 {
             return Err(ArrowError::InvalidArgumentError(format!(
-                "Type mismatch: expected {:?}, got {:?}",
-                self.data_type, other.data_type
+                "Type mismatch: expected {}, got {}",
+                self.type_label(),
+                other.type_label()
             )));
         }
 
@@ -296,18 +438,12 @@ impl StatisticsAccumulator {
             *a += b;
         }
 
-        if let Some(ref other_min) = other.min {
-            self.min = Some(match self.min.take() {
-                Some(cur) if cur <= *other_min => cur,
-                _ => other_min.clone(),
-            });
+        if let Some(other_min) = other.min.clone() {
+            self.update_min(Some(other_min));
         }
 
-        if let Some(ref other_max) = other.max {
-            self.max = Some(match self.max.take() {
-                Some(cur) if cur >= *other_max => cur,
-                _ => other_max.clone(),
-            });
+        if let Some(other_max) = other.max.clone() {
+            self.update_max(Some(other_max));
         }
 
         Ok(())
@@ -360,56 +496,98 @@ impl StatisticsAccumulator {
 macro_rules! find_extrema_primitive {
     ($array:expr, $arrow_type:ty) => {{
         let typed = $array.as_primitive::<$arrow_type>();
-        let mut min_idx: Option<usize> = None;
-        let mut max_idx: Option<usize> = None;
-        let mut min_val = None;
-        let mut max_val = None;
-        for i in 0..typed.len() {
-            if typed.is_null(i) {
-                continue;
+        let values = typed.values();
+        let mut min_idx = 0usize;
+        let mut max_idx = 0usize;
+        let mut initialized = false;
+        if typed.null_count() == 0 {
+            if let Some((&first, rest)) = values.split_first() {
+                let mut min_val = first;
+                let mut max_val = first;
+                initialized = true;
+                for (offset, &v) in rest.iter().enumerate() {
+                    if v < min_val {
+                        min_val = v;
+                        min_idx = offset + 1;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                        max_idx = offset + 1;
+                    }
+                }
             }
-            let v = typed.value(i);
-            if min_val.is_none() || v < *min_val.as_ref().unwrap() {
-                min_val = Some(v);
-                min_idx = Some(i);
-            }
-            if max_val.is_none() || v > *max_val.as_ref().unwrap() {
-                max_val = Some(v);
-                max_idx = Some(i);
+        } else if let Some(nulls) = typed.nulls() {
+            let mut slices = nulls.valid_slices();
+            if let Some((start, end)) = slices.find(|&(start, end)| start < end) {
+                let slice = &values[start..end];
+                let mut min_val = slice[0];
+                let mut max_val = slice[0];
+                min_idx = start;
+                max_idx = start;
+                initialized = true;
+                for (offset, &v) in slice[1..].iter().enumerate() {
+                    if v < min_val {
+                        min_val = v;
+                        min_idx = start + 1 + offset;
+                    }
+                    if v > max_val {
+                        max_val = v;
+                        max_idx = start + 1 + offset;
+                    }
+                }
+                for (start, end) in slices {
+                    for (offset, &v) in values[start..end].iter().enumerate() {
+                        if v < min_val {
+                            min_val = v;
+                            min_idx = start + offset;
+                        }
+                        if v > max_val {
+                            max_val = v;
+                            max_idx = start + offset;
+                        }
+                    }
+                }
             }
         }
-        (min_idx, max_idx)
+        if initialized {
+            (Some(min_idx), Some(max_idx))
+        } else {
+            (None, None)
+        }
     }};
 }
 
 macro_rules! find_extrema_float {
     ($array:expr, $arrow_type:ty) => {{
         let typed = $array.as_primitive::<$arrow_type>();
+        let values = typed.values();
         let mut min_idx: Option<usize> = None;
         let mut max_idx: Option<usize> = None;
-        let mut min_val = None;
-        let mut max_val = None;
-        for i in 0..typed.len() {
-            if typed.is_null(i) {
-                continue;
+        let mut min_val = <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::INFINITY;
+        let mut max_val =
+            <$arrow_type as arrow_array::types::ArrowPrimitiveType>::Native::NEG_INFINITY;
+        let mut scan = |start: usize, end: usize| {
+            for (offset, &v) in values[start..end].iter().enumerate() {
+                if v.is_nan() {
+                    continue;
+                }
+                // Use total_cmp for a consistent total ordering that
+                // distinguishes -0.0 from 0.0 (matching ArrowScalar's Ord).
+                if min_idx.is_none() || v.total_cmp(&min_val) == std::cmp::Ordering::Less {
+                    min_val = v;
+                    min_idx = Some(start + offset);
+                }
+                if max_idx.is_none() || v.total_cmp(&max_val) == std::cmp::Ordering::Greater {
+                    max_val = v;
+                    max_idx = Some(start + offset);
+                }
             }
-            let v = typed.value(i);
-            if v.is_nan() {
-                continue;
-            }
-            // Use total_cmp for a consistent total ordering that
-            // distinguishes -0.0 from 0.0 (matching ArrowScalar's Ord).
-            if min_val.is_none()
-                || v.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
-            {
-                min_val = Some(v);
-                min_idx = Some(i);
-            }
-            if max_val.is_none()
-                || v.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
-            {
-                max_val = Some(v);
-                max_idx = Some(i);
+        };
+        if typed.null_count() == 0 {
+            scan(0, values.len());
+        } else if let Some(nulls) = typed.nulls() {
+            for (start, end) in nulls.valid_slices() {
+                scan(start, end);
             }
         }
         (min_idx, max_idx)
@@ -445,6 +623,124 @@ macro_rules! find_extrema_bytes {
     ($array:expr, $cast:ident) => {
         find_extrema_bytes!(@typed $array.$cast())
     };
+}
+
+fn field_has_bfloat16_leaf(field: &Field) -> bool {
+    if is_bfloat16_field(field) {
+        return true;
+    }
+    match field.data_type() {
+        DataType::List(child) | DataType::LargeList(child) | DataType::FixedSizeList(child, _) => {
+            field_has_bfloat16_leaf(child)
+        }
+        _ => false,
+    }
+}
+
+fn field_type_label(field: &Field) -> String {
+    if field_has_bfloat16_leaf(field) {
+        BFLOAT16_EXT_NAME.to_string()
+    } else {
+        format!("{:?}", field.data_type())
+    }
+}
+
+fn bfloat16_from_bytes(bytes: &[u8]) -> bf16 {
+    bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn bfloat16_scalar_value(scalar: &ArrowScalar) -> bf16 {
+    let array = scalar.as_array().as_fixed_size_binary();
+    bfloat16_from_bytes(array.value(0))
+}
+
+#[inline]
+fn bf16_is_nan(bits: u16) -> bool {
+    (bits & 0x7fff) > 0x7f80
+}
+
+#[inline]
+fn bf16_total_order_key(bits: u16) -> i16 {
+    let signed = bits as i16;
+    let mask = ((signed >> 15) as u16) >> 1;
+    signed ^ (mask as i16)
+}
+
+#[inline]
+fn bfloat16_raw_bytes(typed: &FixedSizeBinaryArray) -> &[u8] {
+    debug_assert_eq!(typed.value_length(), 2);
+    let start = typed.offset() * 2;
+    let end = start + typed.len() * 2;
+    &typed.value_data()[start..end]
+}
+
+fn count_bfloat16_nans(array: &ArrayRef) -> NanCounts {
+    let typed = array.as_fixed_size_binary();
+    let raw = bfloat16_raw_bytes(typed);
+    let mut counts = NanCounts::default();
+    let mut scan = |bytes: &[u8]| {
+        for &chunk in bytes.as_chunks::<2>().0 {
+            let bits = u16::from_le_bytes(chunk);
+            if bf16_is_nan(bits) {
+                counts.total += 1;
+                counts.negative += (bits >> 15) as u64;
+            }
+        }
+    };
+    if typed.null_count() == 0 {
+        scan(raw);
+    } else if let Some(nulls) = typed.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            scan(&raw[start * 2..end * 2]);
+        }
+    }
+    counts
+}
+
+fn find_bfloat16_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Option<ArrowScalar>)> {
+    let typed = array.as_fixed_size_binary();
+    let raw = bfloat16_raw_bytes(typed);
+    let mut min_idx: Option<usize> = None;
+    let mut max_idx: Option<usize> = None;
+    let mut min_key = i16::MAX;
+    let mut max_key = i16::MIN;
+    let mut scan = |start: usize, end: usize| {
+        for (offset, &chunk) in raw[start * 2..end * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let bits = u16::from_le_bytes(chunk);
+            if bf16_is_nan(bits) {
+                continue;
+            }
+            let key = bf16_total_order_key(bits);
+            if min_idx.is_none() || key < min_key {
+                min_key = key;
+                min_idx = Some(start + offset);
+            }
+            if max_idx.is_none() || key > max_key {
+                max_key = key;
+                max_idx = Some(start + offset);
+            }
+        }
+    };
+    if typed.null_count() == 0 {
+        scan(0, typed.len());
+    } else if let Some(nulls) = typed.nulls() {
+        for (start, end) in nulls.valid_slices() {
+            scan(start, end);
+        }
+    }
+
+    let min_scalar = min_idx
+        .map(|i| ArrowScalar::try_new(array, i))
+        .transpose()?;
+    let max_scalar = max_idx
+        .map(|i| ArrowScalar::try_new(array, i))
+        .transpose()?;
+    Ok((min_scalar, max_scalar))
 }
 
 fn find_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Option<ArrowScalar>)> {
@@ -572,9 +868,15 @@ fn find_min_max_indices(array: &ArrayRef) -> Result<(Option<usize>, Option<usize
 mod tests {
     use std::sync::Arc;
 
+    use std::collections::HashMap;
+
     use arrow_array::*;
-    use arrow_schema::DataType;
+    use arrow_schema::{DataType, Field};
+    use half::bf16;
     use rstest::rstest;
+
+    use crate::ARROW_EXT_NAME_KEY;
+    use crate::bfloat16::{BFLOAT16_EXT_NAME, BFloat16Array};
 
     use super::*;
 
@@ -891,6 +1193,371 @@ mod tests {
         assert_eq!(fixed_size_binary_value(&stats.min.unwrap()), vec![0x05; 16]);
         assert_eq!(fixed_size_binary_value(&stats.max.unwrap()), vec![0xF0; 16]);
         assert_eq!(stats.null_count, 2);
+    }
+
+    fn bfloat16_field() -> Field {
+        Field::new("x", DataType::FixedSizeBinary(2), true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            BFLOAT16_EXT_NAME.to_string(),
+        )]))
+    }
+
+    fn bfloat16_storage(values: &[Option<bf16>]) -> ArrayRef {
+        Arc::new(BFloat16Array::from_iter(values.iter().copied()).into_inner())
+    }
+
+    fn plain_binary2(values: &[&[u8]]) -> ArrayRef {
+        Arc::new(FixedSizeBinaryArray::try_from_iter(values.iter().copied()).unwrap())
+    }
+
+    /// 1.0 is `80 3f` and 2.0 is `00 40`. Byte order reverses those values.
+    #[test]
+    fn test_bfloat16_numeric_order_nan_and_type_check() {
+        let one = [0x80, 0x3f];
+        let two = [0x00, 0x40];
+        let field = bfloat16_field();
+        let array = bfloat16_storage(&[
+            Some(bf16::from_f32(1.0)),
+            Some(bf16::NAN),
+            Some(bf16::from_bits(bf16::NAN.to_bits() | 0x8000)),
+            None,
+            Some(bf16::from_f32(2.0)),
+        ]);
+
+        let mut acc = StatisticsAccumulator::new_for_field(&field);
+        assert!(acc.is_bfloat16());
+        assert!(acc.update(&array).is_err());
+        acc.update_for_field(&array, &field).unwrap();
+        let stats = acc.statistics();
+        assert_eq!(
+            bfloat16_scalar_value(stats.min.as_ref().unwrap()),
+            bf16::from_f32(1.0)
+        );
+        assert_eq!(
+            bfloat16_scalar_value(stats.max.as_ref().unwrap()),
+            bf16::from_f32(2.0)
+        );
+        assert_eq!(stats.null_count, 1);
+        assert_eq!(stats.nan_count, Some(2));
+        assert_eq!(stats.negative_nan_count, Some(1));
+
+        let plain = plain_binary2(&[&one, &two]);
+        let plain_field = Field::new("x", DataType::FixedSizeBinary(2), true);
+        assert!(acc.update_for_field(&plain, &plain_field).is_err());
+
+        let mut binary_acc = StatisticsAccumulator::new(&DataType::FixedSizeBinary(2));
+        assert!(binary_acc.update_for_field(&array, &field).is_err());
+        binary_acc.update(&plain).unwrap();
+        let binary_stats = binary_acc.finish();
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.min.as_ref().unwrap()),
+            two.to_vec()
+        );
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.max.as_ref().unwrap()),
+            one.to_vec()
+        );
+        assert_eq!(binary_stats.nan_count, None);
+    }
+
+    #[test]
+    fn test_bfloat16_batches_compare_numerically() {
+        let field = bfloat16_field();
+        let mut acc = StatisticsAccumulator::new_for_field(&field);
+        acc.update_for_field(&bfloat16_storage(&[Some(bf16::from_f32(2.0))]), &field)
+            .unwrap();
+        acc.update_for_field(
+            &bfloat16_storage(&[Some(bf16::from_f32(1.0)), Some(bf16::from_f32(-3.0))]),
+            &field,
+        )
+        .unwrap();
+        let stats = acc.finish();
+        assert_eq!(
+            bfloat16_scalar_value(stats.min.as_ref().unwrap()),
+            bf16::from_f32(-3.0)
+        );
+        assert_eq!(
+            bfloat16_scalar_value(stats.max.as_ref().unwrap()),
+            bf16::from_f32(2.0)
+        );
+    }
+
+    fn oracle_count_bfloat16_nans(array: &ArrayRef) -> NanCounts {
+        let typed = array.as_fixed_size_binary();
+        let mut counts = NanCounts::default();
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let value = bfloat16_from_bytes(typed.value(i));
+            if value.is_nan() {
+                counts.total += 1;
+                if value.is_sign_negative() {
+                    counts.negative += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn oracle_find_bfloat16_min_max(array: &ArrayRef) -> (Option<u16>, Option<u16>) {
+        let typed = array.as_fixed_size_binary();
+        let mut min_val: Option<bf16> = None;
+        let mut max_val: Option<bf16> = None;
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let value = bfloat16_from_bytes(typed.value(i));
+            if value.is_nan() {
+                continue;
+            }
+            if min_val.is_none()
+                || value.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
+            {
+                min_val = Some(value);
+            }
+            if max_val.is_none()
+                || value.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
+            {
+                max_val = Some(value);
+            }
+        }
+        (min_val.map(bf16::to_bits), max_val.map(bf16::to_bits))
+    }
+
+    #[test]
+    fn test_bfloat16_raw_bit_helpers_match_half_oracle() {
+        for bits in 0u16..=u16::MAX {
+            let value = bf16::from_bits(bits);
+            assert_eq!(
+                bf16_is_nan(bits),
+                value.is_nan(),
+                "NaN mismatch for {bits:#06x}"
+            );
+            assert_eq!(
+                (bits >> 15) == 1,
+                value.is_sign_negative(),
+                "sign mismatch for {bits:#06x}"
+            );
+        }
+
+        let mut samples: Vec<u16> = vec![
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // smallest positive subnormal
+            0x8001, // smallest negative subnormal
+            0x007f, // largest positive subnormal
+            0x807f, // largest negative subnormal
+            0x0080, // smallest positive normal
+            0x8080, // smallest negative normal
+            0x7f7f, // max finite
+            0xff7f, // min finite
+            0x7f80, // +inf
+            0xff80, // -inf
+        ];
+        samples.extend((0u16..=u16::MAX).step_by(257).filter(|&b| !bf16_is_nan(b)));
+        for &a in &samples {
+            for &b in &samples {
+                assert_eq!(
+                    bf16_total_order_key(a).cmp(&bf16_total_order_key(b)),
+                    bf16::from_bits(a).total_cmp(&bf16::from_bits(b)),
+                    "total_cmp mismatch for {a:#06x} vs {b:#06x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bfloat16_raw_scan_edge_cases_and_slices() {
+        let cases: Vec<ArrayRef> = vec![
+            // Empty
+            bfloat16_storage(&[]),
+            // All null
+            bfloat16_storage(&[None, None, None]),
+            // All NaN (positive/negative, quiet/signaling)
+            bfloat16_storage(&[
+                Some(bf16::from_bits(0x7fc0)), // +qNaN
+                Some(bf16::from_bits(0xffc0)), // -qNaN
+                Some(bf16::from_bits(0x7f81)), // +sNaN
+                Some(bf16::from_bits(0xff81)), // -sNaN
+            ]),
+            // Signed zeros only (-0.0 < +0.0 under total_cmp)
+            bfloat16_storage(&[Some(bf16::from_bits(0x0000)), Some(bf16::from_bits(0x8000))]),
+            // Subnormals, infinities, mixed NaNs and nulls
+            bfloat16_storage(&[
+                Some(bf16::from_bits(0xff80)), // -inf (sliced out below)
+                None,
+                Some(bf16::from_bits(0x7f81)), // +sNaN (sliced out below)
+                Some(bf16::from_bits(0x8001)), // -subnormal
+                Some(bf16::from_bits(0xffc1)), // -qNaN
+                None,
+                Some(bf16::from_bits(0x0000)), // +0.0
+                Some(bf16::from_bits(0x8000)), // -0.0
+                Some(bf16::from_bits(0x0001)), // +subnormal
+                Some(bf16::from_bits(0x7fc0)), // +qNaN
+                None,
+                Some(bf16::from_bits(0xff81)), // -sNaN
+                Some(bf16::from_bits(0x7f80)), // +inf (sliced out below)
+            ]),
+        ];
+
+        for array in &cases {
+            let expected_nans = oracle_count_bfloat16_nans(array);
+            assert_eq!(count_bfloat16_nans(array), expected_nans);
+
+            let (min_s, max_s) = find_bfloat16_min_max(array).unwrap();
+            let got = (
+                min_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                max_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+            );
+            assert_eq!(got, oracle_find_bfloat16_min_max(array));
+        }
+
+        // Verify signed zero bits specifically.
+        let (min_z, max_z) = find_bfloat16_min_max(&cases[3]).unwrap();
+        assert_eq!(
+            bfloat16_scalar_value(min_z.as_ref().unwrap()).to_bits(),
+            0x8000
+        );
+        assert_eq!(
+            bfloat16_scalar_value(max_z.as_ref().unwrap()).to_bits(),
+            0x0000
+        );
+
+        // Non-zero offset slices covering both null and non-null sub-ranges.
+        let base = &cases[4];
+        for offset in 0..base.len() {
+            for len in 0..=(base.len() - offset) {
+                let sliced = base.slice(offset, len);
+                assert_eq!(
+                    count_bfloat16_nans(&sliced),
+                    oracle_count_bfloat16_nans(&sliced),
+                    "nan mismatch for slice({offset}, {len})"
+                );
+                let (min_s, max_s) = find_bfloat16_min_max(&sliced).unwrap();
+                let got = (
+                    min_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                    max_s.as_ref().map(|s| bfloat16_scalar_value(s).to_bits()),
+                );
+                assert_eq!(
+                    got,
+                    oracle_find_bfloat16_min_max(&sliced),
+                    "minmax mismatch for slice({offset}, {len})"
+                );
+            }
+        }
+    }
+
+    fn bfloat16_item_field() -> Arc<Field> {
+        Arc::new(bfloat16_field().with_name("item"))
+    }
+
+    fn plain_binary2_item_field() -> Arc<Field> {
+        Arc::new(Field::new("item", DataType::FixedSizeBinary(2), true))
+    }
+
+    fn nested_bfloat16_case(kind: &str, values: ArrayRef) -> (Field, ArrayRef) {
+        let item = bfloat16_item_field();
+        match kind {
+            "list" => {
+                let field = Field::new("x", DataType::List(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                let array = ListArray::new(item, offsets, values, None);
+                (field, Arc::new(array))
+            }
+            "large_list" => {
+                let field = Field::new("x", DataType::LargeList(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                let array = LargeListArray::new(item, offsets, values, None);
+                (field, Arc::new(array))
+            }
+            "fixed_size_list" => {
+                let size = i32::try_from(values.len()).unwrap();
+                let field = Field::new("x", DataType::FixedSizeList(item.clone(), size), true);
+                let array = FixedSizeListArray::new(item, size, values, None);
+                (field, Arc::new(array))
+            }
+            other => panic!("unknown list kind {other}"),
+        }
+    }
+
+    fn nested_plain_binary2_case(kind: &str, values: ArrayRef) -> (Field, ArrayRef) {
+        let item = plain_binary2_item_field();
+        match kind {
+            "list" => {
+                let field = Field::new("x", DataType::List(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                (field, Arc::new(ListArray::new(item, offsets, values, None)))
+            }
+            "large_list" => {
+                let field = Field::new("x", DataType::LargeList(item.clone()), true);
+                let offsets = arrow_buffer::OffsetBuffer::from_lengths([values.len()]);
+                (
+                    field,
+                    Arc::new(LargeListArray::new(item, offsets, values, None)),
+                )
+            }
+            "fixed_size_list" => {
+                let size = i32::try_from(values.len()).unwrap();
+                let field = Field::new("x", DataType::FixedSizeList(item.clone(), size), true);
+                (
+                    field,
+                    Arc::new(FixedSizeListArray::new(item, size, values, None)),
+                )
+            }
+            other => panic!("unknown list kind {other}"),
+        }
+    }
+
+    #[rstest]
+    #[case::list("list")]
+    #[case::large_list("large_list")]
+    #[case::fixed_size_list("fixed_size_list")]
+    fn test_nested_bfloat16_numeric_order_nan_and_mix(#[case] kind: &str) {
+        let values = bfloat16_storage(&[
+            Some(bf16::from_f32(1.0)),
+            Some(bf16::NAN),
+            Some(bf16::from_bits(bf16::NAN.to_bits() | 0x8000)),
+            Some(bf16::from_f32(2.0)),
+        ]);
+        let (field, array) = nested_bfloat16_case(kind, values);
+        let mut acc = StatisticsAccumulator::new_for_field(&field);
+        assert!(acc.is_bfloat16());
+        acc.update_for_field(&array, &field).unwrap();
+        let stats = acc.statistics();
+        assert_eq!(
+            bfloat16_scalar_value(stats.min.as_ref().unwrap()),
+            bf16::from_f32(1.0)
+        );
+        assert_eq!(
+            bfloat16_scalar_value(stats.max.as_ref().unwrap()),
+            bf16::from_f32(2.0)
+        );
+        assert_eq!(stats.nan_count, Some(2));
+        assert_eq!(stats.negative_nan_count, Some(1));
+        assert_eq!(stats.item_nulls, Some(0));
+
+        let plain_values = plain_binary2(&[&[0x80, 0x3f], &[0x00, 0x40]]);
+        let (plain_field, plain_array) = nested_plain_binary2_case(kind, plain_values.clone());
+        assert!(acc.update_for_field(&plain_array, &plain_field).is_err());
+
+        let mut binary_acc = StatisticsAccumulator::new_for_field(&plain_field);
+        assert!(!binary_acc.is_bfloat16());
+        assert!(binary_acc.update_for_field(&array, &field).is_err());
+        binary_acc
+            .update_for_field(&plain_array, &plain_field)
+            .unwrap();
+        let binary_stats = binary_acc.finish();
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.min.as_ref().unwrap()),
+            vec![0x00, 0x40]
+        );
+        assert_eq!(
+            fixed_size_binary_value(binary_stats.max.as_ref().unwrap()),
+            vec![0x80, 0x3f]
+        );
+        assert_eq!(binary_stats.nan_count, None);
     }
 
     #[rstest]
@@ -1518,5 +2185,297 @@ mod tests {
         assert_eq!(stats.null_count, 3);
         assert_eq!(stats.nan_count, None);
         assert!(stats.buffer_memory > 0);
+    }
+
+    fn oracle_extrema_primitive<T: arrow_array::types::ArrowPrimitiveType>(
+        array: &ArrayRef,
+    ) -> (Option<usize>, Option<usize>) {
+        let typed = array.as_primitive::<T>();
+        let mut min_idx: Option<usize> = None;
+        let mut max_idx: Option<usize> = None;
+        let mut min_val = None;
+        let mut max_val = None;
+        for i in 0..typed.len() {
+            if typed.is_null(i) {
+                continue;
+            }
+            let v = typed.value(i);
+            if min_val.is_none() || v < min_val.unwrap() {
+                min_val = Some(v);
+                min_idx = Some(i);
+            }
+            if max_val.is_none() || v > max_val.unwrap() {
+                max_val = Some(v);
+                max_idx = Some(i);
+            }
+        }
+        (min_idx, max_idx)
+    }
+
+    macro_rules! oracle_extrema_float {
+        ($array:expr, $ty:ty) => {{
+            let typed = $array.as_primitive::<$ty>();
+            let mut min_idx: Option<usize> = None;
+            let mut max_idx: Option<usize> = None;
+            let mut min_val = None;
+            let mut max_val = None;
+            for i in 0..typed.len() {
+                if typed.is_null(i) {
+                    continue;
+                }
+                let v = typed.value(i);
+                if v.is_nan() {
+                    continue;
+                }
+                if min_val.is_none()
+                    || v.total_cmp(min_val.as_ref().unwrap()) == std::cmp::Ordering::Less
+                {
+                    min_val = Some(v);
+                    min_idx = Some(i);
+                }
+                if max_val.is_none()
+                    || v.total_cmp(max_val.as_ref().unwrap()) == std::cmp::Ordering::Greater
+                {
+                    max_val = Some(v);
+                    max_idx = Some(i);
+                }
+            }
+            (min_idx, max_idx)
+        }};
+    }
+
+    #[test]
+    fn test_extrema_primitive_valid_slices_oracle_and_edge_cases() {
+        use arrow_array::{Decimal128Array, Int64Array};
+
+        let i64_cases: Vec<ArrayRef> = vec![
+            // Empty
+            Arc::new(Int64Array::from(Vec::<Option<i64>>::new())),
+            // Single element
+            Arc::new(Int64Array::from(vec![Some(42)])),
+            // Single null
+            Arc::new(Int64Array::from(vec![None])),
+            // All null
+            Arc::new(Int64Array::from(vec![None, None, None, None])),
+            // No nulls with duplicate min/max (first index must win)
+            Arc::new(Int64Array::from(vec![5, -3, 10, -3, 10, 0])),
+            // Sparse and leading/trailing nulls with ties across valid runs
+            Arc::new(Int64Array::from(vec![
+                None,
+                None,
+                Some(7),
+                Some(-9),
+                None,
+                Some(12),
+                Some(-9),
+                Some(12),
+                None,
+                Some(0),
+                None,
+            ])),
+            // High null density
+            Arc::new(Int64Array::from(vec![
+                None,
+                None,
+                None,
+                Some(i64::MAX),
+                None,
+                None,
+                Some(i64::MIN),
+                None,
+                None,
+                Some(i64::MIN),
+                None,
+            ])),
+        ];
+
+        for array in &i64_cases {
+            let expected = oracle_extrema_primitive::<Int64Type>(array);
+            assert_eq!(find_min_max_indices(array).unwrap(), expected);
+            // Non-zero offset slices covering null boundaries, ties, and all-valid sub-slices.
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    let expected_sliced = oracle_extrema_primitive::<Int64Type>(&sliced);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        expected_sliced,
+                        "mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        // Verify explicit first-occurrence tie index on a sliced array.
+        let tied = Arc::new(Int64Array::from(vec![
+            Some(-100), // sliced out
+            None,
+            Some(-5),
+            Some(9),
+            None,
+            Some(-5),
+            Some(9),
+            Some(100), // sliced out
+        ])) as ArrayRef;
+        let sliced_tied = tied.slice(1, 6);
+        assert_eq!(
+            find_min_max_indices(&sliced_tied).unwrap(),
+            (Some(1), Some(2))
+        );
+
+        // Decimal128 with nulls and non-zero slice offset.
+        let dec = Arc::new(
+            Decimal128Array::from(vec![
+                Some(-999i128),
+                None,
+                Some(10),
+                Some(-5),
+                None,
+                Some(10),
+                Some(-5),
+                Some(999),
+            ])
+            .with_precision_and_scale(10, 2)
+            .unwrap(),
+        ) as ArrayRef;
+        assert_eq!(
+            find_min_max_indices(&dec).unwrap(),
+            oracle_extrema_primitive::<Decimal128Type>(&dec)
+        );
+        let dec_slice = dec.slice(1, 6);
+        assert_eq!(
+            find_min_max_indices(&dec_slice).unwrap(),
+            oracle_extrema_primitive::<Decimal128Type>(&dec_slice)
+        );
+        assert_eq!(
+            find_min_max_indices(&dec_slice).unwrap(),
+            (Some(2), Some(1))
+        );
+    }
+
+    #[test]
+    fn test_extrema_float_valid_slices_oracle_and_edge_cases() {
+        use arrow_array::{Float16Array, Float32Array, Float64Array};
+        use half::f16;
+
+        let f32_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float32Array::from(Vec::<Option<f32>>::new())),
+            Arc::new(Float32Array::from(vec![Some(f32::NAN)])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NAN),
+                None,
+                Some(-f32::NAN),
+            ])),
+            Arc::new(Float32Array::from(vec![Some(f32::INFINITY)])),
+            Arc::new(Float32Array::from(vec![Some(f32::NEG_INFINITY)])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::INFINITY),
+                Some(f32::INFINITY),
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(0.0f32),
+                Some(-0.0f32),
+                Some(-0.0f32),
+                Some(0.0f32),
+            ])),
+            Arc::new(Float32Array::from(vec![
+                Some(f32::NEG_INFINITY),
+                None,
+                Some(f32::NAN),
+                Some(0.0),
+                None,
+                Some(-0.0),
+                Some(1.5),
+                Some(1.5),
+                None,
+                Some(f32::INFINITY),
+            ])),
+        ];
+
+        for array in &f32_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float32Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float32Type),
+                        "f32 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        let f64_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float64Array::from(Vec::<Option<f64>>::new())),
+            Arc::new(Float64Array::from(vec![None, None, None])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NAN),
+                None,
+                Some(-f64::NAN),
+            ])),
+            Arc::new(Float64Array::from(vec![
+                Some(f64::NEG_INFINITY),
+                Some(0.0),
+                None,
+                Some(-0.0),
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                None,
+                Some(-0.0),
+                Some(0.0),
+            ])),
+        ];
+
+        for array in &f64_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float64Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float64Type),
+                        "f64 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
+
+        let f16_cases: Vec<ArrayRef> = vec![
+            Arc::new(Float16Array::from(Vec::<Option<f16>>::new())),
+            Arc::new(Float16Array::from(vec![Some(f16::NAN), None])),
+            Arc::new(Float16Array::from(vec![
+                Some(f16::NEG_INFINITY),
+                None,
+                Some(f16::from_f32(0.0)),
+                Some(f16::from_f32(-0.0)),
+                Some(f16::NAN),
+                None,
+                Some(f16::INFINITY),
+            ])),
+        ];
+
+        for array in &f16_cases {
+            assert_eq!(
+                find_min_max_indices(array).unwrap(),
+                oracle_extrema_float!(array, Float16Type)
+            );
+            for start in 0..array.len() {
+                for len in 0..=(array.len() - start) {
+                    let sliced = array.slice(start, len);
+                    assert_eq!(
+                        find_min_max_indices(&sliced).unwrap(),
+                        oracle_extrema_float!(&sliced, Float16Type),
+                        "f16 mismatch for slice({start}, {len})"
+                    );
+                }
+            }
+        }
     }
 }

@@ -198,6 +198,8 @@ message Manifest {
    *   A writer must preserve the word on every segment it carries forward, and
    *   must leave alone every segment whose declared flags it does not
    *   recognize.
+   * * 1 << 26: table_uuid is present. Writers must preserve the UUID across
+   *   versions and branches. This bit must never be set in reader_feature_flags.
    */
   uint64 writer_feature_flags = 10;
 
@@ -335,6 +337,12 @@ message Manifest {
    */
   uint32 max_clustering_id = 26;
 
+  /* Optional identity shared by all versions and branches. Absent by default.
+   * When enabled at creation, generate a random UUID and set writer bit 26.
+   * Independent clones of an enabled table generate their own random UUID.
+   * This field must be present if and only if writer bit 26 is set.
+   */
+  optional UUID table_uuid = 27;
 } // Manifest
 
 // external dataset base path
@@ -769,6 +777,25 @@ message SsTable {
 
      Absent also on a table with no primary key. */
   optional uint64 primary_key_bytes = 5;
+
+  /* Earliest write wall-clock time covered by this SSTable, in UTC
+     milliseconds since the Unix epoch.
+
+     Recorded from the writer's clock on the MemTable's first write, or
+     recovered from the oldest replayed WAL entry after a crash. Base-table
+     cleanup uses this timestamp to protect uncompacted managed blobs under
+     `_blobs/`.
+
+     Absent on an SSTable written before this field existed; cleanup treats an
+     absent value on a live SSTable conservatively and skips `_blobs/` orphan
+     collection for that run. */
+  optional int64 oldest_write_millis = 6;
+
+  /* Total payload size of out-of-line blob values (managed blobs or legacy
+     sidecars) referenced by this SSTable, summed over every row in
+     `physical_rows`. Absent when the SSTable has no out-of-line blobs or
+     predates this field. */
+  optional uint64 blob_bytes = 7;
 }
 
 // A pointer to the latest SSTable compacted for a shard.

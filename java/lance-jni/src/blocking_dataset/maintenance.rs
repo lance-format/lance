@@ -571,9 +571,10 @@ fn cleanup_stats_to_java<'local>(
 ) -> Result<JObject<'local>> {
     Ok(env.new_object(
         "org/lance/cleanup/RemovalStats",
-        "(JJJJJJJ)V",
+        "(JZJJJJJJ)V",
         &[
             JValue::Long(stats.bytes_removed as i64),
+            JValue::Bool(stats.bytes_removed_is_estimate.into()),
             JValue::Long(stats.old_versions as i64),
             JValue::Long(stats.data_files_removed as i64),
             JValue::Long(stats.transaction_files_removed as i64),

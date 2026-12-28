@@ -14,6 +14,7 @@
 package org.lance.namespace;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
 import org.lance.namespace.model.AlterTableAddColumnsResponse;
 import org.lance.namespace.model.AlterTableAlterColumnsRequest;
@@ -31,6 +32,8 @@ import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateMaterializedViewResponse;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableBranchRequest;
+import org.lance.namespace.model.CreateTableBranchResponse;
 import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableIndexResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -44,6 +47,8 @@ import org.lance.namespace.model.DeclareTableRequest;
 import org.lance.namespace.model.DeclareTableResponse;
 import org.lance.namespace.model.DeleteFromTableRequest;
 import org.lance.namespace.model.DeleteFromTableResponse;
+import org.lance.namespace.model.DeleteTableBranchRequest;
+import org.lance.namespace.model.DeleteTableBranchResponse;
 import org.lance.namespace.model.DeleteTableTagRequest;
 import org.lance.namespace.model.DeleteTableTagResponse;
 import org.lance.namespace.model.DeregisterTableRequest;
@@ -73,6 +78,8 @@ import org.lance.namespace.model.InsertIntoTableRequest;
 import org.lance.namespace.model.InsertIntoTableResponse;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableBranchesRequest;
+import org.lance.namespace.model.ListTableBranchesResponse;
 import org.lance.namespace.model.ListTableIndicesRequest;
 import org.lance.namespace.model.ListTableIndicesResponse;
 import org.lance.namespace.model.ListTableTagsRequest;
@@ -104,15 +111,19 @@ import org.lance.namespace.model.UpdateTableTagResponse;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.arrow.memory.BufferAllocator;
+import org.openapitools.jackson.nullable.JsonNullableModule;
 
 import java.io.Closeable;
 import java.lang.reflect.Constructor;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongFunction;
 
 /**
  * DirectoryNamespace implementation that provides Lance namespace functionality for directory-based
@@ -245,11 +256,14 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
   private static ObjectMapper createObjectMapper() {
     ObjectMapper mapper = new ObjectMapper();
     mapper.registerModule(new JavaTimeModule());
+    mapper.registerModule(new JsonNullableModule());
     mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     return mapper;
   }
 
   private long nativeDirectoryNamespaceHandle;
+  // Native calls hold the read lock so close() cannot free the handle underneath them.
+  private final LockManager lockManager = new LockManager();
   private BufferAllocator allocator;
 
   /** Creates a new DirectoryNamespace. Must call initialize() before use. */
@@ -275,237 +289,224 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
       Map<String, String> configProperties,
       BufferAllocator allocator,
       DynamicContextProvider contextProvider) {
-    if (this.nativeDirectoryNamespaceHandle != 0) {
-      throw new IllegalStateException("DirectoryNamespace already initialized");
-    }
-    this.allocator = allocator;
+    ensureNotInOperation("initialized");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (this.nativeDirectoryNamespaceHandle != 0) {
+        throw new IllegalStateException("DirectoryNamespace already initialized");
+      }
+      this.allocator = allocator;
 
-    // If no explicit provider, try to create from properties
-    DynamicContextProvider provider = contextProvider;
-    if (provider == null) {
-      provider = createProviderFromProperties(configProperties).orElse(null);
-    }
+      // If no explicit provider, try to create from properties
+      DynamicContextProvider provider = contextProvider;
+      if (provider == null) {
+        provider = createProviderFromProperties(configProperties).orElse(null);
+      }
 
-    // Filter out provider properties before passing to native layer
-    Map<String, String> filteredProperties = filterProviderProperties(configProperties);
+      // Filter out provider properties before passing to native layer
+      Map<String, String> filteredProperties = filterProviderProperties(configProperties);
 
-    if (provider != null) {
-      this.nativeDirectoryNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
-    } else {
-      this.nativeDirectoryNamespaceHandle = createNative(filteredProperties);
+      if (provider != null) {
+        this.nativeDirectoryNamespaceHandle =
+            createNativeWithProvider(filteredProperties, provider);
+      } else {
+        this.nativeDirectoryNamespaceHandle = createNative(filteredProperties);
+      }
     }
   }
 
   @Override
   public String namespaceId() {
-    ensureInitialized();
-    return namespaceIdNative(nativeDirectoryNamespaceHandle);
+    return withNativeHandle(handle -> namespaceIdNative(handle));
   }
 
   @Override
   public ListNamespacesResponse listNamespaces(ListNamespacesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listNamespacesNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listNamespacesNative(handle, requestJson));
     return fromJson(responseJson, ListNamespacesResponse.class);
   }
 
   @Override
   public DescribeNamespaceResponse describeNamespace(DescribeNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeNamespaceNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> describeNamespaceNative(handle, requestJson));
     return fromJson(responseJson, DescribeNamespaceResponse.class);
   }
 
   @Override
   public CreateNamespaceResponse createNamespace(CreateNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createNamespaceNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createNamespaceNative(handle, requestJson));
     return fromJson(responseJson, CreateNamespaceResponse.class);
   }
 
   @Override
   public DropNamespaceResponse dropNamespace(DropNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropNamespaceNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> dropNamespaceNative(handle, requestJson));
     return fromJson(responseJson, DropNamespaceResponse.class);
   }
 
   @Override
   public NamespaceExistsResponse namespaceExists(NamespaceExistsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    namespaceExistsNative(nativeDirectoryNamespaceHandle, requestJson);
+    withNativeHandle(
+        handle -> {
+          namespaceExistsNative(handle, requestJson);
+          return null;
+        });
     return new NamespaceExistsResponse();
   }
 
   @Override
   public ListTablesResponse listTables(ListTablesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTablesNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTablesNative(handle, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
   @Override
   public DescribeTableResponse describeTable(DescribeTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> describeTableNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableResponse.class);
   }
 
   @Override
   public RegisterTableResponse registerTable(RegisterTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = registerTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> registerTableNative(handle, requestJson));
     return fromJson(responseJson, RegisterTableResponse.class);
   }
 
   @Override
   public TableExistsResponse tableExists(TableExistsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    tableExistsNative(nativeDirectoryNamespaceHandle, requestJson);
+    withNativeHandle(
+        handle -> {
+          tableExistsNative(handle, requestJson);
+          return null;
+        });
     return new TableExistsResponse();
   }
 
   @Override
   public DropTableResponse dropTable(DropTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> dropTableNative(handle, requestJson));
     return fromJson(responseJson, DropTableResponse.class);
   }
 
   @Override
   public DeregisterTableResponse deregisterTable(DeregisterTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deregisterTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deregisterTableNative(handle, requestJson));
     return fromJson(responseJson, DeregisterTableResponse.class);
   }
 
   @Override
   public CountTableRowsResponse countTableRows(CountTableRowsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    Long count = countTableRowsNative(nativeDirectoryNamespaceHandle, requestJson);
+    Long count = withNativeHandle(handle -> countTableRowsNative(handle, requestJson));
     return new CountTableRowsResponse().count(count);
   }
 
   @Override
   public CreateTableResponse createTable(CreateTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        createTableNative(nativeDirectoryNamespaceHandle, requestJson, requestData);
+        withNativeHandle(handle -> createTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, CreateTableResponse.class);
   }
 
   @Override
   public DeclareTableResponse declareTable(DeclareTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = declareTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> declareTableNative(handle, requestJson));
     return fromJson(responseJson, DeclareTableResponse.class);
   }
 
   @Override
   public RenameTableResponse renameTable(RenameTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = renameTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> renameTableNative(handle, requestJson));
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
   @Override
   public InsertIntoTableResponse insertIntoTable(
       InsertIntoTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        insertIntoTableNative(nativeDirectoryNamespaceHandle, requestJson, requestData);
+        withNativeHandle(handle -> insertIntoTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(
       MergeInsertIntoTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        mergeInsertIntoTableNative(nativeDirectoryNamespaceHandle, requestJson, requestData);
+        withNativeHandle(handle -> mergeInsertIntoTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, MergeInsertIntoTableResponse.class);
   }
 
   @Override
   public UpdateTableResponse updateTable(UpdateTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> updateTableNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableResponse.class);
   }
 
   @Override
   public DeleteFromTableResponse deleteFromTable(DeleteFromTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteFromTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deleteFromTableNative(handle, requestJson));
     return fromJson(responseJson, DeleteFromTableResponse.class);
   }
 
   @Override
   public QueryTableResponse queryTable(QueryTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    byte[] data = queryTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    byte[] data = withNativeHandle(handle -> queryTableNative(handle, requestJson));
     return new QueryTableResponse().data(data);
   }
 
   @Override
   public CreateTableIndexResponse createTableIndex(CreateTableIndexRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableIndexNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableIndexNative(handle, requestJson));
     return fromJson(responseJson, CreateTableIndexResponse.class);
   }
 
   @Override
   public ListTableIndicesResponse listTableIndices(ListTableIndicesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableIndicesNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableIndicesNative(handle, requestJson));
     return fromJson(responseJson, ListTableIndicesResponse.class);
   }
 
   @Override
   public DescribeTableIndexStatsResponse describeTableIndexStats(
       DescribeTableIndexStatsRequest request, String indexName) {
-    ensureInitialized();
-    String requestJson = toJson(request);
+    String requestJson = toJsonWithIndexName(request, indexName);
     String responseJson =
-        describeTableIndexStatsNative(nativeDirectoryNamespaceHandle, requestJson);
+        withNativeHandle(handle -> describeTableIndexStatsNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableIndexStatsResponse.class);
   }
 
   @Override
   public DescribeTransactionResponse describeTransaction(DescribeTransactionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTransactionNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> describeTransactionNative(handle, requestJson));
     return fromJson(responseJson, DescribeTransactionResponse.class);
   }
 
   @Override
   public AlterTransactionResponse alterTransaction(AlterTransactionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTransactionNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> alterTransactionNative(handle, requestJson));
     return fromJson(responseJson, AlterTransactionResponse.class);
   }
 
@@ -513,181 +514,190 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
 
   @Override
   public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableVersionsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableVersionsNative(handle, requestJson));
     return fromJson(responseJson, ListTableVersionsResponse.class);
   }
 
   @Override
   public CreateTableVersionResponse createTableVersion(CreateTableVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableVersionNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableVersionNative(handle, requestJson));
     return fromJson(responseJson, CreateTableVersionResponse.class);
   }
 
   @Override
   public DescribeTableVersionResponse describeTableVersion(DescribeTableVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableVersionNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> describeTableVersionNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableVersionResponse.class);
   }
 
   @Override
   public BatchDeleteTableVersionsResponse batchDeleteTableVersions(
       BatchDeleteTableVersionsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        batchDeleteTableVersionsNative(nativeDirectoryNamespaceHandle, requestJson);
+        withNativeHandle(handle -> batchDeleteTableVersionsNative(handle, requestJson));
     return fromJson(responseJson, BatchDeleteTableVersionsResponse.class);
   }
 
   @Override
   public CreateTableScalarIndexResponse createTableScalarIndex(CreateTableIndexRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableScalarIndexNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> createTableScalarIndexNative(handle, requestJson));
     return fromJson(responseJson, CreateTableScalarIndexResponse.class);
   }
 
   @Override
   public DropTableIndexResponse dropTableIndex(DropTableIndexRequest request, String indexName) {
-    ensureInitialized();
-    String requestJson = toJson(request);
-    String responseJson = dropTableIndexNative(nativeDirectoryNamespaceHandle, requestJson);
+    String requestJson = toJsonWithIndexName(request, indexName);
+    String responseJson = withNativeHandle(handle -> dropTableIndexNative(handle, requestJson));
     return fromJson(responseJson, DropTableIndexResponse.class);
   }
 
   @Override
   public ListTablesResponse listAllTables(ListTablesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listAllTablesNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listAllTablesNative(handle, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
   @Override
   public RestoreTableResponse restoreTable(RestoreTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = restoreTableNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> restoreTableNative(handle, requestJson));
     return fromJson(responseJson, RestoreTableResponse.class);
   }
 
   @Override
   public UpdateTableSchemaMetadataResponse updateTableSchemaMetadata(
       UpdateTableSchemaMetadataRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        updateTableSchemaMetadataNative(nativeDirectoryNamespaceHandle, requestJson);
+        withNativeHandle(handle -> updateTableSchemaMetadataNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableSchemaMetadataResponse.class);
   }
 
   @Override
   public GetTableStatsResponse getTableStats(GetTableStatsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableStatsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> getTableStatsNative(handle, requestJson));
     return fromJson(responseJson, GetTableStatsResponse.class);
   }
 
   @Override
   public String explainTableQueryPlan(ExplainTableQueryPlanRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    return explainTableQueryPlanNative(nativeDirectoryNamespaceHandle, requestJson);
+    return withNativeHandle(handle -> explainTableQueryPlanNative(handle, requestJson));
   }
 
   @Override
   public String analyzeTableQueryPlan(AnalyzeTableQueryPlanRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    return analyzeTableQueryPlanNative(nativeDirectoryNamespaceHandle, requestJson);
+    return withNativeHandle(handle -> analyzeTableQueryPlanNative(handle, requestJson));
   }
 
   @Override
   public AlterTableAddColumnsResponse alterTableAddColumns(AlterTableAddColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAddColumnsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableAddColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableAddColumnsResponse.class);
   }
 
   @Override
   public AlterTableAlterColumnsResponse alterTableAlterColumns(
       AlterTableAlterColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAlterColumnsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableAlterColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableAlterColumnsResponse.class);
   }
 
   @Override
   public AlterTableDropColumnsResponse alterTableDropColumns(AlterTableDropColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableDropColumnsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableDropColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableDropColumnsResponse.class);
   }
 
   @Override
   public ListTableTagsResponse listTableTags(ListTableTagsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableTagsNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableTagsNative(handle, requestJson));
     return fromJson(responseJson, ListTableTagsResponse.class);
   }
 
   @Override
   public GetTableTagVersionResponse getTableTagVersion(GetTableTagVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableTagVersionNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> getTableTagVersionNative(handle, requestJson));
     return fromJson(responseJson, GetTableTagVersionResponse.class);
   }
 
   @Override
   public CreateTableTagResponse createTableTag(CreateTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableTagNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableTagNative(handle, requestJson));
     return fromJson(responseJson, CreateTableTagResponse.class);
   }
 
   @Override
   public DeleteTableTagResponse deleteTableTag(DeleteTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteTableTagNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deleteTableTagNative(handle, requestJson));
     return fromJson(responseJson, DeleteTableTagResponse.class);
   }
 
   @Override
   public UpdateTableTagResponse updateTableTag(UpdateTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableTagNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> updateTableTagNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableTagResponse.class);
+  }
+
+  @Override
+  public CreateTableBranchResponse createTableBranch(CreateTableBranchRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> createTableBranchNative(handle, requestJson));
+    return fromJson(responseJson, CreateTableBranchResponse.class);
+  }
+
+  @Override
+  public ListTableBranchesResponse listTableBranches(ListTableBranchesRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> listTableBranchesNative(handle, requestJson));
+    return fromJson(responseJson, ListTableBranchesResponse.class);
+  }
+
+  @Override
+  public DeleteTableBranchResponse deleteTableBranch(DeleteTableBranchRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> deleteTableBranchNative(handle, requestJson));
+    return fromJson(responseJson, DeleteTableBranchResponse.class);
   }
 
   @Override
   public CreateMaterializedViewResponse createMaterializedView(
       CreateMaterializedViewRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createMaterializedViewNative(nativeDirectoryNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> createMaterializedViewNative(handle, requestJson));
     return fromJson(responseJson, CreateMaterializedViewResponse.class);
   }
 
   @Override
   public void close() {
-    if (nativeDirectoryNamespaceHandle != 0) {
-      releaseNative(nativeDirectoryNamespaceHandle);
-      nativeDirectoryNamespaceHandle = 0;
+    ensureNotInOperation("closed");
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeDirectoryNamespaceHandle != 0) {
+        releaseNative(nativeDirectoryNamespaceHandle);
+        nativeDirectoryNamespaceHandle = 0;
+      }
     }
   }
 
@@ -696,8 +706,21 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
    * namespace commit handler support.
    */
   public long getNativeHandle() {
-    ensureInitialized();
-    return nativeDirectoryNamespaceHandle;
+    return withNativeHandle(handle -> handle);
+  }
+
+  /**
+   * Returns an owned native reference to the namespace client, or 0 if the namespace is not open.
+   * Called from native code when the namespace is passed to dataset and fragment operations: taking
+   * the reference under the read lock keeps a concurrent {@link #close()} from freeing the handle
+   * before native code owns it.
+   */
+  private long cloneNativeClient() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      return nativeDirectoryNamespaceHandle == 0
+          ? 0
+          : cloneClientNative(nativeDirectoryNamespaceHandle);
+    }
   }
 
   // Operation metrics methods
@@ -713,8 +736,7 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
    * @return operation name to call count mapping
    */
   public Map<String, Long> retrieveOpsMetrics() {
-    ensureInitialized();
-    return retrieveOpsMetricsNative(nativeDirectoryNamespaceHandle);
+    return withNativeHandle(handle -> retrieveOpsMetricsNative(handle));
   }
 
   /**
@@ -723,20 +745,59 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
    * <p>Does nothing if {@code ops_metrics_enabled} was false when creating the namespace.
    */
   public void resetOpsMetrics() {
-    ensureInitialized();
-    resetOpsMetricsNative(nativeDirectoryNamespaceHandle);
+    withNativeHandle(
+        handle -> {
+          resetOpsMetricsNative(handle);
+          return null;
+        });
   }
 
-  private void ensureInitialized() {
-    if (nativeDirectoryNamespaceHandle == 0) {
+  /**
+   * The write lock can never be acquired by a thread that is inside one of this namespace's own
+   * operations (e.g. a context provider callback), so fail fast instead of deadlocking.
+   */
+  private void ensureNotInOperation(String action) {
+    if (lockManager.isReadLockedByCurrentThread()) {
       throw new IllegalStateException(
-          "DirectoryNamespace not initialized. Call initialize() first.");
+          "DirectoryNamespace cannot be "
+              + action
+              + " from a callback of one of its own operations, such as a context provider");
+    }
+  }
+
+  /**
+   * Runs a native call with the namespace handle while holding the read lock, so a concurrent
+   * {@link #close()} waits for the call to finish instead of freeing the handle underneath it.
+   */
+  <T> T withNativeHandle(LongFunction<T> nativeCall) {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      if (nativeDirectoryNamespaceHandle == 0) {
+        throw new IllegalStateException(
+            "DirectoryNamespace not initialized. Call initialize() first.");
+      }
+      return nativeCall.apply(nativeDirectoryNamespaceHandle);
     }
   }
 
   private static String toJson(Object obj) {
     try {
       return OBJECT_MAPPER.writeValueAsString(obj);
+    } catch (JsonProcessingException e) {
+      throw new RuntimeException("Failed to serialize request to JSON", e);
+    }
+  }
+
+  private static String toJsonWithIndexName(Object request, String indexName) {
+    if (request == null || indexName == null || indexName.isEmpty()) {
+      return toJson(request);
+    }
+    try {
+      JsonNode node = OBJECT_MAPPER.valueToTree(request);
+      if (node instanceof ObjectNode) {
+        ((ObjectNode) node).put("index_name", indexName);
+        return OBJECT_MAPPER.writeValueAsString(node);
+      }
+      return OBJECT_MAPPER.writeValueAsString(request);
     } catch (JsonProcessingException e) {
       throw new RuntimeException("Failed to serialize request to JSON", e);
     }
@@ -757,6 +818,8 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
       Map<String, String> properties, DynamicContextProvider contextProvider);
 
   private native void releaseNative(long handle);
+
+  private native long cloneClientNative(long handle);
 
   private native String namespaceIdNative(long handle);
 
@@ -850,6 +913,12 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
   private native String deleteTableTagNative(long handle, String requestJson);
 
   private native String updateTableTagNative(long handle, String requestJson);
+
+  private native String createTableBranchNative(long handle, String requestJson);
+
+  private native String listTableBranchesNative(long handle, String requestJson);
+
+  private native String deleteTableBranchNative(long handle, String requestJson);
 
   private native String createMaterializedViewNative(long handle, String requestJson);
 

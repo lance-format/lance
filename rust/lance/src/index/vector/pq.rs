@@ -7,10 +7,7 @@ use lance_index::scalar::RowAddrTranslatorRef;
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::{
-    array::{ArrayData, make_array},
-    compute::concat,
-};
+use arrow::array::{ArrayData, make_array};
 use arrow_array::types::UInt64Type;
 use arrow_array::{
     Array, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array,
@@ -24,15 +21,15 @@ use arrow_select::take::take;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_arrow::{BufferExt, DataTypeExt, FixedSizeListArrayExt};
+use lance_core::ROW_ID_FIELD;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_core::{ROW_ID, ROW_ID_FIELD};
 use lance_derive::async_trait;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::MetricsCollector;
 use lance_index::vector::ivf::storage::IvfModel;
-use lance_index::vector::pq::storage::{ProductQuantizationStorage, transpose};
+use lance_index::vector::pq::storage::transpose;
 use lance_index::vector::quantizer::{Quantization, QuantizationType, Quantizer};
 use lance_index::vector::v3::subindex::SubIndexType;
 use lance_index::{
@@ -269,7 +266,7 @@ impl PQIndex {
             .iter()
             .skip(vec_idx)
             .step_by(num_vectors)
-            .cloned()
+            .copied()
             .collect()
     }
 }
@@ -629,6 +626,7 @@ pub async fn build_pq_model(
     params: &PQBuildParams,
     ivf: Option<&IvfModel>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("PQ training")?;
     build_pq_model_in_fragments(dataset, column, dim, metric_type, params, ivf, None).await
 }
 
@@ -641,6 +639,7 @@ pub async fn build_pq_model_in_fragments(
     ivf: Option<&IvfModel>,
     fragment_ids: Option<&[u32]>,
 ) -> Result<ProductQuantizer> {
+    lance_index::resources::admission::check_unscoped_index_build("fragment PQ training")?;
     reject_hamming_metric("PQ", metric_type)?;
 
     if let Some(codebook) = &params.codebook {
@@ -747,35 +746,6 @@ pub async fn build_pq_model_in_fragments(
     info!("Trained PQ in: {} seconds", start.elapsed().as_secs_f32());
     Ok(pq)
 }
-
-pub(crate) fn build_pq_storage(
-    distance_type: DistanceType,
-    row_ids: Arc<dyn Array>,
-    code_array: Vec<Arc<dyn Array>>,
-    pq: ProductQuantizer,
-) -> Result<ProductQuantizationStorage> {
-    let pq_arrs = code_array.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
-    let pq_column = concat(&pq_arrs)?;
-    std::mem::drop(code_array);
-
-    let pq_batch = RecordBatch::try_from_iter_with_nullable(vec![
-        (ROW_ID, row_ids, true),
-        (pq.column(), pq_column, false),
-    ])?;
-    let pq_store = ProductQuantizationStorage::new(
-        pq.codebook.clone(),
-        pq_batch,
-        pq.num_bits,
-        pq.code_dim(),
-        pq.dimension,
-        distance_type,
-        false,
-        // TODO: support auto-remap with frag_reuse_index for HNSW
-        None,
-    )?;
-
-    Ok(pq_store)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,13 +759,14 @@ mod tests {
     use arrow_array::types::{Int64Type, UInt8Type};
     use arrow_schema::{Field, Schema};
     use futures::TryStreamExt;
+    use lance_core::ROW_ID;
     use lance_core::utils::tempfile::{TempDir, TempObjFile, TempStrDir};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_io::traits::Writer;
     use lance_io::utils::{read_last_block, read_metadata_offset, read_version};
     use lance_linalg::kernels::normalize_fsl;
     use lance_table::format::IndexMetadata;
-    use object_store::path::Path;
     use tokio::io::AsyncWriteExt;
     use uuid::Uuid;
 
@@ -818,12 +789,9 @@ mod tests {
     const DIM: usize = 128;
 
     #[tokio::test]
-    async fn empty_legacy_ivf_pq_partition_does_not_read_object_store() {
-        let object_store = ObjectStore::memory();
-        let reader = object_store
-            .open(&Path::from("missing-index"))
-            .await
-            .unwrap();
+    async fn empty_legacy_ivf_pq_partition_does_not_read_storage() {
+        let storage = Storage::memory();
+        let reader = storage.open(&Path::from("missing-index")).await.unwrap();
         let codebook_values = Float32Array::from_iter_values((0..256).map(|value| value as f32));
         let codebook = FixedSizeListArray::try_new_from_values(codebook_values, 1).unwrap();
         let index = PQIndex::new(
@@ -840,14 +808,14 @@ mod tests {
     #[tokio::test]
     async fn legacy_index_values_are_read_from_the_requested_offset() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let mut writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let mut writer = storage.create(&path).await.unwrap();
         writer.write_all(&[0xFF]).await.unwrap();
         writer.write_all(&11_u64.to_le_bytes()).await.unwrap();
         writer.write_all(&12_u64.to_le_bytes()).await.unwrap();
         Writer::shutdown(writer.as_mut()).await.unwrap();
 
-        let reader = object_store.open(&path).await.unwrap();
+        let reader = storage.open(&path).await.unwrap();
         let values = read_legacy_index_values(reader.as_ref(), &DataType::UInt64, 1, 2)
             .await
             .unwrap();
@@ -1163,7 +1131,7 @@ mod tests {
             .indices_dir()
             .join(segment.uuid.to_string())
             .join(INDEX_FILE_NAME);
-        let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+        let reader = dataset.table_state.storage.open(&path).await.unwrap();
         read_last_block(reader.as_ref()).await.unwrap()
     }
 
@@ -1572,8 +1540,8 @@ mod tests {
     #[tokio::test]
     async fn test_legacy_4bit_odd_sub_vector_page_keeps_one_byte_per_code() {
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let mut writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let mut writer = storage.create(&path).await.unwrap();
         writer.write_all(&[1, 2, 3, 4, 5, 6]).await.unwrap();
         writer.write_all(&11_u64.to_le_bytes()).await.unwrap();
         writer.write_all(&12_u64.to_le_bytes()).await.unwrap();
@@ -1589,7 +1557,7 @@ mod tests {
             MetricType::L2,
             None,
         );
-        let reader = object_store.open(&path).await.unwrap();
+        let reader = storage.open(&path).await.unwrap();
         let page = index.load(reader.into(), 0, 2).await.unwrap();
 
         assert_eq!(page.row_ids().copied().collect::<Vec<_>>(), vec![11, 12]);
@@ -1661,7 +1629,7 @@ mod tests {
         fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
             row_ids
                 .filter(|&row_id| self.row_ids.contains(row_id))
-                .cloned()
+                .copied()
                 .collect()
         }
     }

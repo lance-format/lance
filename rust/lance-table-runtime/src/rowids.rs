@@ -10,10 +10,11 @@ mod validate;
 
 use std::sync::Arc;
 
-use futures::{StreamExt, TryFutureExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::cache::LanceCache;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
+use lance_io::scheduler::ScanScheduler;
 use lance_table::format::{
     Fragment, InlineRowIds, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
     ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta, RowDatasetVersionSequence,
@@ -31,9 +32,10 @@ use crate::fragment::FragmentReadContext;
 use crate::io::deletion::read_table_deletion_file;
 
 #[doc(hidden)]
-pub use capture::{CapturedRowIds, make_rowid_capture_stream};
+pub use capture::{CapturedRowIds, capture_unordered_rowids, make_rowid_capture_stream};
 #[doc(hidden)]
 pub use spill::lineage_field;
+pub(crate) use spill::open_spilled_column;
 #[doc(hidden)]
 pub use spill::write::{
     CarriedRowLineage, DEFAULT_INLINE_ROW_LINEAGE_MAX_BYTES,
@@ -85,13 +87,34 @@ pub async fn load_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<Arc<RowIdSequence>> {
+    load_row_id_sequence_from_context_with_scheduler(ctx, fragment, None).await
+}
+
+async fn load_row_id_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Arc<RowIdSequence>> {
     let key = row_id_sequence_key(ctx, fragment)?;
     if let RowIdMeta::Inline(ids) = key.sequence.row_id_meta {
         return load_inline_row_ids(&ctx.storage().metadata_cache, fragment.id, ids).await;
     }
     ctx.storage()
         .metadata_cache
-        .get_or_insert_with_key(key, || read_row_id_sequence_from_context(ctx, fragment))
+        .get_or_insert_with_key(key, || {
+            read_row_id_sequence_from_context_with_scheduler(ctx, fragment, scheduler)
+        })
+        .await
+}
+
+/// Load a row id sequence from the fragment's metadata and table files,
+/// reusing `scheduler` on cache miss when the sequence is spilled.
+pub(crate) async fn load_row_id_sequence_with_scheduler(
+    table: &Table,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Arc<RowIdSequence>> {
+    load_row_id_sequence_from_context_with_scheduler(&table.read_context(), fragment, scheduler)
         .await
 }
 
@@ -123,10 +146,23 @@ async fn read_row_id_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
 ) -> Result<RowIdSequence> {
+    read_row_id_sequence_from_context_with_scheduler(ctx, fragment, None).await
+}
+
+async fn read_row_id_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<RowIdSequence> {
     match &fragment.row_id_meta {
         None => Err(Error::internal("Missing row id meta")),
         Some(RowIdMeta::Inline(data)) => read_row_ids(data),
-        Some(RowIdMeta::Column) => read_spilled_row_ids_from_context(ctx, fragment).await,
+        Some(RowIdMeta::Column) => {
+            spill::read_spilled_column(ctx, fragment, ROW_ID_FIELD_ID, scheduler)
+                .boxed()
+                .await
+                .map(spill::DecodedLineage::into_row_ids)
+        }
     }
 }
 
@@ -176,12 +212,102 @@ impl RowVersionKind {
     }
 }
 
+fn spilled_version_sequence_key<'a>(
+    ctx: &FragmentReadContext,
+    fragment: &'a Fragment,
+    kind: RowVersionKind,
+) -> Result<RowVersionSequenceKey<'a>> {
+    let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
+        Error::corrupt_file(
+            ctx.storage().base.clone(),
+            format!(
+                "fragment {} marks its {kind:?} versions as spilled but none of its \
+                 data files carries field {}",
+                fragment.id,
+                kind.field_id()
+            ),
+        )
+    })?;
+    Ok(RowVersionSequenceKey {
+        fragment_id: fragment.id,
+        field_id: kind.field_id(),
+        data_file,
+    })
+}
+
+/// The cached whole sequence of a spilled system column, when already resident.
+#[derive(Clone, Debug)]
+pub(crate) enum SpilledColumnValues {
+    RowIds(Arc<RowIdSequence>),
+    Versions(Arc<RowDatasetVersionSequence>),
+}
+
+pub(crate) async fn cached_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<Option<SpilledColumnValues>> {
+    let cache = &ctx.storage().metadata_cache;
+    if field_id == ROW_ID_FIELD_ID {
+        return Ok(cache
+            .get_with_key(&row_id_sequence_key(ctx, fragment)?)
+            .await
+            .map(SpilledColumnValues::RowIds));
+    }
+    let kind = spilled_version_kind(field_id)?;
+    Ok(cache
+        .get_with_key(&spilled_version_sequence_key(ctx, fragment, kind)?)
+        .await
+        .map(SpilledColumnValues::Versions))
+}
+
+pub(crate) async fn load_whole_spilled_column(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    field_id: i32,
+) -> Result<SpilledColumnValues> {
+    if field_id == ROW_ID_FIELD_ID {
+        return load_row_id_sequence_from_context(ctx, fragment)
+            .await
+            .map(SpilledColumnValues::RowIds);
+    }
+    let kind = spilled_version_kind(field_id)?;
+    load_row_version_sequence_from_context(ctx, fragment, kind)
+        .await?
+        .map(SpilledColumnValues::Versions)
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "fragment {} has no versions for spilled lineage column {field_id}",
+                fragment.id
+            ))
+        })
+}
+
+fn spilled_version_kind(field_id: i32) -> Result<RowVersionKind> {
+    match field_id {
+        ROW_CREATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::CreatedAt),
+        ROW_LAST_UPDATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::LastUpdatedAt),
+        _ => Err(Error::internal(format!(
+            "unknown spilled lineage column {field_id}"
+        ))),
+    }
+}
+
 /// Load one of `fragment`'s per-row version sequences using a commit-free
 /// [`FragmentReadContext`].
 pub async fn load_row_version_sequence_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
     kind: RowVersionKind,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    load_row_version_sequence_from_context_with_scheduler(ctx, fragment, kind, None).await
+}
+
+async fn load_row_version_sequence_from_context_with_scheduler(
+    ctx: &FragmentReadContext,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+    scheduler: Option<Arc<ScanScheduler>>,
 ) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
     if !ctx.uses_stable_row_ids() {
         return Err(Error::invalid_input(format!(
@@ -194,26 +320,17 @@ pub async fn load_row_version_sequence_from_context(
     };
     match meta {
         RowDatasetVersionMeta::Column => {
-            let data_file = fragment.row_lineage_file(kind.field_id())?.ok_or_else(|| {
-                Error::corrupt_file(
-                    ctx.storage().base.clone(),
-                    format!(
-                        "fragment {} marks its {kind:?} versions as spilled but none of its \
-                         data files carries field {}",
-                        fragment.id,
-                        kind.field_id()
-                    ),
-                )
-            })?;
-            let key = RowVersionSequenceKey {
-                fragment_id: fragment.id,
-                field_id: kind.field_id(),
-                data_file,
-            };
+            let key = spilled_version_sequence_key(ctx, fragment, kind)?;
             ctx.storage()
                 .metadata_cache
-                .get_or_insert_with_key(key, || {
-                    read_spilled_versions_from_context(ctx, fragment, kind.field_id())
+                .get_or_insert_with_key(key, || async {
+                    let versions =
+                        spill::read_spilled_column(ctx, fragment, kind.field_id(), scheduler)
+                            .boxed()
+                            .await?;
+                    Ok(RowDatasetVersionSequence::from_versions(
+                        &versions.into_raw(),
+                    ))
                 })
                 .await
                 .map(Some)
@@ -222,6 +339,23 @@ pub async fn load_row_version_sequence_from_context(
             .load_sequence()
             .map(|sequence| Some(Arc::new(sequence))),
     }
+}
+
+/// Load one of `fragment`'s per-row version sequences, reusing `scheduler` on
+/// cache miss when the sequence is spilled.
+pub(crate) async fn load_row_version_sequence_with_scheduler(
+    table: &Table,
+    fragment: &Fragment,
+    kind: RowVersionKind,
+    scheduler: Option<Arc<ScanScheduler>>,
+) -> Result<Option<Arc<RowDatasetVersionSequence>>> {
+    load_row_version_sequence_from_context_with_scheduler(
+        &table.read_context(),
+        fragment,
+        kind,
+        scheduler,
+    )
+    .await
 }
 
 /// Load one of `fragment`'s per-row version sequences, wherever it is stored.
@@ -259,7 +393,7 @@ pub async fn load_spilled_row_lineage<'a>(
         }
     }
     let loaded: SpilledRowLineage = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
     Ok(Arc::new(loaded))
@@ -357,7 +491,7 @@ async fn load_row_id_index_for_fragments(
         loads.push(read_row_id_sequence_for_index(table, fragment).map_ok(Arc::new));
     }
     let sequences: Vec<Arc<RowIdSequence>> = futures::stream::iter(loads)
-        .buffered(table.state.object_store.io_parallelism())
+        .buffered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
 
@@ -390,7 +524,7 @@ async fn load_row_id_index_for_fragments(
         });
     }
     let fragment_indices: Vec<FragmentRowIdIndex> = futures::stream::iter(loads)
-        .buffer_unordered(table.state.object_store.io_parallelism())
+        .buffer_unordered(table.state.storage.io_parallelism())
         .try_collect()
         .await?;
     RowIdIndex::new(&fragment_indices)

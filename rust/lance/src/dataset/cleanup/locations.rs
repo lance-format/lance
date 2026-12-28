@@ -10,9 +10,9 @@ use crate::dataset::blob::data_file_key_from_path;
 use crate::dataset::refs::normalize_branch;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry, uri_to_url};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageRegistry, uri_to_url};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(unix)]
@@ -29,7 +29,7 @@ pub(super) fn remove_prefix(path: &Path, prefix: &Path) -> Path {
     Path::from_iter(relative_parts.unwrap())
 }
 
-pub(super) fn is_local_scheme(scheme: &str) -> bool {
+pub(in crate::dataset) fn is_local_scheme(scheme: &str) -> bool {
     matches!(
         scheme,
         "file" | "file-object-store" | "file+uring" | "file+direct"
@@ -60,8 +60,8 @@ pub(super) fn relative_local_data_path(
 /// Whether `uri` may refer to `base`.
 /// Unknown locations match so cleanup does not delete live files.
 pub(super) fn may_be_same_location(
-    registry: &ObjectStoreRegistry,
-    store: &ObjectStore,
+    registry: &StorageRegistry,
+    store: &Storage,
     storage_options: Option<&HashMap<String, String>>,
     uri: &str,
     base: &Path,
@@ -76,7 +76,7 @@ pub(super) fn may_be_same_location(
         return true;
     };
     // The prefix includes the base's storage options, including the Azure account.
-    let same_store = match registry.calculate_object_store_prefix(uri, storage_options) {
+    let same_store = match registry.calculate_storage_prefix(uri, storage_options) {
         Ok(prefix) => {
             crate::dataset::blob::may_be_same_store(registry, store, url.scheme(), &prefix)
         }
@@ -91,10 +91,8 @@ pub(super) fn may_be_same_location(
     if path == *base {
         return true;
     }
-    let local = object_store::local::LocalFileSystem::new();
     let identify = |path: &Path| {
-        local
-            .path_to_filesystem(path)
+        lance_io::local::path_to_filesystem(path)
             .ok()
             .and_then(|path| directory_identity(&path))
     };
@@ -115,13 +113,30 @@ fn directory_identity(path: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+/// Where [`BaseDataReferences::record_data_file`] records the paths a data file keeps.
+pub(super) trait DataFileSink {
+    fn data_path(&mut self, path: Path, size: u64);
+    fn sidecar_owner(&mut self, path: Path);
+}
+
+impl DataFileSink for ReferencedFiles {
+    fn data_path(&mut self, path: Path, size: u64) {
+        let known = self.data_paths.entry(path).or_default();
+        *known = (*known).max(size);
+    }
+
+    fn sidecar_owner(&mut self, path: Path) {
+        self.sidecar_owners.insert(path);
+    }
+}
+
 impl BaseDataReferences {
     pub(super) fn record_data_file(
         &self,
-        referenced: &mut ReferencedFiles,
+        referenced: &mut impl DataFileSink,
         file: &DataFile,
         directory: &Path,
-        listing_store: &ObjectStore,
+        listing_store: &Storage,
     ) -> Result<()> {
         let file_store = file
             .base_id
@@ -146,14 +161,14 @@ impl BaseDataReferences {
             path.extend(relative.parts());
             Ok::<_, Error>(path)
         };
-        referenced.data_paths.insert(path_in_listing(&file.path)?);
+        let path = path_in_listing(&file.path)?;
+        let size = file.file_size_bytes.get().map_or(0, |n| n.get());
+        referenced.data_path(path, size);
         if file.path.contains('/') {
             // Sidecars use the data file's basename under the base data
             // directory, including when the Lance file is in a subdirectory.
             let stem = data_file_key_from_path(&file.path);
-            referenced
-                .sidecar_owners
-                .insert(path_in_listing(&format!("{stem}.lance"))?);
+            referenced.sidecar_owner(path_in_listing(&format!("{stem}.lance"))?);
         }
         Ok(())
     }
@@ -162,7 +177,7 @@ impl BaseDataReferences {
 impl ReferencedFiles {
     pub(super) fn sidecar_directories(&self, base: &Path) -> Result<HashSet<Path>> {
         self.data_paths
-            .iter()
+            .keys()
             .chain(&self.sidecar_owners)
             .filter_map(|path| path.as_ref().strip_suffix(".lance"))
             .map(|path| Ok(Path::parse(format!("{base}/{path}"))?))
@@ -179,7 +194,7 @@ impl<'a> CleanupTask<'a> {
         retained: bool,
     ) -> Result<BaseDataReferences> {
         let registry = self.dataset.session.store_registry();
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         let primary_data_dir = self.dataset.data_dir();
         let mut references = BaseDataReferences::default();
         if manifest.base_paths.is_empty() {
@@ -237,7 +252,7 @@ impl<'a> CleanupTask<'a> {
                     continue;
                 };
                 // An older or branch manifest can assign this ID to a different directory.
-                let base_store = snapshot.object_store(Some(id)).await?;
+                let base_store = snapshot.storage(Some(id)).await?;
                 let Some(directory) = base_store.canonicalize_local_path(&data_dir).await? else {
                     references.skip_local_data_gc |= retained;
                     continue;
@@ -261,7 +276,7 @@ impl<'a> CleanupTask<'a> {
             } else {
                 let params = self.dataset.store_params_for_base(Some(base));
                 let prefix = registry
-                    .calculate_object_store_prefix(&base.path, params.storage_options())
+                    .calculate_storage_prefix(&base.path, params.storage_options())
                     .ok();
                 let may_share_store = prefix.as_ref() == Some(&store.store_prefix)
                     || (retained
@@ -280,7 +295,7 @@ impl<'a> CleanupTask<'a> {
                     let relative = Path::from_iter(std::iter::once("data".into()).chain(parts));
                     references.directories.insert(id, relative);
                     if bases_with_nested_paths.contains(id) {
-                        let base_store = snapshot.object_store(Some(id)).await?;
+                        let base_store = snapshot.storage(Some(id)).await?;
                         if base_store.uses_opendal_path_encoding()
                             != store.uses_opendal_path_encoding()
                         {
@@ -322,12 +337,12 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         canonical_dir: &std::path::Path,
     ) -> Result<Option<HashSet<PathBuf>>> {
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         let base = &self.dataset.table_state.base;
         let full_paths = inspection
             .referenced_files
             .data_paths
-            .iter()
+            .keys()
             .map(|path| {
                 (
                     Arc::clone(store),
@@ -369,7 +384,7 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         canonical_dir: &std::path::Path,
     ) -> Result<HashSet<PathBuf>> {
-        let store = &self.dataset.table_state.object_store;
+        let store = &self.dataset.table_state.storage;
         let primary_dirs = inspection
             .referenced_files
             .sidecar_directories(&self.dataset.table_state.base)?;
@@ -416,7 +431,7 @@ impl<'a> CleanupTask<'a> {
             by_lineage
                 || may_be_same_location(
                     &registry,
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     base_params.storage_options(),
                     &base.path,
                     &self.dataset.table_state.base,

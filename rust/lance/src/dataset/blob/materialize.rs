@@ -36,3 +36,26 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
     }
     .boxed()
 }
+
+/// Materializes the parts of one logical batch under a single admission; see
+/// [`runtime::materialize_blob_v2_binary_batches_with_admission`].
+pub fn materialize_blob_v2_binary_batches_with_admission<'a>(
+    dataset: &'a Arc<Dataset>,
+    output_schema: &'a Schema,
+    batches: Vec<RecordBatch>,
+    context: &'a Arc<BlobMaterializationContext>,
+    admission: BlobMaterializationAdmission,
+) -> BoxFuture<'a, Result<Vec<MaterializedBlobBatch>>> {
+    async move {
+        let table = dataset.table_view().to_table();
+        runtime::materialize_blob_v2_binary_batches_with_admission(
+            &table,
+            output_schema,
+            batches,
+            context,
+            admission,
+        )
+        .await
+    }
+    .boxed()
+}

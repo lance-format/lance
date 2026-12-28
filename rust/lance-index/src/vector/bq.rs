@@ -31,7 +31,10 @@ pub(crate) mod resident;
 pub mod rotation;
 pub(crate) mod row_addresses;
 pub mod scan_stats;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 mod sign_unpack;
 pub mod storage;
 pub mod transform;

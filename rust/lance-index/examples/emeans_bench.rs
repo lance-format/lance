@@ -246,6 +246,7 @@ fn read_bvecs(path: &PathBuf, rows: usize, projection: Option<&Projection>) -> (
 
 /// User plus system CPU time of this process, in seconds. Includes the time
 /// idle rayon threads spin while looking for work.
+#[cfg(unix)]
 fn process_cpu_secs() -> f64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `usage` is a valid, writable `rusage` for getrusage to fill.
@@ -253,6 +254,12 @@ fn process_cpu_secs() -> f64 {
     assert_eq!(ret, 0, "getrusage failed");
     let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
     secs(usage.ru_utime) + secs(usage.ru_stime)
+}
+
+/// `getrusage` is Unix-only, so CPU time is not measured elsewhere.
+#[cfg(not(unix))]
+fn process_cpu_secs() -> f64 {
+    0.0
 }
 
 /// Squared L2 distance of every vector to its nearest centroid.

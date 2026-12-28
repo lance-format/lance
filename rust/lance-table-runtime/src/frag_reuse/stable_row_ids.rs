@@ -31,18 +31,11 @@ pub fn apply_frag_reuse_with_stable_row_ids_flag(
 pub fn validate_stable_row_id_fri_shape(
     manifest: &Manifest,
     indices: &[IndexMetadata],
-    is_supported: bool,
 ) -> Result<bool> {
     if !has_frag_reuse_with_stable_row_ids(manifest, indices) {
         return Ok(false);
     }
     let version = manifest.version;
-    if !is_supported {
-        return Err(Error::not_supported(format!(
-            "Cannot commit version {version}: the dataset uses stable row IDs and carries a \
-             fragment reuse index, which this build of Lance does not support"
-        )));
-    }
     let frag_reuse_entries: Vec<_> = indices
         .iter()
         .filter(|index| is_frag_reuse_index_entry(index))
@@ -68,20 +61,12 @@ pub fn validate_stable_row_id_fri_shape(
     Ok(true)
 }
 
-/// Check the format and build constraints before recording a compaction
+/// Check the format constraints before recording a compaction
 /// on a stable-row-ID table. User index compatibility is checked separately.
 pub fn validate_stable_row_id_recording_format(
     manifest: &Manifest,
     indices: &[IndexMetadata],
-    is_supported: bool,
 ) -> Result<()> {
-    if !is_supported {
-        return Err(Error::not_supported(
-            "Cannot compact with defer_index_remap: the dataset uses stable row IDs, and \
-             recording their row-address moves in a fragment reuse index is not supported by \
-             this build of Lance",
-        ));
-    }
     // The tagged-history flag is sticky, so it can outlive a trim and a
     // migration to stable row ids.
     let frag_reuse_entry = indices

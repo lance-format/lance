@@ -56,6 +56,32 @@ The manifest also has a `config` map for table-level configuration. Keys prefixe
 to recognize and honor them. See the [Table Config Specification](table_config.md) for
 the full list of known `lance.` configuration keys and their meanings.
 
+### Table UUID
+
+`table_uuid` is an optional, persistent identifier for a table, independent of its
+location and version.
+
+Table UUIDs are opt-in at creation. When enabled, writers must generate a new random
+UUID for the first committed manifest. The nil UUID is invalid. Readers must accept
+any non-nil UUID.
+
+The manifest must contain `table_uuid` if and only if the [writer flag](versioning.md)
+`FLAG_TABLE_UUID` is set. Bit 26 of `reader_feature_flags` must be clear.
+
+All subsequent versions and branches must preserve the UUID or its absence.
+Shallow and deep clones inherit whether the feature is enabled. Each enabled clone
+must generate its own random UUID.
+
+If a writer observes that the latest manifest's `table_uuid` differs from that of
+the version the transaction read, including when exactly one is absent, it must
+reject the commit.
+
+A restore must preserve the current table's UUID or its absence. It must fail
+if the target has a UUID and the current table has a different UUID or none. Otherwise a manifest left by a previous table at the same location could be restored under the new table's identity.
+
+Two absent UUIDs do not establish table identity.
+This specification does not yet define how to add a UUID to an existing table.
+
 ## Schema & Fields
 
 The schema of the table is written as a series of fields, plus a schema metadata map.

@@ -233,11 +233,19 @@ async fn prefilter_union_metadata_roundtrip(
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].schema(), format.schema().clone());
     let (result, evaluated) = IndexExprResult::deserialize(&batches[0]).unwrap();
-    assert_eq!(result.domain, MaskDomain::RowId);
+    // The `missing` child emits row ids, so with one the union joins it in
+    // that domain. Without one the scalar mask keeps its row addresses.
+    let rows = if stable_row_ids && !has_missing {
+        assert_eq!(result.domain, MaskDomain::RowAddress);
+        addrs
+    } else {
+        assert_eq!(result.domain, MaskDomain::RowId);
+        ids
+    };
     let mut expected = if empty_scope {
         vec![]
     } else {
-        vec![ids[4], ids[5]]
+        vec![rows[4], rows[5]]
     };
     if has_missing {
         expected.push(ids[7]);
@@ -850,13 +858,22 @@ mod scanner_components {
         assert_eq!(coverage, [1].into_iter().collect());
         let mut oracle = dataset.scan();
         oracle.with_fragments(vec![dataset.fragments()[1].clone()]);
-        oracle.use_scalar_index(false).with_row_id();
+        // Without a `missing` child the union reports the addresses its
+        // scalar index produced, so the oracle is read in the same domain.
+        let identity = match result.domain {
+            MaskDomain::RowAddress => ROW_ADDR,
+            MaskDomain::RowId => ROW_ID,
+        };
+        oracle
+            .use_scalar_index(false)
+            .with_row_id()
+            .with_row_address();
         oracle.filter("i >= 2 AND i < 11").unwrap();
-        oracle.project(&[ROW_ID]).unwrap();
+        oracle.project(&[identity]).unwrap();
         let oracle = oracle.try_into_batch().await.unwrap();
         assert_eq!(
             result.upper,
-            RowAddrMask::from_allowed(ids_by(&[oracle], ROW_ID).into_iter().collect())
+            RowAddrMask::from_allowed(ids_by(&[oracle], identity).into_iter().collect())
         );
     }
 }

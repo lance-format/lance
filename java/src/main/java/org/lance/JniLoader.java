@@ -28,7 +28,7 @@ public class JniLoader {
 
   static native void initLanceLogger();
 
-  /** Init rust logger, which can be controlled by env `export LANCE_LOG=debug` */
+  // Init rust logger, which can be controlled by env `export LANCE_LOG=debug`
   static {
     initLanceLogger();
   }

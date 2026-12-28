@@ -23,8 +23,7 @@ use futures::stream;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_derive::async_trait;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
-use lance_table::format::Fragment;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use tokio::join;
 use tracing::Instrument;
@@ -273,15 +272,7 @@ impl DatasetPreFilter {
         filter: Option<Box<dyn FilterLoader>>,
     ) -> Self {
         let filter = filter.map(|filter| filter.load().in_current_span().boxed());
-        Self::new_with_filter_future(dataset, indices, filter)
-    }
-
-    pub(crate) fn new_with_filter_future(
-        dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
-        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
-    ) -> Self {
-        Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
+        Self::new_with_filter_future(dataset, indices, filter, false)
     }
 
     /// Create a prefilter carrying only a query predicate (and optional overlay block),
@@ -303,24 +294,25 @@ impl DatasetPreFilter {
         }
     }
 
-    /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
-    /// the caller request a deletion mask keyed by physical row address even
-    /// on a stable-row-id dataset, instead of the stable-row-id allow-list
-    /// [`Self::new_with_filter_future`] would otherwise build.
+    /// `force_address_domain` lets the caller request a deletion mask keyed by
+    /// physical row address even on a stable-row-id dataset, instead of the
+    /// stable-row-id allow list this otherwise builds.
     ///
     /// Most consumers want the stable-row-id mask: it is what
     /// `ScalarIndexExec` et al. translate an address-domain index's own
     /// result into before intersecting (see `row_addr_result_to_row_ids`),
-    /// so the two agree. FTS instead pushes this mask straight into its
-    /// index's own search as a live [`PreFilter`], consulted per physical
-    /// posting before any row-id translation happens -- so for an
-    /// address-domain FTS segment (the only kind a fresh build produces; see
-    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION`) it needs the mask in that same
+    /// so the two agree. FTS and vector searches instead push this mask
+    /// straight into the index's own search as a live [`PreFilter`],
+    /// consulted against a physical posting or a partition's stored rows
+    /// before any row-id translation happens -- so for an address-domain
+    /// segment (the only kind a fresh build produces; see
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION` and
+    /// `VECTOR_ROW_ADDR_DOMAIN_VERSION`) they need the mask in that same
     /// domain, or a row whose stable id coincidentally collides with another
     /// row's physical address (or vice versa) is wrongly admitted or
     /// excluded. A legacy row-id-domain segment still wants the stable-row-id
     /// mask, which is exactly what its own stored values already are.
-    pub(crate) fn new_with_filter_future_in_domain(
+    pub(crate) fn new_with_filter_future(
         dataset: Arc<Dataset>,
         indices: &[IndexMetadata],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -380,20 +372,23 @@ impl DatasetPreFilter {
         !missing_frags.is_empty() || !frags_with_deletion_files.is_empty() || needs_restriction
     }
 
-    fn classify_deletion_and_ownership_state(
-        dataset: &Dataset,
+    fn classify_deletion_and_ownership_state<'a>(
+        dataset: &'a Dataset,
         fragments: &RoaringBitmap,
         restrict_to_fragments: bool,
-    ) -> (Vec<u32>, Vec<u32>, bool) {
+    ) -> (Vec<u32>, Vec<&'a Fragment>, bool) {
         let mut missing_frags = Vec::new();
         let mut frags_with_deletion_files = Vec::new();
-        let frag_map: HashMap<u32, &Fragment> = HashMap::from_iter(
-            dataset
-                .manifest
-                .fragments
+        let view = dataset.table_view();
+        let live_ids = view.current_fragment_bitmap();
+        // Old manifests can repeat IDs. Preserve the last descriptor chosen by
+        // the old prefilter map, without building that map on ordinary tables.
+        let legacy = (live_ids.len() != view.fragments().len() as u64).then(|| {
+            view.fragments()
                 .iter()
-                .map(|frag| (frag.id as u32, frag)),
-        );
+                .map(|f| (f.id as u32, f))
+                .collect::<HashMap<_, _>>()
+        });
         // A retired fragment can be absent from both the current manifest and
         // the index bitmap after coverage pruning. The no-mask fast path is
         // safe only if every allocated fragment is still present and covered.
@@ -403,13 +398,17 @@ impl DatasetPreFilter {
             && (dataset
                 .manifest
                 .max_fragment_id
-                .is_none_or(|max_id| u64::from(max_id) + 1 != frag_map.len() as u64)
-                || frag_map.keys().any(|id| !fragments.contains(*id)));
-        for frag_id in fragments.iter() {
-            let frag = frag_map.get(&frag_id);
+                .is_none_or(|max_id| u64::from(max_id) + 1 != live_ids.len())
+                || !live_ids.is_subset(fragments));
+        let frag_ids: Vec<u32> = fragments.iter().collect();
+        let resolved = match &legacy {
+            Some(by_id) => either::Either::Left(frag_ids.iter().map(|id| by_id.get(id).copied())),
+            None => either::Either::Right(view.find_fragments(&frag_ids)),
+        };
+        for (&frag_id, frag) in frag_ids.iter().zip(resolved) {
             if let Some(frag) = frag {
                 if frag.deletion_file.is_some() {
-                    frags_with_deletion_files.push(frag_id);
+                    frags_with_deletion_files.push(frag);
                 }
             } else {
                 missing_frags.push(frag_id);
@@ -428,9 +427,10 @@ impl DatasetPreFilter {
     /// keeps the restriction in whichever id space the indices actually store,
     /// stable row ids or row addresses, which a fragment-address block list cannot
     /// do.
-    /// `force_address_domain`: see
-    /// [`Self::new_with_filter_future_in_domain`].
-    pub(crate) fn new_restricted_to_fragments_in_domain(
+    ///
+    /// `force_address_domain` has the same meaning as in
+    /// [`Self::new_with_filter_future`].
+    pub(crate) fn new_restricted_to_fragments(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -457,29 +457,20 @@ impl DatasetPreFilter {
     async fn do_create_deletion_mask(
         dataset: Arc<Dataset>,
         missing_frags: Vec<u32>,
-        frags_with_deletion_files: Vec<u32>,
+        frags_with_deletion_files: Vec<Fragment>,
     ) -> Result<Arc<RowAddrMask>> {
-        let fragments = dataset.get_fragments();
-        let frag_map: Arc<HashMap<u32, &FileFragment>> = Arc::new(HashMap::from_iter(
-            fragments.iter().map(|frag| (frag.id() as u32, frag)),
-        ));
-        let frag_id_deletion_vectors = stream::iter(
-            frags_with_deletion_files
-                .iter()
-                .map(|frag_id| (frag_id, frag_map.clone())),
-        )
-        .map(|(frag_id, frag_map)| async move {
-            let frag = frag_map.get(frag_id).unwrap();
-            frag.get_deletion_vector()
-                .await
-                .transpose()
-                .unwrap()
-                .map(|deletion_vector| (*frag_id, RoaringBitmap::from(deletion_vector.as_ref())))
-        })
-        .collect::<Vec<_>>()
-        .await;
-        let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        let mut frag_id_deletion_vectors = stream::iter(frags_with_deletion_files)
+            .map(|metadata| {
+                let frag = FileFragment::new(dataset.clone(), metadata);
+                async move {
+                    let id = frag.id() as u32;
+                    let deletions = frag.get_deletion_vector().await?.ok_or_else(|| {
+                        crate::Error::internal(format!("Missing deletion vector for fragment {id}"))
+                    })?;
+                    Ok::<_, crate::Error>((id, RoaringBitmap::from(deletions.as_ref())))
+                }
+            })
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
 
         let mut deleted_ids = RowAddrTreeMap::new();
         while let Some((id, deletion_vector)) = frag_id_deletion_vectors.try_next().await? {
@@ -517,7 +508,7 @@ impl DatasetPreFilter {
             }
             Ok::<_, crate::Error>((id, live_rows))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -549,7 +540,7 @@ impl DatasetPreFilter {
             const MAX_VISIBILITY_BATCH_FRAGMENTS: usize = 32;
             let batch_limit = dataset_clone
                 .table_state
-                .object_store
+                .storage
                 .as_ref()
                 .io_parallelism()
                 .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);
@@ -699,25 +690,18 @@ impl DatasetPreFilter {
 
     /// Like [`Self::create_deletion_mask`] but also restricts results to the given
     /// `fragments`, blocking any row from a fragment not in the set.
+    ///
+    /// `force_address_domain` has the same meaning as in
+    /// `Self::new_with_filter_future`.
     pub fn create_restricted_deletion_mask(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
+        force_address_domain: bool,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, true, false)
+        Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
     }
 
-    /// [`Self::create_restricted_deletion_mask`] in the row-address domain, for
-    /// a caller matching the mask against physical addresses rather than row
-    /// ids -- the FTS flat arm, whose rows carry `_rowaddr`. Without stable row
-    /// ids the two domains coincide and this is the same mask.
-    pub fn create_restricted_deletion_mask_in_row_addr_domain(
-        dataset: Arc<Dataset>,
-        fragments: RoaringBitmap,
-    ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, true, true)
-    }
-
-    /// `force_address_domain`: see [`Self::new_with_filter_future_in_domain`].
+    /// `force_address_domain`: see [`Self::new_with_filter_future`].
     fn create_deletion_mask_impl(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
@@ -740,6 +724,13 @@ impl DatasetPreFilter {
             };
             Some(Self::do_create_deletion_mask_row_id(dataset, restrict_to).boxed())
         } else {
+            // Carry only the selected descriptors into the address-based loader.
+            // Restricted masks already resolve their entire scope.
+            let frags_with_deletion_files = if restrict_to_fragments {
+                Vec::new()
+            } else {
+                frags_with_deletion_files.into_iter().cloned().collect()
+            };
             // The deletion files, snapshot identity, and fragment scope are immutable.
             Some(
                 async move {
@@ -782,7 +773,7 @@ impl DatasetPreFilter {
         fragments: RoaringBitmap,
         restrict_to_fragments: bool,
         missing_frags: Vec<u32>,
-        frags_with_deletion_files: Vec<u32>,
+        frags_with_deletion_files: Vec<Fragment>,
     ) -> BoxFuture<'static, Result<Arc<RowAddrMask>>> {
         if restrict_to_fragments {
             Self::do_create_restricted_deletion_mask(dataset, fragments).boxed()
@@ -1425,6 +1416,44 @@ mod test {
         }
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn duplicate_prefilter_ids_use_last_descriptor(
+        #[values(false, true)] deleted_last: bool,
+    ) {
+        let batch = BatchGenerator::new()
+            .col(Box::new(IncrementingInt32::new().named("x")))
+            .batch(9);
+        let mut ds = Dataset::write(
+            batch,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.delete("x = 0").await.unwrap();
+        let live = Arc::make_mut(&mut Arc::make_mut(&mut ds.manifest).fragments);
+        assert!(live[0].deletion_file.is_some());
+        live[1] = live[0].clone();
+        live[usize::from(!deleted_last)].deletion_file = None;
+        // [0, 0, 2] contains a gap even though max_id + 1 == fragments.len().
+        let ids = RoaringBitmap::from_iter([0, 2]);
+        let (_, deleted, restricted) =
+            DatasetPreFilter::classify_deletion_and_ownership_state(&ds, &ids, true);
+        assert!(restricted);
+        assert_eq!(deleted.len(), usize::from(deleted_last));
+        let mask = DatasetPreFilter::create_deletion_mask(Arc::new(ds), ids);
+        assert_eq!(mask.is_some(), deleted_last);
+        if let Some(mask) = mask {
+            let mask = mask.await.unwrap();
+            assert!(!mask.selected(0));
+            assert!(mask.selected(1));
+        }
+    }
+
     #[tokio::test]
     async fn test_deletion_mask() {
         let datasets = test_datasets(false).await;
@@ -1526,6 +1555,7 @@ mod test {
             DatasetPreFilter::create_restricted_deletion_mask(
                 datasets.no_deletions.clone(),
                 RoaringBitmap::from_iter(0..3),
+                false,
             )
             .is_none()
         );
@@ -1547,6 +1577,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             Arc::new(dataset),
             RoaringBitmap::from_iter(coverage),
+            false,
         )
         .expect("retired fragments still need filtering")
         .await
@@ -1583,7 +1614,7 @@ mod test {
             let block_mask = block_mask.clone();
             Some(async move { Ok(Arc::new(block_mask)) }.boxed())
         };
-        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        let mut prefilter = DatasetPreFilter::new_restricted_to_fragments(
             datasets.deletions_no_missing_frags,
             RoaringBitmap::from_iter(0..3),
             filter,
@@ -1790,11 +1821,14 @@ mod test {
                 .expect("deletion mask")
                 .await
                 .unwrap();
-        let full_restricted =
-            DatasetPreFilter::create_restricted_deletion_mask(dataset.clone(), all_fragments)
-                .expect("deletion mask")
-                .await
-                .unwrap();
+        let full_restricted = DatasetPreFilter::create_restricted_deletion_mask(
+            dataset.clone(),
+            all_fragments,
+            false,
+        )
+        .expect("deletion mask")
+        .await
+        .unwrap();
         assert!(!Arc::ptr_eq(&full_unrestricted, &cached[0]));
         assert!(!Arc::ptr_eq(&full_restricted, &cached[1]));
         assert!(full_unrestricted.selected(0));
@@ -1835,7 +1869,7 @@ mod test {
     #[tokio::test]
     async fn test_deletions_only_prefilter_shares_mask() {
         let datasets = test_datasets(false).await;
-        let prefilter = DatasetPreFilter::new_restricted_to_fragments_in_domain(
+        let prefilter = DatasetPreFilter::new_restricted_to_fragments(
             datasets.deletions_no_missing_frags.clone(),
             RoaringBitmap::from_iter(0..3),
             None,
@@ -1867,6 +1901,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             ds.clone(),
             RoaringBitmap::from_iter(0..3),
+            false,
         )
         .expect("full-bitmap mask present on stable-row-id dataset with deletions")
         .await
@@ -1879,6 +1914,7 @@ mod test {
         let mask = DatasetPreFilter::create_restricted_deletion_mask(
             ds.clone(),
             RoaringBitmap::from_iter(0..2),
+            false,
         )
         .expect("restricted mask present")
         .await
@@ -1889,11 +1925,14 @@ mod test {
         // Restricted to empty bitmap: every BTREE-returned address is filtered
         // out. Empty allow-list is the correct semantic ("no row's current home
         // is in the restriction").
-        let mask =
-            DatasetPreFilter::create_restricted_deletion_mask(ds.clone(), RoaringBitmap::new())
-                .expect("empty-restriction mask present")
-                .await
-                .unwrap();
+        let mask = DatasetPreFilter::create_restricted_deletion_mask(
+            ds.clone(),
+            RoaringBitmap::new(),
+            false,
+        )
+        .expect("empty-restriction mask present")
+        .await
+        .unwrap();
         assert_eq!(mask.allow_list().and_then(|x| x.len()), Some(0));
     }
 
@@ -1989,5 +2028,82 @@ mod test {
                 "sync helper diverged from DatasetPreFilter::new().is_empty() for {label}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_has_deletion_or_ownership_mask_after_manifest_replacement() {
+        let initial = BatchGenerator::new()
+            .col(Box::new(IncrementingInt32::new().named("x")))
+            .batch(9);
+        let mut old_ds = Dataset::write(
+            initial,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old_ds.fragments().len(), 3);
+
+        let mut new_ds = old_ds.clone();
+        let schema = Arc::new(old_ds.schema().into());
+        let extra = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::Int32Array::from_iter_values(
+                100..104,
+            ))],
+        )
+        .unwrap();
+        new_ds
+            .append(
+                arrow_array::RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        let make_idx = |frags: RoaringBitmap| IndexMetadata {
+            uuid: uuid::Uuid::new_v4(),
+            name: "vec_idx".to_string(),
+            fields: vec![0],
+            covering_fields: vec![],
+            dataset_version: 1,
+            fragment_bitmap: Some(frags),
+            index_details: None,
+            index_version: 0,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+            local_fragment_aliases: Default::default(),
+            minor_version: 0,
+        };
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale ({0,1,2}).
+        old_ds.manifest = new_ds.manifest.clone();
+        let old_coverage = vec![make_idx(RoaringBitmap::from_iter(0..3))];
+        assert!(DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &old_coverage
+        ));
+        assert!(!DatasetPreFilter::new(Arc::new(old_ds.clone()), &old_coverage, None).is_empty());
+
+        let full_coverage = vec![make_idx(RoaringBitmap::from_iter(0..4))];
+        assert!(!DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &full_coverage
+        ));
+
+        // Deleting a row in the appended fragment must also be seen through TableView::find_fragment.
+        new_ds.delete("x = 100").await.unwrap();
+        old_ds.manifest = new_ds.manifest.clone();
+        assert!(DatasetPreFilter::has_deletion_or_ownership_mask(
+            &old_ds,
+            &full_coverage
+        ));
     }
 }

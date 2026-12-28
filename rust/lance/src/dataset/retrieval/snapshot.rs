@@ -19,7 +19,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::dataset::SnapshotIdentity;
-use crate::dataset::rowids::translate_addr_treemap_to_row_ids;
+use crate::dataset::rowids::{DomainMask, translate_addr_treemap_to_row_ids};
 use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
@@ -30,6 +30,7 @@ use crate::index::vector::details::{
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, validate_distance_type_for,
 };
+use crate::index::vector::vector_segments_are_address_domain;
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::{SegmentPreFilter, check_segment_contract, segment_ownership_mask};
 use crate::{Dataset, Error, Result};
@@ -58,14 +59,15 @@ pub struct VectorTargetRequest {
     pub fast_search: bool,
 }
 
-/// An opened vector index segment and its current snapshot's live ownership in
-/// logical row-ID space.
+/// An opened vector index segment and its current snapshot's live ownership,
+/// in whichever identity domain the segment stores.
 pub struct ResolvedVectorSegment {
     pub(crate) dataset: Arc<Dataset>,
     pub(crate) metadata: IndexMetadata,
     pub(crate) index: Arc<dyn VectorIndex>,
-    /// Live rows owned by this segment in logical row-ID space, or `None` when
-    /// the segment has no fragment bitmap and needs no per-segment restriction.
+    /// Live rows owned by this segment, in whichever domain the segment
+    /// stores (see [`segment_ownership_mask`]), or `None` when the segment has
+    /// no fragment bitmap and needs no per-segment restriction.
     pub(crate) ownership_mask: Option<Arc<RowAddrMask>>,
 }
 
@@ -181,6 +183,11 @@ pub struct ResolvedVectorTarget {
     pub dimension: usize,
     /// Row-ID mode of the resolved snapshot.
     pub row_id_mode: RowIdMode,
+    /// Whether these segments store row addresses rather than row ids. The
+    /// masks pushed into their own search are consulted against the
+    /// identifiers the partitions actually store, so they are built in this
+    /// domain; `search_vector_segment` translates the hits back.
+    pub address_domain: bool,
     /// Query contract shared by all opened segments (`None` for flat-only or
     /// empty targets).
     pub contract: Option<VectorQueryContract>,
@@ -241,10 +248,14 @@ impl ResolvedVectorTarget {
 
     /// Build a query-level prefilter bound to this resolved snapshot.
     ///
-    /// Predicate masks supplied in [`MaskDomain::RowAddress`] are translated to
-    /// logical row IDs on stable-row-ID datasets before applying segment
-    /// ownership and stale overlay blocks. Keep the original predicate mask for
-    /// flat replay.
+    /// The mask is built in whichever domain these segments store, because it
+    /// is pushed into the index's own search and consulted against a
+    /// partition's stored rows before anything translates them. A predicate
+    /// mask arrives in the domain `domain` names, so it is translated into the
+    /// segments' domain whenever the two differ -- in either direction, since
+    /// a caller may hand either kind to either kind of segment. The stale
+    /// overlay block, which is always addresses, follows the same rule. Keep
+    /// the original predicate mask for flat replay.
     pub async fn query_prefilter(
         &self,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
@@ -252,38 +263,36 @@ impl ResolvedVectorTarget {
     ) -> Result<VectorPreFilter> {
         let dataset = &self.dataset;
         let stable_row_ids = dataset.manifest.uses_stable_row_ids();
-        let filter = match (filter, domain, stable_row_ids) {
-            (Some(filter), MaskDomain::RowAddress, true) => {
-                let dataset = dataset.clone();
-                Some(
-                    async move {
-                        let mask = filter.await?;
-                        let ids = match mask.as_ref() {
-                            RowAddrMask::AllowList(rows) => RowAddrMask::from_allowed(
-                                translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                            ),
-                            RowAddrMask::BlockList(rows) => RowAddrMask::from_block(
-                                translate_addr_treemap_to_row_ids(&dataset, rows).await?,
-                            ),
-                        };
-                        Ok(Arc::new(ids))
-                    }
-                    .boxed(),
-                )
-            }
-            (filter, _, _) => filter,
+        let translates_to_row_ids = !self.address_domain && stable_row_ids;
+        let target = if self.address_domain {
+            MaskDomain::RowAddress
+        } else {
+            MaskDomain::RowId
         };
+        // Left untranslated, a mask in the other domain is compared with the
+        // rows a partition stores and selects whatever happens to collide:
+        // nothing, for every row past the first fragment.
+        let filter = filter.map(|filter| {
+            let dataset = dataset.clone();
+            async move {
+                let mask = filter.await?;
+                DomainMask { mask, domain }
+                    .into_domain(&dataset, target)
+                    .await
+            }
+            .boxed()
+        });
         let all_segments_owned = !self.segments.is_empty()
             && self
                 .segments
                 .iter()
                 .all(|segment| segment.ownership_mask.is_some());
         let mut prefilter = if let Some(fragments) = &self.requested_fragments {
-            DatasetPreFilter::new_restricted_to_fragments_in_domain(
+            DatasetPreFilter::new_restricted_to_fragments(
                 dataset.clone(),
                 fragments.clone(),
                 filter,
-                false,
+                self.address_domain,
             )
         } else if all_segments_owned {
             // Every segment carries its cached ownership+deletion mask, so
@@ -296,15 +305,15 @@ impl ResolvedVectorTarget {
                 .iter()
                 .map(|segment| segment.metadata.clone())
                 .collect();
-            DatasetPreFilter::new_with_filter_future_in_domain(
+            DatasetPreFilter::new_with_filter_future(
                 dataset.clone(),
                 &indices,
                 filter,
-                false,
+                self.address_domain,
             )
         };
         if let Some(stale) = self.coverage.stale_overlay_addrs() {
-            let stale = if stable_row_ids {
+            let stale = if translates_to_row_ids {
                 translate_addr_treemap_to_row_ids(dataset, stale).await?
             } else {
                 stale.as_ref().clone()
@@ -645,6 +654,9 @@ impl Dataset {
 
         Ok(ResolvedVectorTarget {
             row_id_mode: RowIdMode::of_dataset(self),
+            address_domain: vector_segments_are_address_domain(
+                segments.iter().map(|segment| &segment.metadata),
+            )?,
             dataset,
             column: request.column.clone(),
             segments,

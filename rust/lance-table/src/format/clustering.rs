@@ -102,7 +102,18 @@ impl TryFrom<pb::Clustering> for ClusteringDefinition {
 /// from it; nothing else has to be revisited. Callers that have no such base,
 /// or that want the whole table audited, use [`validate_clustering`].
 pub fn validate_clustering_of(manifest: &Manifest, references: &ChangedReferences) -> Result<()> {
-    let ids = definition_ids(manifest)?;
+    validate_clustering_references(&manifest.clustering, manifest.max_clustering_id, references)
+}
+
+/// Same invariants as [`validate_clustering_of`], taking only the clustering
+/// header fields so callers that do not hold a full [`Manifest`] can reuse the
+/// same validation.
+pub fn validate_clustering_references(
+    clustering: &[ClusteringDefinition],
+    max_clustering_id: u32,
+    references: &ChangedReferences,
+) -> Result<()> {
+    let ids = definition_ids_from_parts(clustering, max_clustering_id)?;
     for (fragment, id) in &references.fragments {
         if !ids.contains(id) {
             return Err(Error::invalid_input(format!(
@@ -162,13 +173,20 @@ impl ChangedReferences {
 /// The definition set and watermark checks, which are O(definitions) and run
 /// on every commit regardless of scope.
 fn definition_ids(manifest: &Manifest) -> Result<HashSet<u32>> {
-    let mut ids = HashSet::with_capacity(manifest.clustering.len());
-    for definition in &manifest.clustering {
+    definition_ids_from_parts(&manifest.clustering, manifest.max_clustering_id)
+}
+
+fn definition_ids_from_parts(
+    clustering: &[ClusteringDefinition],
+    max_clustering_id: u32,
+) -> Result<HashSet<u32>> {
+    let mut ids = HashSet::with_capacity(clustering.len());
+    for definition in clustering {
         definition.validate()?;
-        if definition.id > manifest.max_clustering_id {
+        if definition.id > max_clustering_id {
             return Err(Error::invalid_input(format!(
                 "clustering definition {} is above max_clustering_id {}",
-                definition.id, manifest.max_clustering_id
+                definition.id, max_clustering_id
             )));
         }
         if !ids.insert(definition.id) {

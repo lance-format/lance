@@ -240,6 +240,14 @@ pub trait IndexReader: Send + Sync {
         None
     }
 
+    /// Admit decoder scratch, copies and output in this reader's payload pool.
+    /// The caller must establish the bound before reading. An ordinary reader
+    /// or a reader that cannot preserve the reservation returns `None`.
+    #[doc(hidden)]
+    fn with_decode_budget(&self, _bytes: u64) -> Result<Option<Arc<dyn IndexReader>>> {
+        Ok(None)
+    }
+
     /// Optionally prepare byte reads for one binary value without reading its payload.
     ///
     /// `row` is relative to the named column. `None` requests ordinary decoding;
@@ -401,6 +409,14 @@ pub trait IndexReader: Send + Sync {
             })
             .buffered(batch_readahead.max(1) as usize);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+    /// A copy of this reader whose streams end a batch before its decoded rows
+    /// exceed `bytes`, so batches can be shorter than requested. A single row
+    /// above the limit is a batch of its own.
+    ///
+    /// Returns `None` if this reader cannot limit its batches by size.
+    fn with_batch_size_bytes(&self, _bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        None
     }
     /// Whether the decoder behind this reader splits batches before their i32
     /// offsets overflow.
@@ -595,7 +611,7 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
         name: &str,
         new_name: &str,
         dest_store: &dyn IndexStore,
-        _observer: Option<&dyn lance_io::object_store::CopyObserver>,
+        _observer: Option<&dyn lance_io::storage::CopyObserver>,
     ) -> Result<IndexFile> {
         self.copy_index_file_to(name, new_name, dest_store).await
     }
@@ -767,16 +783,10 @@ pub struct UpdateCriteria {
 
 /// Filter used when merging existing scalar-index rows during update.
 ///
-/// When we are doing an update we have an opportunity (not a requirement) to
-/// prune fragments from the index.  This can happen because the fragment was
-/// deleted or because it was invalidated (the indexed column was modified).
-/// Pruning these rows can lead to a smaller, more efficient index.  However,
-/// we will always subtract these fragments from the result either way so this
-/// is only an optimization opportunity and not a correctness requirement.
-///
-/// Legacy indexes that store row IDs needed to use a less efficient RowAddrTreeMap
-/// for this approach.  As these indexes fade from support we can hopefully remove
-/// this branch.
+/// Pruning entries outside the output coverage saves space. Within retained
+/// fragments, a merge must exclude entries replaced by the training stream.
+/// Once the merged index advances its dataset version, queries no longer mask
+/// the old entries for overlays incorporated by the merge.
 #[derive(Debug, Clone)]
 pub enum OldIndexDataFilter {
     /// Keeps track of which fragments are still valid and which are no longer valid.
@@ -784,8 +794,8 @@ pub enum OldIndexDataFilter {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
     },
-    /// Keep addresses in retained fragments except for deletion-marked positions.
-    /// The exclusion set stores only deleted offsets, not a mapping for every live row.
+    /// Keep addresses in retained fragments except for offsets in `deleted_rows`,
+    /// which include both deletions and rows replaced by overlays.
     RowAddresses {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
@@ -797,6 +807,23 @@ pub enum OldIndexDataFilter {
 }
 
 impl OldIndexDataFilter {
+    /// Whether the allow-list is empty, so the entire source index can be skipped.
+    ///
+    /// ```
+    /// use lance_index_core::scalar::OldIndexDataFilter;
+    ///
+    /// let filter = OldIndexDataFilter::RowIds(Default::default());
+    /// assert!(filter.has_empty_allowlist());
+    /// ```
+    pub fn has_empty_allowlist(&self) -> bool {
+        match self {
+            Self::Fragments { to_keep, .. } | Self::RowAddresses { to_keep, .. } => {
+                to_keep.is_empty()
+            }
+            Self::RowIds(ids) => ids.is_empty(),
+        }
+    }
+
     /// Build a boolean mask that keeps only row IDs selected by this filter.
     pub fn filter_row_ids(&self, row_ids: &UInt64Array) -> BooleanArray {
         match self {
@@ -933,6 +960,23 @@ pub fn lookup_batch(
             Arc::new(UInt64Array::from(rows)),
         ],
     )?)
+}
+
+/// Downcast an [`Arc<dyn ScalarIndex>`] to a concrete [`Arc<T>`] without cloning
+/// `T`, preserving the original `Arc` allocation and any weak references to it.
+///
+/// Returns `Err(index)` with the original handle if the concrete type is not `T`.
+pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
+    index: Arc<dyn ScalarIndex>,
+) -> std::result::Result<Arc<T>, Arc<dyn ScalarIndex>> {
+    if index.as_any().is::<T>() {
+        let any: Arc<dyn std::any::Any + Send + Sync> = index;
+        Ok(any
+            .downcast::<T>()
+            .expect("ScalarIndex concrete type verified via is::<T>()"))
+    } else {
+        Err(index)
+    }
 }
 
 /// A trait for a scalar index, a structure that can determine row ids that satisfy scalar queries
@@ -1113,6 +1157,23 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
     /// update batch. Index types without such a contract may return `None`.
     fn training_data_type(&self) -> Option<DataType> {
         None
+    }
+
+    /// Whether the stored keys are all null, including an index with no keys.
+    ///
+    /// Return `false` when this cannot be established. Wrapper indices can use
+    /// a positive answer to retrain an empty target with a newly inferred type.
+    /// This describes stored keys, without applying dataset deletions.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::ScalarIndex;
+    /// # async fn example(index: &dyn ScalarIndex) -> lance_core::Result<()> {
+    /// let is_all_null = index.is_all_null().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(false)
     }
 
     /// Global `[min, max]` of the indexed column from index metadata, without a

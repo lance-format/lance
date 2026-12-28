@@ -94,6 +94,21 @@ def test_kmeans_cosine_predict_normalizes_queries():
     )
 
 
+@pytest.mark.parametrize("metric_type", ["l2", "cosine", "dot"])
+def test_kmeans_predict_missing_vectors(metric_type):
+    vector_type = pa.list_(pa.float32(), 2)
+    centroids = pa.array([[1, 0], [0, 1]], type=vector_type)
+    model = lance.util.KMeans(2, metric_type=metric_type, centroids=centroids)
+
+    # A missing vector can have valid coordinates in the child array.
+    valid = pa.array([True, True, False, True, True])
+    values = pa.array([0, 1, 1, 0, 0, 1, None, 1, 0, 1], type=pa.float32())
+    vectors = pa.Array.from_buffers(
+        vector_type, 5, [valid.buffers()[1]], children=[values]
+    ).slice(1)
+    assert model.predict(vectors).to_pylist() == [0, None, None, 1]
+
+
 @pytest.mark.parametrize("metric_type", ["l2", "cosine"])
 def test_precomputed_kmeans(metric_type):
     data = np.random.randn(1000, 128).astype(np.float32)

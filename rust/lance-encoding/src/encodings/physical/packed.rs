@@ -175,6 +175,10 @@ impl PackedStructFixedWidthMiniBlockDecompressor {
 }
 
 impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
+    fn allocates_output(&self) -> bool {
+        true
+    }
+
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[LanceBuffer],
@@ -191,42 +195,124 @@ impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
     }
 
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
-        let encoded_data_block = self.array_encoding.decompress(data, num_values)?;
+        self.decompress_range(data, num_values, 0..num_values)
+    }
+
+    fn decompress_range(
+        &self,
+        data: Vec<LanceBuffer>,
+        num_values: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<DataBlock> {
+        if range.start > range.end || range.end > num_values {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "selection {:?} exceeds {} values in packed-struct mini-block chunk",
+                    range, num_values
+                ),
+            ));
+        }
+        let selected_values = range.end - range.start;
+        let selected_usize = usize::try_from(selected_values).map_err(|_| {
+            Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!("packed-struct selection count {selected_values} overflows usize"),
+            )
+        })?;
+
+        let encoded_data_block = self
+            .array_encoding
+            .decompress_range(data, num_values, range)?;
         let DataBlock::FixedWidth(encoded_data_block) = encoded_data_block else {
-            panic!("ValueDecompressor should output FixedWidth DataBlock")
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                "packed-struct inner mini-block decompressor must output FixedWidth DataBlock",
+            ));
         };
 
-        let bytes_per_values = self
-            .bits_per_values
-            .iter()
-            .map(|bits_per_value| *bits_per_value as usize / 8)
-            .collect::<Vec<_>>();
+        if !encoded_data_block.bits_per_value.is_multiple_of(8) {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct row width {} is not byte-aligned",
+                    encoded_data_block.bits_per_value
+                ),
+            ));
+        }
+        let encoded_bytes_per_row = usize::try_from(encoded_data_block.bits_per_value / 8)
+            .map_err(|_| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct row width overflows usize",
+                )
+            })?;
 
-        assert!(encoded_data_block.bits_per_value % 8 == 0);
-        let encoded_bytes_per_row = (encoded_data_block.bits_per_value / 8) as usize;
-
-        // use a prefix_sum vector as a helper to reconstruct to `StructDataBlock`.
-        let mut prefix_sum = vec![0; self.bits_per_values.len()];
-        for i in 0..(self.bits_per_values.len() - 1) {
-            prefix_sum[i + 1] = prefix_sum[i] + bytes_per_values[i];
+        let mut total_child_bytes = 0usize;
+        for &bits_per_value in &self.bits_per_values {
+            if !bits_per_value.is_multiple_of(8) {
+                return Err(Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    format!("packed-struct child width {bits_per_value} is not byte-aligned"),
+                ));
+            }
+            let width = usize::try_from(bits_per_value / 8).map_err(|_| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct child width overflows usize",
+                )
+            })?;
+            total_child_bytes = total_child_bytes.checked_add(width).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct child widths overflow usize",
+                )
+            })?;
+        }
+        if total_child_bytes > encoded_bytes_per_row {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct child widths ({total_child_bytes}B) exceed row width ({encoded_bytes_per_row}B)"
+                ),
+            ));
         }
 
         let bytes = encoded_data_block.data.as_ref();
-        let mut children_data_block = vec![];
-        for i in 0..self.bits_per_values.len() {
-            let child_buf_size = bytes_per_values[i] * num_values as usize;
-            let mut child_buf: Vec<u8> = Vec::with_capacity(child_buf_size);
+        let required_bytes = selected_usize
+            .checked_mul(encoded_bytes_per_row)
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "packed-struct mini-block",
+                    "packed-struct byte length overflows usize",
+                )
+            })?;
+        if bytes.len() < required_bytes {
+            return Err(Error::corrupt_file_named(
+                "packed-struct mini-block",
+                format!(
+                    "packed-struct inner buffer has {} bytes, expected at least {required_bytes}",
+                    bytes.len()
+                ),
+            ));
+        }
 
-            for j in 0..num_values as usize {
-                // the start of the data at this row is `j * encoded_bytes_per_row`, and the offset for this field is `prefix_sum[i]`, this field has length `bytes_per_values[i]`.
-                let start = prefix_sum[i] + (j * encoded_bytes_per_row);
-                child_buf.extend_from_slice(&bytes[start..start + bytes_per_values[i]]);
+        let mut children_data_block = Vec::with_capacity(self.bits_per_values.len());
+        let mut field_offset = 0usize;
+        for &bits_per_value in &self.bits_per_values {
+            let width = (bits_per_value / 8) as usize;
+            let mut child_buf: Vec<u8> = Vec::with_capacity(width * selected_usize);
+
+            for j in 0..selected_usize {
+                let start = field_offset + (j * encoded_bytes_per_row);
+                child_buf.extend_from_slice(&bytes[start..start + width]);
             }
+            field_offset += width;
 
             let child = DataBlock::FixedWidth(FixedWidthDataBlock {
                 data: LanceBuffer::from(child_buf),
-                bits_per_value: self.bits_per_values[i],
-                num_values,
+                bits_per_value,
+                num_values: selected_values,
                 block_info: BlockInfo::default(),
             });
             children_data_block.push(child);
@@ -861,6 +947,26 @@ fn copy_indexed_range_single(
     Ok(LanceBuffer::from(out))
 }
 
+/// Copy `width` non-overlapping bytes from `src` to `dst`, avoiding dynamic `memcpy`
+/// dispatch for common fixed-width scalar sizes.
+///
+/// # Safety
+/// - `src` must be valid for reads of `width` bytes.
+/// - `dst` must be valid for writes of `width` bytes.
+/// - The memory regions `[src, src + width)` and `[dst, dst + width)` must not overlap.
+#[inline(always)]
+unsafe fn copy_fixed_width(src: *const u8, dst: *mut u8, width: usize) {
+    match width {
+        0 => {}
+        1 => *dst = *src,
+        2 => (dst as *mut u16).write_unaligned((src as *const u16).read_unaligned()),
+        4 => (dst as *mut u32).write_unaligned((src as *const u32).read_unaligned()),
+        8 => (dst as *mut u64).write_unaligned((src as *const u64).read_unaligned()),
+        16 => (dst as *mut u128).write_unaligned((src as *const u128).read_unaligned()),
+        _ => std::ptr::copy_nonoverlapping(src, dst, width),
+    }
+}
+
 fn pack_fixed_rows(
     sources: Vec<FixedRowChildSource>,
     num_values: u64,
@@ -917,6 +1023,7 @@ fn pack_fixed_rows(
 
     if all_contiguous {
         let mut slices = Vec::with_capacity(sources.len());
+        let mut width_sum = 0_usize;
         for source in &sources {
             let FixedRowChildSource::Contiguous { data, base, width } = source else {
                 unreachable!("checked all_contiguous");
@@ -933,23 +1040,54 @@ fn pack_fixed_rows(
                     "Packed struct fixed child out of bounds",
                 ));
             }
+            width_sum = width_sum
+                .checked_add(*width)
+                .ok_or_else(|| Error::invalid_input("Packed struct row width overflow"))?;
             slices.push((&raw[*base..end], *width));
+        }
+        if width_sum != row_bytes {
+            return Err(Error::invalid_input(
+                "Packed struct fixed child widths do not match row size",
+            ));
         }
 
         let mut row_data = Vec::with_capacity(total_bytes);
-        // Specialize the common 2-child fixed layout (e.g. Blob v2 inline / single-pack /
-        // dedicated 48B) so the tight loop avoids inner slice iteration overhead.
-        if let &[(d0, w0), (d1, w1)] = slices.as_slice() {
-            for row in 0..n {
-                row_data.extend_from_slice(&d0[row * w0..(row + 1) * w0]);
-                row_data.extend_from_slice(&d1[row * w1..(row + 1) * w1]);
-            }
-        } else {
-            for row in 0..n {
-                for &(data, width) in &slices {
-                    row_data.extend_from_slice(&data[row * width..(row + 1) * width]);
+        // SAFETY:
+        // - `row_data` is freshly allocated with capacity `total_bytes == n * row_bytes`,
+        //   so it cannot overlap with any borrowed input slice in `slices`.
+        // - Each input slice `(d, w)` has verified length `n * w`.
+        // - `width_sum == row_bytes` was verified above, so each iteration advances `dst` by
+        //   exactly `row_bytes` and advances each `src` by exactly `w`.
+        // - After `n` iterations, exactly `n * row_bytes == total_bytes` bytes have been
+        //   initialized in `row_data[..total_bytes]`.
+        unsafe {
+            let mut dst: *mut u8 = row_data.as_mut_ptr();
+            // Specialize the common 2-child fixed layout (e.g. Blob v2 inline / single-pack /
+            // dedicated 48B) so the tight loop avoids inner slice iteration overhead.
+            if let &[(d0, w0), (d1, w1)] = slices.as_slice() {
+                let mut s0 = d0.as_ptr();
+                let mut s1 = d1.as_ptr();
+                for _ in 0..n {
+                    copy_fixed_width(s0, dst, w0);
+                    dst = dst.add(w0);
+                    s0 = s0.add(w0);
+                    copy_fixed_width(s1, dst, w1);
+                    dst = dst.add(w1);
+                    s1 = s1.add(w1);
+                }
+            } else {
+                let mut ptrs: Vec<(*const u8, usize)> =
+                    slices.iter().map(|&(d, w)| (d.as_ptr(), w)).collect();
+                for _ in 0..n {
+                    for (src, width) in &mut ptrs {
+                        let w = *width;
+                        copy_fixed_width(*src, dst, w);
+                        dst = dst.add(w);
+                        *src = src.add(w);
+                    }
                 }
             }
+            row_data.set_len(total_bytes);
         }
         debug_assert_eq!(row_data.len(), total_bytes);
         return Ok(FixedWidthDataBlock {
@@ -4536,5 +4674,200 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn test_packed_struct_miniblock_decompress_range_and_allocates_output() -> Result<()> {
+        let num_values = 64u64;
+        let col0: Vec<u8> = (0..num_values as u8).map(|i| i.wrapping_mul(3)).collect();
+        let col1: Vec<u32> = (0..num_values as u32).map(|i| i * 1000 + 7).collect();
+        let col2: Vec<u64> = (0..num_values).map(|i| i * 1_000_000 + 99).collect();
+
+        let mut struct_block = DataBlock::Struct(StructDataBlock {
+            children: vec![
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(col0.clone()),
+                    bits_per_value: 8,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(col1.clone()),
+                    bits_per_value: 32,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::reinterpret_vec(col2.clone()),
+                    bits_per_value: 64,
+                    num_values,
+                    block_info: BlockInfo::default(),
+                }),
+            ],
+            block_info: BlockInfo::default(),
+            validity: None,
+        });
+        if let DataBlock::Struct(ref mut sb) = struct_block {
+            for child in &mut sb.children {
+                child.compute_stat();
+            }
+        }
+        struct_block.compute_stat();
+        let encoder = PackedStructFixedWidthMiniBlockEncoder::default();
+        let (compressed, encoding) = encoder.compress(
+            MiniBlockCompressionContext::new(0, true, true),
+            struct_block,
+        )?;
+        let Compression::PackedStruct(packed_meta) = encoding.compression.unwrap() else {
+            panic!("expected PackedStruct encoding");
+        };
+        let decompressor = PackedStructFixedWidthMiniBlockDecompressor::new(&packed_meta);
+        assert!(decompressor.allocates_output());
+
+        let chunk = &compressed.chunks[0];
+        let chunk_values = chunk.num_values(0, compressed.num_values);
+        assert_eq!(chunk_values, num_values);
+        let chunk_buf = compressed.data[0].slice_with_length(0, chunk.buffer_sizes[0] as usize);
+        let input_start = chunk_buf.as_ptr() as usize;
+        let input_end = input_start + chunk_buf.len();
+
+        let ranges = [
+            0..0,
+            13..13,
+            num_values..num_values,
+            0..1,
+            27..28,
+            (num_values - 1)..num_values,
+            5..21,
+            0..num_values,
+        ];
+        for r in ranges {
+            let decoded =
+                decompressor.decompress_range(vec![chunk_buf.clone()], num_values, r.clone())?;
+            let DataBlock::Struct(sb) = decoded else {
+                panic!("expected StructDataBlock");
+            };
+            assert_eq!(sb.children.len(), 3);
+            let s = r.start as usize;
+            let e = r.end as usize;
+
+            let expected_slices: [&[u8]; 3] = [
+                &col0[s..e],
+                bytemuck::cast_slice(&col1[s..e]),
+                bytemuck::cast_slice(&col2[s..e]),
+            ];
+            let expected_bits = [8u64, 32, 64];
+            for (idx, child) in sb.children.into_iter().enumerate() {
+                let DataBlock::FixedWidth(fw) = child else {
+                    panic!("expected FixedWidth child");
+                };
+                assert_eq!(fw.bits_per_value, expected_bits[idx]);
+                assert_eq!(fw.num_values, r.end - r.start);
+                assert_eq!(fw.data.as_ref(), expected_slices[idx]);
+                let arrow_buf = fw.data.into_buffer();
+                assert_eq!(arrow_buf.capacity(), arrow_buf.len());
+                if !arrow_buf.is_empty() {
+                    let ptr = arrow_buf.as_ptr() as usize;
+                    assert!(ptr < input_start || ptr >= input_end);
+                }
+            }
+        }
+
+        for bad in [
+            num_values..(num_values + 1),
+            std::ops::Range { start: 10, end: 4 },
+            0..(num_values + 1),
+        ] {
+            let err = decompressor
+                .decompress_range(vec![chunk_buf.clone()], num_values, bad)
+                .unwrap_err();
+            assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_pack_fixed_rows_contiguous_parity() {
+        let reference = |slices: &[(&[u8], usize)], n: usize, row_bytes: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * row_bytes);
+            for row in 0..n {
+                for &(data, width) in slices {
+                    out.extend_from_slice(&data[row * width..(row + 1) * width]);
+                }
+            }
+            out
+        };
+
+        let layouts: &[&[usize]] = &[
+            &[8, 8],
+            &[16, 8],
+            &[16, 32],
+            &[4, 4, 8, 8],
+            &[4, 8, 16, 4, 8, 8],
+            &[4, 4, 4, 4, 4, 4, 4, 4],
+            &[1, 2, 3, 5, 7],
+            &[0, 8, 4],
+        ];
+
+        for widths in layouts {
+            let row_bytes: usize = widths.iter().sum();
+            let total_bits = (row_bytes * 8) as u64;
+            for &n in &[0_usize, 1, 7, 13, 64] {
+                let mut sources = Vec::with_capacity(widths.len());
+                let mut owned = Vec::with_capacity(widths.len());
+                let mut bases = Vec::with_capacity(widths.len());
+                for (i, &w) in widths.iter().enumerate() {
+                    let base = if n > 0 && w > 0 { i % 3 + 1 } else { 0 };
+                    let tail = if n > 0 && w > 0 { 2 } else { 0 };
+                    let raw: Vec<u8> = (0..(base + n * w + tail))
+                        .map(|j| ((j.wrapping_mul(37) + i * 19 + 5) & 0xff) as u8)
+                        .collect();
+                    sources.push(FixedRowChildSource::Contiguous {
+                        data: LanceBuffer::from(raw.clone()),
+                        base,
+                        width: w,
+                    });
+                    bases.push(base);
+                    owned.push(raw);
+                }
+
+                let expected_slices: Vec<(&[u8], usize)> = owned
+                    .iter()
+                    .zip(bases.iter())
+                    .zip(widths.iter())
+                    .map(|((buf, &base), &w)| (&buf[base..base + n * w], w))
+                    .collect();
+                let expected = reference(&expected_slices, n, row_bytes);
+
+                let packed = pack_fixed_rows(sources, n as u64, total_bits, None).unwrap();
+                assert_eq!(packed.num_values, n as u64);
+                assert_eq!(packed.bits_per_value, total_bits);
+                assert_eq!(
+                    packed.data.as_ref(),
+                    expected.as_slice(),
+                    "parity mismatch for widths={widths:?} n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_pack_fixed_rows_width_mismatch_rejected() {
+        let sources = vec![
+            FixedRowChildSource::Contiguous {
+                data: LanceBuffer::from(vec![1_u8; 8]),
+                base: 0,
+                width: 4,
+            },
+            FixedRowChildSource::Contiguous {
+                data: LanceBuffer::from(vec![2_u8; 8]),
+                base: 0,
+                width: 4,
+            },
+        ];
+        // Declared row width is 12 bytes (96 bits), but child widths sum to 8 bytes.
+        let err = pack_fixed_rows(sources, 2, 96, None).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
     }
 }

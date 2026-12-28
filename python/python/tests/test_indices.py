@@ -414,6 +414,20 @@ def test_ivf_centroids_fragment_ids(tmpdir):
     assert np.allclose(second_centroid, 10.0, atol=1e-4)
 
 
+def test_training_counts_distinct_fragments(tmp_path):
+    ds = make_ds(48, 16, tmp_path, np.float32)
+    builder = IndicesBuilder(ds, "vectors")
+    first, second, third = [fragment.fragment_id for fragment in ds.get_fragments()]
+    fragment_ids = [first, second, second, third]
+
+    ivf = builder.train_ivf(sample_rate=2, max_iters=2, fragment_ids=fragment_ids)
+    assert ivf.num_partitions == round(math.sqrt(ds.count_rows()))
+    with pytest.raises(ValueError, match="64 rows needed and there are 48"):
+        builder.train_pq(
+            ivf, num_subvectors=1, num_bits=4, sample_rate=4, fragment_ids=fragment_ids
+        )
+
+
 def test_ivf_centroids_multivector_fragment_ids(tmpdir):
     ds, dimension = make_multivector_dataset(tmpdir)
     builder = IndicesBuilder(ds, "embeddings")
@@ -830,6 +844,118 @@ def test_load_shuffled_vectors(
     assert stats["num_indexed_fragments"] == NUM_FRAGMENTS
 
 
+def test_indices_builder_nested_vector_column(tmpdir):
+    vectors = np.random.default_rng(7).standard_normal((SMALL_NUM_ROWS, DIMENSION))
+    vectors = pa.FixedSizeListArray.from_arrays(
+        vectors.astype(np.float32).reshape(-1), DIMENSION
+    )
+    item = pa.StructArray.from_arrays(
+        [vectors, pa.array(range(SMALL_NUM_ROWS))], names=["vectors", "id"]
+    )
+    ds = lance.write_dataset(
+        pa.table({"item": item}),
+        str(tmpdir / "dataset"),
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+    )
+
+    builder = IndicesBuilder(ds, "item.vectors")
+    assert builder.dimension == DIMENSION
+    ivf = builder.train_ivf(
+        4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
+    )
+    pq = builder.train_pq(
+        ivf,
+        NUM_SUBVECTORS,
+        sample_rate=TRAINING_SAMPLE_RATE,
+        max_iters=TRAINING_MAX_ITERS,
+        num_bits=4,
+    )
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+    builder.load_shuffled_vectors(filenames, str(tmpdir), ivf, pq, "item_idx")
+
+    ds = lance.dataset(str(tmpdir / "dataset"))
+    assert ds.stats.index_stats("item_idx")["num_indexed_rows"] == SMALL_NUM_ROWS
+    query = vectors[42].values.to_numpy()
+    result = ds.to_table(
+        columns=["item"],
+        nearest={"column": "item.vectors", "q": query, "k": 1, "refine_factor": 50},
+    )
+    assert result["item"].combine_chunks().field("id").to_pylist() == [42]
+
+
+def test_indices_builder_int8_vector_column(tmpdir):
+    vectors = np.random.default_rng(7).integers(
+        -128, 128, (SMALL_NUM_ROWS, DIMENSION), dtype=np.int8
+    )
+    column = pa.FixedSizeListArray.from_arrays(vectors.reshape(-1), DIMENSION)
+    ds = lance.write_dataset(
+        pa.table({"id": range(SMALL_NUM_ROWS), "vectors": column}),
+        str(tmpdir / "dataset"),
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+    )
+
+    builder = IndicesBuilder(ds, "vectors")
+    with pytest.raises(NotImplementedError, match="int8"):
+        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
+    # create_index refuses these for int8 as well.
+    refused = pytest.raises(ValueError, match="does not support the (cosine|dot)")
+    for distance_type in ("cosine", "dot"):
+        for accelerator in (None, "cuvs"):
+            with refused:
+                builder.prepare_global_ivf_pq(
+                    4,
+                    NUM_SUBVECTORS,
+                    distance_type=distance_type,
+                    accelerator=accelerator,
+                )
+    with refused:
+        builder.train_ivf(4, distance_type="cosine", sample_rate=TRAINING_SAMPLE_RATE)
+    dot = builder.train_ivf(4, distance_type="dot", sample_rate=TRAINING_SAMPLE_RATE)
+    with refused:
+        builder.train_pq(
+            dot, NUM_SUBVECTORS, sample_rate=TRAINING_SAMPLE_RATE, num_bits=4
+        )
+    multivectors = pa.ListArray.from_arrays([0, 1, 2], column[:2])
+    ds_multi = lance.write_dataset(
+        pa.table({"vectors": multivectors}), str(tmpdir / "multi")
+    )
+    with pytest.raises(TypeError, match="Multivector column"):
+        IndicesBuilder(ds_multi, "vectors")
+
+    ivf = builder.train_ivf(
+        4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
+    )
+    with pytest.raises(NotImplementedError, match="int8"):
+        builder.assign_ivf_partitions(ivf, "cuda")
+    pq = builder.train_pq(
+        ivf,
+        NUM_SUBVECTORS,
+        sample_rate=TRAINING_SAMPLE_RATE,
+        max_iters=TRAINING_MAX_ITERS,
+        num_bits=4,
+    )
+    with refused:
+        builder.transform_vectors(dot, pq, str(tmpdir / "refused"))
+    builder.transform_vectors(ivf, pq, str(tmpdir / "transformed"))
+    filenames = builder.shuffle_transformed_vectors(
+        ["transformed"], str(tmpdir), ivf, "sorted"
+    )
+    with refused:
+        builder.load_shuffled_vectors(filenames, str(tmpdir), dot, pq, "int8_idx")
+    builder.load_shuffled_vectors(filenames, str(tmpdir), ivf, pq, "int8_idx")
+
+    ds = lance.dataset(str(tmpdir / "dataset"))
+    assert ds.stats.index_stats("int8_idx")["num_indexed_rows"] == SMALL_NUM_ROWS
+    nearest = {"column": "vectors", "q": vectors[42], "k": 1}
+    nearest.update(nprobes=4, refine_factor=SMALL_NUM_ROWS)
+    scanner = ds.scanner(columns=["id"], nearest=nearest)
+    assert "ANNSubIndex" in scanner.explain_plan()
+    assert scanner.to_table()["id"].to_pylist() == [42]
+
+
 @pytest.mark.parametrize("stable_row_ids", [False, True])
 @pytest.mark.parametrize("compact", [False, True])
 def test_load_shuffled_vectors_after_append(
@@ -922,13 +1048,23 @@ def test_load_shuffled_vectors_with_null_and_nan_vectors(
     assert result.num_rows == SMALL_NUM_ROWS - 2 * NUM_FRAGMENTS
 
 
-def _load_shuffled(tmpdir, table, stable_row_ids, distance_type):
+def _nested(table, mask=None):
+    """Moves the columns of ``table`` into a struct column ``item``."""
+    item = pa.StructArray.from_arrays(
+        [column.combine_chunks() for column in table.columns],
+        names=table.column_names,
+        mask=mask,
+    )
+    return pa.table({"item": item})
+
+
+def _load_shuffled(tmpdir, table, stable_row_ids, distance_type, column="v"):
     rng = np.random.default_rng(42)
     uri = str(tmpdir / "data")
     ds = lance.write_dataset(
         table, uri, max_rows_per_file=100, enable_stable_row_ids=stable_row_ids
     )
-    builder = IndicesBuilder(ds, "v")
+    builder = IndicesBuilder(ds, column)
     ivf = builder.train_ivf(4, sample_rate=2, max_iters=2, distance_type=distance_type)
     codebook = rng.standard_normal(16 * 256).astype(np.float32)
     pq = PqModel(4, pa.FixedSizeListArray.from_arrays(codebook, 16))
@@ -940,27 +1076,33 @@ def _load_shuffled(tmpdir, table, stable_row_ids, distance_type):
 
 
 @pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("column", ["v", "item.v"])
 def test_load_shuffled_vectors_cosine_zero_vectors_keep_coverage(
-    tmpdir, stable_row_ids
+    tmpdir, stable_row_ids, column
 ):
     # Cosine normalization turns a zero vector into NaN, so the transform drops it.
     values = np.random.default_rng(0).standard_normal((300, 16)).astype(np.float32)
     values[::100] = 0
     table = pa.table({"v": pa.FixedSizeListArray.from_arrays(values.ravel(), 16)})
-    uri, ivf, pq, files = _load_shuffled(tmpdir, table, stable_row_ids, "cosine")
-    IndicesBuilder(lance.dataset(uri), "v").load_shuffled_vectors(
-        files, str(tmpdir), ivf, pq
+    if column == "item.v":
+        table = _nested(table)
+    uri, ivf, pq, files = _load_shuffled(
+        tmpdir, table, stable_row_ids, "cosine", column
+    )
+    IndicesBuilder(lance.dataset(uri), column).load_shuffled_vectors(
+        files, str(tmpdir), ivf, pq, "v_idx"
     )
 
     ds = lance.dataset(uri)
     assert ds.stats.index_stats("v_idx")["num_indexed_fragments"] == 3
-    query = {"column": "v", "q": values[1], "k": 10, "nprobes": 4}
+    query = {"column": column, "q": values[1], "k": 10, "nprobes": 4}
     assert ds.to_table(nearest=query, fast_search=True).num_rows == 10
 
 
 @pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("column", ["v", "item.v"])
 def test_load_shuffled_vectors_cosine_keeps_appended_vector_with_null_value(
-    tmpdir, stable_row_ids
+    tmpdir, stable_row_ids, column
 ):
     # Cosine normalization fills a null value, so the transform would keep this
     # vector, and the fragment it was appended to must stay unindexed.
@@ -971,43 +1113,86 @@ def test_load_shuffled_vectors_cosine_keeps_appended_vector_with_null_value(
             "id": np.arange(300),
         }
     )
-    uri, ivf, pq, files = _load_shuffled(tmpdir, table, stable_row_ids, "cosine")
     new = np.zeros(16, dtype=np.float32)
     new[0] = 1
     mask = np.zeros(16, dtype=bool)
     mask[15] = True
-    appended = lance.write_dataset(
-        pa.table(
-            {
-                "v": pa.FixedSizeListArray.from_arrays(pa.array(new, mask=mask), 16),
-                "id": [300],
-            }
-        ),
-        uri,
-        mode="append",
+    new_table = pa.table(
+        {
+            "v": pa.FixedSizeListArray.from_arrays(pa.array(new, mask=mask), 16),
+            "id": pa.array([300], pa.int64()),
+        }
     )
-    IndicesBuilder(appended, "v").load_shuffled_vectors(files, str(tmpdir), ivf, pq)
+    if column == "item.v":
+        table, new_table = _nested(table), _nested(new_table)
+    uri, ivf, pq, files = _load_shuffled(
+        tmpdir, table, stable_row_ids, "cosine", column
+    )
+    appended = lance.write_dataset(new_table, uri, mode="append")
+    IndicesBuilder(appended, column).load_shuffled_vectors(
+        files, str(tmpdir), ivf, pq, "v_idx"
+    )
 
-    query = {"column": "v", "q": new, "k": 1, "nprobes": 4, "refine_factor": 100}
-    result = lance.dataset(uri).to_table(nearest=query, columns=["id"])
-    assert result["id"].to_pylist() == [300]
+    query = {"column": column, "q": new, "k": 1, "nprobes": 4, "refine_factor": 100}
+    result = lance.dataset(uri).to_table(nearest=query)
+    ids = (
+        result["item"].combine_chunks().field("id")
+        if column == "item.v"
+        else result["id"]
+    )
+    assert ids.to_pylist() == [300]
 
 
 @pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("column", ["v", "item.v"])
 def test_load_shuffled_vectors_null_and_empty_multivectors_keep_coverage(
-    tmpdir, stable_row_ids
+    tmpdir, stable_row_ids, column
 ):
     # The transform flattens multivectors, so null and empty ones add no entries.
     values = np.random.default_rng(0).standard_normal((300, 16)).astype(np.float32)
     vectors = [[row, row] for row in values.tolist()]
     vectors[0], vectors[100], vectors[200] = None, [], None
     table = pa.table({"v": pa.array(vectors, pa.list_(pa.list_(pa.float32(), 16)))})
-    uri, ivf, pq, files = _load_shuffled(tmpdir, table, stable_row_ids, "dot")
-    IndicesBuilder(lance.dataset(uri), "v").load_shuffled_vectors(
-        files, str(tmpdir), ivf, pq
+    if column == "item.v":
+        table = _nested(table)
+    uri, ivf, pq, files = _load_shuffled(tmpdir, table, stable_row_ids, "dot", column)
+    IndicesBuilder(lance.dataset(uri), column).load_shuffled_vectors(
+        files, str(tmpdir), ivf, pq, "v_idx"
     )
 
     ds = lance.dataset(uri)
     assert ds.stats.index_stats("v_idx")["num_indexed_fragments"] == 3
-    query = {"column": "v", "q": values[1:3], "k": 10, "nprobes": 4}
+    query = {"column": column, "q": values[1:3], "k": 10, "nprobes": 4}
     assert ds.to_table(nearest=query, fast_search=True).num_rows == 10
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+def test_load_shuffled_vectors_nested_skipped_vectors_keep_coverage(
+    tmpdir, stable_row_ids
+):
+    # In every fragment, one row has a null parent struct, one a null vector and
+    # one a NaN vector. The transform drops all three, so each fragment is still
+    # fully indexed and fast_search finds every other row.
+    values = np.random.default_rng(0).standard_normal((300, 16)).astype(np.float32)
+    values[2::100] = np.nan
+    vector_mask = np.zeros(300, dtype=bool)
+    vector_mask[1::100] = True
+    vectors = pa.FixedSizeListArray.from_arrays(
+        values.ravel(), 16, mask=pa.array(vector_mask)
+    )
+    parent_mask = np.zeros(300, dtype=bool)
+    parent_mask[::100] = True
+    table = _nested(
+        pa.table({"v": vectors, "id": np.arange(300)}), mask=pa.array(parent_mask)
+    )
+    uri, ivf, pq, files = _load_shuffled(tmpdir, table, stable_row_ids, "l2", "item.v")
+    IndicesBuilder(lance.dataset(uri), "item.v").load_shuffled_vectors(
+        files, str(tmpdir), ivf, pq, "v_idx"
+    )
+
+    ds = lance.dataset(uri)
+    stats = ds.stats.index_stats("v_idx")
+    assert stats["num_indexed_fragments"] == 3
+    assert stats["num_unindexed_rows"] == 0
+    query = {"column": "item.v", "q": values[3], "k": 300, "nprobes": 4}
+    assert ds.to_table(nearest=query, fast_search=True).num_rows == 300 - 9

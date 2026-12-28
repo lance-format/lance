@@ -27,7 +27,7 @@ use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{Error, ROW_ADDR};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
@@ -58,12 +58,12 @@ fn fixed_quick_cache(capacity: usize) -> LanceCache {
 }
 
 fn make_local_store(
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     dir: &TempObjDir,
     metadata_cache: Arc<LanceCache>,
 ) -> Arc<LanceIndexStore> {
     Arc::new(LanceIndexStore::new(
-        object_store,
+        storage,
         (*dir).clone(),
         metadata_cache,
     ))
@@ -619,7 +619,7 @@ async fn test_lazy_all_supported_arrow_types_bit_exact_parity() {
     let metrics = &NoOpMetricsCollector;
     for (name, arr, hit, miss, in_arr) in cases {
         let dir = TempObjDir::default();
-        let os = Arc::new(ObjectStore::local());
+        let os = Arc::new(Storage::local());
         let store = make_local_store(os, &dir, Arc::new(LanceCache::no_cache()));
         let stream = make_stream(arr, 0, 0);
         BloomFilterIndexPlugin::train_bloomfilter_index(
@@ -676,7 +676,7 @@ async fn test_lazy_all_supported_arrow_types_bit_exact_parity() {
 // ---------------------------------------------------------------------------
 
 async fn build_sized_fixture(
-    os: Arc<ObjectStore>,
+    os: Arc<Storage>,
     dir: &TempObjDir,
     num_zones: usize,
     zone_items: u64,
@@ -701,7 +701,7 @@ async fn build_sized_fixture(
 #[tokio::test]
 async fn test_quickcache_prewarm_reopen_and_zero_payload_gets() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     // 64 zones * 2048 B = 128 KiB payload.
     let store = build_sized_fixture(os.clone(), &dir, 64, 1000, 0.01).await;
     let cache = shared_quick_cache(8 * 1024 * 1024);
@@ -757,7 +757,7 @@ async fn test_quickcache_prewarm_reopen_and_zero_payload_gets() {
 #[tokio::test]
 async fn test_quickcache_near_capacity_coexistence_zero_gets() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     // 64 zones * 32 KiB (Sbbf::with_ndv_fpp(8192, 0.00057)) = 2 MiB slab payload.
     let store = build_sized_fixture(os.clone(), &dir, 64, 8192, 0.00057).await;
     // Set shared QuickCache to 2.5 MiB (~25% over slab, matching 256 MiB for a 203 MiB 50M slab).
@@ -793,7 +793,7 @@ async fn test_quickcache_near_capacity_coexistence_zero_gets() {
 #[tokio::test]
 async fn test_quickcache_runtime_set_capacity_resize_recovery_before_and_after_prewarm() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     // 64 zones * 16 KiB = 1 MiB slab payload.
     let store = build_sized_fixture(os.clone(), &dir, 64, 8192, 0.00057).await;
     // Start undersized (256 KiB): slab (1 MiB) cannot fit -> Path 1 streaming.
@@ -848,7 +848,7 @@ async fn test_quickcache_runtime_set_capacity_resize_recovery_before_and_after_p
 #[tokio::test]
 async fn test_quickcache_concurrent_cold_misses_coalesce() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     let store = build_sized_fixture(os.clone(), &dir, 32, 1000, 0.01).await;
     let counting = Arc::new(ProjectionCountingStore {
         inner: store,
@@ -895,8 +895,8 @@ async fn test_two_stores_sharing_unprefixed_cache_and_sequential_aba_turnover() 
     // Part A: two distinct live storage bindings sharing one unprefixed cache.
     let dir_a = TempObjDir::default();
     let dir_b = TempObjDir::default();
-    let os_a = Arc::new(ObjectStore::local());
-    let os_b = Arc::new(ObjectStore::local());
+    let os_a = Arc::new(Storage::local());
+    let os_b = Arc::new(Storage::local());
     let store_a = make_local_store(os_a, &dir_a, Arc::new(LanceCache::no_cache()));
     let store_b = make_local_store(os_b, &dir_b, Arc::new(LanceCache::no_cache()));
     let params = BloomFilterIndexBuilderParams::new(4, 0.01);
@@ -969,10 +969,10 @@ async fn test_two_stores_sharing_unprefixed_cache_and_sequential_aba_turnover() 
     );
 
     // Part B: sequential store turnover on the SAME directory path while payload stays
-    // resident in `shared_cache` — verifies StoreGuard Weak<ObjectStore> prevents ABA!
+    // resident in `shared_cache` — verifies StoreGuard Weak<Storage> prevents ABA!
     let shared_dir = TempObjDir::default();
     {
-        let os1 = Arc::new(ObjectStore::local());
+        let os1 = Arc::new(Storage::local());
         let store1 = make_local_store(os1, &shared_dir, Arc::new(LanceCache::no_cache()));
         BloomFilterIndexPlugin::train_bloomfilter_index(
             make_multi_frag_i64_stream(&[(0, vec![Some(777), None, Some(778), Some(779)])]),
@@ -993,11 +993,11 @@ async fn test_two_stores_sharing_unprefixed_cache_and_sequential_aba_turnover() 
             SearchResult::exact(RowAddrTreeMap::from_iter([1]))
         );
         // Drop idx1, store1, and os1 — slab & null bitmap stay resident in `shared_cache`,
-        // holding `Weak<ObjectStore>` (non-owning allocation guard).
+        // holding `Weak<Storage>` (non-owning allocation guard).
     }
 
-    // Overwrite the exact same directory path via a brand-new `ObjectStore` allocation.
-    let os2 = Arc::new(ObjectStore::local());
+    // Overwrite the exact same directory path via a brand-new `Storage` allocation.
+    let os2 = Arc::new(Storage::local());
     let store2 = make_local_store(os2, &shared_dir, Arc::new(LanceCache::no_cache()));
     BloomFilterIndexPlugin::train_bloomfilter_index(
         make_multi_frag_i64_stream(&[(0, vec![Some(901), Some(902), Some(903), None])]),
@@ -1046,7 +1046,7 @@ async fn test_two_stores_sharing_unprefixed_cache_and_sequential_aba_turnover() 
 #[tokio::test]
 async fn test_fixed_shard_quickcache_admission_margin_and_breaker_fallback() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     // 64 zones * 2048 B = 128 KiB payload.
     let store = build_sized_fixture(os.clone(), &dir, 64, 1000, 0.01).await;
     // Fixed-shard QuickCache where total capacity fits the slab, but each shard is smaller
@@ -1081,7 +1081,7 @@ async fn test_uniform_metadata_mismatch_and_cross_batch_heterogeneous_fallback()
     {
         let dir = TempObjDir::default();
         let store = make_local_store(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             &dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -1130,7 +1130,7 @@ async fn test_uniform_metadata_mismatch_and_cross_batch_heterogeneous_fallback()
     {
         let dir = TempObjDir::default();
         let store = make_local_store(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             &dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -1190,7 +1190,7 @@ async fn test_uniform_metadata_mismatch_and_cross_batch_heterogeneous_fallback()
 async fn test_lazy_isin_validation_order_and_fragment_short_circuit_both_paths() {
     let dir = TempObjDir::default();
     let store = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1290,7 +1290,7 @@ async fn test_lazy_isin_validation_order_and_fragment_short_circuit_both_paths()
     // Invalid zone fragment ID (> u32::MAX) after a zero-length zone 0 must fail on both paths.
     let dir_bad = TempObjDir::default();
     let store_bad = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir_bad,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1370,7 +1370,7 @@ async fn test_three_state_is_null_zero_bloom_column_reads_and_wire_bytes() {
 
     for (label, rows, null_bitmap, expect_exact) in configs {
         let dir = TempObjDir::default();
-        let os = Arc::new(ObjectStore::local());
+        let os = Arc::new(Storage::local());
         let raw_store = make_local_store(os.clone(), &dir, Arc::new(LanceCache::no_cache()));
         write_raw_bloomfilter_file(raw_store.as_ref(), &params, rows, null_bitmap).await;
         let payload_total_bytes = 32 * 32 * 1024_u64; // 1 MiB (32 KiB per SBBF)
@@ -1447,12 +1447,12 @@ async fn test_legacy_none_update_and_merge_parity_with_warm_cache() {
     let dir_a = TempObjDir::default();
     let dir_b = TempObjDir::default();
     let store_a = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir_a,
         Arc::new(LanceCache::no_cache()),
     );
     let store_b = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir_b,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1490,7 +1490,7 @@ async fn test_legacy_none_update_and_merge_parity_with_warm_cache() {
     // Merge legacy (None) + modern (Some) -> merged must stay legacy (None / AtMost).
     let dir_merged = TempObjDir::default();
     let store_merged = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir_merged,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1528,7 +1528,7 @@ async fn test_legacy_none_update_and_merge_parity_with_warm_cache() {
     // even though the slab was already cached!
     let dir_upd = TempObjDir::default();
     let store_upd = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &dir_upd,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1570,7 +1570,7 @@ async fn test_corrupt_payload_fails_closed_across_search_prewarm_and_maintenance
     for (label, bad_bytes) in corrupt_cases {
         let dir = TempObjDir::default();
         let store = make_local_store(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             &dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -1616,7 +1616,7 @@ async fn test_corrupt_payload_fails_closed_across_search_prewarm_and_maintenance
         // Maintenance (update & merge) fails closed.
         let out_dir = TempObjDir::default();
         let out_store = make_local_store(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             &out_dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -1653,7 +1653,7 @@ async fn test_corrupt_payload_fails_closed_across_search_prewarm_and_maintenance
     // Also verify empty index (`num_zones == 0`) works cleanly across both paths.
     let empty_dir = TempObjDir::default();
     let empty_store = make_local_store(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         &empty_dir,
         Arc::new(LanceCache::no_cache()),
     );
@@ -1745,7 +1745,7 @@ impl lance_core::cache::CacheBackend for NonRetainingCacheBackend {
 #[tokio::test]
 async fn test_deterministic_nonresident_backend_trips_circuit_breaker() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     let store = build_sized_fixture(os, &dir, 16, 1000, 0.01).await;
     let eager = load_eager_reference(store.clone()).await;
 
@@ -1792,7 +1792,7 @@ async fn test_deterministic_nonresident_backend_trips_circuit_breaker() {
 async fn test_heterogeneous_cross_batch_cumulative_payload_exceeding_cache_falls_back_to_streaming()
 {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     let store = make_local_store(os, &dir, Arc::new(LanceCache::no_cache()));
 
     // Batch 0 (rows 0..256): tiny 32 B SBBFs -> first-row estimate = 320 * 32 B = 10 KiB
@@ -1846,10 +1846,10 @@ async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_st
     use crate::scalar::registry::ScalarIndexPlugin;
 
     let dir = TempObjDir::default();
-    let shared_os = Arc::new(ObjectStore::local());
+    let shared_os = Arc::new(Storage::local());
     let _ = build_sized_fixture(shared_os.clone(), &dir, 16, 1000, 0.01).await;
 
-    // Share the SAME ObjectStore across s1 and s2 so `is_same_storage_binding` is true
+    // Share the SAME Storage across s1 and s2 so `is_same_storage_binding` is true
     // while each store carries its own scheduler (matching statistics -> pruning sequence).
     let cache = shared_quick_cache(16 * 1024 * 1024);
     let plugin = BloomFilterIndexPlugin;
@@ -1882,7 +1882,7 @@ async fn test_plugin_get_from_cache_rebinds_deferred_reads_to_current_request_st
 #[tokio::test]
 async fn test_heterogeneous_reconstruction_exact_capacity_stays_resident_in_512k_cache() {
     let dir = TempObjDir::default();
-    let os = Arc::new(ObjectStore::local());
+    let os = Arc::new(Storage::local());
     let store = make_local_store(os.clone(), &dir, Arc::new(LanceCache::no_cache()));
 
     // Exact Step 2A r2 boundary case: 4096 rows of 32 B SBBFs + 256 rows of 64 B SBBFs

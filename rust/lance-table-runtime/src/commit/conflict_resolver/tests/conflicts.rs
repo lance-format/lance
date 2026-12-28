@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+use lance_table::transaction::DataOverlayGroup;
+use roaring::RoaringBitmap;
 
 #[test]
 fn test_conflicts() {
@@ -476,6 +481,7 @@ fn test_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
 
         let result = rebase.check_txn(&unknown, 1);
@@ -724,6 +730,7 @@ fn test_data_overlay_conflicts() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -792,6 +799,7 @@ fn test_rewrite_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -943,6 +951,7 @@ fn test_update_conflicts_with_data_overlay() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let other_txn = Transaction::new(0, other.clone(), None);
         let result = rebase.check_txn(&other_txn, 1);
@@ -957,6 +966,367 @@ fn test_update_conflicts_with_data_overlay() {
                 "update should be compatible with {other:?}, got {result:?}"
             );
         }
+    }
+}
+
+async fn read_table_ab_rows(table: &Table) -> Vec<(i32, i32)> {
+    let table_arc = Arc::new(table.clone());
+    let mut rows = Vec::new();
+    for frag in table.fragments().iter() {
+        let file_frag = crate::FileFragment::new(table_arc.clone(), frag.clone());
+        let live = file_frag.live_rows().await.unwrap();
+        if live == 0 {
+            continue;
+        }
+        let indices: Vec<u32> = (0..live as u32).collect();
+        let batch = file_frag
+            .take(&indices, &table.manifest.schema)
+            .await
+            .unwrap();
+        let a = batch["a"].as_primitive::<Int32Type>().values();
+        let b = batch["b"].as_primitive::<Int32Type>().values();
+        for (&av, &bv) in a.iter().zip(b.iter()) {
+            rows.push((av, bv));
+        }
+    }
+    rows.sort_unstable();
+    rows
+}
+
+#[rstest::rstest]
+#[case::repacked_columns(false, false)]
+#[case::repacked_fragment_then_removed(false, true)]
+#[case::changed_predicate_value(true, false)]
+#[case::changed_predicate_value_in_whole_fragment(true, true)]
+#[tokio::test]
+async fn test_delete_over_data_replacement(
+    #[case] data_change: bool,
+    #[case] whole_fragment: bool,
+) {
+    let table = Arc::new(test_dataset(6, 2).await);
+    let read_version = table.manifest.version;
+    assert_eq!(read_version, 1);
+    let mut fragment = table.fragments()[0].clone();
+    let (updated_fragments, deleted_fragment_ids, predicate) = if whole_fragment {
+        (vec![], vec![fragment.id], "a < 3")
+    } else {
+        let updated = apply_deletion(&[0], &mut fragment, &table).await;
+        (vec![updated], vec![], "a = 0")
+    };
+    let delete = Transaction::new_from_version(
+        read_version,
+        Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            predicate: predicate.to_string(),
+        },
+    );
+
+    let batch = arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![
+                if data_change { 9 } else { 0 },
+                1,
+                2,
+            ])),
+            Arc::new(arrow_array::Int32Array::from(vec![Some(0); 3])),
+        ],
+    )
+    .unwrap();
+    let replacement = crate::test_util::write_file(
+        &table.state.storage,
+        &table.state.base,
+        "replacement.lance",
+        &batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let latest = CommitBuilder::new(table)
+        .execute(Transaction::new_from_version(
+            read_version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(fragment.id, replacement)],
+                data_change,
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(latest.manifest.version, 2);
+
+    let result = CommitBuilder::new(Arc::new(latest.clone()))
+        .execute(delete)
+        .await;
+    if data_change {
+        let error = result.expect_err("the selected row no longer matches the delete predicate");
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            read_table_ab_rows(&latest).await,
+            vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (9, 0)]
+        );
+        return;
+    }
+
+    let committed = result.expect("a repack kept the values seen by the delete");
+    assert_eq!(committed.manifest.version, 3);
+    let fragments = committed.fragments();
+    if whole_fragment {
+        assert_eq!(fragments.as_slice(), &latest.fragments()[1..]);
+        assert_eq!(
+            read_table_ab_rows(&committed).await,
+            vec![(3, 0), (4, 0), (5, 0)]
+        );
+        return;
+    }
+    assert_eq!(fragments.len(), 2);
+    assert_eq!(fragments[1], latest.fragments()[1]);
+    let fragment = &fragments[0];
+    assert_eq!(fragment.files.len(), 1);
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &committed.state.base,
+        committed.state.storage.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 1);
+    assert!(deletions.contains(0));
+    assert_eq!(
+        read_table_ab_rows(&committed).await,
+        vec![(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]
+    );
+
+    // A second delete prepared after the repack sees the repacked files.
+    // Its disjoint deletion must merge with the first delete.
+    let mut fragment = latest.fragments()[0].clone();
+    let updated = apply_deletion(&[1], &mut fragment, &latest).await;
+    let mut affected_rows = RowAddrTreeMap::new();
+    affected_rows.insert_bitmap(fragment.id as u32, [1].into_iter().collect());
+    let merged = CommitBuilder::new(Arc::new(latest.clone()))
+        .with_affected_rows(affected_rows)
+        .execute(Transaction::new_from_version(
+            latest.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![updated],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".to_string(),
+            },
+        ))
+        .await
+        .expect("the first delete must record the repacked file layout");
+    assert_eq!(merged.manifest.version, 4);
+    let fragment = &merged.fragments()[0];
+    assert_eq!(fragment.files[0].path, "replacement.lance");
+    let deletions = read_deletion_file(
+        fragment.id,
+        fragment.deletion_file.as_ref().unwrap(),
+        &merged.state.base,
+        merged.state.storage.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), 2);
+    assert!(deletions.contains(0));
+    assert!(deletions.contains(1));
+    assert_eq!(
+        read_table_ab_rows(&merged).await,
+        vec![(2, 0), (3, 0), (4, 0), (5, 0)]
+    );
+}
+
+async fn assert_deletion_offsets(table: &Table, frag_idx: usize, expected: &[u32]) {
+    let frag = &table.fragments()[frag_idx];
+    let deletions = read_deletion_file(
+        frag.id,
+        frag.deletion_file.as_ref().unwrap(),
+        &table.state.base,
+        table.state.storage.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deletions.len(), expected.len());
+    for &offset in expected {
+        assert!(deletions.contains(offset));
+    }
+}
+
+#[rstest::rstest]
+#[case::disjoint_overlay_rebases_and_preserves_both(2, false)]
+#[case::overlapping_overlay_conflicts_retryably(0, true)]
+#[tokio::test]
+async fn test_delete_rebase_over_concurrent_data_overlay_e2e(
+    #[case] overlay_offset: u32,
+    #[case] expect_conflict: bool,
+) {
+    let v1 = Arc::new(test_dataset(6, 2).await);
+    let mut frag0 = v1.fragments()[0].clone();
+    let updated0 = apply_deletion(&[0], &mut frag0, &v1).await;
+    let mut affected_rows = RowAddrTreeMap::new();
+    affected_rows.insert_bitmap(0, RoaringBitmap::from_iter([0]));
+    let delete_txn = Transaction::new_from_version(
+        v1.manifest.version,
+        Operation::Delete {
+            updated_fragments: vec![updated0],
+            deleted_fragment_ids: vec![],
+            predicate: "a = 0".into(),
+        },
+    );
+
+    let overlay_batch = arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("b", DataType::Int32, true)])),
+        vec![Arc::new(arrow_array::Int32Array::from(vec![Some(77)]))],
+    )
+    .unwrap();
+    let mut overlay_file = crate::test_util::write_file(
+        &v1.state.storage,
+        &v1.state.base,
+        "overlay_b.lance",
+        &overlay_batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    overlay_file.fields = vec![1].into();
+    let v2 = CommitBuilder::new(v1.clone())
+        .execute(Transaction::new_from_version(
+            v1.manifest.version,
+            Operation::DataOverlay {
+                groups: vec![DataOverlayGroup {
+                    fragment_id: 0,
+                    overlays: vec![DataOverlayFile {
+                        data_file: overlay_file,
+                        coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([
+                            overlay_offset,
+                        ])),
+                        committed_version: 0,
+                    }],
+                }],
+            },
+        ))
+        .await
+        .unwrap();
+
+    let res = CommitBuilder::new(Arc::new(v2.clone()))
+        .with_affected_rows(affected_rows)
+        .execute(delete_txn)
+        .await;
+    if expect_conflict {
+        let err = res.expect_err("overlay touching deleted offset 0 must conflict");
+        assert!(
+            matches!(err, Error::RetryableCommitConflict { .. })
+                && err.to_string().contains("DataOverlay")
+        );
+        assert_eq!(
+            read_table_ab_rows(&v2).await,
+            vec![(0, 77), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]
+        );
+        return;
+    }
+
+    let v3 = res.expect("overlay on disjoint offset 2 must allow delete rebase");
+    assert_eq!((v3.manifest.version, v3.fragments().len()), (3, 2));
+    let f0 = &v3.fragments()[0];
+    assert_eq!(f0.files, v2.fragments()[0].files);
+    assert_eq!(
+        (
+            f0.overlays.len(),
+            f0.overlays[0].data_file.path.as_str(),
+            f0.overlays[0].committed_version
+        ),
+        (1, "overlay_b.lance", 2)
+    );
+    assert_deletion_offsets(&v3, 0, &[0]).await;
+    assert_eq!(
+        read_table_ab_rows(&v3).await,
+        vec![(1, 0), (2, 77), (3, 0), (4, 0), (5, 0)]
+    );
+}
+
+#[rstest::rstest]
+#[case::partial_delete(false)]
+#[case::whole_fragment_delete(true)]
+#[tokio::test]
+async fn test_delete_rebase_over_concurrent_append_e2e(#[case] whole_fragment: bool) {
+    let v1 = Arc::new(test_dataset(6, 2).await);
+    let mut frag0 = v1.fragments()[0].clone();
+    let (updated_fragments, deleted_fragment_ids) = if whole_fragment {
+        (vec![], vec![frag0.id])
+    } else {
+        (vec![apply_deletion(&[1], &mut frag0, &v1).await], vec![])
+    };
+    let delete_txn = Transaction::new_from_version(
+        v1.manifest.version,
+        Operation::Delete {
+            updated_fragments,
+            deleted_fragment_ids,
+            predicate: if whole_fragment { "a < 3" } else { "a = 1" }.into(),
+        },
+    );
+
+    let append_batch = arrow_array::RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![10, 11])),
+            Arc::new(arrow_array::Int32Array::from(vec![Some(5), Some(5)])),
+        ],
+    )
+    .unwrap();
+    let appended_file = crate::test_util::write_file(
+        &v1.state.storage,
+        &v1.state.base,
+        "appended.lance",
+        &append_batch,
+        lance_file::version::ConcreteFileVersion::V2_1,
+    )
+    .await;
+    let v2 = CommitBuilder::new(v1.clone())
+        .execute(Transaction::new_from_version(
+            v1.manifest.version,
+            Operation::Append {
+                fragments: vec![Fragment {
+                    files: vec![appended_file],
+                    physical_rows: Some(2),
+                    ..Fragment::new(0)
+                }],
+            },
+        ))
+        .await
+        .unwrap();
+
+    let v3 = CommitBuilder::new(Arc::new(v2))
+        .execute(delete_txn)
+        .await
+        .expect("delete must rebase cleanly over concurrent append");
+    assert_eq!(
+        (v3.manifest.version, v3.manifest.max_fragment_id),
+        (3, Some(2))
+    );
+    let frag_ids: Vec<u64> = v3.fragments().iter().map(|f| f.id).collect();
+    if whole_fragment {
+        assert_eq!(frag_ids, vec![1, 2]);
+        assert_eq!(v3.fragments()[1].files[0].path, "appended.lance");
+        assert_eq!(
+            read_table_ab_rows(&v3).await,
+            vec![(3, 0), (4, 0), (5, 0), (10, 5), (11, 5)]
+        );
+    } else {
+        assert_eq!(frag_ids, vec![0, 1, 2]);
+        assert_eq!(v3.fragments()[2].files[0].path, "appended.lance");
+        assert_deletion_offsets(&v3, 0, &[1]).await;
+        assert_eq!(
+            read_table_ab_rows(&v3).await,
+            vec![(0, 0), (2, 0), (3, 0), (4, 0), (5, 0), (10, 5), (11, 5)]
+        );
     }
 }
 
@@ -1043,6 +1413,7 @@ fn test_delete_conflicts_with_data_overlay(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let result = rebase.check_txn(&Transaction::new(0, overlay, None), 1);
     if expect_conflict {
@@ -1056,6 +1427,233 @@ fn test_delete_conflicts_with_data_overlay(
         assert!(
             result.is_ok(),
             "delete should be compatible with the overlay, got {result:?}"
+        );
+    }
+}
+
+/// A delete-only `Update` (empty `new_fragments`) and a row-moving `Update`
+/// without per-fragment row offsets both select rows from values read before a
+/// concurrent `DataOverlay`, so they follow the same rule as `Delete`: retry
+/// when the overlay covers a removed row or when per-fragment offsets are
+/// absent, and stay compatible when the overlay only covers kept rows or
+/// untouched fragments. The first field in the overlay covers physical offset 0.
+#[rstest::rstest]
+#[case::delete_only_removes_overlaid_row(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![0, 5]))),
+    (1, None),
+    true
+)]
+#[case::delete_only_removes_other_rows(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![5]))),
+    (1, None),
+    false
+)]
+#[case::delete_only_removes_row_overlaid_by_second_field(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![5]))),
+    (1, Some(5)),
+    true
+)]
+#[case::delete_only_overlay_on_other_fragment(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![0]))),
+    (0, None),
+    false
+)]
+#[case::delete_only_removes_every_row(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, None)),
+    (1, None),
+    true
+)]
+#[case::delete_only_no_rows_recorded_for_fragment(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    Some((2, Some(vec![0]))),
+    (1, None),
+    true
+)]
+#[case::delete_only_no_affected_rows(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![],
+    None,
+    (1, None),
+    true
+)]
+#[case::delete_only_removes_overlaid_fragment(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![],
+    vec![1],
+    vec![],
+    None,
+    (1, None),
+    true
+)]
+#[case::delete_only_removes_overlaid_fragment_with_partial_offsets(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![],
+    vec![1],
+    vec![],
+    Some((1, Some(vec![5]))),
+    (1, None),
+    true
+)]
+#[case::delete_only_removes_other_fragment(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![],
+    vec![1],
+    vec![],
+    None,
+    (0, None),
+    false
+)]
+#[case::moving_update_removes_every_row(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![2],
+    Some((1, None)),
+    (1, None),
+    true
+)]
+#[case::moving_update_no_rows_recorded_for_fragment(
+    Some(lance_table::transaction::UpdateMode::RewriteRows),
+    vec![1],
+    vec![],
+    vec![2],
+    Some((2, Some(vec![0]))),
+    (1, None),
+    true
+)]
+#[case::mode_none_delete_only_removes_overlaid_row(
+    None,
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![0]))),
+    (1, None),
+    true
+)]
+#[case::mode_none_delete_only_removes_other_rows(
+    None,
+    vec![1],
+    vec![],
+    vec![],
+    Some((1, Some(vec![5]))),
+    (1, None),
+    false
+)]
+fn test_delete_only_update_conflicts_with_data_overlay(
+    #[case] update_mode: Option<lance_table::transaction::UpdateMode>,
+    #[case] updated_fragment_ids: Vec<u64>,
+    #[case] removed_fragment_ids: Vec<u64>,
+    #[case] new_fragment_ids: Vec<u64>,
+    // The fragment the update recorded rows for and their offsets; `None`
+    // offsets select the whole fragment.
+    #[case] removed_rows: Option<(u32, Option<Vec<u32>>)>,
+    #[case] (overlay_fragment_id, second_field_offset): (u64, Option<u32>),
+    #[case] expect_conflict: bool,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::DataOverlayGroup;
+    use roaring::RoaringBitmap;
+
+    let update = Operation::Update {
+        removed_fragment_ids,
+        updated_fragments: updated_fragment_ids
+            .into_iter()
+            .map(Fragment::new)
+            .collect(),
+        new_fragments: new_fragment_ids.into_iter().map(Fragment::new).collect(),
+        fields_modified: vec![],
+        mem_wal_dir_id: None,
+        compacted_sstables: Vec::new(),
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode,
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    };
+    let first_field_offsets = RoaringBitmap::from_iter([0]);
+    let (fields, coverage) = match second_field_offset {
+        Some(offset) => (
+            vec![0, 1],
+            OverlayCoverage::sparse(vec![
+                first_field_offsets,
+                RoaringBitmap::from_iter([offset]),
+            ]),
+        ),
+        None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
+    };
+    let overlay = Operation::DataOverlay {
+        groups: vec![DataOverlayGroup {
+            fragment_id: overlay_fragment_id,
+            overlays: vec![DataOverlayFile {
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", fields, None),
+                coverage,
+                committed_version: 0,
+            }],
+        }],
+    };
+    let affected_rows = removed_rows.map(|(fragment_id, offsets)| {
+        let mut rows = RowAddrTreeMap::new();
+        match offsets {
+            Some(offsets) => rows.insert_bitmap(fragment_id, RoaringBitmap::from_iter(offsets)),
+            None => rows.insert_fragment(fragment_id),
+        }
+        rows
+    });
+
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(0, update.clone(), None),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: modified_fragment_ids(&update).collect::<HashSet<_>>(),
+        affected_rows: affected_rows.as_ref(),
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+        delete_row_overlap_requires_retry: false,
+    };
+    let result = rebase.check_txn(&Transaction::new(0, overlay, None), 1);
+    if expect_conflict {
+        let error = result.expect_err("delete-only update should conflict with the overlay");
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "expected a retryable conflict, got {error}"
+        );
+        assert!(error.to_string().contains("DataOverlay"), "{error}");
+    } else {
+        assert!(
+            result.is_ok(),
+            "delete-only update should be compatible with the overlay, got {result:?}"
         );
     }
 }
@@ -1121,6 +1719,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let result = append_rebase.check_txn(&Transaction::new(0, schema_change.clone(), None), 1);
         assert_eq!(
@@ -1145,6 +1744,7 @@ fn test_schema_change_blocks_stale_append(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let result = schema_rebase.check_txn(&Transaction::new(0, append, None), 1);
         assert_eq!(
@@ -1237,6 +1837,7 @@ fn test_non_null_claim_barrier() {
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
+                    delete_row_overlap_requires_retry: false,
                 };
                 let result = rebase.check_txn(&Transaction::new(0, theirs, None), 1);
                 assert_eq!(
@@ -1297,6 +1898,7 @@ fn test_column_rewrite_conflicts_with_a_projection_that_dropped_its_field(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let result = rebase.check_txn(&Transaction::new(0, project, None), 1);
     assert_eq!(
@@ -1442,6 +2044,7 @@ fn test_create_index_rebase_prunes_updated_field_coverage(
         read_schema: None,
         reuse: Default::default(),
         staged_replay: false,
+        delete_row_overlap_requires_retry: false,
     };
     let update = Transaction::new(
         1,
@@ -1513,6 +2116,7 @@ enum CoveringConflictSite {
     /// The index, on a tagged table, over an `alter_columns` cast.
     IndexOverCast,
     IndexOverUntaggedCast,
+    CastOverIndex,
     IndexOverProjection,
     IndexOverDataReplacement,
     DataReplacementOverIndex,
@@ -1545,6 +2149,7 @@ impl CoveringConflictSite {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let create_index = Operation::CreateIndex {
             new_indices: vec![index],
@@ -1601,6 +2206,21 @@ impl CoveringConflictSite {
                 };
                 (rebase, change)
             }
+            Self::CastOverIndex => {
+                let kept: Vec<i32> = [KEYED, CARRIED, UNRELATED]
+                    .into_iter()
+                    .filter(|field| *field != changed)
+                    .collect();
+                // A cast moves the column to a new field id.
+                let merge = Operation::Merge {
+                    fragments: vec![],
+                    schema: schema.project_by_ids(&kept, true),
+                    preserves_nullability: true,
+                };
+                let mut rebase = rebase_of(merge);
+                rebase.read_schema = Some(schema);
+                (rebase, create_index)
+            }
             Self::IndexOverDataReplacement => (rebase_of(create_index), replacement),
             Self::DataReplacementOverIndex => (rebase_of(replacement), create_index),
             Self::IndexOverFoldedOverlay => {
@@ -1655,6 +2275,7 @@ impl CoveringConflictSite {
 #[rstest::rstest]
 #[case::index_over_cast(CoveringConflictSite::IndexOverCast)]
 #[case::index_over_untagged_cast(CoveringConflictSite::IndexOverUntaggedCast)]
+#[case::cast_over_index(CoveringConflictSite::CastOverIndex)]
 #[case::index_over_projection(CoveringConflictSite::IndexOverProjection)]
 #[case::index_over_data_replacement(CoveringConflictSite::IndexOverDataReplacement)]
 #[case::data_replacement_over_index(CoveringConflictSite::DataReplacementOverIndex)]
@@ -1730,6 +2351,7 @@ fn test_update_config_conflicts_with_restore(
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
         let result = rebase.check_txn(&Transaction::new(0, theirs, None), 1);
         if conflicts {
@@ -2221,6 +2843,7 @@ async fn test_conflicts_data_replacement() {
             read_schema: None,
             reuse: Default::default(),
             staged_replay: false,
+            delete_row_overlap_requires_retry: false,
         };
 
         let result = rebase.check_txn(&txn2, 1);

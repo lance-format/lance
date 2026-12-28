@@ -13,13 +13,14 @@ use arrow_array::{
     UInt32Array,
 };
 use arrow_schema::DataType;
+use futures::{StreamExt, TryStreamExt, future, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field};
 use lance_core::{Error, ROW_ADDR, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{Fragment, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::BlobV2BatchRewritePlan;
@@ -246,15 +247,24 @@ async fn rewrite_blob_columns(
 #[doc(hidden)]
 pub async fn copy_blob_columns(
     source: &Table,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
     references: impl IntoIterator<Item = (Option<u32>, String)>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
 ) -> Result<()> {
+    let copy_parallelism = source.state.storage.io_parallelism();
     copy_blob_columns_with_initial_lock(
-        source, store, base, uri, manifest, references, seed_hook, None,
+        source,
+        store,
+        base,
+        uri,
+        manifest,
+        references,
+        seed_hook,
+        None,
+        copy_parallelism,
     )
     .await
 }
@@ -263,46 +273,81 @@ pub async fn copy_blob_columns(
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_blob_columns_with_initial_lock(
     source: &Table,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
     references: impl IntoIterator<Item = (Option<u32>, String)>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
     initial_lock: Option<&InitialHistoryLock>,
+    copy_parallelism: usize,
+) -> Result<()> {
+    copy_blob_columns_with_requirements(
+        source,
+        store,
+        base,
+        uri,
+        manifest,
+        references.into_iter().map(|key| (key, true)),
+        seed_hook,
+        initial_lock,
+        copy_parallelism,
+    )
+    .await
+}
+
+/// Copy the objects identified by [`super::managed_clone_requirements`] and
+/// rebind registered descriptors even when an empty range has no source object.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_blob_columns_with_requirements(
+    source: &Table,
+    store: Arc<Storage>,
+    base: Path,
+    uri: &str,
+    manifest: &mut Manifest,
+    requirements: impl IntoIterator<Item = ((Option<u32>, String), bool)>,
+    seed_hook: Option<Arc<dyn WriteSeedHook>>,
+    initial_lock: Option<&InitialHistoryLock>,
+    copy_parallelism: usize,
 ) -> Result<()> {
     let mut target = source.clone();
-    target.state.object_store = store;
+    target.state.storage = store;
     target.state.base = base;
     target.state.uri = uri.to_string();
-    target.state.clear_base_object_stores();
+    target.state.clear_base_stores();
     target.manifest = Arc::new(manifest.clone());
-    let mut copies = HashMap::new();
-    for (id, uri) in references {
-        let root = source.view().blob_base_path(id)?;
-        let path = join_base_and_relative_path(&root, &uri)?;
-        // Local objects keep their relative address, so their data files can be
-        // copied verbatim. Registered bases may contain colliding object names.
-        let target_uri = if id.is_none() {
-            uri.clone()
-        } else {
-            format!("{BLOBS_DIR}/{}.blob", Uuid::new_v4())
-        };
-        let target_path = join_base_and_relative_path(&target.state.base, &target_uri)?;
-        let source_store = source.object_store(id).await?;
-        InitialHistoryLock::copy_file(
-            initial_lock,
-            &source_store,
-            &path,
-            &target.state.object_store,
-            &target_path,
-        )
+    let target = &target;
+    let copies: BlobCopies = stream::iter(requirements)
+        .map(|((id, uri), required)| async move {
+            let root = source.view().blob_base_path(id)?;
+            let path = join_base_and_relative_path(&root, &uri)?;
+            // Local objects keep their relative address, so their data files can be
+            // copied verbatim. Registered bases may contain colliding object names.
+            let target_uri = if id.is_none() {
+                uri.clone()
+            } else {
+                format!("{BLOBS_DIR}/{}.blob", Uuid::new_v4())
+            };
+            let target_path = join_base_and_relative_path(&target.state.base, &target_uri)?;
+            let source_store = source.storage(id).await?;
+            if required || source_store.exists(&path).await? {
+                InitialHistoryLock::copy_file(
+                    initial_lock,
+                    &source_store,
+                    &path,
+                    &target.state.storage,
+                    &target_path,
+                )
+                .await?;
+            }
+            Ok::<_, Error>(id.map(|_| ((id, uri), target_uri)))
+        })
+        .buffer_unordered(copy_parallelism.max(1))
+        .try_filter_map(|copy| future::ready(Ok(copy)))
+        .try_collect()
         .await?;
-        if id.is_some() {
-            copies.insert((id, uri), target_uri);
-        }
-    }
-    let rewritten = rewrite_blob_columns(&copies, source, &target, seed_hook.as_ref()).await?;
+    let rewritten = rewrite_blob_columns(&copies, source, target, seed_hook.as_ref()).await?;
     let fragments = Arc::make_mut(&mut manifest.fragments);
     for fragment in rewritten {
         let existing = fragments

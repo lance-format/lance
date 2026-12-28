@@ -3,9 +3,9 @@
 
 use super::*;
 
-/// Below three clauses, maintaining MAXSCORE windows costs more than the
-/// generic document-at-a-time union is likely to save.
-const MIN_SHOULD_MAXSCORE_CLAUSES: usize = 3;
+/// Two or more non-negative clauses can split into non-essential/essential sets
+/// and skip blocks whose combined upper bound falls below the top-k floor.
+const MIN_SHOULD_MAXSCORE_CLAUSES: usize = 2;
 
 #[derive(Clone, Copy)]
 struct WindowBounds {

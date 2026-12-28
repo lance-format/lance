@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::cast::AsArray;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
-use arrow_array::{Array, RecordBatch, UInt8Array, UInt64Array};
+use arrow_array::{RecordBatch, cast::AsArray};
 use datafusion::common::Result as DFResult;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
@@ -25,19 +21,21 @@ use datafusion::{
 use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
-use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
-use roaring::RoaringTreemap;
+use lance_select::RowAddrTreeMap;
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 
 use crate::Dataset;
-use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
-use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
-use crate::dataset::write::merge_insert::{
-    MERGE_ACTION_COLUMN, MergeInsertParams, MergeStats, SourceDedupeBehavior,
-    create_duplicate_row_error, resolve_target_bases,
+use crate::dataset::write::merge_insert::{MergeInsertParams, MergeStats, resolve_target_bases};
+
+use super::ledger::{ControlColumnIndices, LedgerOutcome, MergeLedger, control_column_index};
+use super::{
+    MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult, add_source_skipped_duplicates,
+    all_preserving_field_ids,
 };
 
-use super::MergeInsertMetrics;
+/// Names this node's input in errors for a missing control column.
+const INPUT_NAME: &str = "delete-only merge insert";
 
 /// Specialized physical execution node for delete-only merge insert operations.
 ///
@@ -56,10 +54,9 @@ pub struct DeleteOnlyMergeInsertExec {
     params: MergeInsertParams,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    merge_stats: Arc<Mutex<Option<MergeStats>>>,
-    transaction: Arc<Mutex<Option<Transaction>>>,
-    affected_rows: Arc<Mutex<Option<RoaringTreemap>>>,
+    output: Arc<Mutex<Option<MergeInsertOutput>>>,
     source_skipped_duplicates: Arc<AtomicU64>,
+    deletion_write_options: Option<DeletionWriteOptions>,
 }
 
 impl DeleteOnlyMergeInsertExec {
@@ -83,134 +80,48 @@ impl DeleteOnlyMergeInsertExec {
             params,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
-            merge_stats: Arc::new(Mutex::new(None)),
-            transaction: Arc::new(Mutex::new(None)),
-            affected_rows: Arc::new(Mutex::new(None)),
+            output: Arc::new(Mutex::new(None)),
             source_skipped_duplicates,
+            deletion_write_options: None,
         })
     }
 
-    /// Takes the merge statistics if the execution has completed.
-    pub fn merge_stats(&self) -> Option<MergeStats> {
-        self.merge_stats
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
+    pub(in crate::dataset::write::merge_insert) fn with_deletion_write_options(
+        mut self,
+        options: DeletionWriteOptions,
+    ) -> Self {
+        self.deletion_write_options = Some(options);
+        self
     }
 
-    /// Takes the transaction if the execution has completed.
-    pub fn transaction(&self) -> Option<Transaction> {
-        self.transaction
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-    }
-
-    /// Takes the affected rows (deleted row addresses) if the execution has completed.
-    pub fn affected_rows(&self) -> Option<RoaringTreemap> {
-        self.affected_rows
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
+    /// Takes the physical execution output if the execution has completed.
+    pub(crate) fn take_output(&self) -> Option<MergeInsertOutput> {
+        self.output.lock().ok().and_then(|mut guard| guard.take())
     }
 
     async fn collect_deletions(
         mut input_stream: SendableRecordBatchStream,
-        metrics: MergeInsertMetrics,
-        source_dedupe_behavior: SourceDedupeBehavior,
-        on_columns: &[String],
+        mut ledger: MergeLedger,
         unmatched_only: bool,
-    ) -> DFResult<RoaringTreemap> {
+    ) -> DFResult<LedgerOutcome> {
         let schema = input_stream.schema();
 
-        let (rowaddr_idx, _) = schema.column_with_name(ROW_ADDR).ok_or_else(|| {
-            datafusion::error::DataFusionError::Internal(
-                "Expected _rowaddr column in delete-only merge insert input".to_string(),
-            )
-        })?;
-
         if unmatched_only {
-            let mut addresses = RoaringTreemap::new();
+            let rowaddr_idx = control_column_index(&schema, ROW_ADDR, INPUT_NAME)?;
             while let Some(batch) = input_stream.next().await.transpose()? {
-                let rows = batch
+                let row_addrs = batch
                     .column(rowaddr_idx)
                     .as_primitive::<arrow_array::types::UInt64Type>();
-                addresses.extend(rows.values().iter().copied());
-                metrics.num_deleted_rows.add(rows.len());
+                ledger.record_unmatched_deletes(row_addrs);
             }
-            return Ok(addresses);
+            return Ok(ledger.finish());
         }
 
-        let (action_idx, _) = schema
-            .column_with_name(MERGE_ACTION_COLUMN)
-            .ok_or_else(|| {
-                datafusion::error::DataFusionError::Internal(format!(
-                    "Expected {} column in delete-only merge insert input",
-                    MERGE_ACTION_COLUMN
-                ))
-            })?;
-
-        let mut delete_row_addrs = RoaringTreemap::new();
-
-        while let Some(batch_result) = input_stream.next().await {
-            let batch = batch_result?;
-
-            let row_addr_array = batch
-                .column(rowaddr_idx)
-                .as_any()
-                .downcast_ref::<UInt64Array>()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(
-                        "Expected UInt64Array for _rowaddr column".to_string(),
-                    )
-                })?;
-
-            let action_array = batch
-                .column(action_idx)
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "Expected UInt8Array for {} column",
-                        MERGE_ACTION_COLUMN
-                    ))
-                })?;
-
-            for row_idx in 0..batch.num_rows() {
-                let action_code = action_array.value(row_idx);
-                let action = Action::try_from(action_code).map_err(|e| {
-                    datafusion::error::DataFusionError::Internal(format!(
-                        "Invalid action code {}: {}",
-                        action_code, e
-                    ))
-                })?;
-
-                if action == Action::Delete && !row_addr_array.is_null(row_idx) {
-                    let row_addr = row_addr_array.value(row_idx);
-                    // The treemap dedupes addresses, so a repeat insert signals
-                    // a duplicate source row matching the same target; apply the
-                    // same dedupe policy as updates. (Delete-only never carries
-                    // `delete_not_matched_by_source`, so every delete here is a
-                    // source match.)
-                    if delete_row_addrs.insert(row_addr) {
-                        metrics.num_deleted_rows.add(1);
-                    } else {
-                        match source_dedupe_behavior {
-                            SourceDedupeBehavior::Fail => {
-                                return Err(create_duplicate_row_error(
-                                    &batch, row_idx, on_columns,
-                                ));
-                            }
-                            SourceDedupeBehavior::FirstSeen => {
-                                metrics.num_skipped_duplicates.add(1);
-                            }
-                        }
-                    }
-                }
-            }
+        let controls = ControlColumnIndices::locate_without_row_id(&schema, INPUT_NAME)?;
+        while let Some(batch) = input_stream.next().await.transpose()? {
+            ledger.apply(&controls.view(&batch)?)?;
         }
-
-        Ok(delete_row_addrs)
+        Ok(ledger.finish())
     }
 }
 
@@ -278,10 +189,9 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             params: self.params.clone(),
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
-            merge_stats: self.merge_stats.clone(),
-            transaction: self.transaction.clone(),
-            affected_rows: self.affected_rows.clone(),
+            output: self.output.clone(),
             source_skipped_duplicates: self.source_skipped_duplicates.clone(),
+            deletion_write_options: self.deletion_write_options.clone(),
         }))
     }
 
@@ -318,14 +228,11 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
 
         let dataset = self.dataset.clone();
         let params = self.params.clone();
-        let merge_stats_holder = self.merge_stats.clone();
-        let transaction_holder = self.transaction.clone();
-        let affected_rows_holder = self.affected_rows.clone();
-        let compacted_sstables = self.params.compacted_sstables.clone();
-        let mem_wal_dir_id = self.params.mem_wal_dir_id.clone();
+        let output_holder = self.output.clone();
         let source_dedupe_behavior = self.params.source_dedupe_behavior;
         let on_columns = self.params.on.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
+        let deletion_write_options = self.deletion_write_options.clone();
 
         let result_stream = futures::stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -333,24 +240,25 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             // Delete-only merges write no data files, but still validate any
             // requested target bases so unknown bases fail on every path.
             resolve_target_bases(&dataset, &params).await?;
-            // `metrics` is moved into `collect_deletions`; keep a handle on the
-            // skipped-duplicate counter so it can be folded into the stats below.
-            let skipped_duplicates = metrics.num_skipped_duplicates.clone();
-            let delete_row_addrs = Self::collect_deletions(
+            let ledger =
+                MergeLedger::delete_only(on_columns, source_dedupe_behavior, metrics.clone());
+            let outcome = Self::collect_deletions(
                 input_stream,
-                metrics,
-                source_dedupe_behavior,
-                &on_columns,
+                ledger,
                 params.deletes_only_unmatched_targets(),
             )
             .await?;
+            let delete_row_addrs = outcome.removed_row_addrs;
 
-            let AppliedDeletions {
-                updated_fragments,
-                removed_fragment_ids,
-            } = apply_deletions(dataset.table_view(), &delete_row_addrs)
-                .await
-                .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
+            let deletions = write_deletions(
+                dataset.table_view(),
+                &delete_row_addrs,
+                deletion_write_options
+                    .as_ref()
+                    .unwrap_or(&DeletionWriteOptions::default()),
+            )
+            .await
+            .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
 
             // A primary-key anti join depends on the absence of other target keys.
             // An empty filter records that dependency without claiming any inserted keys.
@@ -361,52 +269,35 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             } else {
                 None
             };
-            let operation = Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments: vec![],
-                fields_modified: vec![],
-                compacted_sstables,
-                mem_wal_dir_id,
-                fields_for_preserving_frag_bitmap: dataset
-                    .schema()
-                    .fields
-                    .iter()
-                    .map(|f| f.id as u32)
-                    .collect(),
-                update_mode: Some(UpdateMode::RewriteRows),
-                inserted_rows_filter,
-                updated_fragment_offsets: None,
-            };
 
-            let transaction = Transaction::new(dataset.manifest.version, operation, None);
-
-            let num_deleted = delete_row_addrs.len();
-            let num_skipped_duplicates = (skipped_duplicates.value() as u64)
-                .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
-                .ok_or_else(|| {
-                    datafusion::error::DataFusionError::Execution(
-                        "merge insert skipped duplicate count overflowed u64".to_string(),
-                    )
-                })?;
-            let stats = MergeStats {
-                num_deleted_rows: num_deleted,
+            let mut stats = MergeStats {
+                num_deleted_rows: delete_row_addrs.len(),
                 num_inserted_rows: 0,
                 num_updated_rows: 0,
                 bytes_written: 0,
                 num_files_written: 0,
                 num_attempts: 1,
-                num_skipped_duplicates,
+                num_skipped_duplicates: metrics.num_skipped_duplicates.value() as u64,
             };
+            add_source_skipped_duplicates(&mut stats, &source_skipped_duplicates)?;
 
-            if let Ok(mut transaction_guard) = transaction_holder.lock() {
-                transaction_guard.replace(transaction);
-            }
-            if let Ok(mut merge_stats_guard) = merge_stats_holder.lock() {
-                merge_stats_guard.replace(stats);
-            }
-            if let Ok(mut affected_rows_guard) = affected_rows_holder.lock() {
-                affected_rows_guard.replace(delete_row_addrs);
+            let output = MergeInsertOutput {
+                read_version: dataset.manifest.version,
+                write_result: MergeInsertWriteResult::RewriteRows {
+                    deletions,
+                    updated_fragments: Vec::new(),
+                    inserted_fragments: Vec::new(),
+                    fields_for_preserving_frag_bitmap: all_preserving_field_ids(dataset.schema()),
+                    affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs)),
+                },
+                inserted_rows_filter,
+                condition_target_columns: Vec::new(),
+                target_bases_info: None,
+                created_blob_payloads: None,
+                stats,
+            };
+            if let Ok(mut output_guard) = output_holder.lock() {
+                output_guard.replace(output);
             }
 
             let empty_schema = Arc::new(arrow_schema::Schema::empty());

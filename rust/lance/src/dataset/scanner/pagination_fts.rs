@@ -26,16 +26,14 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_schema::DataType;
-use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use futures::TryStreamExt;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_context};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchAfter, MatchQuery, Operator, normalize_fts_score, uses_fuzzy_expansion,
+    FtsQuery, FtsSearchAfter, MatchQuery, Operator, normalize_fts_score,
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, INVERTED_INDEX_VERSION_V2, INVERTED_INDEX_VERSION_V3, SCORE_COL,
@@ -49,11 +47,12 @@ use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::search_after::{
     FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch, execute_indexed_fts_search_after,
 };
-use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
+use crate::io::exec::{FilterPlan as ExprFilterPlan, optimizer_config, physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
+use lance_select::MaskDomain;
 
 use super::Scanner;
-use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details};
+use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details, normalize_fts_query};
 use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
 use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
 use super::pagination_exec::{encode_len_bytes, pagination_err};
@@ -97,7 +96,14 @@ fn encode_operator(op: Operator, out: &mut Vec<u8>) {
 }
 
 fn encode_match_query(m: &MatchQuery, out: &mut Vec<u8>) {
-    encode_len_bytes(out, b"Match");
+    // A separate tag keeps the encoding of every query without the flag, and
+    // so the fingerprints of cursors issued before it existed, unchanged.
+    let tag: &[u8] = if m.last_as_prefix {
+        b"MatchLastAsPrefix"
+    } else {
+        b"Match"
+    };
+    encode_len_bytes(out, tag);
     encode_opt_str(m.column.as_deref(), out);
     encode_len_bytes(out, m.terms.as_bytes());
     out.extend_from_slice(&normalize_fts_score(m.boost).to_bits().to_le_bytes());
@@ -326,7 +332,13 @@ impl Scanner {
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
     ) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
-        let (column, leaf, is_phrase) = match &resolved_fts.query {
+        let was_unwrapped_boolean = !matches!(
+            &resolved_fts.query,
+            FtsQuery::Match(_) | FtsQuery::Phrase(_)
+        );
+        let mut normalized_query = resolved_fts.query.clone();
+        normalize_fts_query(&mut normalized_query);
+        let (column, leaf, is_phrase) = match &normalized_query {
             FtsQuery::Match(m) if m.boost.is_finite() && m.boost > 0.0 => {
                 let Some(col) = m.column.as_deref() else {
                     return Ok(None);
@@ -403,7 +415,7 @@ impl Scanner {
             .fragments_covered_by_fts_query(&resolved_fts.query)
             .await?;
         let prefilter_source = base_scanner
-            .prefilter_source(filter_plan, covered_fragments)
+            .prefilter_source(filter_plan, covered_fragments, MaskDomain::RowAddress)
             .await?;
 
         // Fully indexed (or `fast_search` ignoring unindexed fragments): run the
@@ -425,6 +437,14 @@ impl Scanner {
             .await;
         }
 
+        // Preserve BM25 statistics and cursor continuity for a root Boolean
+        // unwrapped to a single leaf on partial index coverage: Path 3A's mixed
+        // arm uses shared indexed+unindexed corpus stats, whereas Boolean
+        // queries stay on Path 3B's per-arm/hybrid stats domain.
+        if was_unwrapped_boolean {
+            return Ok(None);
+        }
+
         let Some(indexed_search) =
             IndexedFtsSearch::open(&self.dataset, column, &segments, context.clone()).await?
         else {
@@ -437,7 +457,7 @@ impl Scanner {
             IndexedFtsLeaf::Match(m) => (
                 (*m).clone(),
                 resolved_fts.params().with_limit(None),
-                uses_fuzzy_expansion(m.fuzziness),
+                m.expands_vocabulary(),
             ),
             IndexedFtsLeaf::Phrase(p) => (
                 MatchQuery::new(p.terms.clone())
@@ -489,6 +509,7 @@ impl Scanner {
                 .prefilter_source(
                     filter_plan,
                     unindexed_fragments.iter().map(|f| f.id as u32).collect(),
+                    MaskDomain::RowAddress,
                 )
                 .await?;
             base_scanner
@@ -591,18 +612,19 @@ impl Scanner {
 
         let unlimited_params = resolved_fts.params().with_limit(None);
         let mut plan = base_scanner
-            .fts(filter_plan, resolved_fts, unlimited_params)
+            .fts(
+                filter_plan,
+                resolved_fts,
+                unlimited_params,
+                MaskDomain::RowAddress,
+            )
             .await?;
 
         // Optimize the FTS sub-plan (inserts required repartition/coalesce edges
         // for compound `MultiMatch`/`Boolean`/`Boost` trees).
-        let optimizer = get_physical_optimizer();
-        let mut cfg = ConfigOptions::default();
-        cfg.execution.target_partitions = self
-            .target_parallelism
-            .unwrap_or_else(get_num_compute_intensive_cpus);
-        for rule in optimizer.rules {
-            plan = rule.optimize(plan, &cfg).map_err(Error::from)?;
+        let cfg = optimizer_config(self.target_parallelism, true, false);
+        for rule in &physical_optimizer().rules {
+            plan = rule.optimize(plan, cfg.as_ref()).map_err(Error::from)?;
         }
         if plan.properties().output_partitioning().partition_count() > 1 {
             plan = Arc::new(CoalescePartitionsExec::new(plan));
@@ -692,6 +714,22 @@ mod tests {
     use crate::index::DatasetIndexExt;
 
     mod memory;
+
+    #[test]
+    fn test_last_as_prefix_changes_the_query_fingerprint() {
+        let encode = |query: MatchQuery| {
+            let mut out = Vec::new();
+            encode_fts_query_canonical(&FtsQuery::Match(query), &mut out);
+            out
+        };
+        let query = MatchQuery::new("lazy wal".to_string()).with_column(Some("text".to_string()));
+        let plain = encode(query.clone());
+        // Queries without the flag keep the encoding cursors were issued with.
+        let mut expected = Vec::new();
+        encode_len_bytes(&mut expected, b"Match");
+        assert!(plain.starts_with(&expected));
+        assert_ne!(plain, encode(query.with_last_as_prefix(true)));
+    }
 
     fn init_mock_clock() {
         mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
@@ -1721,7 +1759,7 @@ mod tests {
         let mut legacy_segs = Vec::with_capacity(segments.len());
         for seg in segments {
             let store = LanceIndexStore::new(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.indices_dir().join(seg.uuid.to_string()),
                 Arc::new(LanceCache::no_cache()),
             );
@@ -2858,7 +2896,7 @@ mod tests {
             manifest.transaction_file = None;
             manifest.transaction_section = None;
             let location = crate::dataset::write_manifest_file(
-                &ds.table_state.object_store,
+                &ds.table_state.storage,
                 ds.table_state.commit_handler.as_ref(),
                 &ds.table_state.base,
                 manifest,
@@ -3117,7 +3155,7 @@ mod tests {
         manifest.transaction_file = Some(format!("{read_version}-{}.txn", uuid::Uuid::new_v4()));
         manifest.transaction_section = None;
         let _location = crate::dataset::write_manifest_file(
-            &ds.table_state.object_store,
+            &ds.table_state.storage,
             ds.table_state.commit_handler.as_ref(),
             &ds.table_state.base,
             &mut manifest,

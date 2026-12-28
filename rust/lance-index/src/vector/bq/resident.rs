@@ -46,6 +46,7 @@ use futures::TryStreamExt;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, InternalCacheKey, KeyBuilder, LanceCache, WeakLanceCache,
 };
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{FilterExpression, PageInfo};
@@ -170,11 +171,14 @@ impl ResidentSlot {
     async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
         self.store
-            .get_or_try_init(|| Box::pin(ResidentColumnStore::load(reader, io_stats, trigger)))
+            .get_or_try_init(|| {
+                Box::pin(ResidentColumnStore::load(reader, schema, io_stats, trigger))
+            })
             .await
     }
 
@@ -566,13 +570,21 @@ impl ResidentColumns {
     /// The store of `reader`'s file, loaded on first use: see
     /// [`ResidentSlot::get_or_load`]. Cache the loaded allocation without
     /// making subsequent reads depend on whether it stays in the cache.
+    /// `schema` names the file's columns the way its caller does, which is
+    /// the file's own schema with its identity column renamed (see
+    /// `IvfQuantizationStorage::file_schema`). The store is keyed by those
+    /// names, so a caller looks a column up under the name it asked for.
     pub(crate) async fn get_or_load(
         &self,
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<&ResidentColumnStore> {
-        let store = self.slot.get_or_load(reader, io_stats, trigger).await?;
+        let store = self
+            .slot
+            .get_or_load(reader, schema, io_stats, trigger)
+            .await?;
         self.cache_loaded().await;
         Ok(store)
     }
@@ -604,12 +616,13 @@ impl std::fmt::Debug for ResidentColumnStore {
 impl ResidentColumnStore {
     async fn load(
         reader: &FileReader,
+        schema: &LanceSchema,
         io_stats: Option<&IoStats>,
         trigger: ResidentLoadTrigger,
     ) -> Result<Self> {
         let started = Instant::now();
-        let schema = Schema::from(reader.schema().as_ref());
-        let fields: Vec<(&Field, usize)> = schema
+        let arrow_schema = Schema::from(schema);
+        let fields: Vec<(&Field, usize)> = arrow_schema
             .fields()
             .iter()
             .filter_map(|field| Some((field.as_ref(), resident_width(field)?)))
@@ -628,7 +641,7 @@ impl ResidentColumnStore {
                 .collect();
             let projection = lance_file::versions::reader_projection_from_column_names(
                 reader.metadata().version(),
-                reader.schema(),
+                schema,
                 &names,
             )?;
             let projected = Arc::new(Schema::from(projection.schema.as_ref()));
@@ -669,7 +682,7 @@ impl ResidentColumnStore {
             }
             bytes += width as u64 * num_rows;
             alloc_bytes += values.get_buffer_memory_size() as u64;
-            let page_ends = column_page_ends(reader, name)?;
+            let page_ends = column_page_ends(reader, schema, name)?;
             columns.insert(name.clone(), ResidentColumn { values, page_ends });
         }
         let loaded = load_stats.snapshot();
@@ -835,11 +848,15 @@ impl ResidentColumnStore {
 }
 
 /// The pages of column `name` of `reader`'s file.
-fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]> {
+fn column_pages<'a>(
+    reader: &'a FileReader,
+    schema: &LanceSchema,
+    name: &str,
+) -> Result<&'a [PageInfo]> {
     let metadata = reader.metadata();
     let projection = lance_file::versions::reader_projection_from_column_names(
         metadata.version(),
-        reader.schema(),
+        schema,
         &[name],
     )?;
     match projection.column_indices.as_slice() {
@@ -858,8 +875,8 @@ fn column_pages<'a>(reader: &'a FileReader, name: &str) -> Result<&'a [PageInfo]
 /// The row at which each page of column `name` of `reader`'s file ends, one
 /// per page in a vector of exactly that capacity, as
 /// [`resident_store_charge`] counts them.
-fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
-    let pages = column_pages(reader, name)?;
+fn column_page_ends(reader: &FileReader, schema: &LanceSchema, name: &str) -> Result<Vec<u64>> {
+    let pages = column_pages(reader, schema, name)?;
     let mut page_ends = Vec::with_capacity(pages.len());
     let mut end = 0u64;
     for page in pages {
@@ -877,12 +894,18 @@ fn column_page_ends(reader: &FileReader, name: &str) -> Result<Vec<u64>> {
 /// backend adds for the entry's key. An open compares it with the cache's
 /// largest admissible entry before automatically keeping a store resident.
 pub fn resident_store_charge(reader: &FileReader) -> Result<u64> {
-    let schema = Schema::from(reader.schema().as_ref());
-    let columns = schema
+    let arrow_schema = Schema::from(reader.schema().as_ref());
+    let columns = arrow_schema
         .fields()
         .iter()
         .filter_map(|field| Some((field.name(), resident_width(field)?)))
-        .map(|(name, width)| Ok((name.as_str(), width, column_pages(reader, name)?.len())))
+        .map(|(name, width)| {
+            Ok((
+                name.as_str(),
+                width,
+                column_pages(reader, reader.schema(), name)?.len(),
+            ))
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(store_charge(&columns, reader.num_rows()))
 }
@@ -996,7 +1019,6 @@ impl ResidentColumn {
     /// keep, and be charged, the whole column.
     pub(crate) fn copy_rows(&self, rows: &UInt64Array) -> Result<ArrayRef> {
         let offsets = rows.values();
-        // The page split below relies on the order.
         if !offsets.is_sorted() {
             return Err(Error::invalid_input(
                 "rows read from resident columns must ascend",
@@ -1010,23 +1032,16 @@ impl ResidentColumn {
                 self.values.len()
             )));
         }
-        let mut pieces = Vec::new();
-        let mut start = 0;
-        let mut page = 0;
-        while start < offsets.len() {
-            let first = offsets[start];
-            page += self.page_ends[page..].partition_point(|&end| end <= first);
-            let page_end = self.page_ends.get(page).copied().unwrap_or(u64::MAX);
-            let len = offsets[start..].partition_point(|&row| row < page_end);
-            let piece = take(self.values.as_ref(), &rows.slice(start, len), None)?;
-            pieces.push(piece);
-            start += len;
+        if offsets.is_empty() {
+            return Ok(new_empty_array(self.values.data_type()));
         }
-        match pieces.len() {
-            0 => Ok(new_empty_array(self.values.data_type())),
-            1 => Ok(pieces.swap_remove(0)),
-            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false),
-        }
+        // `arrow_select::take::take` gathers directly into exact-sized buffers
+        // for non-null fixed-width and fixed-size-list columns, avoiding the
+        // intermediate per-page arrays and second copy of a page-by-page concat.
+        // `exact_array` keeps that buffer without copying and only reallocates
+        // if an Arrow layout ever over-allocates.
+        let taken = take(self.values.as_ref(), rows, None)?;
+        exact_array(&[&taken], false)
     }
 }
 
@@ -1040,8 +1055,8 @@ mod tests {
     use lance_file::reader::FileReaderOptions;
     use lance_file::version::LanceFileVersion;
     use lance_file::writer::FileWriterOptions;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
 
     use crate::vector::bq::transform::{
@@ -1517,9 +1532,10 @@ mod tests {
         let key = ResidentColumnsKey::new(&file);
         let values: Vec<_> = (0..64).map(|row| row as f32).collect();
         let reader = factor_file(values.len()).await;
-        let mut store = ResidentColumnStore::load(&reader, None, ResidentLoadTrigger::Read)
-            .await
-            .unwrap();
+        let mut store =
+            ResidentColumnStore::load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
+                .await
+                .unwrap();
         let column = store.columns.get_mut("factor").unwrap();
         let allocation = Arc::new(
             column
@@ -1773,14 +1789,119 @@ mod tests {
         }
     }
 
+    /// Reference page-by-page copy implementation matching the original
+    /// `copy_rows` algorithm, used as an equivalence oracle in unit tests.
+    fn copy_rows_oracle(column: &ResidentColumn, rows: &UInt64Array) -> ArrayRef {
+        let offsets = rows.values();
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        let mut page = 0;
+        while start < offsets.len() {
+            let first = offsets[start];
+            page += column.page_ends[page..].partition_point(|&end| end <= first);
+            let page_end = column.page_ends.get(page).copied().unwrap_or(u64::MAX);
+            let len = offsets[start..].partition_point(|&row| row < page_end);
+            let piece = take(column.values.as_ref(), &rows.slice(start, len), None).unwrap();
+            pieces.push(piece);
+            start += len;
+        }
+        match pieces.len() {
+            0 => new_empty_array(column.values.data_type()),
+            1 => pieces.swap_remove(0),
+            _ => exact_array(&pieces.iter().collect::<Vec<_>>(), false).unwrap(),
+        }
+    }
+
+    #[test]
+    fn copy_rows_matches_paged_oracle_across_types_and_boundaries() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use arrow_schema::Field;
+
+        let page_ends = vec![40, 40, 100];
+        let f32_col = ResidentColumn {
+            values: Arc::new(Float32Array::from_iter_values((0..100).map(|r| r as f32))),
+            page_ends: page_ends.clone(),
+        };
+        let f32_null_col = ResidentColumn {
+            values: Arc::new(Float32Array::from(
+                (0..100)
+                    .map(|r| (r % 5 != 0).then_some(r as f32))
+                    .collect::<Vec<_>>(),
+            )),
+            page_ends: page_ends.clone(),
+        };
+        let width = 16i32;
+        let fsl_bytes: Vec<u8> = (0..100 * width as usize).map(|i| (i % 251) as u8).collect();
+        let fsl_col = ResidentColumn {
+            values: Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::UInt8, false)),
+                width,
+                Arc::new(UInt8Array::from(fsl_bytes)),
+                None,
+            )),
+            page_ends,
+        };
+
+        let cases: &[Vec<u64>] = &[
+            vec![],
+            vec![0],
+            vec![3, 7, 8, 39],
+            vec![5, 5, 39, 40, 40, 99],
+            (30..60).collect(),
+            (0..100).collect(),
+        ];
+
+        for (label, col, exact_bytes_per_row) in [
+            ("f32", &f32_col, Some(4usize)),
+            ("f32_nullable", &f32_null_col, None),
+            ("fsl16", &fsl_col, Some(width as usize)),
+        ] {
+            for case in cases {
+                let rows = UInt64Array::from(case.clone());
+                let actual = col.copy_rows(&rows).unwrap();
+                let expected = copy_rows_oracle(col, &rows);
+                assert_eq!(actual.as_ref(), expected.as_ref(), "{label} {case:?}");
+                if let Some(bpr) = exact_bytes_per_row {
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size(),
+                        "{label} mem mismatch for {case:?}"
+                    );
+                    assert_eq!(
+                        actual.get_buffer_memory_size(),
+                        case.len() * bpr,
+                        "{label} exact size mismatch for {case:?}"
+                    );
+                } else {
+                    // For nullable columns, `arrow_select::concat` in the paged
+                    // oracle can round up buffers, so a single `take` allocates
+                    // no more memory than the paged path.
+                    assert!(
+                        actual.get_buffer_memory_size() <= expected.get_buffer_memory_size(),
+                        "{label} mem regressed for {case:?}: {} > {}",
+                        actual.get_buffer_memory_size(),
+                        expected.get_buffer_memory_size()
+                    );
+                }
+            }
+            for bad in [vec![5, 100], vec![7, 5]] {
+                let err = col.copy_rows(&UInt64Array::from(bad.clone())).unwrap_err();
+                assert!(
+                    matches!(err, Error::InvalidInput { .. }),
+                    "{label} {bad:?}: {err}"
+                );
+            }
+        }
+    }
+
     /// A reader of a file of `rows` rows of one four-byte column the store
     /// keeps, in memory.
     async fn factor_file(rows: usize) -> FileReader {
         let values: Vec<f32> = (0..rows).map(|row| row as f32).collect();
         let factors: ArrayRef = Arc::new(Float32Array::from(values));
         let batch = RecordBatch::try_from_iter([("factor", factors)]).unwrap();
-        let store = Arc::new(ObjectStore::memory());
-        let path = object_store::path::Path::from("resident/factors.lance");
+        let store = Arc::new(Storage::memory());
+        let path = lance_io::storage::Path::from("resident/factors.lance");
         let mut writer = lance_file::versions::create_writer(
             LanceFileVersion::default().resolve(),
             store.create(&path).await.unwrap(),
@@ -1821,7 +1942,7 @@ mod tests {
         );
         let handle = ResidentColumns::default();
         let store = handle
-            .get_or_load(&reader, None, ResidentLoadTrigger::Read)
+            .get_or_load(&reader, reader.schema(), None, ResidentLoadTrigger::Read)
             .await
             .unwrap();
         assert_eq!(store.num_rows(), ROWS as u64);

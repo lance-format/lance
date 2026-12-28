@@ -403,6 +403,7 @@ async fn declined_controlled_fast_records_empty_batches() {
         Arc::new(dataset.clone()),
         &dataset.load_indices().await.unwrap(),
         Some(async { Ok(Arc::new(RowAddrMask::AllowList(RowAddrTreeMap::default()))) }.boxed()),
+        /*force_address_domain=*/ false,
     ));
     let budget = row_budget(1);
     let batches = probes
@@ -837,6 +838,7 @@ async fn native_fast_fallback_respects_filter_refinement_and_bounds(
         Arc::new(dataset.clone()),
         &dataset.load_indices().await.unwrap(),
         Some(async move { Ok(mask) }.boxed()),
+        /*force_address_domain=*/ false,
     ));
     let baseline = Arc::new(SearchTrace {
         force_whole: true,
@@ -1194,7 +1196,7 @@ async fn default_resident_fast_falls_back_to_eager_weights(#[case] remap: bool) 
     } else {
         let meta = dataset.load_indices().await.unwrap()[0].clone();
         let native = IVFIndex::<FlatIndex, RabitQuantizer>::try_new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.indice_files_dir(&meta).unwrap(),
             meta.uuid,
             None,

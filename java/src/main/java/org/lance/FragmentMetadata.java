@@ -17,10 +17,12 @@ import org.lance.fragment.DataFile;
 import org.lance.fragment.DeletionFile;
 import org.lance.fragment.RowIdMeta;
 import org.lance.fragment.VersionMeta;
+import org.lance.operation.DataOverlay;
 
 import com.google.common.base.MoreObjects;
 
 import java.io.Serializable;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -40,6 +42,7 @@ public class FragmentMetadata implements Serializable {
   private final VersionMeta lastUpdatedAtVersionMeta;
   private final Long clusteringId;
   private final Map<String, String> metadata;
+  private final List<DataOverlay.DataOverlayFile> overlays;
 
   public FragmentMetadata(
       int id,
@@ -92,7 +95,11 @@ public class FragmentMetadata implements Serializable {
   }
 
   /**
-   * Full constructor, including the clustering reference and generic metadata.
+   * Constructor including the clustering reference and generic metadata, without data overlays.
+   *
+   * <p>This form attaches no overlays, so committing its result through an operation that replaces
+   * fragment metadata, such as Merge or Overwrite, drops any overlaid values. Use the 11-argument
+   * constructor with {@link #getOverlays()} when rebuilding metadata read from a dataset.
    *
    * @param clusteringId the clustering definition this fragment was organized under, or null; a
    *     non-negative value within the unsigned 32-bit range
@@ -111,6 +118,46 @@ public class FragmentMetadata implements Serializable {
       List<DataFile> referencedLanceFiles,
       Long clusteringId,
       Map<String, String> metadata) {
+    this(
+        id,
+        files,
+        physicalRows,
+        deletionFile,
+        rowIdMeta,
+        createdAtVersionMeta,
+        lastUpdatedAtVersionMeta,
+        referencedLanceFiles,
+        clusteringId,
+        metadata,
+        Collections.emptyList());
+  }
+
+  /**
+   * Full constructor, including the data overlays attached to this fragment.
+   *
+   * <p>Use this form when rebuilding metadata read from a dataset, and pass {@link #getOverlays()}.
+   * The shorter constructors attach no overlays, so committing their result through an operation
+   * that replaces fragment metadata, such as Merge or Overwrite, drops the overlaid values.
+   *
+   * @param clusteringId the clustering definition this fragment was organized under, or null; a
+   *     non-negative value within the unsigned 32-bit range
+   * @param metadata generic metadata attached to this fragment, preserved verbatim through
+   *     operations on the fragment (including keys this library does not understand); null is
+   *     treated as empty
+   * @param overlays overlay files, ordered oldest to newest; null is treated as empty
+   */
+  public FragmentMetadata(
+      int id,
+      List<DataFile> files,
+      Long physicalRows,
+      DeletionFile deletionFile,
+      RowIdMeta rowIdMeta,
+      VersionMeta createdAtVersionMeta,
+      VersionMeta lastUpdatedAtVersionMeta,
+      List<DataFile> referencedLanceFiles,
+      Long clusteringId,
+      Map<String, String> metadata,
+      List<DataOverlay.DataOverlayFile> overlays) {
     this.id = id;
     this.files = files;
     this.referencedLanceFiles = referencedLanceFiles;
@@ -124,6 +171,10 @@ public class FragmentMetadata implements Serializable {
         metadata == null
             ? Collections.emptyMap()
             : Collections.unmodifiableMap(new HashMap<>(metadata));
+    this.overlays =
+        overlays == null
+            ? Collections.emptyList()
+            : Collections.unmodifiableList(new ArrayList<>(overlays));
   }
 
   public int getId() {
@@ -197,6 +248,15 @@ public class FragmentMetadata implements Serializable {
     return metadata;
   }
 
+  /**
+   * Data overlay files that replace selected cells of this fragment, ordered oldest to newest.
+   * Never null; empty when there is none.
+   */
+  public List<DataOverlay.DataOverlayFile> getOverlays() {
+    // Metadata serialized before this field existed leaves it null.
+    return overlays == null ? Collections.emptyList() : overlays;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
@@ -215,7 +275,8 @@ public class FragmentMetadata implements Serializable {
         && Objects.equals(createdAtVersionMeta, that.createdAtVersionMeta)
         && Objects.equals(lastUpdatedAtVersionMeta, that.lastUpdatedAtVersionMeta)
         && Objects.equals(clusteringId, that.clusteringId)
-        && Objects.equals(metadata, that.metadata);
+        && Objects.equals(metadata, that.metadata)
+        && Objects.equals(getOverlays(), that.getOverlays());
   }
 
   @Override
@@ -230,7 +291,8 @@ public class FragmentMetadata implements Serializable {
         createdAtVersionMeta,
         lastUpdatedAtVersionMeta,
         clusteringId,
-        metadata);
+        metadata,
+        getOverlays());
   }
 
   @Override
@@ -246,6 +308,7 @@ public class FragmentMetadata implements Serializable {
         .add("lastUpdatedAtVersionMeta", lastUpdatedAtVersionMeta)
         .add("clusteringId", clusteringId)
         .add("metadata", metadata)
+        .add("overlays", getOverlays())
         .toString();
   }
 }

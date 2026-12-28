@@ -31,17 +31,18 @@ use lance::dataset::{
 };
 use lance_core::datatypes::BlobHandling;
 use lance_core::is_system_column;
+use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::{
     DataFile, DeletionFile, DeletionFileType, Fragment, RowDatasetVersionMeta, RowIdMeta,
 };
 use lance_table::io::deletion::deletion_file_path;
-use object_store::path::Path;
 use pyo3::basic::CompareOp;
 use pyo3::types::{PyList, PyTuple};
 use pyo3::{exceptions::*, types::PyDict};
 use pyo3::{intern, prelude::*};
+use roaring::RoaringBitmap;
 use tokio::sync::Mutex;
 
 use crate::dataset::write::{PyWriteDest, get_write_params, transforms_from_python};
@@ -709,6 +710,22 @@ impl FileFragment {
         Ok(deletion
             .filter(|d| !d.is_inline())
             .map(|d| deletion_file_path(&Default::default(), self.id() as u64, &d).to_string()))
+    }
+
+    /// Deleted physical row offsets in this fragment, or `None` if it has no
+    /// deletion file.
+    ///
+    /// Offsets are fragment-local, matching Rust `DeletionVector`. Inline
+    /// deletion vectors stored in fragment metadata are included.
+    fn deletion_vector(&self) -> PyResult<Option<crate::bitmap::PyBitmap>> {
+        // Release the GIL before waiting. A Python namespace refreshes expired
+        // credentials on a worker via `Python::attach`; holding the GIL here
+        // deadlocks that refresh and the call never returns.
+        let deletion_vector = rt()
+            .block_on(None, self.fragment.get_deletion_vector())?
+            .infer_error()?;
+        Ok(deletion_vector
+            .map(|vector| crate::bitmap::PyBitmap::new(RoaringBitmap::from(vector.as_ref()))))
     }
 
     #[getter]

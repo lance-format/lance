@@ -111,6 +111,58 @@ fn build_prefilter_bitset<'a>(
     (bitset.count_ones() != storage.len()).then_some(bitset)
 }
 
+/// How a search whose prefilter passes some rows of a partition reaches them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilteredSearch {
+    /// Score every passing row of the storage once.
+    Flat,
+    /// Traverse the graph through the neighborhoods of rejected nodes.
+    Acorn,
+    /// Traverse the graph, scoring rejected nodes on the way.
+    Basic,
+}
+
+/// Picks the cheaper way to search `passing` of the `storage_len` rows of a
+/// partition whose graph holds `graph_len` nodes on `upper_levels` levels
+/// above level zero, each with up to `m` neighbors.
+fn filtered_search_strategy(
+    passing: usize,
+    storage_len: usize,
+    graph_len: usize,
+    upper_levels: usize,
+    m: usize,
+    ef: usize,
+    use_acorn: bool,
+) -> FilteredSearch {
+    // Upper layers visit neighborhoods on descent. At level zero,
+    // neighboring nodes often share edges, especially within a tenant
+    // cluster. Charge once per beam slot plus the descent estimate.
+    let graph_work = ef.saturating_add(upper_levels.saturating_mul(m));
+    // A dispersed mask with pass rate p also takes about ef / p graph
+    // visits to fill the beam. Basic scores rejected nodes and ACORN
+    // examines their neighborhoods. The flat scan scores each set bit
+    // once in storage order. Compare without dividing by a tiny p.
+    let scan_cheaper_than_filling_beam =
+        (passing as u128).pow(2) <= ef as u128 * storage_len as u128;
+    // Basic traversal can score an entire rejected cluster before it
+    // reaches the passing rows. Keep its sparse-mask scan safeguard
+    // even when the dispersed-mask estimate favors traversal.
+    let sparse_basic_mask = !use_acorn && passing < storage_len / 10;
+    // Only a storage scan can see matching rows beyond the graph.
+    let rows_beyond_graph = graph_len < storage_len;
+    if passing <= graph_work
+        || scan_cheaper_than_filling_beam
+        || sparse_basic_mask
+        || rows_beyond_graph
+    {
+        FilteredSearch::Flat
+    } else if use_acorn {
+        FilteredSearch::Acorn
+    } else {
+        FilteredSearch::Basic
+    }
+}
+
 /// Fixed seed for HNSW node-level assignment.
 ///
 /// A constant seed makes graph construction reproducible (same data + params =>
@@ -232,6 +284,7 @@ impl HnswBuildParams {
     /// - `data`: A FixedSizeList to build the HNSW.
     /// - `distance_type`: The distance type to use.
     pub async fn build(self, data: ArrayRef, distance_type: DistanceType) -> Result<HNSW> {
+        crate::resources::admission::check_unscoped_index_build("HNSW build")?;
         let vectors = data.as_fixed_size_list().clone();
         match (vectors.value_type(), distance_type) {
             (DataType::UInt8, DistanceType::Hamming) => {
@@ -345,35 +398,25 @@ impl HNSW {
             let filtered_results = if let Some(prefilter_bitset) =
                 build_prefilter_bitset(storage, prefilter.as_ref(), &mut prefilter_generator)
             {
-                let remained = prefilter_bitset.count_ones();
-                // Upper layers visit neighborhoods on descent. At level zero,
-                // neighboring nodes often share edges, especially within a tenant
-                // cluster. Charge once per beam slot plus the descent estimate.
-                let upper_levels = self.max_level().saturating_sub(1) as usize;
-                let graph_work = params
-                    .ef
-                    .saturating_add(upper_levels.saturating_mul(self.inner.params.m));
-                // A dispersed mask with pass rate p also takes about ef / p graph
-                // visits to fill the beam. Basic scores rejected nodes and ACORN
-                // examines their neighborhoods. The flat scan scores each set bit
-                // once in storage order. Compare without dividing by a tiny p.
-                let scan_cheaper_than_filling_beam =
-                    (remained as u128).pow(2) <= params.ef as u128 * storage.len() as u128;
-                // Basic traversal can score an entire rejected cluster before it
-                // reaches the passing rows. Keep its sparse-mask scan safeguard
-                // even when the dispersed-mask estimate favors traversal.
-                let sparse_basic_mask = !params.use_acorn && remained < storage.len() / 10;
-                if remained <= graph_work
-                    || scan_cheaper_than_filling_beam
-                    || sparse_basic_mask
-                    || self.len() < storage.len()
-                {
-                    // Only a storage scan can see matching rows beyond the graph.
-                    self.flat_search(storage, query, k, prefilter_bitset, &params)
-                } else if params.use_acorn {
-                    self.search_acorn(query, k, &params, &prefilter_bitset, storage)?
-                } else {
-                    self.search_basic(query, k, &params, Some(prefilter_bitset), storage)?
+                let strategy = filtered_search_strategy(
+                    prefilter_bitset.count_ones(),
+                    storage.len(),
+                    self.len(),
+                    self.max_level().saturating_sub(1) as usize,
+                    self.inner.params.m,
+                    params.ef,
+                    params.use_acorn,
+                );
+                match strategy {
+                    FilteredSearch::Flat => {
+                        self.flat_search(storage, query, k, prefilter_bitset, &params)
+                    }
+                    FilteredSearch::Acorn => {
+                        self.search_acorn(query, k, &params, &prefilter_bitset, storage)?
+                    }
+                    FilteredSearch::Basic => {
+                        self.search_basic(query, k, &params, Some(prefilter_bitset), storage)?
+                    }
                 }
             } else {
                 self.search_basic(query, k, &params, None, storage)?
@@ -448,6 +491,52 @@ impl HNSW {
 
     pub(crate) fn entry_point(&self) -> u32 {
         self.inner.entry_point
+    }
+
+    /// A top-level node for a merge to descend from, or `None` if the graph must
+    /// be rebuilt: older versions wrote level offsets short of the rows (#5156)
+    /// or left the entry point below the top level.
+    pub fn top_level_node(&self) -> Option<u32> {
+        if self.is_empty() {
+            return None;
+        }
+        if let HnswGraph::Loaded(graph) = &self.inner.graph
+            && graph.level_count.iter().sum::<usize>() != graph.batch.num_rows()
+        {
+            return None;
+        }
+        let top = self.max_level() as usize;
+        std::iter::once(self.entry_point())
+            .chain(0..self.len() as u32)
+            .find(|id| self.node_num_levels(*id) == top)
+    }
+
+    /// This graph serialized the way versions before #5156 was fixed wrote it:
+    /// every upper level's count omits the entry point.
+    #[cfg(any(test, feature = "test-oracle"))]
+    pub fn to_legacy_batch(&self) -> Result<RecordBatch> {
+        let batch = self.to_batch()?;
+        let mut metadata = self.metadata();
+        let mut legacy_offsets = vec![0];
+        for level in 0..self.max_level() as usize {
+            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
+            legacy_offsets.push(legacy_offsets[level] + level_count - usize::from(level > 0));
+        }
+        metadata.level_offsets = legacy_offsets;
+        let mut schema_metadata = batch.schema_ref().metadata().clone();
+        schema_metadata.insert(
+            HNSW_METADATA_KEY.to_string(),
+            serde_json::to_string(&metadata)?,
+        );
+        let schema = batch
+            .schema()
+            .as_ref()
+            .clone()
+            .with_metadata(schema_metadata);
+        Ok(RecordBatch::try_new(
+            Arc::new(schema),
+            batch.columns().to_vec(),
+        )?)
     }
 
     /// Number of levels node `id` is a member of, level 0 included.
@@ -616,6 +705,7 @@ impl HNSW {
         // into level 0 first collapses the entry point into a deep local
         // minimum, which costs extra distance computations and measurably
         // hurts recall at low ef (https://github.com/lance-format/lance/issues/5208).
+        let entry = ep.clone();
         let mut ep = ep;
         let mut comparisons = 0;
         for level in (1..self.max_level()).rev() {
@@ -630,7 +720,7 @@ impl HNSW {
             comparisons += level_comparisons;
         }
         let mut visited = visited_generator.generate(storage_len);
-        let (results, beam_comparisons) = beam_search_borrowed(
+        let (mut results, beam_comparisons) = beam_search_borrowed(
             &bottom,
             &ep,
             params,
@@ -640,6 +730,25 @@ impl HNSW {
             &mut visited,
         );
         comparisons += beam_comparisons;
+        // A beam that stops short of `ef` has expanded everything reachable
+        // from `ep`. Level 0 is directed, so that can be a closed cluster; the
+        // build only guarantees that the entry point reaches every node (see
+        // `connect_stranded_level0`). If it was not visited, continue from it
+        // with the same visited set, which scores each remaining node once.
+        if results.len() < params.ef && !visited.contains(entry.id) {
+            let (rest, rest_comparisons) = beam_search_borrowed(
+                &bottom,
+                &entry,
+                params,
+                dist_calc,
+                bitset,
+                prefetch_distance,
+                &mut visited,
+            );
+            comparisons += rest_comparisons;
+            results.extend(rest);
+            results.sort_unstable();
+        }
         (
             results.into_iter().take(k).collect::<Vec<OrderedNode>>(),
             comparisons,
@@ -1551,7 +1660,8 @@ fn neighbors_within_domain(neighbors: &ListArray, node_count: usize) -> (ListArr
     let offsets = neighbors.offsets();
     let start = offsets[0] as usize;
     let end = offsets[offsets.len() - 1] as usize;
-    let dropped = values.values()[start..end]
+    let raw_values = values.values();
+    let dropped = raw_values[start..end]
         .iter()
         .filter(|&&id| id >= node_count)
         .count();
@@ -1559,22 +1669,27 @@ fn neighbors_within_domain(neighbors: &ListArray, node_count: usize) -> (ListArr
         return (neighbors.clone(), 0);
     }
 
-    let mut builder = ListBuilder::with_capacity(UInt32Builder::new(), neighbors.len());
+    let has_nulls = neighbors.null_count() > 0;
+    let mut builder = if has_nulls {
+        ListBuilder::with_capacity(UInt32Builder::new(), neighbors.len())
+    } else {
+        let kept_cap = (end - start).saturating_sub(dropped);
+        ListBuilder::with_capacity(UInt32Builder::with_capacity(kept_cap), neighbors.len())
+    };
     for row in 0..neighbors.len() {
-        if neighbors.is_null(row) {
+        if has_nulls && neighbors.is_null(row) {
             builder.append_null();
             continue;
         }
-        let row_ids = neighbors.value(row);
-        let row_ids = row_ids.as_primitive::<UInt32Type>();
-        builder.append_value(
-            row_ids
-                .values()
-                .iter()
-                .copied()
-                .filter(|&id| id < node_count)
-                .map(Some),
-        );
+        let row_start = offsets[row] as usize;
+        let row_end = offsets[row + 1] as usize;
+        let values_builder = builder.values();
+        for &id in &raw_values[row_start..row_end] {
+            if id < node_count {
+                values_builder.append_value(id);
+            }
+        }
+        builder.append(true);
     }
     (builder.finish(), dropped)
 }
@@ -1806,6 +1921,10 @@ impl HnswQueryParams {
 impl IvfSubIndex for HNSW {
     type BuildParams = HnswBuildParams;
     type QueryParams = HnswQueryParams;
+
+    fn clone_for_query(&self) -> Result<Self> {
+        Ok(self.clone())
+    }
 
     fn query_params(query: &Query, _query_key: &ArrayRef, dist_q_c: f32) -> Self::QueryParams {
         Self::QueryParams::from_query(query, dist_q_c, DEFAULT_MIN_EF)
@@ -2246,13 +2365,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use arrow::array::{ListBuilder, UInt32Builder};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float32Type, UInt64Type};
+    use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
     use arrow_array::{
-        ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt8Array, UInt32Array,
-        UInt64Array,
+        Array, ArrayRef, FixedSizeListArray, Float32Array, ListArray, RecordBatch, UInt8Array,
+        UInt32Array, UInt64Array,
     };
-    use arrow_schema::{Schema, SchemaRef};
+    use arrow_schema::{DataType, Field, Schema, SchemaRef};
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::utils::address::RowAddress;
     use lance_core::{Error, Result, deepsize::DeepSizeOf};
@@ -2261,19 +2382,20 @@ mod tests {
         reader::FileReader as V1FileReader,
         writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     };
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_linalg::distance::DistanceType;
     use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
     use lance_table::format::SelfDescribingFileReader;
     use lance_table::io::manifest::ManifestDescribing;
     use lance_testing::datagen::{generate_random_array, generate_random_array_with_seed};
-    use object_store::path::Path;
     use rand::{Rng, SeedableRng, rngs::SmallRng};
     use rstest::rstest;
 
     use super::{
-        HNSW_LEVEL_RNG_SEED, HNSW_METADATA_KEY, HnswBuilder, HnswGraph, ImmutableHnswBottomView,
-        ImmutableHnswLevelView, MIN_HNSW_M, build_prefilter_bitset, random_level_with,
+        FilteredSearch, HNSW_LEVEL_RNG_SEED, HNSW_METADATA_KEY, HnswBuilder, HnswGraph,
+        ImmutableHnswBottomView, ImmutableHnswLevelView, MIN_HNSW_M, build_prefilter_bitset,
+        filtered_search_strategy, neighbors_within_domain, random_level_with,
     };
     use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
     use crate::prefilter::{NoFilter, PreFilter, sample_blocked_share};
@@ -2644,9 +2766,9 @@ mod tests {
         )
         .unwrap();
 
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let path = Path::from("test_builder_write_load");
-        let writer = object_store.create(&path).await.unwrap();
+        let writer = storage.create(&path).await.unwrap();
         let schema = Schema::new(vec![
             VECTOR_ID_FIELD.clone(),
             NEIGHBORS_FIELD.clone(),
@@ -2664,7 +2786,7 @@ mod tests {
         writer.write(&[batch]).await.unwrap();
         writer.finish_with_metadata(&metadata).await.unwrap();
 
-        let reader = V1FileReader::try_new_self_described(&object_store, &path, None)
+        let reader = V1FileReader::try_new_self_described(&storage, &path, None)
             .await
             .unwrap();
         let batch = reader
@@ -2707,9 +2829,9 @@ mod tests {
             .await
             .unwrap();
 
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let path = Path::from("test_builder_write_load_binary_hamming");
-        let writer = object_store.create(&path).await.unwrap();
+        let writer = storage.create(&path).await.unwrap();
         let schema = Schema::new(vec![
             VECTOR_ID_FIELD.clone(),
             NEIGHBORS_FIELD.clone(),
@@ -2727,7 +2849,7 @@ mod tests {
         writer.write(&[batch]).await.unwrap();
         writer.finish_with_metadata(&metadata).await.unwrap();
 
-        let reader = V1FileReader::try_new_self_described(&object_store, &path, None)
+        let reader = V1FileReader::try_new_self_described(&storage, &path, None)
             .await
             .unwrap();
         let batch = reader
@@ -4364,53 +4486,74 @@ mod tests {
         assert_eq!(store.take(), K);
     }
 
+    /// Each case sits on the boundary of one reason to scan: one more passing
+    /// row, or one more graph node, tips the choice to traversal. The graph
+    /// has 2 upper levels, `m = 20` and `ef = 32`.
+    #[rstest]
+    // `ef` plus the upper levels' neighborhoods fill the beam with every passing row.
+    #[case::beam_holds_every_passing_row(72, 100, 100, true, FilteredSearch::Flat)]
+    #[case::beam_misses_a_passing_row(73, 100, 100, true, FilteredSearch::Acorn)]
+    // 724^2 <= 32 * 16384 < 725^2.
+    #[case::scan_cheaper_than_filling_beam(724, 16384, 16384, true, FilteredSearch::Flat)]
+    #[case::filling_beam_cheaper(725, 16384, 16384, true, FilteredSearch::Acorn)]
+    // Below a tenth of the rows, basic traversal scans instead.
+    #[case::sparse_basic_mask(1637, 16384, 16384, false, FilteredSearch::Flat)]
+    #[case::basic_mask_at_a_tenth(1638, 16384, 16384, false, FilteredSearch::Basic)]
+    // ACORN has no sparse-mask safeguard.
+    #[case::sparse_acorn_mask_traverses(1024, 16384, 16384, true, FilteredSearch::Acorn)]
+    #[case::rows_beyond_graph(2000, 16384, 16383, true, FilteredSearch::Flat)]
+    #[case::graph_covers_rows(2000, 16384, 16384, true, FilteredSearch::Acorn)]
+    fn filtered_search_strategy_scans_when_cheaper(
+        #[case] passing: usize,
+        #[case] storage_len: usize,
+        #[case] graph_len: usize,
+        #[case] use_acorn: bool,
+        #[case] expected: FilteredSearch,
+    ) {
+        assert_eq!(
+            filtered_search_strategy(passing, storage_len, graph_len, 2, 20, 32, use_acorn),
+            expected
+        );
+    }
+
+    /// The passing rows sit at the far end of the graph from its entry point,
+    /// so basic traversal would score every rejected row before reaching them.
+    /// The sparse mask scans the passing rows instead, in both the built and the
+    /// reloaded graph.
     #[test]
-    fn sparse_separated_cluster_bounds_basic_search_work() {
-        const ROWS: usize = 16_384;
-        const PASSING: usize = 1024;
-        const DIM: usize = 8;
+    fn sparse_tail_mask_bounds_basic_search_work() {
+        const ROWS: u32 = 16_384;
+        const PASSING: u32 = 1024;
         const K: usize = 10;
-        let random = generate_random_array_with_seed::<Float32Type>(ROWS * DIM, [42; 32]);
-        let mut values = random.values().to_vec();
-        for value in &mut values[(ROWS - PASSING) * DIM..] {
-            *value += 100.0;
-        }
-        let vectors =
-            FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
-                .unwrap();
-        let storage = FlatFloatStorage::new(vectors, DistanceType::L2);
-        let built = HNSW::index_vectors(&storage, HnswBuildParams::default()).unwrap();
+        let built = line_graph(ROWS, ROWS);
         let loaded = HNSW::load(built.to_batch().unwrap()).unwrap();
+        let storage = CountingStorage::new(scalar_storage(
+            (0..ROWS).map(|id| id as f32).collect(),
+            DistanceType::L2,
+        ));
         let query = query_with(K, Some(32), None);
-        let passes = |id: u32| id as usize >= ROWS - PASSING;
-        let exact_ids = brute_force_topk_masked(&storage, query.key.clone(), K, passes);
-        let storage = CountingStorage::new(storage);
-        let distances = storage.inner.dist_calculator(query.key.clone(), 0.0);
-        let exact_scores: Vec<_> = exact_ids.iter().map(|id| distances.distance(*id)).collect();
+        let tail = u64::from(ROWS - PASSING)..u64::from(ROWS);
         for graph in [&built, &loaded] {
             let metrics = LocalMetricsCollector::default();
             let batch = graph
                 .search(
-                    query.key.clone(),
+                    Arc::new(Float32Array::from(vec![0.0])),
                     K,
                     (&query).into(),
                     &storage,
-                    masked_prefilter(((ROWS - PASSING) as u64..ROWS as u64).collect()),
+                    masked_prefilter(tail.clone().collect()),
                     &metrics,
                 )
                 .unwrap();
             let ids = batch[lance_core::ROW_ID]
                 .as_primitive::<UInt64Type>()
                 .values();
-            assert_eq!(ids.len(), K);
-            assert!(ids.iter().all(|id| passes(*id as u32)));
-            let scores: Vec<_> = ids
-                .iter()
-                .map(|id| distances.distance(*id as u32))
-                .collect();
-            assert_eq!(scores, exact_scores);
-            assert_eq!(storage.take(), PASSING);
-            assert_eq!(metrics.comparisons.load(Ordering::Relaxed), PASSING);
+            assert_eq!(ids.as_ref(), tail.clone().take(K).collect::<Vec<_>>());
+            assert_eq!(storage.take(), PASSING as usize);
+            assert_eq!(
+                metrics.comparisons.load(Ordering::Relaxed),
+                PASSING as usize
+            );
         }
     }
 
@@ -4560,21 +4703,9 @@ mod tests {
         .unwrap();
         assert!(builder.max_level() >= 2);
 
-        let batch = builder.to_batch().unwrap();
-        let mut metadata = builder.metadata();
-        let mut legacy_offsets = Vec::with_capacity(metadata.level_offsets.len());
-        legacy_offsets.push(0);
-        for level in 0..builder.max_level() as usize {
-            let level_count = metadata.level_offsets[level + 1] - metadata.level_offsets[level];
-            let legacy_level_count = level_count - usize::from(level > 0);
-            legacy_offsets.push(legacy_offsets.last().unwrap() + legacy_level_count);
-        }
-        metadata.level_offsets = legacy_offsets;
-        assert!(*metadata.level_offsets.last().unwrap() < batch.num_rows());
-
-        let legacy_batch = with_hnsw_metadata(&batch, metadata);
-        let loaded = HNSW::load(legacy_batch).unwrap();
+        let loaded = HNSW::load(builder.to_legacy_batch().unwrap()).unwrap();
         assert!(matches!(loaded.inner.graph, HnswGraph::Loaded(_)));
+        assert!(loaded.top_level_node().is_none());
         let params = HnswQueryParams {
             ef: 50,
             lower_bound: None,
@@ -4734,6 +4865,151 @@ mod tests {
         assert_eq!(dropped, 2, "both out-of-domain ids are counted");
         assert_eq!(out.value(0).len(), 0, "the bad id is gone");
         assert_eq!(out.value(1).len(), 0);
+    }
+
+    #[test]
+    fn neighbors_within_domain_handles_nulls_slices_and_capacity() {
+        fn assert_neighbors(
+            name: &str,
+            out: &ListArray,
+            expected_offsets: &[i32],
+            expected_values: &[u32],
+            expected_nulls: Option<&[bool]>,
+        ) {
+            assert_eq!(out.offsets().as_ref(), expected_offsets, "{name}: offsets");
+            let values = out.values().as_primitive::<UInt32Type>();
+            assert_eq!(values.null_count(), 0, "{name}: child nulls");
+            assert_eq!(values.values(), expected_values, "{name}: values");
+            match expected_nulls {
+                None => assert!(out.nulls().is_none(), "{name}: expected no null buffer"),
+                Some(valid) => {
+                    let nulls = out.nulls().expect("expected null buffer");
+                    let actual: Vec<bool> = (0..out.len()).map(|i| nulls.is_valid(i)).collect();
+                    assert_eq!(actual.as_slice(), valid, "{name}: nulls");
+                }
+            }
+        }
+
+        // Empty ListArray.
+        let empty = ListBuilder::new(UInt32Builder::new()).finish();
+        let (out, dropped) = neighbors_within_domain(&empty, 4);
+        assert_eq!(dropped, 0);
+        assert_neighbors("empty", &out, &[0], &[], None);
+
+        // Partial dropped without row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32), Some(9), Some(1)]);
+        b.append_value([Some(2u32), Some(3)]);
+        b.append_value([Some(10u32)]);
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors("partial_dropped", &out, &[0, 2, 4, 4], &[0, 1, 2, 3], None);
+
+        // Partial row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_null();
+        b.append_value([Some(1u32), Some(99), Some(2)]);
+        b.append_null();
+        b.append_value([Some(3u32)]);
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "partial_row_nulls",
+            &out,
+            &[0, 0, 2, 2, 3],
+            &[1, 2, 3],
+            Some(&[false, true, false, true]),
+        );
+
+        // All row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_null();
+        b.append_null();
+        let (out, dropped) = neighbors_within_domain(&b.finish(), 4);
+        assert_eq!(dropped, 0);
+        assert_neighbors(
+            "all_row_nulls",
+            &out,
+            &[0, 0, 0],
+            &[],
+            Some(&[false, false]),
+        );
+
+        // Null row spanning a large non-empty child range must not inflate output capacity.
+        const NULL_SPAN: usize = 65_536;
+        let mut raw = vec![0u32; NULL_SPAN + 1];
+        raw[NULL_SPAN] = 2; // single out-of-domain id on the valid row
+        let list_with_large_null_span = ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt32, true)),
+            OffsetBuffer::new(vec![0i32, NULL_SPAN as i32, (NULL_SPAN + 1) as i32].into()),
+            Arc::new(UInt32Array::from(raw)),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let (out, dropped) = neighbors_within_domain(&list_with_large_null_span, 2);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "large_null_span",
+            &out,
+            &[0, 0, 0],
+            &[],
+            Some(&[false, true]),
+        );
+        assert!(
+            out.values().to_data().buffers()[0].capacity() < NULL_SPAN * std::mem::size_of::<u32>(),
+            "output buffer must not reserve capacity for null-row values"
+        );
+
+        // Sliced ListArray with non-zero offsets[0] and an all-true validity bitmap.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32)]); // ensure offsets[0] > 0 after slicing
+        b.append_null(); // ensure the backing array has a validity buffer
+        b.append_value([Some(0u32), Some(10)]);
+        b.append_value([Some(2u32), Some(20), Some(3)]);
+        let sliced_all_valid = b.finish().slice(2, 2);
+        assert!(sliced_all_valid.offsets()[0] > 0);
+        assert_eq!(sliced_all_valid.null_count(), 0);
+        assert!(sliced_all_valid.nulls().is_some());
+        let (out, dropped) = neighbors_within_domain(&sliced_all_valid, 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors(
+            "sliced_all_valid_bitmap",
+            &out,
+            &[0, 1, 3],
+            &[0, 2, 3],
+            None,
+        );
+
+        // Sliced ListArray with non-zero offsets[0] and actual row nulls.
+        let mut b = ListBuilder::new(UInt32Builder::new());
+        b.append_value([Some(0u32)]); // ensure offsets[0] > 0 after slicing
+        b.append_null();
+        b.append_value([Some(1u32), Some(99), Some(2)]);
+        b.append_null();
+        b.append_value([Some(3u32)]);
+        let sliced_with_nulls = b.finish().slice(1, 4);
+        assert!(sliced_with_nulls.offsets()[0] > 0);
+        assert!(sliced_with_nulls.null_count() > 0);
+        let (out, dropped) = neighbors_within_domain(&sliced_with_nulls, 4);
+        assert_eq!(dropped, 1);
+        assert_neighbors(
+            "sliced_with_nulls",
+            &out,
+            &[0, 0, 2, 2, 3],
+            &[1, 2, 3],
+            Some(&[false, true, false, true]),
+        );
+
+        // Child UInt32Array containing null elements (previous behavior ignores child null bitmap).
+        let child = UInt32Array::from(vec![Some(0), None, Some(10), Some(2), Some(99)]);
+        let list_with_child_nulls = ListArray::new(
+            Arc::new(Field::new("item", DataType::UInt32, true)),
+            OffsetBuffer::new(vec![0i32, 3, 5].into()),
+            Arc::new(child),
+            None::<NullBuffer>,
+        );
+        let (out, dropped) = neighbors_within_domain(&list_with_child_nulls, 4);
+        assert_eq!(dropped, 2);
+        assert_neighbors("child_nulls", &out, &[0, 2, 3], &[0, 0, 2], None);
     }
 
     /// A dangling neighbor id must be gone before search, not caught at lookup.
@@ -5375,5 +5651,147 @@ mod tests {
                 assert_eq!(built_res, loaded_res, "{label}: loaded search mismatch");
             }
         }
+    }
+
+    /// A graph in which every node is reachable from the entry point (the
+    /// guarantee of [`connect_stranded_level0`]) but the level-1 descent ends
+    /// inside a closed cluster with no level-0 edge leading out of it.
+    ///
+    /// Node 0 is the entry point at x = 100, nodes 1..=5 form the closed
+    /// cluster at x = 0..=4, and nodes 6..20 are a chain at x = 10..=23.
+    fn closed_cluster_graph() -> (HNSW, FlatFloatStorage) {
+        const N: u32 = 20;
+        let xs = (0..N).flat_map(|id| {
+            let x = match id {
+                0 => 100.0,
+                1..=5 => (id - 1) as f32,
+                _ => (id + 4) as f32,
+            };
+            [x, 0.0]
+        });
+        let values = Float32Array::from(xs.collect::<Vec<_>>());
+        let fsl = FixedSizeListArray::try_new_from_values(values, 2).unwrap();
+        let store = FlatFloatStorage::new(fsl, DistanceType::L2);
+
+        let nodes = (0..N)
+            .map(|id| {
+                let mut node = GraphBuilderNode::new(id, 2);
+                let bottom: Vec<u32> = match id {
+                    0 => vec![1, 6],
+                    1..=5 => (1..=5).filter(|other| *other != id).collect(),
+                    6 => vec![7],
+                    19 => vec![18],
+                    _ => vec![id - 1, id + 1],
+                };
+                node.bottom_neighbors = Arc::new(bottom);
+                node.level_neighbors[0] = node.bottom_neighbors.clone();
+                node.level_neighbors[1] = Arc::new(match id {
+                    0 => vec![1],
+                    1 => vec![0],
+                    _ => vec![],
+                });
+                node
+            })
+            .collect();
+        let params = HnswBuildParams {
+            max_level: 2,
+            m: 4,
+            ef_construction: 10,
+            prefetch_distance: None,
+        };
+        let hnsw = HNSW::from_parts(params, nodes, vec![N as usize, 2], 0);
+        (hnsw, store)
+    }
+
+    fn closed_cluster_search(
+        k: usize,
+        ef: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        prefilter: Arc<dyn PreFilter>,
+    ) -> Vec<u64> {
+        let (hnsw, store) = closed_cluster_graph();
+        let query: ArrayRef = Arc::new(Float32Array::from(vec![0.0, 0.0]));
+        let params = HnswQueryParams {
+            ef,
+            lower_bound,
+            upper_bound,
+            dist_q_c: 0.0,
+            use_acorn: false,
+            rq_graph_scoring: Default::default(),
+        };
+        let row_ids = |hnsw: &HNSW| {
+            let batch = hnsw
+                .search(
+                    query.clone(),
+                    k,
+                    params,
+                    &store,
+                    prefilter.clone(),
+                    &NoOpMetricsCollector,
+                )
+                .unwrap();
+            batch[lance_core::ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec()
+        };
+        // Queries run against the graph as read back from disk.
+        let loaded = HNSW::load(hnsw.to_batch().unwrap()).unwrap();
+        let results = row_ids(&loaded);
+        assert_eq!(results, row_ids(&hnsw), "built and loaded graphs differ");
+        results
+    }
+
+    #[rstest]
+    // The cluster holds fewer than k rows.
+    #[case::underfilled_k(8, 8, (1..=8).collect())]
+    // The cluster holds k rows but cannot fill the beam.
+    #[case::underfilled_beam(3, 16, vec![1, 2, 3])]
+    // Fewer rows exist than were asked for: return each of them once.
+    #[case::fewer_rows_than_k(50, 50, (1..20).chain([0]).collect())]
+    fn test_search_leaves_closed_cluster(
+        #[case] k: usize,
+        #[case] ef: usize,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(k, ef, None, None, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Squared distances: [9, 169) admits x = 3, 4, 10, 11 and 12.
+    #[case::range(Some(9.0), Some(169.0), vec![4, 5, 6, 7, 8])]
+    // Only rows of the closed cluster are in range: nothing is padded.
+    #[case::range_inside_cluster(None, Some(5.0), vec![1, 2, 3])]
+    fn test_search_leaves_closed_cluster_within_distance_range(
+        #[case] lower_bound: Option<f32>,
+        #[case] upper_bound: Option<f32>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let results = closed_cluster_search(8, 8, lower_bound, upper_bound, Arc::new(NoFilter));
+        assert_eq!(results, expected);
+    }
+
+    #[rstest]
+    // Deletions of rows on both sides of the cluster boundary.
+    #[case::deletions(true, vec![2, 7], vec![1, 3, 4, 5, 6, 8, 9, 10])]
+    // A filter leaving fewer than k rows returns exactly those.
+    #[case::filter_shortage(false, (0..20).filter(|id| ![2, 4, 9, 15].contains(id)).collect(), vec![2, 4, 9, 15])]
+    // A filter dense enough to traverse the graph instead of scanning it.
+    #[case::filter(false, vec![1, 6], vec![2, 3, 4, 5, 7, 8, 9, 10])]
+    fn test_search_leaves_closed_cluster_with_prefilter(
+        #[case] deletions_only: bool,
+        #[case] blocked: Vec<u64>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let prefilter = MaskPreFilter {
+            mask: Arc::new(RowAddrMask::from_block(RowAddrTreeMap::from_iter(blocked))),
+            deletions_only,
+            row_id_scans: AtomicUsize::new(0),
+            prepared: None,
+        };
+        let results = closed_cluster_search(8, 8, None, None, Arc::new(prefilter));
+        assert_eq!(results, expected);
     }
 }

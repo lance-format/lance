@@ -311,6 +311,9 @@ impl JNIEnvExt for JNIEnv<'_> {
             let mut iter = list.iter(env)?;
             let mut items: Vec<T> = Vec::with_capacity(list.size(env)? as usize);
             while let Some(elem) = iter.next(env)? {
+                // A single split may span many fragments. Release each local
+                // reference as soon as its Rust value has been extracted.
+                let elem = env.auto_local(elem);
                 items.push(f(env, &elem)?);
             }
 

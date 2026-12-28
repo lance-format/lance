@@ -8,15 +8,20 @@ use lance_core::utils::{address::RowAddress, row_addr_remap::RowAddrRemap};
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
-use std::{any::Any, collections::HashMap, fmt::Display};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
-mod bounded_partition_stream;
+pub(crate) mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
+pub(crate) mod merge;
 mod partition_artifact;
 pub mod pq;
 pub mod sq;
@@ -26,6 +31,7 @@ pub mod utils;
 mod fixture_test;
 
 use self::{ivf::*, pq::PQIndex};
+use crate::dataset::rowids::{RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Schema};
@@ -45,7 +51,8 @@ use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantize
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
-use object_store::path::Path;
+use lance_index::vector::storage::{file_identity_column, identity_column_for_version};
+use lance_io::storage::Path;
 pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;
@@ -65,7 +72,7 @@ use lance_index::vector::{
 };
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::object_reader::LazyReader;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::traits::Reader;
 use lance_linalg::distance::*;
 use lance_table::format::{IndexFile, IndexMetadata};
@@ -122,6 +129,277 @@ fn has_unowned_fragment_rows(
         .any(|row_addr| !owned_fragments.contains(RowAddress::from(row_addr).fragment_id()))
 }
 
+/// Reject an auxiliary file that names its identity column for one domain
+/// while the manifest declares the other.
+///
+/// Both are written from a single `index_version`
+/// ([`identity_column_for_version`]), so a disagreement means the segment was
+/// produced by something other than that path -- and the identifiers inside
+/// are `u64` either way, so without this check the mismatch would be read as
+/// the wrong numbering system rather than reported. It turns the exact
+/// foot-gun the row-address migration is about into a loud failure.
+///
+/// Checked where the auxiliary file is first read, so a process that already
+/// holds a reconstructable state for this segment reuses it without
+/// rechecking. That is the point: the case worth catching is a bad segment
+/// reaching a reader that has never opened it, and a cached state was built
+/// by an open that passed this check.
+pub(crate) fn check_vector_identity_domain(
+    aux_schema: &lance_core::datatypes::Schema,
+    index_meta: &IndexMetadata,
+) -> Result<()> {
+    let expected = identity_column_for_version(index_meta.index_version as u32);
+    let found = file_identity_column(aux_schema);
+    if found == expected {
+        return Ok(());
+    }
+    Err(Error::index(format!(
+        "vector index segment '{}' ({}) stores its identities under `{found}`, but its \
+         index_version {} declares the {} domain, whose column is `{expected}`. Rebuild the \
+         index with create_index(..., replace: true).",
+        index_meta.name,
+        index_meta.uuid,
+        index_meta.index_version,
+        if expected == lance_core::ROW_ADDR {
+            "row-address"
+        } else {
+            "row-id"
+        },
+    )))
+}
+
+/// The one identity domain every segment in `segments` agrees on: `true` when
+/// they store physical row addresses, `false` when they store row ids. An
+/// empty set has nothing to contradict and answers `true`.
+///
+/// A vector query searches every segment of an index and merges their hits on
+/// the stored identifier alone, and so does a merge that folds one segment
+/// into another. Neither can combine the two domains, so a disagreement is
+/// reported naming both offenders rather than silently comparing a row id
+/// against a row address.
+///
+/// Committing a mixed set under one index name is already refused
+/// (`manifest_build`'s per-name check), so reaching this with one means the
+/// manifest was written by something other than that path.
+pub(crate) fn vector_segments_are_address_domain<'a>(
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> Result<bool> {
+    let mut segments = segments.into_iter();
+    let Some(first) = segments.next() else {
+        return Ok(true);
+    };
+    let first_is_row_addrs = first.results_are_row_addrs();
+    let Some(other) =
+        segments.find(|segment| segment.results_are_row_addrs() != first_is_row_addrs)
+    else {
+        return Ok(first_is_row_addrs);
+    };
+    let describe = |segment: &IndexMetadata| {
+        format!(
+            "'{}' ({}, index_version {}) stores row {}",
+            segment.name,
+            segment.uuid,
+            segment.index_version,
+            if segment.results_are_row_addrs() {
+                "addresses"
+            } else {
+                "ids"
+            },
+        )
+    };
+    Err(Error::invalid_input(format!(
+        "vector index segments disagree on the identity domain they store: segment {} \
+         while segment {}. A search merges their hits on that identifier alone and cannot \
+         combine the two domains. Rebuild the index with create_index(..., replace: true).",
+        describe(first),
+        describe(other),
+    )))
+}
+
+/// The translation from `segments`' stored row addresses to the row ids every
+/// caller outside the index expects, or `None` when the two coincide.
+///
+/// A segment built in the row-address domain identifies each vector by where
+/// it physically sits, so everything it reports names addresses. Every
+/// consumer -- the refine step, the take, the user's `_rowid` column, the row
+/// ids `find_duplicate_pairs` and the Hamming clustering document -- is keyed
+/// by row id, so results are translated here, on the few rows that actually
+/// come back, rather than by keeping the whole search in the row-id domain.
+///
+/// Every segment of one index agrees on its domain
+/// (`vector_segments_are_address_domain`), so the first one answers for all.
+pub(crate) async fn vector_segments_row_addr_to_row_id(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+) -> Result<Option<Arc<RowAddrToRowId>>> {
+    if !dataset.manifest.uses_stable_row_ids()
+        || !segments
+            .first()
+            .is_some_and(IndexMetadata::results_are_row_addrs)
+    {
+        return Ok(None);
+    }
+    // A hit can only come from a fragment one of these segments covers. A
+    // segment without a bitmap makes no claim, so every live fragment is
+    // loaded instead.
+    let fragment_ids = match segments
+        .iter()
+        .map(|segment| segment.fragment_bitmap.as_ref())
+        .collect::<Option<Vec<_>>>()
+    {
+        Some(bitmaps) => bitmaps
+            .into_iter()
+            .flat_map(roaring::RoaringBitmap::iter)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        None => dataset
+            .table_view()
+            .load_all_fragments()
+            .await?
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect(),
+    };
+    Ok(Some(Arc::new(
+        live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?,
+    )))
+}
+
+/// Translate identifiers a vector index stores into live row ids, in input
+/// order.
+///
+/// This is the bulk form of the translation the exec boundary applies to a
+/// vector search's hits, for a caller that reads a segment's stored
+/// identifiers itself -- Python's `VectorIndexReader.read_partition`, say --
+/// rather than receiving already-translated ones. It therefore gives the same
+/// answers a search would: an address whose row has been deleted yields
+/// `None`, because no search reports a deleted row either, and so does one in
+/// a fragment the dataset no longer has.
+///
+/// Returns the input unchanged for an index that stores row ids, so a caller
+/// does not have to decide which kind it has.
+///
+/// Note this is deliberately *not* [`crate::dataset::rowids::row_addrs_to_row_ids`],
+/// which is positional and resolves a deleted slot to the id it held -- right
+/// for a remap, wrong for anything reporting rows to a user.
+pub async fn vector_index_row_addrs_to_row_ids(
+    dataset: &Dataset,
+    index_name: &str,
+    addrs: impl IntoIterator<Item = Option<u64>>,
+) -> Result<Vec<Option<u64>>> {
+    let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
+    use crate::index::DatasetIndexExt;
+    let segments = dataset.load_indices_by_name(index_name).await?;
+    let Some(to_row_id) = vector_segments_row_addr_to_row_id(dataset, &segments).await? else {
+        return Ok(addrs);
+    };
+    Ok(addrs
+        .into_iter()
+        .map(|addr| addr.and_then(|addr| to_row_id(addr)))
+        .collect())
+}
+
+/// Whether a build of `params` over `dataset` stores each vector's row address
+/// rather than its row id.
+///
+/// A build stores addresses only when every identity reaching it is one. Three
+/// kinds of input are not:
+///
+/// - The legacy IVF_PQ writer selected by [`IndexFileVersion::Legacy`] scans
+///   `_rowid` and is not part of the row-address migration.
+/// - A precomputed partition map or shuffle buffer
+///   ([`IvfBuildParams::precomputed_partitions_file`],
+///   [`IvfBuildParams::precomputed_shuffle_buffers`]) is produced by a separate
+///   process -- today `lance.indices.compute_partitions` and `compute_pq_codes`
+///   -- which keys each row by its logical row id.
+/// - A precomputed partition artifact
+///   ([`IvfBuildParams::precomputed_partition_artifact_uri`]) carries the
+///   `_rowid` values its producer was told to encode.
+///
+/// Each of those keeps the whole build in the row-id domain, so that what a
+/// segment stores and the `index_version` it announces always agree. Changing
+/// any of those producers to emit addresses is a separate change to its own
+/// contract; until then, relabelling their output would be the silent
+/// corruption this returning `false` prevents.
+///
+/// A build also stays in the row-id domain unless the dataset opts in through
+/// [`VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY`]; see
+/// [`fresh_vector_build_address_domain`].
+///
+/// Without stable row ids a row id and a row address are the same number, so
+/// no build stores anything an older reader cannot read.
+pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIndexParams) -> bool {
+    dataset.manifest.uses_stable_row_ids()
+        && !matches!(params.version, IndexFileVersion::Legacy)
+        && fresh_vector_build_address_domain(
+            dataset,
+            match params.stages.first() {
+                Some(StageParams::Ivf(ivf)) => Some(ivf),
+                _ => None,
+            },
+        )
+}
+
+/// Experimental, test-only dataset config key that opts new vector index
+/// segments into the row-address domain.
+///
+/// Do not set this outside tests: it is a short-term switch, not a supported
+/// option, and it will be removed without deprecation once the row-address
+/// domain becomes the default. Until searching and compacting address-domain
+/// vector segments is as fast as the row-id domain, a vector build on a dataset
+/// with stable row ids keeps storing row ids unless this key is set to
+/// `"true"`. Segments already in the row-address domain keep it whatever the
+/// key says: reading, extending and remapping them does not consult it.
+pub(crate) const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
+    "lance.vector_index.row_addr_domain";
+
+/// The identity domain a vector build that extends no existing segment
+/// stores: row addresses only when the dataset opts in through
+/// [`VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY`] and no precomputed input names
+/// the rows by row id (see [`ivf_params_name_rows_by_row_id`]).
+///
+/// Every fresh-build path decides its domain here, so that the column the
+/// auxiliary file writes and the `index_version` `create_index` stamps agree.
+pub(crate) fn fresh_vector_build_address_domain(
+    dataset: &Dataset,
+    ivf_params: Option<&IvfBuildParams>,
+) -> bool {
+    let opted_in = dataset
+        .manifest
+        .config
+        .get(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    opted_in && !ivf_params.is_some_and(ivf_params_name_rows_by_row_id)
+}
+
+/// Whether `ivf` feeds the build identities a separate producer chose, which
+/// are row ids. See [`vector_build_stores_row_addrs`].
+pub(crate) fn ivf_params_name_rows_by_row_id(ivf: &IvfBuildParams) -> bool {
+    ivf.precomputed_partitions_file.is_some()
+        || ivf.precomputed_shuffle_buffers.is_some()
+        || ivf.precomputed_partition_artifact_uri.is_some()
+}
+
+/// The `index_version` a vector segment built now with `params` is stamped
+/// with.
+///
+/// A segment that stores row addresses announces the version shared by every
+/// migrated subtype; one that stores row ids keeps the version its subtype
+/// carried before the migration and stays readable by releases that predate
+/// it. [`vector_build_stores_row_addrs`] decides which this build is.
+pub(crate) fn vector_index_version_for(
+    dataset: &Dataset,
+    index_type: IndexType,
+    params: &VectorIndexParams,
+) -> u32 {
+    if vector_build_stores_row_addrs(dataset, params) {
+        index_type.version() as u32
+    } else {
+        index_type.row_id_domain_version() as u32
+    }
+}
+
 /// A materialized snapshot of one logical vector index and all of its segments.
 #[derive(Debug)]
 pub struct LogicalVectorIndex {
@@ -152,6 +430,9 @@ impl LogicalVectorIndex {
                 name, column
             )));
         }
+        // Checked once, here, so every view built from this snapshot -- search,
+        // optimize, remap -- can take one domain for all of its segments.
+        vector_segments_are_address_domain(segments.iter().map(|(metadata, _)| metadata))?;
 
         Ok(Self {
             name,
@@ -178,6 +459,12 @@ impl LogicalVectorIndex {
     /// Returns the committed metadata for all physical segments.
     pub fn metadatas(&self) -> impl ExactSizeIterator<Item = &IndexMetadata> + '_ {
         self.segments.iter().map(|(metadata, _)| metadata)
+    }
+
+    /// Whether this index's segments store physical row addresses rather than
+    /// row ids. Every segment agrees (`LogicalVectorIndex::try_new` checks).
+    pub fn results_are_row_addrs(&self) -> bool {
+        self.segments[0].0.results_are_row_addrs()
     }
 
     /// Returns the indexed row count for each segment.
@@ -245,6 +532,16 @@ impl<'a> LogicalIvfView<'a> {
     ///
     /// The returned stream preserves segment boundaries only implicitly through
     /// concatenation order; callers should treat it as a merged partition view.
+    ///
+    /// This reports what the partitions physically hold, under a column named
+    /// for it: `_rowaddr` holding row addresses when
+    /// [`LogicalVectorIndex::results_are_row_addrs`] is true, and `_rowid`
+    /// holding row ids otherwise. A caller that needs row ids on an
+    /// address-domain index must translate them, as a search does at the exec
+    /// boundary; translating here would deny the other callers the physical
+    /// identifiers they came for. Naming the column for its domain makes a
+    /// caller that expects row ids fail on a missing `_rowid` rather than take
+    /// the wrong rows.
     pub async fn read_partition(
         &self,
         partition_id: usize,
@@ -265,8 +562,36 @@ impl<'a> LogicalIvfView<'a> {
         match schema {
             Some(schema) => {
                 let merged = stream::select_all(partition_streams);
-                let stream = RecordBatchStreamAdapter::new(schema, merged);
-                Ok(Box::pin(stream))
+                if !self.logical_index.results_are_row_addrs() {
+                    return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, merged)));
+                }
+                // Every storage reader names the identity `_rowid`, whatever
+                // the file calls it.
+                let schema = Arc::new(Schema::new_with_metadata(
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|field| {
+                            if field.name() == lance_core::ROW_ID {
+                                Arc::new(lance_core::ROW_ADDR_FIELD.as_ref().clone())
+                            } else {
+                                field.clone()
+                            }
+                        })
+                        .collect::<arrow_schema::Fields>(),
+                    schema.metadata().clone(),
+                ));
+                let renamed_schema = schema.clone();
+                let renamed = merged.and_then(move |batch| {
+                    futures::future::ready(
+                        arrow_array::RecordBatch::try_new(
+                            renamed_schema.clone(),
+                            batch.columns().to_vec(),
+                        )
+                        .map_err(datafusion::error::DataFusionError::from),
+                    )
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, renamed)))
             }
             None => Ok(Box::pin(RecordBatchStreamAdapter::new(
                 Arc::new(Schema::empty()),
@@ -884,11 +1209,7 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
-        return Err(Error::index(format!(
-            "{mode}: multivector type supports only cosine distance"
-        )));
-    }
+    utils::validate_vector_index(params.index_type(), params.metric_type, &vector_type)?;
 
     params.validate_quantizer_params()?;
     if ivf_params0.precomputed_partition_artifact_uri.is_some()
@@ -972,6 +1293,7 @@ pub(crate) async fn build_distributed_vector_index(
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<(Uuid, Vec<IndexFile>)> {
+    lance_index::resources::admission::check_unscoped_index_build("distributed vector build")?;
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
         column,
@@ -1057,7 +1379,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1087,7 +1409,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1144,7 +1466,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -1181,7 +1503,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1221,7 +1543,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1251,7 +1573,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1299,7 +1621,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1340,7 +1662,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1381,7 +1703,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1420,7 +1742,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1569,6 +1891,7 @@ async fn build_vector_index_impl(
         ));
     }
     let explicit_target = ivf_params.target_partition_size;
+    let merge_write_pipeline_depth = ivf_params.merge_write_pipeline_depth;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
     let summary = match index_type {
         IndexType::IvfFlat => match element_type {
@@ -1577,6 +1900,7 @@ async fn build_vector_index_impl(
                     &BuildOptions::<FlatIndex, FlatQuantizer> {
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
+                        merge_write_pipeline_depth,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1584,7 +1908,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1611,6 +1935,7 @@ async fn build_vector_index_impl(
                     &BuildOptions::<FlatIndex, FlatBinQuantizer> {
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
+                        merge_write_pipeline_depth,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1618,7 +1943,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1693,6 +2018,7 @@ async fn build_vector_index_impl(
                             transpose_codes: !params.skip_transpose,
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -1700,7 +2026,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -1736,6 +2062,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -1743,7 +2070,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1778,6 +2105,7 @@ async fn build_vector_index_impl(
                     transpose_codes: !params.skip_transpose,
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -1785,7 +2113,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1820,6 +2148,7 @@ async fn build_vector_index_impl(
                         &BuildOptions::<HNSW, FlatBinQuantizer> {
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -1827,7 +2156,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1854,6 +2183,7 @@ async fn build_vector_index_impl(
                         &BuildOptions::<HNSW, FlatQuantizer> {
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
+                            merge_write_pipeline_depth,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -1861,7 +2191,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1902,6 +2232,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, ProductQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -1909,7 +2240,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1948,6 +2279,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -1955,7 +2287,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1992,6 +2324,7 @@ async fn build_vector_index_impl(
                 &BuildOptions::<HNSW, RabitQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
+                    merge_write_pipeline_depth,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -1999,7 +2332,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2440,19 +2773,18 @@ pub(crate) async fn build_empty_vector_index(
 }
 
 #[instrument(level = "debug", skip_all, fields(old_uuid = old_uuid.to_string(), new_uuid = new_uuid.to_string()))]
-pub(crate) async fn remap_vector_index(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remap_vector_index_with_opened_and_budget(
     dataset: Arc<Dataset>,
     column: &str,
     old_uuid: &Uuid,
     new_uuid: &Uuid,
     old_metadata: &IndexMetadata,
+    old_index: Arc<dyn VectorIndex>,
     mapping: &RowAddrTranslator,
     owned_fragments: Option<&RoaringBitmap>,
+    shared_budget: Option<Arc<bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
-    let old_index = dataset
-        .open_vector_index(column, old_uuid, &NoOpMetricsCollector)
-        .await?;
-
     if let Some(ivf_index) = old_index.as_any().downcast_ref::<IVFIndex>() {
         let file = remap_index_file(
             dataset.as_ref(),
@@ -2472,13 +2804,14 @@ pub(crate) async fn remap_vector_index(
         Ok(vec![file])
     } else {
         // it's v3 index
-        let files = remap_index_file_v3(
+        let files = remap_index_file_v3_with_budget(
             dataset.as_ref(),
             new_uuid,
             old_index,
             mapping,
             column.to_string(),
             owned_fragments,
+            shared_budget,
         )
         .await?;
         Ok(files)
@@ -2583,14 +2916,17 @@ pub(crate) async fn open_vector_index(
 /// for older indices that did not record sizes, this falls back to `open`, which
 /// issues a HEAD to learn the size.
 pub(crate) async fn open_index_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size_u64(path, size).await,
-        None => object_store.open(path).await,
+        Some(&size) => storage
+            .open_with_size_u64(path, size)
+            .await
+            .map_err(Into::into),
+        None => storage.open(path).await.map_err(Into::into),
     }
 }
 
@@ -2604,21 +2940,21 @@ pub(crate) async fn open_index_file(
 /// Other stores hold no descriptor, and their readers cache small files in
 /// memory, so they keep the regular reader.
 pub(crate) async fn open_cache_reader(
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
-    if object_store.scheme().starts_with("file") {
+    if storage.scheme().starts_with("file") {
         let known_size = file_sizes.get(file_name).copied();
         Ok(Arc::new(LazyReader::new_with_size_u64(
-            object_store,
+            storage,
             path.clone(),
             known_size,
         )))
     } else {
         Ok(
-            open_index_file(object_store.as_ref(), path, file_name, file_sizes)
+            open_index_file(storage.as_ref(), path, file_name, file_sizes)
                 .await?
                 .into(),
         )
@@ -2650,7 +2986,7 @@ pub(crate) async fn open_vector_index_v2(
     // From the caller's metadata, not the listing: a segment a commit is
     // about to publish is not listed yet.
     let index_dir = dataset.indice_files_dir(index_meta)?;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let storage = dataset.storage_for_index(index_meta).await?;
     let file_sizes = index_meta.file_size_map();
 
     let index: Arc<dyn VectorIndex> = match index_metadata.index_type.as_str() {
@@ -2662,7 +2998,7 @@ pub(crate) async fn open_vector_index_v2(
             // The cached index keeps this reader alive, so it must not pin an
             // open descriptor (see [`open_cache_reader`]).
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -2698,7 +3034,7 @@ pub(crate) async fn open_vector_index_v2(
                 .join(uuid.to_string())
                 .join(INDEX_AUXILIARY_FILE_NAME);
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -2766,6 +3102,7 @@ pub async fn initialize_vector_index(
     source_index: &IndexMetadata,
     field_names: &[&str],
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("initialize vector index")?;
     if field_names.is_empty() || field_names.len() > 1 {
         return Err(Error::index(format!(
             "Unsupported fields for vector index: {:?}",
@@ -2869,7 +3206,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.fragment_bitmap().as_ref().clone());
 
     let mut new_idx = IndexMetadata {
         uuid: new_uuid,
@@ -2879,7 +3216,13 @@ pub async fn initialize_vector_index(
         dataset_version: target_dataset.manifest.version,
         fragment_bitmap,
         index_details: source_index.index_details.clone(),
-        index_version: source_index.index_version,
+        // The build above wrote the target dataset's rows, so the segment
+        // stores the identities that build chose. Copying the source's
+        // version instead would label them by a dataset they never came from
+        // -- a source without stable row ids initializing a target with them
+        // would announce row ids over stored addresses.
+        index_version: vector_index_version_for(target_dataset, params.index_type(), &params)
+            as i32,
         created_at: Some(chrono::Utc::now()),
         base_id: None,
         files: Some(summary.files),
@@ -2927,6 +3270,7 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         shuffle_partition_batches: 1024 * 10, // Default
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
+        merge_write_pipeline_depth: 0, // Default
     }
 }
 
@@ -3128,7 +3472,7 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
-        Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
+        Array, FixedSizeListArray, Float16Array, Float32Array, Int8Array, Int32Array, RecordBatch,
         RecordBatchIterator,
     };
     use arrow_buffer::NullBuffer;
@@ -3142,6 +3486,144 @@ mod tests {
     use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
+
+    #[rstest::rstest]
+    #[case::pq(QuantizationType::Product, MetricType::L2)]
+    #[case::rq_l2(QuantizationType::Rabit, MetricType::L2)]
+    #[case::rq_dot(QuantizationType::Rabit, MetricType::Dot)]
+    #[tokio::test]
+    async fn test_supported_int8_index_recall(
+        #[case] quantization: QuantizationType,
+        #[case] metric: MetricType,
+        #[values(false, true)] with_hnsw: bool,
+    ) {
+        const DIM: usize = 8;
+        const K: usize = 5;
+        let mut dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>((DIM as u32).into()))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(32))
+            .await
+            .unwrap();
+        let ivf = IvfBuildParams::new(2);
+        let pq = PQBuildParams {
+            num_bits: 4,
+            num_sub_vectors: 4,
+            ..Default::default()
+        };
+        let params = match (quantization, with_hnsw) {
+            (QuantizationType::Product, false) => {
+                VectorIndexParams::with_ivf_pq_params(metric, ivf, pq)
+            }
+            (QuantizationType::Product, true) => VectorIndexParams::with_ivf_hnsw_pq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                pq,
+            ),
+            (_, false) => {
+                VectorIndexParams::with_ivf_rq_params(metric, ivf, RQBuildParams::default())
+            }
+            (_, true) => VectorIndexParams::with_ivf_hnsw_rq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                RQBuildParams::default(),
+            ),
+        };
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let batch = dataset.scan().with_row_id().try_into_batch().await.unwrap();
+        let values: Vec<f32> = batch["vector"]
+            .as_fixed_size_list()
+            .values()
+            .as_primitive::<Int8Type>()
+            .values()
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        let row_ids = batch["_rowid"].as_primitive::<arrow_array::types::UInt64Type>();
+        let mut hits = 0;
+        for key in values.as_chunks::<DIM>().0.iter().take(4) {
+            let mut expected: Vec<_> = values
+                .as_chunks::<DIM>()
+                .0
+                .iter()
+                .zip(row_ids.values())
+                .map(|(vector, &row_id)| {
+                    let distance: f32 = if metric == MetricType::L2 {
+                        vector.iter().zip(key).map(|(v, q)| (v - q).powi(2)).sum()
+                    } else {
+                        -vector.iter().zip(key).map(|(v, q)| v * q).sum::<f32>()
+                    };
+                    (row_id, distance)
+                })
+                .collect();
+            expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let expected: Vec<_> = expected[..K].iter().map(|(id, _)| *id).collect();
+            let query = Int8Array::from(key.iter().map(|&value| value as i8).collect::<Vec<_>>());
+            let mut scanner = dataset.scan();
+            scanner
+                .nearest("vector", &query, K)
+                .unwrap()
+                .distance_metric(metric)
+                .nprobes(2)
+                .ef(64)
+                .with_row_id();
+            assert!(
+                scanner
+                    .explain_plan(false)
+                    .await
+                    .unwrap()
+                    .contains("ANNSubIndex")
+            );
+            let result = scanner.try_into_batch().await.unwrap();
+            hits += result["_rowid"]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .iter()
+                .filter(|id| expected.contains(id))
+                .count();
+        }
+        assert!(hits as f32 / (4 * K) as f32 >= 0.5, "hits={hits}");
+    }
+
+    #[rstest::rstest]
+    #[case::flat(VectorIndexParams::ivf_flat(1, MetricType::L2))]
+    #[case::pq_cosine(VectorIndexParams::ivf_pq(1, 8, 2, MetricType::Cosine, 1))]
+    #[case::pq_dot(VectorIndexParams::ivf_pq(1, 8, 2, MetricType::Dot, 1))]
+    #[case::rq_cosine(VectorIndexParams::ivf_rq(1, 5, MetricType::Cosine))]
+    #[tokio::test]
+    async fn test_create_index_rejects_unsupported_int8_before_training(
+        #[case] params: VectorIndexParams,
+        #[values(false, true)] train: bool,
+    ) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>(8_u32.into()))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await
+            .unwrap();
+        // Too few rows to train PQ: unsupported requests must still fail rather
+        // than being recorded as deferred index definitions.
+        let err = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(train)
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let message = err.to_string();
+        assert!(
+            message.contains(&params.index_type().to_string()),
+            "{message}"
+        );
+        assert!(
+            message.contains(&params.metric_type.to_string()),
+            "{message}"
+        );
+        assert!(message.contains("Int8"), "{message}");
+    }
 
     #[tokio::test]
     async fn test_nullable_vector_count_stops_at_threshold() {
@@ -3170,11 +3652,11 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 16);
 
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let counted = count_trainable_vectors(&dataset, "vec", ROWS, 256)
             .await
             .unwrap();
-        let bounded_reads = dataset.table_state.object_store.io_stats_incremental();
+        let bounded_reads = dataset.table_state.storage.io_stats_incremental();
         assert!((256..ROWS).contains(&counted), "counted {counted}");
 
         assert_eq!(
@@ -3183,7 +3665,7 @@ mod tests {
                 .unwrap(),
             ROWS
         );
-        let full_reads = dataset.table_state.object_store.io_stats_incremental();
+        let full_reads = dataset.table_state.storage.io_stats_incremental();
         assert!(
             bounded_reads.read_bytes < full_reads.read_bytes / 2,
             "threshold check read {} bytes; full count read {} bytes",
@@ -3389,6 +3871,14 @@ mod tests {
         assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
     }
 
+    #[test]
+    fn test_ivf_build_params_merge_write_pipeline_depth() {
+        let mut params = IvfBuildParams::new(4);
+        assert_eq!(params.merge_write_pipeline_depth, 0);
+        params.merge_write_pipeline_depth = 8;
+        assert_eq!(params.merge_write_pipeline_depth, 8);
+    }
+
     /// Reads of the dataset's store between the start and end of the
     /// `train_quantizer` stage.
     #[derive(Debug, Default)]
@@ -3442,12 +3932,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
         build_vector_index(
@@ -3475,12 +3960,11 @@ mod tests {
         DataType::Float16,
         Some("does not match the vector value type")
     )]
-    // Pins parity with the training path, not a supported feature: `normalize_fsl_owned` is
-    // float-only, so `Int8` + Cosine already fails there. Update this case if that changes.
+    // Cosine is rejected before quantizer training, even with a supplied codebook.
     #[case::f32_codebook_cosine(
         MetricType::Cosine,
         DataType::Float32,
-        Some("Normalize only supports float")
+        Some("IVF_PQ does not support the cosine metric")
     )]
     #[tokio::test]
     async fn test_pq_codebook_int8_column_validates_effective_type(
@@ -3507,14 +3991,10 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
+        let _ = progress.tracker.incremental_stats();
         let result = build_vector_index(
             &dataset,
             "vector",
@@ -3530,8 +4010,7 @@ mod tests {
         match expected_err {
             // The quantizer stage completes, and it read nothing.
             None => assert_eq!(*progress.read_iops.lock().unwrap(), Some(0), "{result:?}"),
-            // The stage fails before `stage_complete`, so read the tracker directly: it
-            // was reset when the stage started.
+            // Rejection can precede the quantizer stage entirely.
             Some(msg) => {
                 let err = result.unwrap_err();
                 assert!(err.to_string().contains(msg), "{err}");
@@ -3761,12 +4240,12 @@ mod tests {
     async fn test_open_index_file_skips_head_when_size_known() {
         use lance_index::INDEX_FILE_NAME;
         use lance_io::assert_io_eq;
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageRegistry};
 
-        let (store, base) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory:///",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
@@ -4668,7 +5147,7 @@ mod tests {
 
         let writer = dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .create(&training_path)
             .await
@@ -5636,5 +6115,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 5, "Should return 5 nearest neighbors");
+    }
+
+    #[tokio::test]
+    async fn test_vector_segments_row_addr_to_row_id_after_manifest_replacement() {
+        use lance_core::utils::address::RowAddress;
+
+        let batch = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(8.into()))
+            .into_batch_rows(RowCount::from(16))
+            .unwrap();
+        let mut old_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        old_ds
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let mut segment = old_ds.load_indices().await.unwrap()[0].clone();
+        segment.index_version = lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32;
+        assert!(segment.results_are_row_addrs());
+        segment.fragment_bitmap = None;
+
+        let mut new_ds = old_ds.clone();
+        new_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 2);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale ({0}).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let to_row_id = vector_segments_row_addr_to_row_id(&old_ds, &[segment])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            to_row_id(u64::from(RowAddress::new_from_parts(1, 0))),
+            Some(16)
+        );
     }
 }

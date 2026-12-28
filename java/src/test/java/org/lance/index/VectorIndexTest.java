@@ -19,6 +19,7 @@ import org.lance.FragmentOperation;
 import org.lance.TestVectorDataset;
 import org.lance.index.vector.HnswBuildParams;
 import org.lance.index.vector.IvfBuildParams;
+import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.PQBuildParams;
 import org.lance.index.vector.RQBuildParams;
 import org.lance.index.vector.RQModel;
@@ -26,6 +27,7 @@ import org.lance.index.vector.RQRotationType;
 import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.SQBuildParams;
 import org.lance.index.vector.SQModel;
+import org.lance.index.vector.VectorIndexCandidates;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.index.vector.VectorTrainer;
 import org.lance.ipc.AsyncScanner;
@@ -62,6 +64,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -69,6 +72,83 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VectorIndexTest {
+
+  @Test
+  public void testSearchVectorIndexPartitionsByQuery(@TempDir Path tempDir) throws Exception {
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("partitions"), 0, 2);
+        Dataset dataset = fixture.create(true)) {
+      String column = TestVectorDataset.vectorColumnName;
+      IndexParams params =
+          IndexParams.builder()
+              .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
+              .build();
+      Index index =
+          dataset.createIndex(
+              IndexOptions.builder(List.of(column), IndexType.IVF_FLAT, params).build());
+      long version = dataset.version();
+      float[][] queries = {{0, 1}, {2, 3}, {4, 5}};
+      IvfPartitionAssignments plan =
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 2);
+      assertEquals(version, plan.getVersion());
+      assertEquals(index.uuid(), plan.getSegmentId());
+      assertEquals(queries.length, plan.getPartitionIds().length);
+      assertEquals(queries.length, plan.getCentroidDistances().length);
+      for (int query = 0; query < queries.length; query++) {
+        assertEquals(2, plan.getPartitionIds()[query].length);
+        assertEquals(2, plan.getCentroidDistances()[query].length);
+      }
+      assertEquals(
+          1,
+          dataset.planVectorIndexPartitions(column, index.uuid(), queries, 1)
+              .getPartitionIds()[0]
+              .length);
+
+      VectorIndexCandidates all = dataset.searchVectorIndexPartitions(column, queries, plan, 1);
+      assertArrayEquals(new long[] {1}, all.getRowIds()[1]);
+      assertArrayEquals(new float[] {0.0f}, all.getDistances()[1]);
+
+      int[][] partitions = {plan.getPartitionIds()[0], {}, plan.getPartitionIds()[2]};
+      float[][] distances = {plan.getCentroidDistances()[0], {}, plan.getCentroidDistances()[2]};
+      IvfPartitionAssignments assignments =
+          new IvfPartitionAssignments(version, index.uuid(), partitions, distances);
+
+      VectorIndexCandidates candidates =
+          dataset.searchVectorIndexPartitions(column, queries, assignments, 1);
+      assertEquals(DistanceType.L2, candidates.getMetric());
+      assertEquals(1.0f, candidates.getDistanceScale());
+      assertEquals(3, candidates.getRowIds().length);
+      assertEquals(3, candidates.getDistances().length);
+      assertArrayEquals(new long[] {0}, candidates.getRowIds()[0]);
+      assertArrayEquals(new long[0], candidates.getRowIds()[1]);
+      assertArrayEquals(new long[] {2}, candidates.getRowIds()[2]);
+      assertArrayEquals(new float[] {0.0f}, candidates.getDistances()[0]);
+      assertArrayEquals(new float[0], candidates.getDistances()[1]);
+      assertArrayEquals(new float[] {0.0f}, candidates.getDistances()[2]);
+
+      IllegalArgumentException staleSnapshot =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  dataset.searchVectorIndexPartitions(
+                      column,
+                      queries,
+                      new IvfPartitionAssignments(version - 1, index.uuid(), partitions, distances),
+                      1));
+      assertTrue(staleSnapshot.getMessage().contains("assignments target snapshot"));
+
+      IllegalArgumentException invalidDistances =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  dataset.searchVectorIndexPartitions(
+                      column,
+                      queries,
+                      new IvfPartitionAssignments(
+                          version, index.uuid(), partitions, new float[][] {{1}, {}, {3, 4}}),
+                      1));
+      assertTrue(invalidDistances.getMessage().contains("equal lengths for query 0"));
+    }
+  }
 
   @ParameterizedTest
   @ValueSource(booleans = {false, true})
@@ -583,8 +663,9 @@ public class VectorIndexTest {
   @ParameterizedTest
   @EnumSource(
       value = IndexType.class,
-      names = {"IVF_RQ", "IVF_HNSW_RQ"})
-  public void testCreateIvfRqIndex(IndexType indexType, @TempDir Path tempDir) throws Exception {
+      names = {"IVF_RQ", "IVF_HNSW_RQ", "IVF_HNSW_FLAT"})
+  public void testCreateIvfRqAndHnswFlatIndex(IndexType indexType, @TempDir Path tempDir)
+      throws Exception {
     Path datasetPath = tempDir.resolve(indexType.name().toLowerCase());
 
     try (TestVectorDataset testVectorDataset = new TestVectorDataset(datasetPath)) {
@@ -596,11 +677,13 @@ public class VectorIndexTest {
                 .setRotationType(RQRotationType.MATRIX)
                 .build();
 
+        HnswBuildParams hnsw = new HnswBuildParams.Builder().build();
         VectorIndexParams vectorIndexParams =
-            indexType == IndexType.IVF_HNSW_RQ
-                ? VectorIndexParams.withIvfHnswRqParams(
-                    DistanceType.L2, ivf, new HnswBuildParams.Builder().build(), rq)
-                : VectorIndexParams.withIvfRqParams(DistanceType.L2, ivf, rq);
+            indexType == IndexType.IVF_HNSW_FLAT
+                ? VectorIndexParams.withIvfHnswFlatParams(DistanceType.L2, ivf, hnsw)
+                : indexType == IndexType.IVF_HNSW_RQ
+                    ? VectorIndexParams.withIvfHnswRqParams(DistanceType.L2, ivf, hnsw, rq)
+                    : VectorIndexParams.withIvfRqParams(DistanceType.L2, ivf, rq);
         IndexParams indexParams =
             IndexParams.builder().setVectorIndexParams(vectorIndexParams).build();
 
@@ -638,9 +721,11 @@ public class VectorIndexTest {
                 + actualIndexType);
         Map<String, Object> stats = dataset.getIndexStatistics(TestVectorDataset.indexName);
         assertEquals(indexType.name(), stats.get("index_type"));
-        List<?> segments = (List<?>) stats.get("segments");
-        Map<?, ?> segment = (Map<?, ?>) segments.get(0);
-        assertEquals("matrix", ((Map<?, ?>) segment.get("sub_index")).get("rotation_type"));
+        if (indexType != IndexType.IVF_HNSW_FLAT) {
+          List<?> segments = (List<?>) stats.get("segments");
+          Map<?, ?> segment = (Map<?, ?>) segments.get(0);
+          assertEquals("matrix", ((Map<?, ?>) segment.get("sub_index")).get("rotation_type"));
+        }
 
         float[] key = new float[32];
         for (int i = 0; i < key.length; i++) {

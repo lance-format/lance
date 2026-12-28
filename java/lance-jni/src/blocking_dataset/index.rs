@@ -14,25 +14,424 @@ use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
 use crate::utils::{get_scalar_index_params, get_vector_index_params};
 use crate::{block_on, traits::IntoJava};
+use arrow::array::Float32Array;
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Schema};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
+use arrow::record_batch::{RecordBatch, RecordBatchIterator};
 use jni::JNIEnv;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JFloatArray, JIntArray, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use lance::dataset::Dataset;
+use lance::dataset::retrieval::{
+    MaskDomain, ResolvedVectorTarget, ScoreDomain, VectorTargetRequest, find_partitions_on_cpu,
+    normalize_batch_query_for_index, search_vector_segment,
+};
+use lance::index::vector::utils::get_vector_type;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::{IndexParams, IndexType};
+use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
+use lance_index::{FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions};
+use lance_linalg::distance::DistanceType;
 use lance_table::io::manifest::read_manifest_indexes;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
 use uuid::Uuid;
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativePlanVectorIndexPartitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    segment_id: JString,
+    query_vectors: JObjectArray,
+    nprobes: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_plan_vector_index_partitions(
+            &mut env,
+            java_dataset,
+            column,
+            segment_id,
+            query_vectors,
+            nprobes,
+        )
+    )
+}
+
+fn inner_plan_vector_index_partitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    segment_id: JString,
+    query_vectors: JObjectArray,
+    nprobes: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let segment_id = read_index_segment_id(env, segment_id)?;
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let query_count = env.get_array_length(&query_vectors)?;
+    if query_count == 0 || nprobes <= 0 {
+        return Err(Error::input_error(
+            "Provide at least one query and positive nprobes".to_string(),
+        ));
+    }
+    let version = jlong::try_from(dataset.version().version)
+        .map_err(|_| Error::runtime_error("Dataset version exceeds Java long range".to_string()))?;
+    let (key, dimension) =
+        read_partition_queries(env, &dataset, &column, &query_vectors, query_count)?;
+    let assignments = block_on(async {
+        let target = resolve_partition_target(&dataset, &column, segment_id).await?;
+        let segment = target.segments().first().ok_or_else(|| {
+            Error::input_error(format!(
+                "Index segment {segment_id} is unavailable on snapshot {version}"
+            ))
+        })?;
+        let index = segment.index();
+        let nprobes = (nprobes as usize).min(index.total_partitions());
+        let mut query = partition_query(column, key, 1, target.index_metric);
+        query.minimum_nprobes = nprobes;
+        query.maximum_nprobes = Some(nprobes);
+        let query =
+            normalize_batch_query_for_index(index.as_ref(), query, query_count as usize, dimension)
+                .map_err(lance::Error::from)?;
+        let mut assignments = Vec::with_capacity(query_count as usize);
+        for query_index in 0..query_count as usize {
+            let mut single = query.clone();
+            single.key = query.key.slice(query_index * dimension, dimension);
+            assignments.push(
+                find_partitions_on_cpu(index.clone(), single)
+                    .await
+                    .map_err(lance::Error::from)?,
+            );
+        }
+        Ok::<_, Error>(assignments)
+    })?;
+
+    let java_partitions = env.new_object_array(query_count, "[I", JObject::null())?;
+    let java_distances = env.new_object_array(query_count, "[F", JObject::null())?;
+    for (query_index, (partitions, distances)) in (0..query_count).zip(assignments) {
+        if distances
+            .values()
+            .iter()
+            .any(|distance| !distance.is_finite())
+        {
+            return Err(Error::input_error(format!(
+                "Query {query_index} produced a non-finite centroid distance"
+            )));
+        }
+        let ids = partitions
+            .values()
+            .iter()
+            .map(|&id| {
+                jint::try_from(id).map_err(|_| {
+                    Error::runtime_error(format!("IVF partition ID {id} exceeds Java int range"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        env.with_local_frame(2, |env| {
+            let java_ids = env.new_int_array(ids.len() as jint)?;
+            let java_scores = env.new_float_array(distances.values().len() as jint)?;
+            env.set_int_array_region(&java_ids, 0, &ids)?;
+            env.set_float_array_region(&java_scores, 0, distances.values())?;
+            env.set_object_array_element(&java_partitions, query_index, java_ids)?;
+            env.set_object_array_element(&java_distances, query_index, java_scores)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    let java_segment = segment_id.into_java(env)?;
+    Ok(env.new_object(
+        "org/lance/index/vector/IvfPartitionAssignments",
+        "(JLjava/util/UUID;[[I[[F)V",
+        &[
+            JValue::Long(version),
+            JValue::Object(&java_segment),
+            JValue::Object(&java_partitions),
+            JValue::Object(&java_distances),
+        ],
+    )?)
+}
+
+fn read_index_segment_id(env: &mut JNIEnv, segment_id: JString) -> Result<Uuid> {
+    let segment_id: String = env.get_string(&segment_id)?.into();
+    Uuid::parse_str(&segment_id)
+        .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))
+}
+
+fn read_partition_queries(
+    env: &mut JNIEnv,
+    dataset: &Dataset,
+    column: &str,
+    query_vectors: &JObjectArray,
+    query_count: jint,
+) -> Result<(Float32Array, usize)> {
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+    let dimension = match (vector_type, element_type) {
+        (DataType::FixedSizeList(_, dimension), DataType::Float32) if dimension > 0 => dimension,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Column '{column}' must be a fixed-size Float32 vector with positive dimension"
+            )));
+        }
+    };
+    let mut key = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(1, |env| {
+            let vector =
+                JFloatArray::from(env.get_object_array_element(query_vectors, query_index)?);
+            if vector.is_null() || env.get_array_length(&vector)? != dimension {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain {dimension} values"
+                )));
+            }
+            let start = key.len();
+            key.resize(start + dimension as usize, 0.0);
+            env.get_float_array_region(&vector, 0, &mut key[start..])?;
+            if key[start..].iter().any(|value| !value.is_finite()) {
+                return Err(Error::input_error(format!(
+                    "queryVectors[{query_index}] must contain finite values"
+                )));
+            }
+            Ok::<(), Error>(())
+        })?;
+    }
+    Ok((Float32Array::from(key), dimension as usize))
+}
+
+async fn resolve_partition_target(
+    dataset: &Dataset,
+    column: &str,
+    segment_id: Uuid,
+) -> Result<ResolvedVectorTarget> {
+    Ok(dataset
+        .resolve_vector_target(&VectorTargetRequest {
+            column: column.to_owned(),
+            index_segments: Some(vec![segment_id]),
+            ..Default::default()
+        })
+        .await?)
+}
+
+fn partition_query(column: String, key: Float32Array, k: usize, metric: DistanceType) -> Query {
+    Query {
+        column,
+        key: Arc::new(key),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: None,
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(metric),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeSearchVectorIndexPartitions<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    query_vectors: JObjectArray,
+    version: jlong,
+    segment_id: JString,
+    partition_ids: JObjectArray,
+    centroid_distances: JObjectArray,
+    k: jint,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_search_vector_index_partitions(
+            &mut env,
+            java_dataset,
+            column,
+            query_vectors,
+            version,
+            segment_id,
+            partition_ids,
+            centroid_distances,
+            k,
+        )
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inner_search_vector_index_partitions<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    column: JString,
+    query_vectors: JObjectArray,
+    version: jlong,
+    segment_id: JString,
+    partition_ids: JObjectArray,
+    centroid_distances: JObjectArray,
+    k: jint,
+) -> Result<JObject<'local>> {
+    let column: String = env.get_string(&column)?.into();
+    let segment_id = read_index_segment_id(env, segment_id)?;
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    let actual_version = dataset.version().version;
+    if u64::try_from(version).ok() != Some(actual_version) {
+        return Err(Error::input_error(format!(
+            "IVF assignments target snapshot {version}, but Dataset is at snapshot {actual_version}"
+        )));
+    }
+
+    let query_count = env.get_array_length(&query_vectors)?;
+    if query_count == 0
+        || env.get_array_length(&partition_ids)? != query_count
+        || env.get_array_length(&centroid_distances)? != query_count
+        || k <= 0
+    {
+        return Err(Error::input_error(
+            "Provide at least one query, one partition and distance array per query, and positive k"
+                .to_string(),
+        ));
+    }
+
+    let (key, _) = read_partition_queries(env, &dataset, &column, &query_vectors, query_count)?;
+    let mut assignments = Vec::with_capacity(query_count as usize);
+    let mut signed_ids = Vec::new();
+    for query_index in 0..query_count {
+        env.with_local_frame(2, |env| {
+            let ids = JIntArray::from(env.get_object_array_element(&partition_ids, query_index)?);
+            let distances = JFloatArray::from(
+                env.get_object_array_element(&centroid_distances, query_index)?,
+            );
+            if ids.is_null() || distances.is_null() {
+                return Err(Error::input_error(format!(
+                    "Partition IDs and centroid distances for query {query_index} cannot be null"
+                )));
+            }
+            let count = env.get_array_length(&ids)?;
+            if env.get_array_length(&distances)? != count {
+                return Err(Error::input_error(format!(
+                    "Partition IDs and centroid distances must have equal lengths for query {query_index}"
+                )));
+            }
+            signed_ids.resize(count as usize, 0);
+            env.get_int_array_region(&ids, 0, &mut signed_ids)?;
+            let ids = signed_ids
+                .iter()
+                .map(|&id| {
+                    u32::try_from(id).map_err(|_| {
+                        Error::input_error(format!(
+                            "Partition ID {id} for query {query_index} must be nonnegative"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut centroid_values = vec![0.0; count as usize];
+            env.get_float_array_region(&distances, 0, &mut centroid_values)?;
+            if centroid_values.iter().any(|value| !value.is_finite()) {
+                return Err(Error::input_error(format!(
+                    "Centroid distances for query {query_index} must be finite"
+                )));
+            }
+            assignments.push((ids, centroid_values));
+            Ok::<(), Error>(())
+        })?;
+    }
+
+    let preselected = assignments
+        .iter()
+        .map(|(ids, distances)| (ids.as_slice(), distances.as_slice()))
+        .collect::<Vec<_>>();
+    let candidates = block_on(async {
+        let target = resolve_partition_target(&dataset, &column, segment_id).await?;
+        let segment = target.segments().first().ok_or_else(|| {
+            Error::input_error(format!(
+                "Index segment {segment_id} does not exist on snapshot {version}"
+            ))
+        })?;
+        let prefilter = target.query_prefilter(None, MaskDomain::RowId).await?;
+        let query = partition_query(column, key, k as usize, target.index_metric);
+        Ok::<_, Error>(
+            search_vector_segment(
+                segment,
+                &query,
+                true,
+                query_count as usize,
+                Some(&preselected),
+                &prefilter,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await?,
+        )
+    })?;
+
+    let ScoreDomain::IndexScaledDistance { metric, scale } = candidates.score_domain else {
+        return Err(Error::runtime_error(
+            "IVF segment search returned an unexpected score domain".to_string(),
+        ));
+    };
+    let mut row_ids = vec![Vec::new(); query_count as usize];
+    let mut distances = vec![Vec::new(); query_count as usize];
+    let indices = candidates.query_indices.ok_or_else(|| {
+        Error::runtime_error("IVF batch search returned no query indices".to_string())
+    })?;
+    for ((row, distance), query_index) in candidates
+        .row_ids
+        .into_iter()
+        .zip(candidates.distances)
+        .zip(indices)
+    {
+        row_ids[query_index as usize].push(row as i64);
+        distances[query_index as usize].push(distance);
+    }
+    let java_rows = env.new_object_array(query_count, "[J", JObject::null())?;
+    let java_distances = env.new_object_array(query_count, "[F", JObject::null())?;
+    for (query_index, (ids, scores)) in (0..query_count).zip(row_ids.into_iter().zip(distances)) {
+        env.with_local_frame(2, |env| {
+            let java_ids = env.new_long_array(ids.len() as jint)?;
+            let java_scores = env.new_float_array(scores.len() as jint)?;
+            env.set_long_array_region(&java_ids, 0, &ids)?;
+            env.set_float_array_region(&java_scores, 0, &scores)?;
+            env.set_object_array_element(&java_rows, query_index, java_ids)?;
+            env.set_object_array_element(&java_distances, query_index, java_scores)?;
+            Ok::<(), Error>(())
+        })?;
+    }
+    let metric = match metric {
+        DistanceType::L2 => "L2",
+        DistanceType::Cosine => "Cosine",
+        DistanceType::Dot => "Dot",
+        DistanceType::Hamming => "Hamming",
+    };
+    let java_metric = env
+        .get_static_field(
+            "org/lance/index/DistanceType",
+            metric,
+            "Lorg/lance/index/DistanceType;",
+        )?
+        .l()?;
+    Ok(env.new_object(
+        "org/lance/index/vector/VectorIndexCandidates",
+        "(Lorg/lance/index/DistanceType;F[[J[[F)V",
+        &[
+            JValue::Object(&java_metric),
+            JValue::Float(scale),
+            JValue::Object(&java_rows),
+            JValue::Object(&java_distances),
+        ],
+    )?)
+}
 
 impl BlockingDataset {
     pub fn list_indexes(&self) -> Result<Arc<Vec<IndexMetadata>>> {
@@ -49,7 +448,7 @@ async fn stored_index_bitmaps(dataset: &Dataset) -> Result<HashMap<Uuid, IndexMe
     {
         return Ok(HashMap::new());
     }
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let stored =
         read_manifest_indexes(&store, dataset.manifest_location(), dataset.manifest()).await?;
     Ok(stored
@@ -448,6 +847,64 @@ fn inner_drop_index(env: &mut JNIEnv, java_dataset: JObject, name: JString) -> R
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativePrewarmIndex(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    with_position: jboolean,
+    index_segments: JObject, // List<UUID>, null for every segment
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_prewarm_index(
+            &mut env,
+            java_dataset,
+            name,
+            with_position != 0,
+            index_segments
+        )
+    )
+}
+
+fn inner_prewarm_index(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    with_position: bool,
+    index_segments: JObject,
+) -> Result<()> {
+    let name: String = name.extract(env)?;
+    let segment_ids = if index_segments.is_null() {
+        None
+    } else {
+        Some(import_vec_to_rust(env, &index_segments, |env, segment| {
+            env.with_local_frame(8, |env| {
+                let segment = env.get_string_from_method(&segment, "toString")?;
+                Uuid::parse_str(&segment)
+                    .map_err(|err| Error::input_error(format!("Invalid index segment UUID: {err}")))
+            })
+        })?)
+    };
+    let options =
+        with_position.then(|| PrewarmOptions::Fts(FtsPrewarmOptions::new().with_position(true)));
+    // Prewarming can take a while, so do not hold the handle lock during it.
+    let dataset = clone_dataset(env, &java_dataset)?.inner;
+    block_on(async {
+        match (segment_ids.as_deref(), options.as_ref()) {
+            (Some(ids), Some(options)) => {
+                dataset
+                    .prewarm_index_segments_with_options(&name, ids, options)
+                    .await
+            }
+            (None, Some(options)) => dataset.prewarm_index_with_options(&name, options).await,
+            (Some(ids), None) => dataset.prewarm_index_segments(&name, ids).await,
+            (None, None) => dataset.prewarm_index(&name).await,
+        }
+    })?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Dataset_nativeMergeExistingIndexSegments<'local>(
     mut env: JNIEnv<'local>,
     java_dataset: JObject,
@@ -570,6 +1027,10 @@ pub(crate) fn optimize_options_from_java(
     if !java_options.is_null() {
         options.num_indices_to_merge =
             env.get_optional_usize_from_method(java_options, "getNumIndicesToMerge")?;
+        options.segment_size_ratio =
+            env.get_optional_from_method(java_options, "getSegmentSizeRatio", |env, value| {
+                env.get_f32_from_method(&value, "floatValue")
+            })?;
         options.enable_partition_rebalancing = env
             .call_method(java_options, "isEnablePartitionRebalancing", "()Z", &[])?
             .z()?;
@@ -1056,24 +1517,24 @@ fn count_indexed_rows(
 /////////////////////////////////
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats<'local>(
-    mut env: JNIEnv<'local>,
+pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats(
+    mut env: JNIEnv,
     java_dataset: JObject,
     jcolumn_name: JString,
-) -> JObject<'local> {
-    ok_or_throw!(
+    stream_addr: jlong,
+) {
+    ok_or_throw_without_return!(
         env,
-        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name)
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, stream_addr)
     )
 }
 
-fn inner_get_zonemap_stats<'local>(
-    env: &mut JNIEnv<'local>,
+fn inner_get_zonemap_stats(
+    env: &mut JNIEnv,
     java_dataset: JObject,
     jcolumn_name: JString,
-) -> Result<JObject<'local>> {
-    use arrow_array::Array;
-    use datafusion_common::ScalarValue;
+    stream_addr: jlong,
+) -> Result<()> {
     use lance::dataset::index::LanceIndexStoreExt;
     use lance::index::DatasetIndexExt;
     use lance_index::scalar::lance_format::LanceIndexStore;
@@ -1102,8 +1563,8 @@ fn inner_get_zonemap_stats<'local>(
         // A bound that cannot be converted would surface as null, and null
         // already means "every value in the zone is null". Decide once per
         // column and report no stats at all rather than ambiguous ones.
-        if !zone_bounds_convertible(&field.data_type()) {
-            return Ok(env.new_object("java/util/ArrayList", "()V", &[])?);
+        if java_zone_type(&field.data_type()).is_none() {
+            return export_zone_stats(Vec::new(), stream_addr);
         }
 
         // Do all async work in a single block_on call to avoid nested runtime issues
@@ -1175,144 +1636,86 @@ fn inner_get_zonemap_stats<'local>(
         })?
     };
 
-    // 3. Convert the RecordBatch rows to a Java ArrayList<ZoneStats>
-    let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    if zonemap_batches.is_empty() {
-        return Ok(array_list);
-    }
-
-    for record_batch in zonemap_batches {
-        let min_col = record_batch.column_by_name("min").ok_or_else(|| {
-            Error::input_error("ZoneMap index file missing 'min' column".to_string())
-        })?;
-        let max_col = record_batch.column_by_name("max").ok_or_else(|| {
-            Error::input_error("ZoneMap index file missing 'max' column".to_string())
-        })?;
-        let null_count_col = record_batch
-            .column_by_name("null_count")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'null_count' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt32Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'null_count' column is not UInt32".to_string())
-            })?;
-        let nan_count_col = record_batch
-            .column_by_name("nan_count")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'nan_count' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt32Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'nan_count' column is not UInt32".to_string())
-            })?;
-        let fragment_id_col = record_batch
-            .column_by_name("fragment_id")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'fragment_id' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'fragment_id' column is not UInt64".to_string())
-            })?;
-        let zone_start_col = record_batch
-            .column_by_name("zone_start")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'zone_start' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'zone_start' column is not UInt64".to_string())
-            })?;
-        let zone_length_col = record_batch
-            .column_by_name("zone_length")
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap index file missing 'zone_length' column".to_string())
-            })?
-            .as_any()
-            .downcast_ref::<arrow_array::UInt64Array>()
-            .ok_or_else(|| {
-                Error::input_error("ZoneMap 'zone_length' column is not UInt64".to_string())
-            })?;
-
-        for i in 0..record_batch.num_rows() {
-            let fragment_id = fragment_id_col.value(i) as i32;
-            let zone_start = zone_start_col.value(i) as i64;
-            let zone_length = zone_length_col.value(i) as i64;
-            let null_count = null_count_col.value(i) as i64;
-            let nan_count = nan_count_col.value(i) as i64;
-
-            let min_scalar = ScalarValue::try_from_array(min_col, i).map_err(|e| {
-                Error::input_error(format!("Failed to read min value at row {}: {}", i, e))
-            })?;
-            let max_scalar = ScalarValue::try_from_array(max_col, i).map_err(|e| {
-                Error::input_error(format!("Failed to read max value at row {}: {}", i, e))
-            })?;
-
-            let j_min = crate::utils::scalar_value_to_java(env, &min_scalar)?;
-            let j_max = crate::utils::scalar_value_to_java(env, &max_scalar)?;
-
-            let zone_stats = env.new_object(
-                "org/lance/index/scalar/ZoneStats",
-                "(IJJLjava/lang/Comparable;Ljava/lang/Comparable;JJ)V",
-                &[
-                    JValue::Int(fragment_id),
-                    JValue::Long(zone_start),
-                    JValue::Long(zone_length),
-                    JValue::Object(&j_min),
-                    JValue::Object(&j_max),
-                    JValue::Long(null_count),
-                    JValue::Long(nan_count),
-                ],
-            )?;
-
-            env.call_method(
-                &array_list,
-                "add",
-                "(Ljava/lang/Object;)Z",
-                &[JValue::Object(&zone_stats)],
-            )?;
-        }
-    }
-
-    Ok(array_list)
+    let batches = zonemap_batches
+        .iter()
+        .map(zones_for_java)
+        .collect::<Result<Vec<_>>>()?;
+    export_zone_stats(batches, stream_addr)
 }
 
-/// The column types whose zone bounds `scalar_value_to_java` converts to a
-/// Java `Comparable` without losing information: no decimal, binary or
-/// nested type. UInt64 is convertible only while its values fit a Java long;
-/// see `uint64_max_exceeds_java_long`.
-fn zone_bounds_convertible(data_type: &arrow_schema::DataType) -> bool {
-    use arrow_schema::DataType;
-    matches!(
-        data_type,
-        DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-    )
+/// The Arrow type a zone statistics column crosses to Java in, which reads
+/// integers, dates and timestamps as `Long` and floats as `Double`. None for a
+/// bound without a faithful Java `Comparable`: decimal, binary or nested.
+/// UInt64 fits only while its values fit a Java long; see
+/// `uint64_max_exceeds_java_long`.
+fn java_zone_type(data_type: &DataType) -> Option<DataType> {
+    match data_type {
+        DataType::Boolean | DataType::Utf8 | DataType::LargeUtf8 => Some(data_type.clone()),
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => Some(DataType::Float64),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => Some(DataType::Int64),
+        _ => None,
+    }
+}
+
+/// The columns of a segment's zones that `ZoneStats` holds, in their Java types.
+fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
+    let columns = [
+        "fragment_id",
+        "zone_start",
+        "zone_length",
+        "min",
+        "max",
+        "null_count",
+        "nan_count",
+    ]
+    .into_iter()
+    .map(|name| {
+        let column = zones.column_by_name(name).ok_or_else(|| {
+            Error::input_error(format!("ZoneMap index file missing '{name}' column"))
+        })?;
+        let java_type = java_zone_type(column.data_type()).ok_or_else(|| {
+            Error::runtime_error(format!(
+                "ZoneMap '{name}' column has unsupported type {}",
+                column.data_type()
+            ))
+        })?;
+        Ok((name, cast(column, &java_type)?, true))
+    })
+    .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
+}
+
+/// Exports the batches to the stream Java allocated. Java reads all of them by
+/// the first one's schema, so a segment with other bound types is an error.
+fn export_zone_stats(batches: Vec<RecordBatch>, stream_addr: jlong) -> Result<()> {
+    let schema = batches
+        .first()
+        .map_or_else(|| Arc::new(Schema::empty()), |batch| batch.schema());
+    if let Some(other) = batches.iter().find(|batch| batch.schema() != schema) {
+        return Err(Error::runtime_error(format!(
+            "ZoneMap segments on one column have different schemas: {schema} and {}",
+            other.schema()
+        )));
+    }
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let stream = FFI_ArrowArrayStream::new(Box::new(reader));
+    unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, stream) }
+    Ok(())
 }
 
 /// Whether any zone's UInt64 `max` is above `i64::MAX`. Since `min <= max`,
 /// a column whose every `max` fits a Java long has every bound fit.
-fn uint64_max_exceeds_java_long(zones: &arrow_array::RecordBatch) -> bool {
+fn uint64_max_exceeds_java_long(zones: &RecordBatch) -> bool {
     use arrow_array::Array;
     zones
         .column_by_name("max")

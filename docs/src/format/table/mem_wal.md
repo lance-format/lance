@@ -105,6 +105,7 @@ The Arrow schema metadata includes:
 - `writer_epoch`: decimal string containing the writer epoch that created the entry.
 - `generation`: decimal string containing the memtable generation the entry's batches belong to. A flush drains one memtable, so an entry never spans two generations. A reader rebuilds generation boundaries from this value. Absent in WAL-only mode, which holds no memtable.
 - `fence_sentinel`: optional marker for a data-less fence sentinel entry.
+- `oldest_write_millis`: decimal string containing a writer wall-clock time, in UTC milliseconds since the Unix epoch, no later than the start of any write in the entry, including uploads of the Managed blob payloads the entry references. Writers stamp entries in WAL order. Absent on entries written before this key existed.
 
 A normal WAL entry contains one or more record batches.
 A fence sentinel entry contains no batches and is skipped during replay.
@@ -161,15 +162,30 @@ SSTable holds, as the writer's MemTable accounted for it at flush:
 - `primary_key_bytes`: total payload size of the primary-key columns over every
   row in `physical_rows`. Not a per-row size, which varies for a
   variable-length key.
+- `oldest_write_millis`: earliest write wall-clock time covered by the SSTable,
+  in UTC milliseconds since the Unix epoch. Writers record it from the clock
+  before the MemTable's first write uploads any payload. After a crash they
+  recover it from the oldest replayed WAL entry's `oldest_write_millis`, or
+  record 0 if a replayed entry lacks the key. Base-table cleanup uses it to
+  protect MemWAL managed blobs under `_blobs/` (see
+  [Blob v2 Garbage Collection](blob.md#garbage-collection)).
+- `blob_bytes`: total payload size of out-of-line blob values (managed blobs or
+  legacy sidecars) referenced by the SSTable, summed over every row in
+  `physical_rows`. Absent when the SSTable has no out-of-line blobs or predates
+  this field.
 
-All three are estimates of payload, not bounds on what reading the SSTable
+The size fields are estimates of payload, not bounds on what reading the SSTable
 costs: they exclude the per-array structure a reader materializes, and
 `primary_key_bytes` is not the size of any encoded form of the key. A consumer
 budgeting memory from them adds its own headroom.
 
-All three are optional. An entry written before they existed records none of
-them, and a reader must not treat an absent value as zero; `primary_key_bytes`
-is also absent on a table with no primary key.
+All five fields are optional. An entry written before they existed records none
+of them, and a reader must not treat an absent value as zero;
+`primary_key_bytes` is also absent on a table with no primary key, and
+`blob_bytes` is absent when the SSTable has no out-of-line blobs. When
+`oldest_write_millis` is absent on an SSTable in the shard manifest, base-table
+cleanup must treat the SSTable's write age as unbounded and keep every
+`_blobs/` object for that run.
 
 The SSTable directory is a standard Lance dataset written with the base table's data storage version.
 Each SSTable is written as one fragment.

@@ -13,12 +13,14 @@ mod pk;
 mod pk_key;
 mod plugin;
 mod query;
+mod superseded;
 #[cfg(test)]
 pub(crate) mod test_plugin;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -29,6 +31,7 @@ use lance_core::{Error, Result};
 use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_linalg::distance::DistanceType;
+use rayon::prelude::*;
 use tracing::instrument;
 
 use super::memtable::batch_store::StoredBatch;
@@ -42,7 +45,7 @@ pub(crate) use filter::{
 };
 pub use fts::{FtsEntry, FtsMemIndex, FtsMemIndexPlugin, FtsParams, FtsQueryExpr, SearchOptions};
 pub(crate) use fts::{QueryLocalFtsIndex, QueryLocalFtsStats, search_cross_column};
-pub(crate) use hnsw::DEFAULT_SEARCH_EF as HNSW_DEFAULT_SEARCH_EF;
+pub(crate) use hnsw::{DEFAULT_SEARCH_EF as HNSW_DEFAULT_SEARCH_EF, mem_wal_hnsw_default};
 pub use hnsw::{HnswMemIndex, HnswMemIndexPlugin, HnswParams};
 pub use pk_key::encode_pk_tuple;
 pub use plugin::{
@@ -53,13 +56,16 @@ pub use query::{
     FtsMemQuery, MemMatches, MemQuery, MemSearchResult, PositionSet, RankedMatch, ScalarQuery,
     SearchContext, VectorMemQuery,
 };
+#[doc(hidden)]
+pub use superseded::SupersededLog;
 
 /// Row position in a memtable: the row's position across all its batches,
 /// which becomes its row id in the flushed file.
 pub type RowPosition = u64;
 
-/// At or below this many rows, index on the calling thread: a thread per index
-/// costs more than the work. Tune with `benches/mem_wal/vector/mem_wal_index_micro.rs`.
+/// At or below this many rows, index on the calling thread: parallel dispatch
+/// across indexes costs more than the work. Tune with
+/// `benches/mem_wal/vector/mem_wal_index_micro.rs`.
 const PARALLEL_INDEX_MIN_ROWS: usize = 64;
 
 impl Default for MemIndexRegistry {
@@ -180,6 +186,8 @@ pub struct IndexStore {
     /// and benches.
     durability: Option<(Arc<WriterCursors>, usize)>,
     pk_has_overrides: AtomicBool,
+    superseded_log: SupersededLog,
+    superseded_log_incomplete: AtomicBool,
     /// Whether any row has reached the indexes; an index added after would
     /// miss it.
     has_rows: AtomicBool,
@@ -232,8 +240,8 @@ impl Rows<'_> {
     }
 }
 
-/// One index's share of an insert, reporting whether it saw a rewritten key.
-type IndexTask<'a> = Box<dyn Fn() -> Result<bool> + Send + Sync + 'a>;
+/// One index's share of an insert, reporting `(had_existing, exact_recorded)`.
+type IndexTask<'a> = Box<dyn Fn() -> Result<(bool, bool)> + Send + Sync + 'a>;
 
 impl IndexStore {
     /// An empty store.
@@ -260,6 +268,41 @@ impl IndexStore {
                 spec.name.clone(),
                 spec.build(schema, max_rows, max_batches)?,
             );
+        }
+        store.filter_catalog = MemIndexCatalog::new(specs, schema);
+        Ok(store)
+    }
+
+    /// Build every index for read-only WAL recovery, invoking `before_each`
+    /// before constructing each plugin and `after_each(&store, name)`
+    /// immediately after adding it.
+    ///
+    /// On error from either callback or plugin construction, `store` (and every
+    /// index constructed so far) is dropped before returning `Err`, allowing
+    /// callers holding an external gate and budget lease to release them only
+    /// after all constructed index heap has been destroyed.
+    pub(crate) fn from_specs_for_recovery<FBefore, FAfter>(
+        specs: &[MemIndexSpec],
+        schema: &LanceSchema,
+        max_rows: usize,
+        max_batches: usize,
+        mut before_each: FBefore,
+        mut after_each: FAfter,
+    ) -> Result<Self>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&Self, &str) -> Result<()>,
+    {
+        let mut store = Self::new();
+        let mut seen = HashMap::new();
+        for spec in specs {
+            if !first_under_its_name(&mut seen, spec)? {
+                continue;
+            }
+            before_each(&spec.name)?;
+            let index = spec.build_for_recovery(schema, max_rows, max_batches)?;
+            store.add_index(spec.name.clone(), index);
+            after_each(&store, &spec.name)?;
         }
         store.filter_catalog = MemIndexCatalog::new(specs, schema);
         Ok(store)
@@ -350,8 +393,8 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Insert the batches of one write into every index, each index on its own
-    /// thread above a few dozen rows, then count them indexed.
+    /// Insert the batches of one write into every index, in parallel on the
+    /// rayon pool above a few dozen rows, then count them indexed.
     #[instrument(name = "idx_insert_batches", level = "debug", skip_all, fields(batch_count = batches.len()))]
     pub fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
         let Some(last) = batches.iter().map(|stored| stored.batch_position).max() else {
@@ -367,14 +410,33 @@ impl IndexStore {
     fn index_rows(&self, rows: Rows<'_>) -> Result<()> {
         self.has_rows.store(true, Ordering::Release);
         let track_overrides = self.should_track_pk_overrides();
+        let superseded_opt =
+            (track_overrides && self.superseded_log_is_complete()).then_some(&self.superseded_log);
 
         let mut tasks: Vec<(&str, IndexTask<'_>)> = Vec::with_capacity(self.indexes.len() + 1);
         for (name, index) in &self.indexes {
             let task: IndexTask<'_> = match self.shared_pk_named(name).filter(|_| track_overrides) {
-                Some(pk) => Box::new(move || {
-                    rows.each(|batch, row_offset| pk.insert_and_report_existing(batch, row_offset))
-                }),
-                None => Box::new(move || rows.insert_into(index.as_ref()).map(|()| false)),
+                Some(pk) => {
+                    if let (Some(log), Some(btree)) = (
+                        superseded_opt,
+                        (index.as_ref() as &dyn std::any::Any).downcast_ref::<BTreeMemIndex>(),
+                    ) {
+                        Box::new(move || {
+                            let had_existing = rows.each(|batch, row_offset| {
+                                btree.insert_and_record_superseded(batch, row_offset, log)
+                            })?;
+                            Ok((had_existing, true))
+                        })
+                    } else {
+                        Box::new(move || {
+                            let had_existing = rows.each(|batch, row_offset| {
+                                pk.insert_and_report_existing(batch, row_offset)
+                            })?;
+                            Ok((had_existing, !had_existing))
+                        })
+                    }
+                }
+                None => Box::new(move || rows.insert_into(index.as_ref()).map(|()| (false, true))),
             };
             tasks.push((name, task));
         }
@@ -382,7 +444,10 @@ impl IndexStore {
             tasks.push((
                 "primary key",
                 Box::new(move || {
-                    rows.each(|batch, row_offset| pk.insert(batch, row_offset, track_overrides))
+                    let had_existing = rows.each(|batch, row_offset| {
+                        pk.insert(batch, row_offset, track_overrides, superseded_opt)
+                    })?;
+                    Ok((had_existing, true))
                 }),
             ));
         }
@@ -390,35 +455,32 @@ impl IndexStore {
         let inline = matches!(rows, Rows::One(..))
             || tasks.len() < 2
             || rows.num_rows() <= PARALLEL_INDEX_MIN_ROWS;
-        let results: Vec<Result<bool>> = if inline {
+        let results: Vec<Result<(bool, bool)>> = if inline {
             tasks.iter().map(|(_, task)| task()).collect()
         } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = tasks
-                    .iter()
-                    .map(|(name, task)| (*name, scope.spawn(task)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|(name, handle)| {
-                        handle.join().unwrap_or_else(|panic| {
-                            Err(Error::internal(format!(
-                                "index '{name}' panicked: {}",
-                                panic_message(panic.as_ref())
-                            )))
-                        })
+            tasks
+                .par_iter()
+                .map(|(name, task)| {
+                    catch_unwind(AssertUnwindSafe(task)).unwrap_or_else(|panic| {
+                        Err(Error::internal(format!(
+                            "index '{name}' panicked: {}",
+                            panic_message(panic.as_ref())
+                        )))
                     })
-                    .collect()
-            })
+                })
+                .collect()
         };
 
         let mut had_existing = false;
+        let mut exact_recorded = true;
         for result in results {
-            had_existing |= result?;
+            let (seen, exact) = result?;
+            had_existing |= seen;
+            exact_recorded &= exact;
         }
         // Set before the indexed count advances, so a reader that can see a
-        // rewrite also sees the flag.
-        self.mark_pk_overrides(had_existing);
+        // rewrite also sees both flags and every recorded superseded position.
+        self.mark_pk_overrides(had_existing, exact_recorded);
         Ok(())
     }
 
@@ -478,6 +540,12 @@ impl IndexStore {
         self.indexes.is_empty()
     }
 
+    /// Whether the store maintains any named index or owned primary-key index
+    /// that can allocate memory during [`Self::insert_batches`].
+    pub(crate) fn has_any_index(&self) -> bool {
+        !self.indexes.is_empty() || self.pk_index.is_some()
+    }
+
     /// Every named index, sorted.
     pub fn index_names(&self) -> Vec<String> {
         self.indexes.keys().cloned().collect()
@@ -501,7 +569,7 @@ impl IndexStore {
             .as_ref()
             .and_then(PkIndex::owned)
             .map_or(0, |pk| pk.btree().resident_bytes());
-        named + owned_pk
+        named + owned_pk + self.superseded_log.resident_bytes()
     }
 
     /// Batches every index holds, as an exclusive count. Readers snapshot

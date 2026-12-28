@@ -31,11 +31,23 @@
 //! let stream = scanner.try_into_stream().await?;
 //! ```
 
-use arrow_array::Array;
-use arrow_schema::Schema as ArrowSchema;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, FixedSizeListArray, cast::AsArray, types::Float32Type};
+use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use datafusion::common::ToDFSchema;
+use datafusion::execution::context::SessionState;
 use datafusion::prelude::{Expr, SessionContext};
+use datafusion::sql::sqlparser::ast::{
+    AccessExpr, Expr as SqlExpr, FunctionArguments, Ident, ObjectNamePart, Query, VisitMut,
+    VisitorMut,
+};
+use lance_arrow::FieldExt;
+use lance_arrow::floats::{FloatType, coerce_float_vector};
+use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_ID_KEY};
 use lance_core::{Error, Result};
+use lance_datafusion::planner::resolve_column;
 
 mod block_list;
 mod builder;
@@ -52,6 +64,8 @@ pub(crate) mod sstable_cache;
 mod vector_search;
 
 #[cfg(test)]
+mod append_only_tests;
+#[cfg(test)]
 mod overlay_tests;
 
 pub use block_list::write_pk_sidecar;
@@ -63,17 +77,160 @@ pub use data_source::{FreshTierWatermark, LsmDataSource, LsmGeneration, ShardSna
 pub use fts_search::{LsmFtsSearchPlanner, SCORE_COLUMN};
 pub use point_lookup::LsmPointLookupPlanner;
 pub use projection::DISTANCE_COLUMN;
-pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer};
+pub use sstable_cache::{DatasetCache, SsTableCache, SsTableWarmer, sstable_dataset_builder};
 pub use vector_search::LsmVectorSearchPlanner;
+pub(crate) use vector_search::eligible_fsl_mask;
+
+/// Rewrite Blob v2 fields in an Arrow schema to their `Dataset::scan()`
+/// descriptor view, preserving nullability and any [`LANCE_FIELD_ID_KEY`].
+pub(super) fn unload_blob_v2_schema(schema: &ArrowSchema) -> ArrowSchema {
+    fn unload_field(field: &Field) -> Field {
+        if field.is_blob_v2() {
+            let mut metadata = BLOB_V2_DESC_FIELD.metadata().clone();
+            if let Some(id) = field.metadata().get(LANCE_FIELD_ID_KEY) {
+                metadata.insert(LANCE_FIELD_ID_KEY.to_string(), id.clone());
+            }
+            return Field::new(
+                field.name().as_str(),
+                BLOB_V2_DESC_TYPE.clone(),
+                field.is_nullable(),
+            )
+            .with_metadata(metadata);
+        }
+        let data_type = match field.data_type() {
+            DataType::Struct(children) => {
+                DataType::Struct(children.iter().map(|c| Arc::new(unload_field(c))).collect())
+            }
+            DataType::List(item) => DataType::List(Arc::new(unload_field(item))),
+            DataType::LargeList(item) => DataType::LargeList(Arc::new(unload_field(item))),
+            _ => return field.clone(),
+        };
+        field.clone().with_data_type(data_type)
+    }
+
+    let fields: Vec<Field> = schema.fields().iter().map(|f| unload_field(f)).collect();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
+/// Quotes the unquoted column names in a parsed filter as the columns they
+/// refer to. DataFusion would lowercase them, and so miss a mixed-case column.
+struct QuoteColumnNames<'a> {
+    columns: &'a Fields,
+    state: &'a SessionState,
+    /// How many subqueries the visit is inside. Their names are left alone, as
+    /// they may refer to what the subquery itself defines.
+    subquery_depth: usize,
+}
+
+impl QuoteColumnNames<'_> {
+    fn quote(&self, ident: &mut Ident) {
+        if ident.quote_style.is_none()
+            && let Some(column) = resolve_column(self.columns, &ident.value)
+        {
+            ident.value.clone_from(column.name());
+            ident.quote_style = Some('"');
+        }
+    }
+}
+
+impl VisitorMut for QuoteColumnNames<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.subquery_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<()> {
+        self.subquery_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<()> {
+        if self.subquery_depth > 0 {
+            return ControlFlow::Continue(());
+        }
+        match expr {
+            SqlExpr::Identifier(ident) => self.quote(ident),
+            // Only the first part is a column. The rest are struct children.
+            SqlExpr::CompoundIdentifier(idents) => {
+                if let Some(ident) = idents.first_mut() {
+                    self.quote(ident);
+                }
+            }
+            // `User` and a few other SQL keywords parse as calls without
+            // parentheses. DataFusion reads one as a column unless it names a
+            // function, as `current_date` does.
+            SqlExpr::Function(function) if matches!(function.args, FunctionArguments::None) => {
+                if let [ObjectNamePart::Identifier(ident)] = function.name.0.as_mut_slice()
+                    && !self
+                        .state
+                        .scalar_functions()
+                        .contains_key(&ident.value.to_ascii_lowercase())
+                {
+                    self.quote(ident);
+                }
+            }
+            // In `a.b[1]`, `b` is visited next as an identifier of its own.
+            // Quote it as DataFusion reads it, so it is not taken for a column.
+            SqlExpr::CompoundFieldAccess { access_chain, .. } => {
+                for access in access_chain {
+                    if let AccessExpr::Dot(SqlExpr::Identifier(ident)) = access
+                        && ident.quote_style.is_none()
+                    {
+                        ident.value.make_ascii_lowercase();
+                        ident.quote_style = Some('"');
+                    }
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+fn quote_column_names(expr: &mut SqlExpr, columns: &Fields, state: &SessionState) {
+    let mut names = QuoteColumnNames {
+        columns,
+        state,
+        subquery_depth: 0,
+    };
+    // Walk operators with a stack, as DataFusion does: `a = 1 OR a = 2 OR ..`
+    // nests one level per operator, and visiting it would recurse as deep.
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            SqlExpr::BinaryOp { left, right, .. } => {
+                pending.push(left);
+                pending.push(right);
+            }
+            SqlExpr::Nested(inner) | SqlExpr::UnaryOp { expr: inner, .. } => pending.push(inner),
+            _ => {
+                let _ = expr.visit(&mut names);
+            }
+        }
+    }
+}
 
 /// Parse a SQL filter expression against a MemWAL source schema.
+///
+/// An unquoted column name refers to the column [`resolve_column`] finds: the
+/// exact match, or else the first one in schema order ignoring case. A dataset
+/// scan does the same, except that it only matches SQL keywords such as `USER`
+/// exactly. Here, a name in double quotes or backticks matches exactly.
+/// Unquoted struct children are lowercased: `info.Score` reads `score`.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
-    let ctx = SessionContext::new();
-    let df_schema = schema
-        .clone()
+    let df_schema = unload_blob_v2_schema(schema)
         .to_dfschema()
         .map_err(|e| Error::invalid_input(format!("Failed to create DFSchema: {}", e)))?;
-    ctx.parse_sql_expr(filter_expr, &df_schema)
+    let state = SessionContext::new().state();
+    let dialect = state.config_options().sql_parser.dialect;
+    state
+        .sql_to_expr_with_alias(filter_expr, &dialect)
+        .and_then(|mut sql_expr| {
+            quote_column_names(&mut sql_expr.expr, df_schema.as_arrow().fields(), &state);
+            state.create_logical_expr_from_sql_expr(sql_expr, &df_schema)
+        })
         .map_err(|e| Error::invalid_input(format!("Failed to parse filter expression: {}", e)))
 }
 
@@ -161,6 +318,52 @@ impl<V, F> SearchState<V, F> {
     }
 }
 
+/// Validate that a query vector array contains neither outer nulls nor child
+/// element nulls within its active slice.
+pub(crate) fn validate_query_non_null(query: &dyn Array) -> Result<()> {
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+
+    if query.null_count() != 0 {
+        return Err(Error::invalid_input(
+            "query vector must be non-null".to_string(),
+        ));
+    }
+    let has_child_nulls = match query.data_type() {
+        DataType::FixedSizeList(_, _) => {
+            let fsl = query.as_fixed_size_list();
+            (0..fsl.len()).any(|i| fsl.value(i).null_count() != 0)
+        }
+        DataType::List(_) => {
+            let list = query.as_list::<i32>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        DataType::LargeList(_) => {
+            let list = query.as_list::<i64>();
+            (0..list.len()).any(|i| {
+                let sub = list.value(i);
+                sub.null_count() != 0
+                    || sub
+                        .as_fixed_size_list_opt()
+                        .is_some_and(|fsl| (0..fsl.len()).any(|j| fsl.value(j).null_count() != 0))
+            })
+        }
+        _ => false,
+    };
+    if has_child_nulls {
+        return Err(Error::invalid_input(
+            "query vector values must be non-null".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the `nearest` setter arguments shared by both MemWAL scanners.
 pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> {
     if k == 0 {
@@ -171,5 +374,43 @@ pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> 
             "query vector must have non-zero length".to_string(),
         ));
     }
-    Ok(())
+    validate_query_non_null(query)
+}
+
+/// Coerce a non-null query for a Float16 column as the dataset scanner does.
+pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
+    match query.data_type() {
+        DataType::Float16 => Ok(query),
+        DataType::Float32 => Ok(coerce_float_vector(
+            query.as_primitive::<Float32Type>(),
+            FloatType::Float16,
+        )?),
+        dtype => Err(Error::invalid_input(format!(
+            "Float16 vector column requires a Float16 or Float32 query, got {dtype}"
+        ))),
+    }
+}
+
+/// Validate a single list query for a Float16 column and coerce its values.
+pub(super) fn coerce_f16_fsl_query(
+    query: &FixedSizeListArray,
+    dim: i32,
+) -> Result<FixedSizeListArray> {
+    validate_query_non_null(query)?;
+    if query.len() != 1 || query.value_length() != dim {
+        return Err(Error::invalid_input(format!(
+            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
+            query.len(),
+            query.value_length()
+        )));
+    }
+    if query.value_type() == DataType::Float16 {
+        return Ok(query.clone());
+    }
+    Ok(FixedSizeListArray::try_new(
+        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+        dim,
+        coerce_f16_query(query.value(0))?,
+        None,
+    )?)
 }

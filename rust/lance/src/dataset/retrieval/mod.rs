@@ -7,15 +7,19 @@
 //! # Coordinate & Score Domains
 //!
 //! Candidate arrays emitted by retrieval kernels carry logical row IDs
-//! ([`MaskDomain::RowId`]). Physical overlay selections and exact scalar-index
-//! masks operate in physical row-address space ([`MaskDomain::RowAddress`]).
-//! Keep the domain explicit whenever passing masks between stages on a dataset
-//! with stable row IDs enabled.
+//! ([`MaskDomain::RowId`]). An index whose segments store row addresses ranks
+//! and reports those, so each kernel translates its own surviving hits back
+//! before returning them, and the masks it pushes into that index's search are
+//! built in the segment's domain to match. Physical overlay selections and
+//! exact scalar-index masks operate in physical row-address space
+//! ([`MaskDomain::RowAddress`]). Keep the domain explicit whenever passing
+//! masks between stages on a dataset with stable row IDs enabled.
 //!
 //! Vector kernels tag every result with a [`ScoreDomain`] distinguishing exact
 //! metric distances from index-scaled approximate distances, while FTS kernels
 //! tag results with [`ScoreDomain::Score`].
 
+mod bm25_import;
 mod fts;
 mod materialize;
 mod scalar;
@@ -41,14 +45,15 @@ pub use lance_core::utils::io_stats::IoStatsRecorder;
 pub use lance_select::MaskDomain;
 pub use lance_table_runtime::{MissingRowPolicy, TakeOptions, TakeSelection};
 
+pub use bm25_import::CheckedIndexedBm25;
 pub use fts::{
     FtsCandidates, ResolvedFtsSegment, ResolvedFtsTarget, resolve_fts_target, search_fts_segments,
     search_prepared_fts_segments,
 };
 pub use materialize::{backfill_batch_candidates, can_take_physical, take_physical};
 pub use scalar::{
-    ExactScalarEval, can_evaluate_exact_scalar_filter, evaluate_exact_scalar_filter,
-    evaluate_scoped_exact_scalar_filter,
+    ExactScalarEval, can_evaluate_exact_scalar_filter, evaluate_assigned_scalar_filter,
+    evaluate_exact_scalar_filter, evaluate_scoped_exact_scalar_filter,
 };
 pub use snapshot::{
     QueryCoverageScope, ResolvedVectorSegment, ResolvedVectorTarget, VectorPreFilter,

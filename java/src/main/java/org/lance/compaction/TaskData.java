@@ -18,7 +18,10 @@ import org.lance.FragmentMetadata;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Data of compaction task.
@@ -36,14 +39,27 @@ public class TaskData implements Serializable {
 
   // One entry per new data file: the field ids of the top-level columns it holds.
   @Nullable private final List<List<Integer>> repackFiles;
+  @Nullable private final Long outputClusteringId;
+  private final Map<String, String> outputMetadata;
 
   public TaskData(List<FragmentMetadata> fragments) {
     this(fragments, null);
   }
 
   public TaskData(List<FragmentMetadata> fragments, @Nullable List<List<Integer>> repackFiles) {
+    this(fragments, repackFiles, null, Map.of());
+  }
+
+  // JNI constructs tasks with output properties when the planner supplied them.
+  private TaskData(
+      List<FragmentMetadata> fragments,
+      @Nullable List<List<Integer>> repackFiles,
+      @Nullable Long outputClusteringId,
+      Map<String, String> outputMetadata) {
     this.fragments = fragments;
     this.repackFiles = repackFiles;
+    this.outputClusteringId = outputClusteringId;
+    this.outputMetadata = new HashMap<>(outputMetadata);
   }
 
   public List<FragmentMetadata> getFragments() {
@@ -65,5 +81,17 @@ public class TaskData implements Serializable {
   @Nullable
   public List<List<Integer>> getRepackFiles() {
     return repackFiles;
+  }
+
+  /** The clustering definition to attach to each output fragment, or null for none. */
+  @Nullable
+  public Long getOutputClusteringId() {
+    return outputClusteringId;
+  }
+
+  /** The metadata to attach to each output fragment. */
+  public Map<String, String> getOutputMetadata() {
+    // A task serialized by an older client has no outputMetadata field.
+    return outputMetadata == null ? Map.of() : Collections.unmodifiableMap(outputMetadata);
   }
 }

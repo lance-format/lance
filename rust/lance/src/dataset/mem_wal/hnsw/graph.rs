@@ -92,7 +92,7 @@ impl BuildParams {
         self
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.max_level == 0 {
             return Err(Error::invalid_input("max_level must be greater than 0"));
         }
@@ -154,32 +154,84 @@ impl SearchParams {
     }
 }
 
+#[inline(always)]
+pub(super) fn cmp_distance(left: f32, right: f32) -> CmpOrdering {
+    if let Some(ord) = left.partial_cmp(&right) {
+        ord
+    } else {
+        cmp_nan_distance(left, right)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cmp_nan_distance(left: f32, right: f32) -> CmpOrdering {
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => CmpOrdering::Equal,
+        (true, false) => CmpOrdering::Greater,
+        (false, true) => CmpOrdering::Less,
+        (false, false) => unreachable!(),
+    }
+}
+
 /// Candidate with an internal vector id and distance.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct ScoredPoint {
     pub id: u32,
     pub distance: f32,
 }
 
 impl ScoredPoint {
+    #[inline(always)]
     fn new(id: u32, distance: f32) -> Self {
         Self { id, distance }
+    }
+}
+
+impl PartialEq for ScoredPoint {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        if self.distance == other.distance {
+            true
+        } else {
+            self.distance.is_nan() && other.distance.is_nan()
+        }
     }
 }
 
 impl Eq for ScoredPoint {}
 
 impl PartialOrd for ScoredPoint {
+    #[inline(always)]
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
+    }
+
+    #[inline(always)]
+    fn lt(&self, other: &Self) -> bool {
+        cmp_distance(self.distance, other.distance) == CmpOrdering::Less
+    }
+
+    #[inline(always)]
+    fn le(&self, other: &Self) -> bool {
+        cmp_distance(self.distance, other.distance) != CmpOrdering::Greater
+    }
+
+    #[inline(always)]
+    fn gt(&self, other: &Self) -> bool {
+        cmp_distance(self.distance, other.distance) == CmpOrdering::Greater
+    }
+
+    #[inline(always)]
+    fn ge(&self, other: &Self) -> bool {
+        cmp_distance(self.distance, other.distance) != CmpOrdering::Less
     }
 }
 
 impl Ord for ScoredPoint {
+    #[inline(always)]
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.distance
-            .partial_cmp(&other.distance)
-            .unwrap_or(CmpOrdering::Equal)
+        cmp_distance(self.distance, other.distance)
     }
 }
 
@@ -567,11 +619,11 @@ impl HnswGraph {
     }
 
     /// Search the published visible graph.
-    pub fn search(
+    pub fn search<S: VectorSource>(
         &self,
-        query: &[f32],
+        query: &[<S::Element as arrow_array::types::ArrowPrimitiveType>::Native],
         params: SearchParams,
-        vectors: &impl VectorSource,
+        vectors: &S,
     ) -> Result<Vec<SearchResult>> {
         if params.k == 0 {
             return Ok(Vec::new());
@@ -858,13 +910,9 @@ impl HnswGraph {
         loop {
             let mut next = None;
             self.visit_published_neighbors(current.id, level, visible_len, |neighbor| {
-                let candidate_distance = distance(neighbor);
-                if candidate_distance < current.distance
-                    && next
-                        .map(|point: ScoredPoint| candidate_distance < point.distance)
-                        .unwrap_or(true)
-                {
-                    next = Some(ScoredPoint::new(neighbor, candidate_distance));
+                let candidate = ScoredPoint::new(neighbor, distance(neighbor));
+                if candidate < current && next.is_none_or(|point| candidate < point) {
+                    next = Some(candidate);
                 }
             });
 
@@ -901,11 +949,9 @@ impl HnswGraph {
         results.push(ep);
 
         while let Some(Reverse(current)) = candidates.pop() {
-            let furthest = results
-                .peek()
-                .map(|point| point.distance)
-                .unwrap_or(f32::INFINITY);
-            if current.distance > furthest && results.len() == limits.ef {
+            if results.len() == limits.ef
+                && results.peek().is_some_and(|&furthest| current > furthest)
+            {
                 break;
             }
 
@@ -914,11 +960,9 @@ impl HnswGraph {
                     return;
                 }
                 let candidate = ScoredPoint::new(neighbor, distance(neighbor));
-                let furthest = results
-                    .peek()
-                    .map(|point| point.distance)
-                    .unwrap_or(f32::INFINITY);
-                if results.len() < limits.ef || candidate.distance < furthest {
+                if results.len() < limits.ef
+                    || results.peek().is_some_and(|&furthest| candidate < furthest)
+                {
                     if results.len() == limits.ef {
                         results.pop();
                     }
@@ -948,13 +992,9 @@ impl HnswGraph {
         loop {
             let mut next = None;
             self.visit_build_neighbors(current.id, level, visible_len, |neighbor| {
-                let candidate_distance = distance(neighbor);
-                if candidate_distance < current.distance
-                    && next
-                        .map(|point: ScoredPoint| candidate_distance < point.distance)
-                        .unwrap_or(true)
-                {
-                    next = Some(ScoredPoint::new(neighbor, candidate_distance));
+                let candidate = ScoredPoint::new(neighbor, distance(neighbor));
+                if candidate < current && next.is_none_or(|point| candidate < point) {
+                    next = Some(candidate);
                 }
             })?;
 
@@ -990,11 +1030,9 @@ impl HnswGraph {
         results.push(ep);
 
         while let Some(Reverse(current)) = candidates.pop() {
-            let furthest = results
-                .peek()
-                .map(|point| point.distance)
-                .unwrap_or(f32::INFINITY);
-            if current.distance > furthest && results.len() == limits.ef {
+            if results.len() == limits.ef
+                && results.peek().is_some_and(|&furthest| current > furthest)
+            {
                 break;
             }
 
@@ -1003,11 +1041,9 @@ impl HnswGraph {
                     return;
                 }
                 let candidate = ScoredPoint::new(neighbor, distance(neighbor));
-                let furthest = results
-                    .peek()
-                    .map(|point| point.distance)
-                    .unwrap_or(f32::INFINITY);
-                if results.len() < limits.ef || candidate.distance < furthest {
+                if results.len() < limits.ef
+                    || results.peek().is_some_and(|&furthest| candidate < furthest)
+                {
                     if results.len() == limits.ef {
                         results.pop();
                     }
@@ -1973,5 +2009,167 @@ mod tests {
             unreachable, 0,
             "{unreachable} of {distinct} vectors have no reachable copy"
         );
+    }
+
+    #[test]
+    fn test_scored_point_total_order_and_nan_last_semantics() {
+        let pos_qnan = f32::from_bits(0x7fc0_0000);
+        let neg_qnan = f32::from_bits(0xffc0_0000);
+        let pos_snan = f32::from_bits(0x7f80_0001);
+        let neg_snan = f32::from_bits(0xff80_0001);
+        let samples = [
+            f32::NEG_INFINITY,
+            -f32::MAX,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1),
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            1.0,
+            f32::MAX,
+            f32::INFINITY,
+            pos_qnan,
+            neg_qnan,
+            pos_snan,
+            neg_snan,
+        ];
+
+        // 1. Every NaN flavor is Equal to every NaN flavor and strictly Greater than +INFINITY.
+        for &nan in &[pos_qnan, neg_qnan, pos_snan, neg_snan] {
+            let p_nan = ScoredPoint::new(1, nan);
+            let p_inf = ScoredPoint::new(2, f32::INFINITY);
+            assert_eq!(p_nan.cmp(&p_inf), CmpOrdering::Greater);
+            assert_eq!(p_inf.cmp(&p_nan), CmpOrdering::Less);
+            for &nan2 in &[pos_qnan, neg_qnan, pos_snan, neg_snan] {
+                let p_nan2 = ScoredPoint::new(9, nan2);
+                assert_eq!(p_nan.cmp(&p_nan2), CmpOrdering::Equal);
+                assert_eq!(p_nan, p_nan2);
+            }
+        }
+
+        // 2. -0.0 and +0.0 compare Equal, matching IEEE-754 finite tie semantics.
+        assert_eq!(
+            ScoredPoint::new(1, -0.0).cmp(&ScoredPoint::new(2, 0.0)),
+            CmpOrdering::Equal
+        );
+        assert_eq!(ScoredPoint::new(1, -0.0), ScoredPoint::new(2, 0.0));
+
+        // 3. Full reflexivity, antisymmetry, transitivity, and non-NaN parity with partial_cmp.
+        let points: Vec<ScoredPoint> = samples
+            .iter()
+            .enumerate()
+            .map(|(idx, &d)| ScoredPoint::new(idx as u32, d))
+            .collect();
+        for &a in &points {
+            assert_eq!(a.cmp(&a), CmpOrdering::Equal);
+            assert_eq!(a, a);
+            for &b in &points {
+                assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+                assert_eq!(a == b, a.cmp(&b) == CmpOrdering::Equal);
+                if !a.distance.is_nan() && !b.distance.is_nan() {
+                    assert_eq!(Some(a.cmp(&b)), a.distance.partial_cmp(&b.distance));
+                }
+                for &c in &points {
+                    if a <= b && b <= c {
+                        assert!(a <= c, "transitivity violated: {a:?}, {b:?}, {c:?}");
+                    }
+                }
+            }
+        }
+
+        // 4. `sort_unstable` over mixed NaN/inf/finite never panics and puts all NaNs last.
+        let mut mixed = [
+            ScoredPoint::new(0, neg_qnan),
+            ScoredPoint::new(1, 2.0),
+            ScoredPoint::new(2, pos_snan),
+            ScoredPoint::new(3, -0.0),
+            ScoredPoint::new(4, f32::INFINITY),
+            ScoredPoint::new(5, 1.0),
+            ScoredPoint::new(6, f32::NEG_INFINITY),
+            ScoredPoint::new(7, 0.0),
+        ];
+        mixed.sort_unstable();
+        assert_eq!(mixed[0].distance, f32::NEG_INFINITY);
+        assert_eq!(mixed[1].distance, 0.0);
+        assert_eq!(mixed[2].distance, 0.0);
+        assert_eq!(mixed[3].distance, 1.0);
+        assert_eq!(mixed[4].distance, 2.0);
+        assert_eq!(mixed[5].distance, f32::INFINITY);
+        assert!(mixed[6].distance.is_nan());
+        assert!(mixed[7].distance.is_nan());
+    }
+
+    struct OverflowTestSource {
+        vectors: Vec<[f32; 8]>,
+        metric: DistanceType,
+    }
+
+    impl VectorSource for OverflowTestSource {
+        type Element = arrow_array::types::Float32Type;
+
+        fn len(&self) -> usize {
+            self.vectors.len()
+        }
+        fn dim(&self) -> usize {
+            8
+        }
+        fn distance_type(&self) -> DistanceType {
+            self.metric
+        }
+        fn row_id(&self, id: u32) -> u64 {
+            id as u64
+        }
+        fn vector(&self, id: u32) -> &[f32] {
+            &self.vectors[id as usize]
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_graph_handles_overflow_nan_distances_and_preserves_finite_search(
+        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+    ) {
+        // Construct finite extreme vectors that overflow f32 intermediates (`1e20 * 1e20 = +inf`,
+        // `inf / inf = NaN` under Cosine, `+inf + -inf = NaN` under Dot) at entry point id=0,
+        // followed by normal finite vectors. Both parallel and serial builds + search must succeed
+        // and evict NaN entry points in favor of finite neighbors.
+        let mut vecs = Vec::with_capacity(48);
+        vecs.push([1e20, -1e20, 1e20, -1e20, 1e20, -1e20, 1e20, -1e20]);
+        vecs.push([-1e20, 1e20, -1e20, 1e20, -1e20, 1e20, -1e20, 1e20]);
+        for i in 0..46 {
+            let mut row = [0.1_f32; 8];
+            row[i % 8] = 1.0 + (i as f32) * 0.25;
+            vecs.push(row);
+        }
+        let source = OverflowTestSource {
+            vectors: vecs,
+            metric,
+        };
+        let params = BuildParams::mem_wal_default()
+            .num_edges(4)
+            .ef_construction(16)
+            .seed(7);
+
+        for serial in [false, true] {
+            let graph = HnswGraph::try_new(source.len(), params.clone()).unwrap();
+            if serial {
+                graph
+                    .insert_batch_serial(0..source.len() as u32, &source)
+                    .unwrap();
+            } else {
+                graph.insert_batch(0..source.len() as u32, &source).unwrap();
+            }
+            let query = source.vector(10);
+            let hits = graph
+                .search(query, SearchParams::new(5, 32), &source)
+                .unwrap();
+            assert!(!hits.is_empty());
+            assert!(
+                hits[0].distance.is_finite(),
+                "nearest hit should evict NaN entry point, got {:?}",
+                hits
+            );
+        }
     }
 }

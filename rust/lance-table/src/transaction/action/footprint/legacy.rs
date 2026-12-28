@@ -41,6 +41,7 @@ impl Footprint {
             } => {
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
+                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
                 }
                 for fragment in deleted_fragment_ids {
                     footprint.remove_fragment(*fragment);
@@ -66,6 +67,7 @@ impl Footprint {
                 }
                 for fragment in updated_fragments {
                     footprint.restate_with_deletions_added(fragment.id);
+                    footprint.record_deletion_change(read.fragment_by_id(fragment.id), fragment);
                     if moves_rows {
                         footprint.relocate_rows_out_of(fragment.id);
                     }
@@ -190,6 +192,9 @@ impl Footprint {
                 footprint.add_required_column();
                 footprint.tightenings(&read.schema, schema);
                 let (merged, added) = split_merged(fragments, read);
+                for (fragment, was) in &merged {
+                    footprint.record_deletion_change(Some(was), fragment);
+                }
                 footprint.append(&added);
                 footprint
                     .did
@@ -224,6 +229,12 @@ impl Footprint {
         self.touch(Part::Deletions(fragment));
     }
 
+    fn record_deletion_change(&mut self, before: Option<&Fragment>, fragment: &Fragment) {
+        if before.is_none_or(|before| before.deletion_file != fragment.deletion_file) {
+            self.did.modified_deletions.insert(fragment.id);
+        }
+    }
+
     /// Fragments added with rows that were not in the dataset before. Their
     /// ids are assigned at commit, so no concurrent writer can name one. Row
     /// ids they arrive carrying are claimed as an `AddFragment`'s are, and
@@ -234,18 +245,23 @@ impl Footprint {
         }
         self.add_rows(true);
         for fragment in fragments {
-            match &fragment.row_id_meta {
-                Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
-                    Ok(sequence) => self.supply_row_ids(&sequence.to_treemap()),
-                    Err(_) => self.mark_opaque(),
-                },
-                // The ids live in the data files, which a footprint does not read.
-                Some(RowIdMeta::Column) => self.mark_opaque(),
-                None => {}
-            }
+            self.supply_fragment_row_ids(fragment);
             for file in &fragment.files {
                 self.write_field_data(Ref::Local(0), field_refs(&file.fields), true);
             }
+        }
+    }
+
+    /// Claim carried row ids without treating a compaction's rows as inserts.
+    fn supply_fragment_row_ids(&mut self, fragment: &Fragment) {
+        match &fragment.row_id_meta {
+            Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
+                Ok(sequence) => self.supply_row_ids(&sequence.to_treemap()),
+                Err(_) => self.mark_opaque(),
+            },
+            // The ids live in the data files, which a footprint does not read.
+            Some(RowIdMeta::Column) => self.mark_opaque(),
+            None => {}
         }
     }
 
@@ -329,13 +345,16 @@ impl Footprint {
         }
     }
 
-    /// What a `Rewrite` does to the indices over the rows it moves.
+    /// What a `Rewrite` does to row ids and the indices over the rows it moves.
     fn rewrite_facts(
         &mut self,
         groups: &[RewriteGroup],
         rewritten_indices: &[RewrittenIndex],
         writes_frag_reuse_index: bool,
     ) {
+        for fragment in groups.iter().flat_map(|group| &group.new_fragments) {
+            self.supply_fragment_row_ids(fragment);
+        }
         self.remap_indices_over(
             groups
                 .iter()

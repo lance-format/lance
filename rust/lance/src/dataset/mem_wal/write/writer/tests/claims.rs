@@ -53,32 +53,44 @@ fn test_wal_time_trigger_preserves_interval_without_fixed_boundary() {
 }
 
 #[test]
-fn test_pending_wal_size_trigger_coalesces_and_resets_after_drain() {
-    let threshold = 64;
-    let mut claimed_bytes = 0;
+fn test_wal_only_monotonic_size_trigger_does_not_alias_drains() {
+    let state = WalOnlyState::default();
+    let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+        "id",
+        arrow_schema::DataType::Int32,
+        false,
+    )]));
+    let make_batch = |n: usize| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::Int32Array::from(vec![1; n]))],
+        )
+        .unwrap()
+    };
 
-    assert!(claim_pending_wal_size_trigger(
-        &mut claimed_bytes,
-        3 * threshold + 1,
-        threshold
-    ));
-    assert_eq!(claimed_bytes, 3 * threshold);
-    assert!(!claim_pending_wal_size_trigger(
-        &mut claimed_bytes,
-        3 * threshold + 63,
-        threshold
-    ));
+    let b1 = make_batch(16);
+    let batch_bytes = b1.get_array_memory_size();
+    let threshold = batch_bytes;
+    let mut claimed = 0usize;
 
-    assert!(!claim_pending_wal_size_trigger(
-        &mut claimed_bytes,
-        threshold - 1,
+    // Push 1 batch, fire trigger, then drain it completely: queue_bytes drops
+    // to 0 while total_pushed_bytes stays monotonic.
+    state.push(vec![b1]);
+    assert!(claim_wal_size_trigger(
+        &mut claimed,
+        state.total_pushed_bytes(),
         threshold
     ));
-    assert_eq!(claimed_bytes, 0);
-    assert!(claim_pending_wal_size_trigger(
-        &mut claimed_bytes,
-        threshold,
+    assert_eq!(claimed, 1);
+    state.commit_flushed(1);
+    assert_eq!(state.queue_bytes(), 0);
+
+    // Next push still crosses threshold 2 without needing any baseline reset.
+    state.push(vec![make_batch(16)]);
+    assert!(claim_wal_size_trigger(
+        &mut claimed,
+        state.total_pushed_bytes(),
         threshold
     ));
-    assert_eq!(claimed_bytes, threshold);
+    assert_eq!(claimed, 2);
 }

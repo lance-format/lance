@@ -16,6 +16,7 @@ package org.lance.cleanup;
 /** Statistics returned by dataset cleanup. */
 public class RemovalStats {
   private final long bytesRemoved;
+  private final boolean bytesRemovedIsEstimate;
   private final long oldVersions;
   private final long dataFilesRemoved;
   private final long transactionFilesRemoved;
@@ -52,7 +53,32 @@ public class RemovalStats {
       long indexFilesRemoved,
       long deletionFilesRemoved,
       long failedDeletes) {
+    this(
+        bytesRemoved,
+        false,
+        oldVersions,
+        dataFilesRemoved,
+        transactionFilesRemoved,
+        indexFilesRemoved,
+        deletionFilesRemoved,
+        failedDeletes);
+  }
+
+  /**
+   * @param bytesRemovedIsEstimate true when {@code bytesRemoved} may be a lower bound, because the
+   *     fast path derives some sizes without an object listing.
+   */
+  public RemovalStats(
+      long bytesRemoved,
+      boolean bytesRemovedIsEstimate,
+      long oldVersions,
+      long dataFilesRemoved,
+      long transactionFilesRemoved,
+      long indexFilesRemoved,
+      long deletionFilesRemoved,
+      long failedDeletes) {
     this.bytesRemoved = bytesRemoved;
+    this.bytesRemovedIsEstimate = bytesRemovedIsEstimate;
     this.oldVersions = oldVersions;
     this.dataFilesRemoved = dataFilesRemoved;
     this.transactionFilesRemoved = transactionFilesRemoved;
@@ -63,6 +89,11 @@ public class RemovalStats {
 
   public long getBytesRemoved() {
     return bytesRemoved;
+  }
+
+  /** True when {@link #getBytesRemoved()} may be a lower bound. */
+  public boolean isBytesRemovedEstimate() {
+    return bytesRemovedIsEstimate;
   }
 
   public long getOldVersions() {

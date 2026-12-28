@@ -30,6 +30,12 @@ pub trait IoStatsRecorder: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Account for encoded bytes copied into a read unit from a shared page.
+    /// These consume the unit's memory and feed its decoder, but do not
+    /// represent a physical I/O.
+    #[doc(hidden)]
+    fn record_cached_bytes(&self, _bytes: u64) {}
+
     /// Record how many fragments were selected for the operation.
     ///
     /// Selection happens before asynchronous reads begin, so cancellation may

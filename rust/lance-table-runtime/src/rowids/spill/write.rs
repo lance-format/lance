@@ -461,7 +461,7 @@ async fn write_lineage_file(
             .collect::<Vec<_>>(),
     ));
     let schema = Schema::try_from(arrow_schema.as_ref())?;
-    let object_writer = dataset.state.object_store.create(&full_path).await?;
+    let object_writer = dataset.state.storage.create(&full_path).await?;
     let mut writer = versions::create_writer(
         file_version,
         object_writer,

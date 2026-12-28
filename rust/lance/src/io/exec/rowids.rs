@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
@@ -25,7 +24,7 @@ use lance_core::{
     Error as LanceError, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_OFFSET, ROW_OFFSET_FIELD,
     Result as LanceResult,
 };
-use lance_table::rowids::{FragmentRowOffset, RowIdIndex, compute_row_offset_array};
+use lance_table::rowids::RowIdIndex;
 
 use crate::Dataset;
 use crate::dataset::rowids::get_row_id_index;
@@ -360,15 +359,12 @@ impl ExecutionPlan for AddRowAddrExec {
 pub struct AddRowOffsetExec {
     input: Arc<dyn ExecutionPlan>,
     row_addr_pos: usize,
-    frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
+    dataset: Arc<Dataset>,
     properties: Arc<PlanProperties>,
 }
 
 impl AddRowOffsetExec {
-    fn internal_new(
-        input: Arc<dyn ExecutionPlan>,
-        frag_id_to_offset: Arc<HashMap<u32, FragmentRowOffset>>,
-    ) -> LanceResult<Self> {
+    fn internal_new(input: Arc<dyn ExecutionPlan>, dataset: Arc<Dataset>) -> LanceResult<Self> {
         let input_schema = input.schema();
         let row_addr_pos = input_schema.index_of(ROW_ADDR).map_err(|_| {
             LanceError::internal(format!("Input plan does not have a {} column", ROW_ADDR))
@@ -401,7 +397,7 @@ impl AddRowOffsetExec {
         Ok(Self {
             input,
             row_addr_pos,
-            frag_id_to_offset,
+            dataset,
             properties,
         })
     }
@@ -410,27 +406,19 @@ impl AddRowOffsetExec {
         input: Arc<dyn ExecutionPlan>,
         dataset: Arc<Dataset>,
     ) -> LanceResult<Self> {
-        let offsets = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
-        Self::internal_new(input, Arc::new(offsets))
+        Self::internal_new(input, dataset)
     }
 
     pub async fn compute_row_offset_array(
         row_addr: &ArrayRef,
         dataset: Arc<Dataset>,
     ) -> Result<ArrayRef> {
-        let frag_id_to_offset = dataset
-            .table_view()
-            .to_table()
-            .fragment_row_offsets()
-            .await?;
-        Ok(Arc::new(compute_row_offset_array(
-            row_addr.as_primitive::<UInt64Type>(),
-            &frag_id_to_offset,
-        )?))
+        let mut lookup = dataset.table_view().row_offset_lookup();
+        Ok(Arc::new(
+            lookup
+                .compute(row_addr.as_primitive::<UInt64Type>())
+                .await?,
+        ))
     }
 }
 
@@ -509,7 +497,7 @@ impl ExecutionPlan for AddRowOffsetExec {
         } else {
             Ok(Arc::new(Self::internal_new(
                 children.into_iter().next().unwrap(),
-                self.frag_id_to_offset.clone(),
+                self.dataset.clone(),
             )?))
         }
     }
@@ -522,20 +510,21 @@ impl ExecutionPlan for AddRowOffsetExec {
         let input_stream = self.input.execute(partition, context)?;
         let schema = self.schema();
         let row_addr_pos = self.row_addr_pos;
-        let frag_id_to_offset = self.frag_id_to_offset.clone();
-        let stream = input_stream.then(move |batch| {
-            let schema = schema.clone();
-            let row_addr_pos = row_addr_pos;
-            let frag_id_to_offset = frag_id_to_offset.clone();
-            async move {
-                let batch = batch?;
-                let row_addr = batch.column(row_addr_pos).as_primitive::<UInt64Type>();
-                let row_offsets = compute_row_offset_array(row_addr, frag_id_to_offset.as_ref())?;
-                let mut columns = batch.columns().to_vec();
-                columns.push(Arc::new(row_offsets));
-                Ok(RecordBatch::try_new(schema.clone(), columns)?)
-            }
-        });
+        let lookup = self.dataset.table_view().row_offset_lookup();
+        let stream =
+            futures::stream::try_unfold((input_stream, lookup), move |(mut input, mut lookup)| {
+                let schema = schema.clone();
+                async move {
+                    let Some(batch) = input.try_next().await? else {
+                        return Ok(None);
+                    };
+                    let row_addr = batch.column(row_addr_pos).as_primitive::<UInt64Type>();
+                    let mut columns = batch.columns().to_vec();
+                    columns.push(Arc::new(lookup.compute(row_addr).await?));
+                    let batch = RecordBatch::try_new(schema, columns)?;
+                    Ok(Some((batch, (input, lookup))))
+                }
+            });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             stream,
@@ -553,9 +542,10 @@ mod test {
     use datafusion::physical_plan::StatisticsContext;
     use datafusion::{datasource::memory::MemorySourceConfig, prelude::SessionContext};
     use futures::TryStreamExt;
+    use lance_core::utils::address::RowAddress;
     use lance_core::{ROW_ADDR, ROW_ID_FIELD};
     use lance_datafusion::exec::OneShotExec;
-    use lance_io::object_store::WrappingObjectStore;
+    use lance_io::storage::BackendWrapper;
     use lance_table::io::deletion::DELETIONS_DIR;
     use rstest::rstest;
 
@@ -710,7 +700,8 @@ mod test {
     #[case::first_partition(Some(0), false)]
     #[case::second_partition(Some(1), false)]
     #[case::unknown(None, true)]
-    fn test_row_offset_statistics(
+    #[tokio::test]
+    async fn test_row_offset_statistics(
         #[case] partition: Option<usize>,
         #[case] has_unknown_statistics: bool,
     ) {
@@ -733,7 +724,10 @@ mod test {
         let input_stats = StatisticsContext::new()
             .compute(input.as_ref(), &args)
             .unwrap();
-        let exec = AddRowOffsetExec::internal_new(input.clone(), Arc::new(HashMap::new())).unwrap();
+        let exec =
+            AddRowOffsetExec::try_new(input.clone(), sample_dataset_with_rowid_index().await)
+                .await
+                .unwrap();
         let stats = StatisticsContext::new().compute(&exec, &args).unwrap();
 
         assert_eq!(stats.column_statistics.len(), exec.schema().fields().len());
@@ -764,13 +758,13 @@ mod test {
     /// delay on just those reads is what makes concurrency observable.
     #[derive(Debug)]
     struct DeletionReadCounter {
-        target: Arc<dyn object_store::ObjectStore>,
+        target: Arc<dyn lance_io::storage::StorageBackend>,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
     }
 
     impl DeletionReadCounter {
-        fn is_deletion_path(location: &object_store::path::Path) -> bool {
+        fn is_deletion_path(location: &lance_io::storage::Path) -> bool {
             location.as_ref().contains(DELETIONS_DIR)
         }
 
@@ -789,29 +783,29 @@ mod test {
     }
 
     #[lance_derive::async_trait]
-    impl object_store::ObjectStore for DeletionReadCounter {
+    impl lance_io::storage::StorageBackend for DeletionReadCounter {
         async fn put_opts(
             &self,
-            location: &object_store::path::Path,
-            payload: object_store::PutPayload,
-            opts: object_store::PutOptions,
-        ) -> object_store::Result<object_store::PutResult> {
+            location: &lance_io::storage::Path,
+            payload: lance_io::storage::PutPayload,
+            opts: lance_io::storage::PutOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
             self.target.put_opts(location, payload, opts).await
         }
 
         async fn put_multipart_opts(
             &self,
-            location: &object_store::path::Path,
-            opts: object_store::PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            location: &lance_io::storage::Path,
+            opts: lance_io::storage::PutMultipartOptions,
+        ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
             self.target.put_multipart_opts(location, opts).await
         }
 
         async fn get_opts(
             &self,
-            location: &object_store::path::Path,
-            options: object_store::GetOptions,
-        ) -> object_store::Result<object_store::GetResult> {
+            location: &lance_io::storage::Path,
+            options: lance_io::storage::GetOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
             if Self::is_deletion_path(location) {
                 self.enter().await;
             }
@@ -820,9 +814,9 @@ mod test {
 
         async fn get_ranges(
             &self,
-            location: &object_store::path::Path,
+            location: &lance_io::storage::Path,
             ranges: &[std::ops::Range<u64>],
-        ) -> object_store::Result<Vec<bytes::Bytes>> {
+        ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
             if Self::is_deletion_path(location) {
                 self.enter().await;
             }
@@ -833,35 +827,65 @@ mod test {
             &self,
             locations: futures::stream::BoxStream<
                 'static,
-                object_store::Result<object_store::path::Path>,
+                lance_io::storage::Result<lance_io::storage::Path>,
             >,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
         {
             self.target.delete_stream(locations)
         }
 
         fn list(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
-        {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
             self.target.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&lance_io::storage::Path>,
+            offset: &lance_io::storage::Path,
+        ) -> futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::ObjectMeta>,
+        > {
+            self.target.list_with_offset(prefix, offset)
         }
 
         async fn list_with_delimiter(
             &self,
-            prefix: Option<&object_store::path::Path>,
-        ) -> object_store::Result<object_store::ListResult> {
+            prefix: Option<&lance_io::storage::Path>,
+        ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
             self.target.list_with_delimiter(prefix).await
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: lance_io::storage::PaginatedListOptions,
+        ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+            self.target.list_paginated(prefix, options).await
         }
 
         async fn copy_opts(
             &self,
-            from: &object_store::path::Path,
-            to: &object_store::path::Path,
-            opts: object_store::CopyOptions,
-        ) -> object_store::Result<()> {
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::CopyOptions,
+        ) -> lance_io::storage::Result<()> {
             self.target.copy_opts(from, to, opts).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &lance_io::storage::Path,
+            to: &lance_io::storage::Path,
+            opts: lance_io::storage::RenameOptions,
+        ) -> lance_io::storage::Result<()> {
+            self.target.rename_opts(from, to, opts).await
         }
     }
 
@@ -871,35 +895,23 @@ mod test {
         max_in_flight: Arc<AtomicUsize>,
     }
 
-    impl WrappingObjectStore for DeletionReadCounterWrapper {
+    impl BackendWrapper for DeletionReadCounterWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
+            original: Arc<dyn lance_io::storage::StorageBackend>,
+        ) -> Arc<dyn lance_io::storage::StorageBackend> {
             Arc::new(DeletionReadCounter {
                 target: original,
                 in_flight: Arc::new(AtomicUsize::new(0)),
                 max_in_flight: self.max_in_flight.clone(),
             })
         }
-
-        // The counter only observes reads, so listings keep their pushdown.
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
-        }
     }
 
-    /// Planning a `_rowoffset` scan fetches one deletion file per fragment that
-    /// has one. Those reads must overlap instead of going out one fragment at a
-    /// time, or planning pays one read latency per fragment with a deletion
-    /// file.
+    /// Deletion reads should overlap in the first batch and in later batches.
     #[tokio::test]
-    async fn test_row_offset_planning_overlaps_deletion_reads() {
+    async fn test_row_offset_overlaps_deletion_reads() {
         const NUM_FRAGMENTS: usize = 32;
         let schema = Arc::new(Schema::new(vec![Field::new("i", DataType::Int32, false)]));
         let batch = RecordBatch::try_new(
@@ -925,24 +937,30 @@ mod test {
         dataset.delete("i % 2 = 0").await.unwrap();
 
         let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let dataset = dataset
-            .with_object_store_wrappers([Arc::new(DeletionReadCounterWrapper {
-                max_in_flight: max_in_flight.clone(),
-            }) as Arc<dyn WrappingObjectStore>]);
+        let dataset = dataset.with_backend_wrappers([Arc::new(DeletionReadCounterWrapper {
+            max_in_flight: max_in_flight.clone(),
+        }) as Arc<dyn BackendWrapper>]);
 
-        let mut scan = dataset.scan();
-        scan.project(&[ROW_OFFSET]).unwrap();
-        let batch = scan.try_into_batch().await.unwrap();
-
-        // One survivor per fragment, so the live row offsets are 0..NUM_FRAGMENTS.
-        let offsets = batch[ROW_OFFSET].as_primitive::<UInt64Type>().values();
-        assert_eq!(offsets, &(0..NUM_FRAGMENTS as u64).collect::<Vec<_>>()[..]);
-
-        assert!(
-            max_in_flight.load(Ordering::SeqCst) >= 2,
-            "deletion-file reads during _rowoffset planning should overlap, but max in-flight was {}",
-            max_in_flight.load(Ordering::SeqCst)
-        );
+        let parallelism = dataset.storage(None).await.unwrap().io_parallelism();
+        let mut lookup = dataset.table_view().row_offset_lookup();
+        let half = NUM_FRAGMENTS as u32 / 2;
+        for ids in [0..half, half..NUM_FRAGMENTS as u32] {
+            max_in_flight.store(0, Ordering::SeqCst);
+            let addresses = UInt64Array::from_iter_values(
+                ids.clone()
+                    .map(|id| u64::from(RowAddress::new_from_parts(id, 1))),
+            );
+            let offsets = lookup.compute(&addresses).await.unwrap();
+            assert_eq!(
+                offsets.values(),
+                &ids.map(u64::from).collect::<Vec<_>>()[..]
+            );
+            let peak = max_in_flight.load(Ordering::SeqCst);
+            assert!(
+                (parallelism.min(2)..=parallelism).contains(&peak),
+                "peak={peak}, parallelism={parallelism}"
+            );
+        }
     }
 }
 

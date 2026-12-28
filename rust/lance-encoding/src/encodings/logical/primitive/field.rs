@@ -45,6 +45,7 @@ use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
+use super::blob_layers::align_older_blob_v2_page;
 use super::fullzip_decode::{MAX_TILE_FILL_BYTES_PER_READ, ZippedCachePolicy};
 use super::structure::StructuralProjection;
 use super::{
@@ -72,6 +73,13 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
             return Ok(Vec::new());
         };
         let cur_path = context.current_path();
+        // Only struct schedulers push child indices, including the synthetic root.
+        let page_context = super::PageSchedulingContext {
+            struct_depth: cur_path.len().saturating_sub(1),
+            fsl_depth: context.fsl_depth(),
+            row_group_size: context.row_group_size(),
+            tile_fill_budget: Some(&self.tile_fill_budget),
+        };
 
         // Fast path: when only a single page is touched (the common case for
         // point takes and single-page reads), schedule directly into
@@ -92,10 +100,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &first_mapping.ranges_in_page,
                 context.io(),
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
@@ -157,10 +165,10 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_context(
                 &cur_mapping.ranges_in_page,
                 &batch_io,
-                Some(&self.tile_fill_budget),
+                page_context,
             )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
@@ -289,6 +297,8 @@ struct PageSchedulerPoolKey {
     list_read_mode: Option<ListReadMode>,
     cache_repetition_index: bool,
     cache_value_tiles: bool,
+    /// Set for Blob v2, whose older pages are read by the depth of the field.
+    blob_v2_layers: Option<usize>,
 }
 
 /// Shared, lazily initialized per-page scheduler storage for one column.
@@ -348,6 +358,7 @@ impl SharedColumnPages {
                 decompressors,
                 cache_repetition_index,
                 target_field: target_field.clone(),
+                num_layers: 0,
                 list_read_mode,
             },
             column_index,
@@ -463,8 +474,9 @@ impl SharedColumnPages {
                         self.page_source.column_info.page_infos.len()
                     ))
                 })?;
+            let aligned = self.page_source.align_older_page(page_info);
             built_pages.push(StructuralPrimitiveFieldScheduler::page_info_to_scheduler(
-                page_info,
+                aligned.as_ref().unwrap_or(page_info),
                 page_index,
                 self.page_row_range(page_index),
                 self.page_source.decompressors.as_ref(),
@@ -486,6 +498,7 @@ impl SharedColumnPages {
         )
         .await?;
         if self.page_source.cache_repetition_index
+            && !context.io().has_payload_read_budget()
             && !*did_prefetch
             && !misses.is_empty()
             && page_indices.len() < self.pages.len()
@@ -667,6 +680,7 @@ impl PageSchedulerPool {
         decompressors: Arc<dyn DecompressionStrategy>,
         cache_repetition_index: bool,
         target_field: &Field,
+        num_layers: usize,
         list_read_mode: Option<ListReadMode>,
     ) -> Result<Arc<SharedColumnPages>> {
         let key = PageSchedulerPoolKey {
@@ -675,6 +689,7 @@ impl PageSchedulerPool {
             list_read_mode,
             cache_repetition_index,
             cache_value_tiles: cache_repetition_index && target_field.is_blob_v2(),
+            blob_v2_layers: target_field.is_blob_v2().then_some(num_layers),
         };
         if let Some(existing) = self
             .columns
@@ -685,7 +700,7 @@ impl PageSchedulerPool {
         {
             return Ok(existing);
         }
-        let created = Arc::new(SharedColumnPages::try_new(
+        let mut created = SharedColumnPages::try_new(
             column_info,
             decompressors,
             cache_repetition_index,
@@ -694,7 +709,9 @@ impl PageSchedulerPool {
             self.cache.clone(),
             #[cfg(test)]
             self.page_inits.clone(),
-        )?);
+        )?;
+        created.page_source.num_layers = num_layers;
+        let created = Arc::new(created);
         let mut guard = self.columns.write().unwrap();
         if guard.len() >= self.next_prune_at.load(Ordering::Relaxed) {
             guard.retain(|_, weak| weak.strong_count() > 0);
@@ -726,7 +743,15 @@ struct PageSchedulerSource {
     decompressors: Arc<dyn DecompressionStrategy>,
     cache_repetition_index: bool,
     target_field: Field,
+    /// How many validity and list layers a page of the field stores.
+    num_layers: usize,
     list_read_mode: Option<ListReadMode>,
+}
+
+impl PageSchedulerSource {
+    fn align_older_page(&self, page: &PageInfo) -> Option<PageInfo> {
+        align_older_blob_v2_page(page, &self.target_field, self.num_layers)
+    }
 }
 
 /// A scheduler for a leaf node
@@ -820,6 +845,7 @@ impl StructuralPrimitiveFieldScheduler {
                 decompressors,
                 cache_repetition_index,
                 target_field: target_field.clone(),
+                num_layers: 0,
                 list_read_mode: None,
             }),
             shared_pages: None,
@@ -832,6 +858,7 @@ impl StructuralPrimitiveFieldScheduler {
         decompressors: Arc<dyn DecompressionStrategy>,
         cache_repetition_index: bool,
         target_field: &Field,
+        num_layers: usize,
         list_read_mode: Option<ListReadMode>,
         pool: &PageSchedulerPool,
     ) -> Result<Self> {
@@ -840,6 +867,7 @@ impl StructuralPrimitiveFieldScheduler {
             decompressors,
             cache_repetition_index,
             target_field,
+            num_layers,
             list_read_mode,
         )?;
         let column_index = shared.column_index;
@@ -852,6 +880,15 @@ impl StructuralPrimitiveFieldScheduler {
             column_index,
             target_data_type_tag,
         })
+    }
+
+    /// Sets how many validity and list layers a page of the field stores: one for the
+    /// field and one for each parent. Older Blob v2 pages are recognized by it.
+    pub(crate) fn with_num_layers(mut self, num_layers: usize) -> Self {
+        if let Some(source) = &mut self.page_source {
+            source.num_layers = num_layers;
+        }
+        self
     }
 
     pub(crate) fn with_optional_list_read_mode(mut self, mode: Option<ListReadMode>) -> Self {
@@ -890,6 +927,24 @@ impl StructuralPrimitiveFieldScheduler {
             row_start = row_end;
         }
         Ok(page_row_ends)
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_test_pages<P: StructuralPageScheduler + 'static>(
+        pages: impl IntoIterator<Item = (Range<u64>, P)>,
+    ) -> Self {
+        let pages = pages
+            .into_iter()
+            .enumerate()
+            .map(
+                |(page_index, (row_range, scheduler))| PageInfoAndScheduler {
+                    page_index,
+                    row_range,
+                    scheduler: Box::new(scheduler),
+                },
+            )
+            .collect();
+        Self::from_page_schedulers(pages, 0, Arc::from("test"))
     }
 
     /// Wraps already-built page schedulers; nothing is built lazily.
@@ -960,8 +1015,9 @@ impl StructuralPrimitiveFieldScheduler {
                             source.column_info.page_infos.len()
                         ))
                     })?;
+                let aligned = source.align_older_page(page_info);
                 missing.push(Self::page_info_to_scheduler(
-                    page_info,
+                    aligned.as_ref().unwrap_or(page_info),
                     page_index,
                     self.page_row_range(page_index),
                     source.decompressors.as_ref(),
@@ -1126,6 +1182,15 @@ impl StructuralPrimitiveFieldScheduler {
                     .iter()
                     .map(|l| EncodingUtils::try_repdef_layer_to_def_interp(*l))
                     .collect::<Result<Vec<_>>>()?;
+                // Older writers accepted blobs inside a list but dropped the repetition
+                // levels, so nothing in the page says which row a blob belongs to.
+                if def_meaning.iter().any(DefinitionInterpretation::is_list) {
+                    return Err(Error::corrupt_file_named(
+                        &target_field.name,
+                        "the blobs of this field are inside a list, but the file does not record \
+                         which row each blob belongs to, so the lists cannot be read",
+                    ));
+                }
                 if matches!(target_field.data_type(), DataType::Struct(_)) {
                     // User wants to decode blob into struct
                     let mut scheduler =
@@ -4781,6 +4846,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(cache.size().await, 0);
+    }
+
+    /// Older writers stored lists of blobs without their repetition levels. Such a
+    /// page must be an error, both as binary data and as blob descriptions.
+    #[rstest::rstest]
+    #[case::list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefAllValidList], true)]
+    #[case::nullable_list(&[metadata::RepDefLayer::RepdefAllValidItem, metadata::RepDefLayer::RepdefNullableList], true)]
+    #[case::emptyable_list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefEmptyableList], true)]
+    #[case::null_and_empty_list(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefNullAndEmptyList], true)]
+    #[case::struct_field(&[metadata::RepDefLayer::RepdefNullableItem, metadata::RepDefLayer::RepdefNullableItem], false)]
+    #[case::top_level(&[metadata::RepDefLayer::RepdefNullableItem], false)]
+    fn blob_page_inside_a_list_is_refused(
+        #[case] layers: &[metadata::RepDefLayer],
+        #[case] refused: bool,
+        #[values(DataType::LargeBinary, lance_core::datatypes::BLOB_DESC_TYPE.clone())]
+        read_as: DataType,
+    ) {
+        use crate::compression::DefaultDecompressionStrategy;
+        use crate::decoder::{ColumnInfo, PageEncoding, PageInfo};
+        use crate::format::pb;
+        use lance_core::datatypes::Field;
+
+        let inner_layout = metadata::PageLayout {
+            layout: Some(metadata::page_layout::Layout::ConstantLayout(
+                metadata::ConstantLayout {
+                    layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
+                    ..Default::default()
+                },
+            )),
+        };
+        let page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            encoding: PageEncoding::from(metadata::PageLayout {
+                layout: Some(metadata::page_layout::Layout::BlobLayout(Box::new(
+                    metadata::BlobLayout {
+                        inner_layout: Some(Box::new(inner_layout)),
+                        layers: layers.iter().map(|layer| *layer as i32).collect(),
+                    },
+                ))),
+            }),
+            buffer_offsets_and_sizes: Arc::new([]),
+        };
+        let column_info = ColumnInfo::new(
+            0,
+            Arc::from([page]),
+            Vec::new(),
+            pb::ColumnEncoding::default(),
+        );
+        let field = Field::try_from(&ArrowField::new("item", read_as, true)).unwrap();
+        #[allow(deprecated)]
+        let scheduler = StructuralPrimitiveFieldScheduler::try_new(
+            &column_info,
+            &DefaultDecompressionStrategy {},
+            false,
+            &field,
+        );
+        match scheduler {
+            Err(error) => {
+                assert!(refused, "{error}");
+                assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+                assert!(
+                    error.to_string().contains("which row each blob belongs to"),
+                    "{error}"
+                );
+            }
+            Ok(_) => assert!(!refused, "a blob page inside a list was accepted"),
+        }
     }
 
     #[tokio::test]

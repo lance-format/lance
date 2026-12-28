@@ -13,6 +13,7 @@
 //! version explicitly in the codec, for example with the generated [`prost::Name`]
 //! type URL; the message types do not negotiate worker capabilities.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
@@ -434,7 +435,7 @@ async fn fr_options_from_proto(
     // represent an explicit empty selection, so for them only a non-empty
     // list selects fragments.
     if proto.has_fragment_ids == Some(true) || !proto.fragment_ids.is_empty() {
-        let fragments = fragments_from_proto(&proto.fragment_ids, dataset)?;
+        let fragments = fragments_from_proto(&proto.fragment_ids, dataset).await?;
         options = options.with_fragments(Arc::new(fragments));
     }
 
@@ -770,21 +771,37 @@ fn range_from_proto(proto: &pb::U64Range) -> Range<u64> {
     proto.start..proto.end
 }
 
-fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
-    let fragments = dataset.manifest.fragments.as_slice();
-    // Duplicate IDs in legacy manifests must resolve to their first stored fragment.
-    let ids_are_unique = dataset.fragment_bitmap().len() == fragments.len() as u64;
+async fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
+    // Duplicate IDs in legacy manifests must resolve to their first stored fragment,
+    // and fragment_bitmap only indexes u32 IDs.
+    let ids_are_unique = dataset.fragment_bitmap().len() as usize == dataset.count_fragments();
+    if ids_are_unique && fragment_ids.iter().all(|&id| u32::try_from(id).is_ok()) {
+        let loaded = dataset.table_view().load_fragments(fragment_ids).await?;
+        return fragment_ids
+            .iter()
+            .zip(loaded)
+            .map(|(id, fragment)| {
+                fragment.map(Cow::into_owned).ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!("Fragment {} not found in dataset", id).into(),
+                    )
+                })
+            })
+            .collect();
+    }
+    let fragments = dataset.table_view().load_all_fragments().await?;
     fragment_ids
         .iter()
         .map(|id| {
-            let fragment = if ids_are_unique && u32::try_from(*id).is_ok() {
-                dataset.find_fragment(*id)
-            } else {
-                fragments.iter().find(|f| f.id == *id)
-            };
-            fragment.cloned().ok_or_else(|| {
-                Error::invalid_input_source(format!("Fragment {} not found in dataset", id).into())
-            })
+            fragments
+                .iter()
+                .find(|f| f.id == *id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!("Fragment {} not found in dataset", id).into(),
+                    )
+                })
         })
         .collect()
 }
@@ -815,7 +832,8 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type, UInt32Type};
     use arrow_array::{
-        Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, RecordBatch, RecordBatchIterator,
+        Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, MapArray, RecordBatch,
+        RecordBatchIterator, StringArray, StructArray,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field};
@@ -911,7 +929,7 @@ mod tests {
                     .join(file.path.as_str());
                 let bytes = written
                     .table_state
-                    .object_store
+                    .storage
                     .read_one_all(&path)
                     .await
                     .unwrap();
@@ -932,7 +950,7 @@ mod tests {
         }
         assert_eq!(found, payloads.len());
         let dataset = Arc::new(Dataset::open(&dir).await.unwrap());
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let mut scanner = dataset.scan();
         if nonempty {
             scanner
@@ -996,7 +1014,7 @@ mod tests {
                 vec![None, Some(0), Some(2), Some(2)]
             );
         }
-        let stats = dataset.table_state.object_store.io_stats_incremental();
+        let stats = dataset.table_state.storage.io_stats_incremental();
         assert!(stats.read_iops > 0);
         for request in &stats.requests {
             if let Some(payloads) = forbidden.get(&request.path) {
@@ -1739,13 +1757,12 @@ mod tests {
             })
             .collect();
         let mut dataset = (*make_test_dataset().await).clone();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            fragments
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect(),
-        );
-        Arc::make_mut(&mut dataset.manifest).fragments = Arc::new(fragments);
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.fragments = Arc::new(fragments);
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset
     }
 
@@ -1762,7 +1779,9 @@ mod tests {
         let dataset = make_test_dataset_with_stored_ids(stored_ids).await;
         let requested_ids = [8, 2, 5, 0, 2, 1];
 
-        let resolved = fragments_from_proto(&requested_ids, &dataset).unwrap();
+        let resolved = fragments_from_proto(&requested_ids, &dataset)
+            .await
+            .unwrap();
 
         let first_stored = requested_ids
             .iter()
@@ -1783,7 +1802,7 @@ mod tests {
     async fn fragments_from_proto_preserves_wide_fragment_ids() {
         let id = u64::from(u32::MAX) + 1;
         let dataset = make_test_dataset_with_stored_ids(&[id]).await;
-        let resolved = fragments_from_proto(&[id], &dataset).unwrap();
+        let resolved = fragments_from_proto(&[id], &dataset).await.unwrap();
         assert_eq!(resolved, dataset.manifest.fragments.as_ref().clone());
     }
 
@@ -1794,7 +1813,7 @@ mod tests {
     async fn fragments_from_proto_rejects_missing_id(#[case] stored_ids: &[u64]) {
         let dataset = make_test_dataset_with_stored_ids(stored_ids).await;
 
-        let err = fragments_from_proto(&[1, 3], &dataset).unwrap_err();
+        let err = fragments_from_proto(&[1, 3], &dataset).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
 
         assert!(
@@ -2269,5 +2288,112 @@ mod tests {
             .unwrap();
         assert_eq!(plan.fragment_filter_ids.len(), 2);
         assert_eq!(plan.filter_expressions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_exec_to_proto_roundtrip_with_map_of_struct() {
+        let value_fields = vec![
+            Field::new("a", DataType::Int32, true),
+            Field::new("b", DataType::Utf8, true),
+        ];
+        let value_type = DataType::Struct(value_fields.clone().into());
+        let entries_field = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Utf8, false),
+                    Field::new("value", value_type, true),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let item_fields = vec![Field::new("c", DataType::Int32, true)];
+        let item_field = Arc::new(Field::new(
+            "item",
+            DataType::Struct(item_fields.clone().into()),
+            true,
+        ));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("m", DataType::Map(entries_field.clone(), false), true),
+            Field::new("ls", DataType::List(item_field.clone()), true),
+            Field::new("id", DataType::Int32, false),
+        ]));
+
+        let value_struct = StructArray::new(
+            value_fields.into(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10)])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("x")])) as ArrayRef,
+            ],
+            None,
+        );
+        let entries = StructArray::new(
+            vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", value_struct.data_type().clone(), true),
+            ]
+            .into(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0"])) as ArrayRef,
+                Arc::new(value_struct) as ArrayRef,
+            ],
+            None,
+        );
+        let map_array = MapArray::new(
+            entries_field,
+            OffsetBuffer::new(vec![0i32, 1, 1, 1].into()),
+            entries,
+            Some(NullBuffer::from(vec![true, true, false])),
+            false,
+        );
+        let item_struct = StructArray::new(
+            item_fields.into(),
+            vec![Arc::new(Int32Array::from(vec![Some(100)])) as ArrayRef],
+            None,
+        );
+        let list_array = ListArray::new(
+            item_field,
+            OffsetBuffer::new(vec![0i32, 1, 1, 1].into()),
+            Arc::new(item_struct),
+            Some(NullBuffer::from(vec![true, true, false])),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(map_array) as ArrayRef,
+                Arc::new(list_array) as ArrayRef,
+                Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
+
+        let state = SessionContext::new().state();
+        let full_filter = datafusion_expr::col("id").eq(datafusion_expr::lit(2i32));
+        let refine_filter = datafusion_expr::col("id").lt(datafusion_expr::lit(3i32));
+        let options = FilteredReadOptions::basic_full_read(&dataset)
+            .with_filter(Some(refine_filter), Some(full_filter))
+            .unwrap();
+        let exec = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        exec.get_or_create_plan(Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+
+        let proto = filtered_read_exec_to_proto(&exec, &state).await.unwrap();
+        assert!(proto.plan.is_some());
+        let back = filtered_read_exec_from_proto(proto, Some(dataset), None, &state)
+            .await
+            .unwrap();
+        let out_schema = back.schema();
+        let batches = collect(Arc::new(back), Arc::new(TaskContext::default()))
+            .await
+            .unwrap();
+        let result = arrow_select::concat::concat_batches(&out_schema, &batches).unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[2]);
+        assert!(result["m"].is_valid(0));
+        assert_eq!(result["m"].as_map().value_length(0), 0);
     }
 }

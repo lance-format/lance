@@ -31,3 +31,19 @@ def test_ivf_centroids_exposed(tmp_path):
     assert arrow_centroids is not None
     assert len(arrow_centroids) == parts
     assert arrow_centroids.type.list_size == dim
+
+
+def test_ivf_centroids_nested_column(tmp_path):
+    # An index on a field inside a struct is opened by its full path.
+    dim, rows = 8, 300
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.random.randn(rows * dim).astype(np.float32)), dim
+    )
+    item = pa.StructArray.from_arrays([vectors, pa.array(range(rows))], ["vec", "id"])
+    ds = lance.write_dataset(pa.table({"item": item}), tmp_path / "ds")
+    ds.create_index("item.vec", index_type="IVF_FLAT", num_partitions=2)
+
+    by_name = ds.centroids(index_name="item.vec_idx")
+    assert len(by_name) == 2
+    assert by_name.type.list_size == dim
+    assert ds.centroids(column="item.vec").equals(by_name)

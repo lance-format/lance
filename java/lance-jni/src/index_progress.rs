@@ -157,7 +157,7 @@ fn callback_error(env: &mut JNIEnv, method: &str, stage: &str, error: jni::error
     ))
 }
 
-fn take_pending_java_exception(env: &mut JNIEnv) -> Option<String> {
+pub(crate) fn take_pending_java_exception(env: &mut JNIEnv) -> Option<String> {
     if !env.exception_check().unwrap_or(false) {
         return None;
     }

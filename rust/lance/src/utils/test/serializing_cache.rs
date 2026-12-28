@@ -35,6 +35,7 @@ struct SerializedStore {
 pub struct SerializingCacheBackend {
     serialized: Arc<SerializedStore>,
     l1: MokaCacheBackend,
+    reports_residency: bool,
 }
 
 impl SerializingCacheBackend {
@@ -42,7 +43,14 @@ impl SerializingCacheBackend {
         Self {
             serialized: Arc::new(SerializedStore::default()),
             l1: MokaCacheBackend::with_capacity(256 * 1024 * 1024),
+            reports_residency: true,
         }
+    }
+
+    /// Answer residency checks as a backend that does not implement them.
+    pub fn without_residency(mut self) -> Self {
+        self.reports_residency = false;
+        self
     }
 
     /// Recreate the backend over the same serialized bytes and an empty L1.
@@ -50,11 +58,17 @@ impl SerializingCacheBackend {
         Self {
             serialized: self.serialized.clone(),
             l1: MokaCacheBackend::with_capacity(256 * 1024 * 1024),
+            reports_residency: self.reports_residency,
         }
     }
 
     pub async fn serialized_entry_count(&self) -> usize {
         self.serialized.entries.lock().await.len()
+    }
+
+    /// Evict codec-backed entries while keeping in-memory-only results.
+    pub async fn clear_serialized_entries(&self) {
+        self.serialized.entries.lock().await.clear();
     }
 
     pub async fn serialized_insert_count(&self, type_id: &'static str) -> usize {
@@ -74,6 +88,17 @@ impl SerializingCacheBackend {
 
 #[async_trait]
 impl CacheBackend for SerializingCacheBackend {
+    async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+        if !self.reports_residency {
+            return None;
+        }
+        self.l1.get_resident(key).await
+    }
+
+    async fn peek_resident(&self, key: &InternalCacheKey) -> bool {
+        self.reports_residency && self.l1.peek_resident(key).await
+    }
+
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         let Some(codec) = codec else {
             return self.l1.get(key, None).await;
@@ -129,8 +154,13 @@ impl CacheBackend for SerializingCacheBackend {
         Ok((entry, false))
     }
 
+    async fn invalidate(&self, key: &InternalCacheKey) {
+        self.serialized.entries.lock().await.remove(key);
+        self.l1.invalidate(key).await;
+    }
+
     async fn clear(&self) {
-        self.serialized.entries.lock().await.clear();
+        self.clear_serialized_entries().await;
         self.l1.clear().await;
     }
 

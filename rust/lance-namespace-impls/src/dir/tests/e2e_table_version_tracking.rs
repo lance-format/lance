@@ -3,7 +3,8 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, Int32Array, record_batch};
+use arrow::array::{ArrayRef, FixedSizeListArray, Int32Array, record_batch};
+use arrow::datatypes::Float32Type;
 use arrow::record_batch::RecordBatch;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
@@ -11,14 +12,20 @@ use lance::dataset::expire::{
     ExpireVersionsPolicyBuilder, expire_versions, explain_expire_versions,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
-use lance_io::object_store::ObjectStore;
-use lance_namespace::models::ListTableTagsResponse;
+use lance_index::scalar::ScalarIndexParams;
+use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+use lance_io::storage::Storage;
+use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
+use lance_namespace::models::{
+    AnalyzeTableQueryPlanRequest, ExplainTableQueryPlanRequest, FtsQuery as NamespaceFtsQuery,
+    ListTableTagsResponse, MatchQuery, QueryTableRequestFullTextQuery, QueryTableRequestVector,
+    StringFtsQuery, StructuredFtsQuery,
+};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::{
     ExternalManifestCommitHandler, ExternalManifestStore,
 };
-use object_store::path::Path;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -336,11 +343,10 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     );
 
     // A storage-only handler would publish v2 without registering it in the catalog.
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .inner
             .list(Some(&root))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
@@ -505,6 +511,69 @@ impl LanceNamespace for RegisteredVersion {
     }
 }
 
+#[rstest]
+#[case::pinned(Some(2))]
+#[case::latest(None)]
+#[tokio::test]
+async fn test_managed_branch_requires_storage_ref(#[case] version: Option<u64>) {
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write(batch(1), uri, None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    let location = &dev.manifest_location().path;
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion::new(2, location.to_string()),
+        listed_path: None,
+    });
+    let open = async || {
+        DatasetBuilder::from_namespace(namespace.clone(), vec!["t".into()])
+            .await
+            .unwrap()
+            .with_branch("dev", version)
+            .load()
+            .await
+    };
+
+    let expected = record_batch!(("id", Int32, [1, 7])).unwrap();
+    let opened = open().await.unwrap();
+    assert_eq!(opened.manifest_location().path, *location);
+    assert_eq!(opened.manifest.branch.as_deref(), Some("dev"));
+    assert_eq!(opened.version_id(), 2);
+    assert_eq!(opened.get_fragments().len(), 2);
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+
+    // Keep the same catalog record and manifest, hiding only the branch identity.
+    let store = main.storage(None).await.unwrap();
+    let root = main.branch_location().path;
+    let reference = lance::dataset::refs::branch_contents_path(&root, "dev");
+    let saved = root.join("saved-dev.json");
+    store.rename(&reference, &saved).await.unwrap();
+    assert!(store.exists(location).await.unwrap());
+    let error = open().await.unwrap_err();
+    assert!(
+        matches!(error.find_root(), lance_core::Error::RefNotFound { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("branch dev does not exist"),
+        "{error}"
+    );
+
+    store.rename(&saved, &reference).await.unwrap();
+    let restored = open().await.unwrap();
+    assert_eq!(
+        restored.branch_identifier().await.unwrap(),
+        dev.branch_identifier().await.unwrap()
+    );
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RegisteredSize {
     Omitted,
@@ -651,7 +720,7 @@ async fn test_registered_manifest_missing_before_append() {
     );
 
     written
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .copy(&canonical.path, &registered)
@@ -691,7 +760,7 @@ async fn test_registered_manifest_size_when_both_canonical_paths_are_missing() {
     };
     // A registered destination still prevents a clone from starting here.
     let latest = handler
-        .resolve_latest_location(&base, &ObjectStore::memory())
+        .resolve_latest_location(&base, &Storage::memory())
         .await
         .unwrap();
     assert_eq!(
@@ -737,19 +806,19 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
             base.clone(),
         )),
     };
-    let mut objects = ObjectStore::memory();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut objects = Storage::memory();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
-        Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
+        Arc::new(move |_: &str, mut meta: ObjectMeta| {
             meta.e_tag = store_etag.map(str::to_string);
             Ok(meta)
         }),
     );
-    objects.inner = Arc::new(ProxyObjectStore::new(
-        objects.inner.clone(),
-        Arc::new(Mutex::new(policy)),
-    ));
+    let policy = Arc::new(Mutex::new(policy));
+    objects.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     objects
         .put_payload(&canonical, b"old!".as_slice().into())
         .await
@@ -868,10 +937,9 @@ async fn test_dataset_commit_with_external_manifest_store() {
     // Verify version 2 was created using the dataset's object_store
     // List manifests in the versions directory to find the V2 named manifest
     let manifest_metas: Vec<_> = dataset
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
-        .inner
         .list(Some(&dataset.versions_dir()))
         .try_collect()
         .await
@@ -906,7 +974,7 @@ impl CommitHandler for ForwardCommit {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: lance_table::io::commit::ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -969,23 +1037,202 @@ impl ExternalManifestStore for NoHistory {
 }
 
 #[derive(Debug)]
-struct CommitStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct CommitStore(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl lance_io::object_store::WrappingObjectStore for CommitStore {
-    fn wrap(
+impl BackendWrapper for CommitStore {
+    fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(ProxyBackend::new(store, self.0.clone()))
+    }
+}
+
+/// Maps one object's ETag to a caller-chosen token consistently across `HEAD`,
+/// conditional `GET`s (`If-Match` / `If-None-Match`), suffix/range `GET`s, and
+/// listings, modeling a key-scoped ETag collision between two distinct keys.
+#[derive(Debug)]
+struct KeyScopedEtagWrapper {
+    target_path: Path,
+    real_etag: String,
+    spoofed_etag: String,
+}
+
+impl BackendWrapper for KeyScopedEtagWrapper {
+    fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(KeyScopedEtagBackend {
+            target: store,
+            target_path: self.target_path.clone(),
+            real_etag: self.real_etag.clone(),
+            spoofed_etag: self.spoofed_etag.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct KeyScopedEtagBackend {
+    target: Arc<dyn StorageBackend>,
+    target_path: Path,
+    real_etag: String,
+    spoofed_etag: String,
+}
+
+impl KeyScopedEtagBackend {
+    fn map_meta(&self, mut meta: ObjectMeta) -> ObjectMeta {
+        if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+            meta.e_tag = Some(self.spoofed_etag.clone());
+        }
+        meta
+    }
+}
+
+impl std::fmt::Display for KeyScopedEtagBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyScopedEtagBackend({})", self.target)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for KeyScopedEtagBackend {
+    async fn put_opts(
         &self,
-        _: &str,
-        store: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(store, self.0.clone()))
+        location: &Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
+        self.target.put_opts(location, payload, opts).await
     }
 
-    fn wrap_paginated(
+    async fn put_multipart_opts(
         &self,
-        _: &str,
-        store: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(store)
+        location: &Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
+        self.target.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        mut options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
+        if location == &self.target_path {
+            if let Some(tag) = options.if_match.as_deref() {
+                if tag == self.spoofed_etag {
+                    options.if_match = Some(self.real_etag.clone());
+                } else if tag == self.real_etag {
+                    return Err(lance_io::storage::Error::Precondition {
+                        path: location.to_string(),
+                        source: "etag mismatch".into(),
+                    });
+                }
+            }
+            if let Some(tag) = options.if_none_match.as_deref() {
+                if tag == self.spoofed_etag {
+                    options.if_none_match = Some(self.real_etag.clone());
+                } else if tag == self.real_etag {
+                    options.if_none_match = None;
+                }
+            }
+            let mut result = self.target.get_opts(location, options).await?;
+            result.meta = self.map_meta(result.meta);
+            return Ok(result);
+        }
+        self.target.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.target.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, lance_io::storage::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<Path>> {
+        self.target.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>> {
+        let target_path = self.target_path.clone();
+        let real_etag = self.real_etag.clone();
+        let spoofed_etag = self.spoofed_etag.clone();
+        futures::StreamExt::boxed(futures::TryStreamExt::map_ok(
+            self.target.list(prefix),
+            move |mut meta| {
+                if meta.location == target_path && meta.e_tag.as_deref() == Some(&real_etag) {
+                    meta.e_tag = Some(spoofed_etag.clone());
+                }
+                meta
+            },
+        ))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>> {
+        let target_path = self.target_path.clone();
+        let real_etag = self.real_etag.clone();
+        let spoofed_etag = self.spoofed_etag.clone();
+        futures::StreamExt::boxed(futures::TryStreamExt::map_ok(
+            self.target.list_with_offset(prefix, offset),
+            move |mut meta| {
+                if meta.location == target_path && meta.e_tag.as_deref() == Some(&real_etag) {
+                    meta.e_tag = Some(spoofed_etag.clone());
+                }
+                meta
+            },
+        ))
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
+        let mut res = self.target.list_with_delimiter(prefix).await?;
+        for meta in &mut res.objects {
+            if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+                meta.e_tag = Some(self.spoofed_etag.clone());
+            }
+        }
+        Ok(res)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        let mut res = self.target.list_paginated(prefix, options).await?;
+        for meta in &mut res.result.objects {
+            if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+                meta.e_tag = Some(self.spoofed_etag.clone());
+            }
+        }
+        Ok(res)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -1056,7 +1303,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     let mut manifest = writer.manifest().clone();
     let transaction = manifest.transaction_file.clone().unwrap();
     Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     lance_table::io::commit::write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -1067,7 +1314,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     .await
     .unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let count = reads.clone();
     policy.set_before_policy(
         "transaction",
@@ -1085,8 +1332,8 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     );
     let mut reader = DatasetBuilder::from_uri(writer.uri())
         .with_commit_handler(writer.commit_handler())
-        .with_store_params(lance_io::object_store::ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(CommitStore(Arc::new(Mutex::new(policy))))),
+        .with_store_params(lance_io::storage::StorageParams {
+            backend_wrappers: vec![Arc::new(CommitStore(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
         .with_version(version)
@@ -1249,7 +1496,7 @@ async fn managed_commit_uses_registered_history(
             .unwrap();
         (CommitBuilder::new(dest), staged)
     };
-    let (mut commit, staged) = stage(base).await;
+    let (mut commit, mut staged) = stage(base).await;
     if !managed {
         commit = commit.with_commit_handler(writer.commit_handler());
     }
@@ -1296,7 +1543,7 @@ async fn managed_commit_uses_registered_history(
         .path
         .join("registered")
         .join(original.filename().unwrap());
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     store.rename(&original, &registered).await.unwrap();
     record.version.manifest_path = registered.to_string();
     if !matches!(history, CommitHistory::Republished) {
@@ -1326,14 +1573,40 @@ async fn managed_commit_uses_registered_history(
         assert!(message.contains("rebuild the transaction"), "{err}");
     };
     let before = catalog.create_table_version_calls();
+    let supplied = async || {
+        DatasetBuilder::from_namespace(catalog.clone(), id.clone())
+            .await
+            .unwrap()
+            .with_serialized_manifest(&competing.manifest().serialized())
+            .unwrap()
+            .load()
+            .await
+            .unwrap()
+    };
     match history {
+        CommitHistory::Refreshed => {
+            let mut parent = supplied().await;
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 99])).unwrap()
+            );
+            let (stale, wrong) = stage(parent.clone()).await;
+            parent.checkout_latest().await.unwrap();
+            assert_eq!(
+                parent.scan().try_into_batch().await.unwrap(),
+                record_batch!(("id", Int32, [3, 6])).unwrap()
+            );
+            // Refreshing one handle must not rebind a previously staged write.
+            assert_stale_base(stale.execute(wrong).await.unwrap_err());
+            assert_eq!(catalog.create_table_version_calls(), before);
+            (commit, staged) = stage(parent).await;
+        }
         CommitHistory::Unregistered
         | CommitHistory::Reconfigured
         | CommitHistory::Unkeyed
         | CommitHistory::Serialized
-        | CommitHistory::Refreshed
         | CommitHistory::Republished => {
-            let mut parent = match history {
+            let parent = match history {
                 CommitHistory::Reconfigured => competing
                     .reconfigure(DatasetRuntimeConfig {
                         commit_handler: Some(writer.commit_handler()),
@@ -1343,21 +1616,9 @@ async fn managed_commit_uses_registered_history(
                     .unwrap(),
                 // The registration still points at the original key, now containing [3, 99].
                 CommitHistory::Republished => writer.clone(),
-                CommitHistory::Serialized | CommitHistory::Refreshed => {
-                    DatasetBuilder::from_namespace(catalog.clone(), id.clone())
-                        .await
-                        .unwrap()
-                        .with_serialized_manifest(&competing.manifest().serialized())
-                        .unwrap()
-                        .load()
-                        .await
-                        .unwrap()
-                }
+                CommitHistory::Serialized => supplied().await,
                 _ => competing,
             };
-            if matches!(history, CommitHistory::Refreshed) {
-                parent.checkout_latest().await.unwrap();
-            }
             let (mut commit, mut wrong) = stage(parent).await;
             if matches!(
                 history,
@@ -1479,24 +1740,20 @@ async fn managed_commit_uses_registered_history(
         | CommitHistory::Indexed
         | CommitHistory::RowIds
         | CommitHistory::RetryRowIds => {
-            // ETags identify generations within one key. Both v2 keys return the same token.
+            // ETags identify generations within one key. Both v2 keys return the same token
+            // consistently across HEAD, conditional GETs, suffix GETs, and listings.
             let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
-            let mut policy = ProxyObjectStorePolicy::new();
-            policy.set_obj_meta_policy(
-                "key-scoped-etag",
-                Arc::new(move |_: &str, mut meta: object_store::ObjectMeta| {
-                    if meta.location == original {
-                        meta.e_tag = Some(token.clone());
-                    }
-                    Ok(meta)
-                }),
-            );
-            let wrapper = Arc::new(CommitStore(Arc::new(Mutex::new(policy))));
+            let real_original_etag = store.stat(&original).await.unwrap().e_tag.unwrap();
+            let wrapper = Arc::new(KeyScopedEtagWrapper {
+                target_path: original.clone(),
+                real_etag: real_original_etag,
+                spoofed_etag: token,
+            });
             let open = || {
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
-                    .with_store_params(lance_io::object_store::ObjectStoreParams {
-                        object_store_wrapper: Some(wrapper.clone()),
+                    .with_store_params(lance_io::storage::StorageParams {
+                        backend_wrappers: vec![wrapper.clone()],
                         ..Default::default()
                     })
                     .with_version(2)
@@ -1825,7 +2082,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .load()
         .await
         .unwrap();
-    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+    assert_eq!(main.storage(None).await.unwrap().block_size(), 8192);
 
     let mut tag = TagContents::new(2, 0);
     tag.branch = Some("dev".into());
@@ -1893,7 +2150,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .indices_dir()
         .join("tagged-snapshots")
         .join(original.filename().unwrap());
-    main.object_store(None)
+    main.storage(None)
         .await
         .unwrap()
         .rename(&original, &registered)
@@ -1985,10 +2242,9 @@ async fn test_cleanup_staging_manifest_without_version_record(
         let dataset = dataset.clone();
         async move {
             dataset
-                .object_store(None)
+                .storage(None)
                 .await
                 .unwrap()
-                .inner
                 .list(Some(&dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await
@@ -2433,19 +2689,407 @@ async fn test_query_table_offset_without_limit() {
 
     // k=0 means no limit, but the offset must still skip rows.
     let request = QueryTableRequest {
-        id: Some(table_id),
+        id: Some(table_id.clone()),
         k: 0,
         offset: Some(1),
         ..Default::default()
     };
 
     let bytes = namespace.query_table(request).await.unwrap();
-
-    let cursor = Cursor::new(bytes.to_vec());
-    let reader = FileReader::try_new(cursor, None).unwrap();
-    let batches: Vec<_> = reader.into_iter().map(|b| b.unwrap()).collect();
-    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
     assert_eq!(total_rows, 2);
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 0,
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 2);
+}
+
+fn assert_analysis_output_rows(analysis: &str, expected: usize) {
+    // AnalyzeExec wraps the query plan in TracedExec.
+    let output_metrics = analysis.lines().nth(2).unwrap_or_default();
+    let (_, metrics) = output_metrics.split_once("metrics=[").unwrap_or_default();
+    let expected_metric = format!("output_rows={expected}");
+    assert!(
+        metrics
+            .trim_end_matches(']')
+            .split(", ")
+            .any(|metric| metric == expected_metric),
+        "{analysis}"
+    );
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_plan_full_text(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let batch = record_batch!(
+        ("id", Int32, [1, 2, 3]),
+        ("title", Utf8, ["lance", "other", "other"]),
+        ("body", Utf8, ["other", "lance", "other"])
+    )
+    .unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        max_rows_per_group: 2,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/documents.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    for column in ["title", "body"] {
+        dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let mut reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let results = reader.next().unwrap().unwrap();
+    assert_eq!(results.num_rows(), 1);
+    let ids = results["id"].as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(ids.value(0), 1);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            full_text_query: Some(Box::new(full_text_query)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&analysis, 1);
+}
+
+fn read_result_ids(bytes: bytes::Bytes) -> Vec<i32> {
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let mut ids: Vec<i32> = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"]
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[rstest]
+#[case::string(false)]
+#[case::structured(true)]
+#[tokio::test]
+async fn test_query_table_full_text_fast_search(#[case] structured: bool) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["documents".to_string()];
+    let table_uri = format!("{}/documents.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["title"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("title", Utf8, ["lance", "other"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let full_text_query = if structured {
+        QueryTableRequestFullTextQuery {
+            structured_query: Some(Box::new(StructuredFtsQuery::new(NamespaceFtsQuery {
+                r#match: Some(Box::new(MatchQuery {
+                    column: Some("title".to_string()),
+                    ..MatchQuery::new("lance".to_string())
+                })),
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }
+    } else {
+        QueryTableRequestFullTextQuery {
+            string_query: Some(Box::new(StringFtsQuery {
+                columns: Some(vec!["title".to_string()]),
+                ..StringFtsQuery::new("lance".to_string())
+            })),
+            ..Default::default()
+        }
+    };
+
+    // Without fast_search, both indexed and appended unindexed fragments are scanned.
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let full_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id.clone()),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query.clone())),
+            fast_search: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&full_analysis, 2);
+
+    // With fast_search=true, unindexed fragments are skipped for pure FTS queries.
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        full_text_query: Some(Box::new(full_text_query.clone())),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query.clone()).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(fast_query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    assert!(
+        plan.contains("MatchQuery: column=title, query=[lance]"),
+        "{plan}"
+    );
+    assert!(!plan.contains("FlatMatchQuery"), "{plan}");
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            full_text_query: Some(Box::new(full_text_query)),
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[tokio::test]
+async fn test_query_table_scalar_filter_fast_search() {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["items".to_string()];
+    let table_uri = format!("{}/items.lance", temp_dir.to_str().unwrap());
+
+    let indexed_batch =
+        record_batch!(("id", Int32, [1, 2]), ("category", Utf8, ["a", "b"])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(indexed_batch.clone())], indexed_batch.schema()),
+        &table_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let unindexed_batch =
+        record_batch!(("id", Int32, [3, 4]), ("category", Utf8, ["a", "b"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(unindexed_batch.clone())], unindexed_batch.schema()),
+        &table_uri,
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let filter = Some("category = 'a'".to_string());
+
+    let full_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(false),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(full_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1, 3]);
+
+    let fast_query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k: 10,
+        filter: filter.clone(),
+        fast_search: Some(true),
+        ..Default::default()
+    };
+    let bytes = namespace.query_table(fast_query).await.unwrap();
+    assert_eq!(read_result_ids(bytes), vec![1]);
+
+    let fast_analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 10,
+            filter,
+            fast_search: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_analysis_output_rows(&fast_analysis, 1);
+}
+
+#[rstest]
+#[case::default_k(0, 10)]
+#[case::explicit_k(4, 4)]
+#[tokio::test]
+async fn test_query_plan_vector_limit(#[case] k: i32, #[case] expected_rows: usize) {
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_id = vec!["vectors".to_string()];
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (1..=12).map(|id| Some([Some(id as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        max_rows_per_file: 6,
+        max_rows_per_group: 6,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        format!("{}/vectors.lance", temp_dir.to_str().unwrap()).as_str(),
+        Some(params),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+
+    let vector = Box::new(QueryTableRequestVector {
+        single_vector: Some(vec![1.0, 0.0]),
+        multi_vector: None,
+    });
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        k,
+        vector: vector.clone(),
+        distance_type: Some("INNER_PRODUCT".to_string()),
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(query.clone()).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let total_rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, expected_rows);
+
+    let mut explain = ExplainTableQueryPlanRequest::new(query);
+    explain.id = Some(table_id.clone());
+    let plan = namespace.explain_table_query_plan(explain).await.unwrap();
+    let top_k = format!("TopK(fetch={expected_rows})");
+    assert!(plan.contains(&top_k), "{plan}");
+
+    let analysis = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k,
+            vector,
+            distance_type: Some("INNER_PRODUCT".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(analysis.contains(&top_k), "{analysis}");
+    assert_analysis_output_rows(&analysis, expected_rows);
 }
 
 #[tokio::test]
@@ -2705,6 +3349,50 @@ async fn test_query_table_vector_search() {
     assert!(batches[0].column_by_name("query_index").is_none());
 }
 
+/// `k` counts the rows to return after the offset, so consecutive pages of a vector
+/// search list every neighbor once, nearest first.
+#[rstest]
+#[case::no_offset(2, None, &[1, 2])]
+#[case::overlapping_page(2, Some(1), &[2, 3])]
+#[case::second_page(1, Some(1), &[2])]
+#[case::third_page(1, Some(2), &[3])]
+#[case::last_page_is_short(2, Some(2), &[3])]
+#[case::past_the_end(2, Some(3), &[])]
+#[case::default_k(0, Some(1), &[2, 3])]
+#[tokio::test]
+async fn test_query_table_vector_search_with_offset(
+    #[case] k: i32,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[i32],
+) {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    // The rows hold the first three unit vectors, so this query is nearest to id 1, then
+    // to 2 and 3.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![3.0, 2.0, 1.0, 0.0]),
+            multi_vector: None,
+        }),
+        offset,
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+    let ids = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+}
+
 #[tokio::test]
 async fn test_query_table_multi_vector_batch_search() {
     use arrow::array::{Array, AsArray};
@@ -2773,26 +3461,32 @@ async fn test_query_table_multi_vector_offset_boundary() {
     assert_eq!(batch.num_rows(), 6);
 
     let request = QueryTableRequest {
-        id: Some(table_id),
+        id: Some(table_id.clone()),
         k: 2,
         vector: vector(),
         offset: Some(1),
         ..Default::default()
     };
-    let err = namespace.query_table(request).await.unwrap_err();
-    let lance_core::Error::Namespace { source, .. } = &err else {
-        panic!("expected a Namespace error, got: {}", err);
-    };
-    let ns_err = source
-        .downcast_ref::<NamespaceError>()
-        .expect("expected a NamespaceError source");
-    assert_eq!(ns_err.code(), ErrorCode::InvalidInput);
-    assert!(
-        err.to_string()
-            .contains("multi_vector batch search does not support offset > 0"),
-        "unexpected error: {}",
-        err
-    );
+    let query_error = namespace.query_table(request).await.unwrap_err();
+    let analyze_error = namespace
+        .analyze_table_query_plan(AnalyzeTableQueryPlanRequest {
+            id: Some(table_id),
+            k: 2,
+            vector: vector(),
+            offset: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    for error in [query_error, analyze_error] {
+        assert!(
+            error
+                .to_string()
+                .contains("multi_vector batch search does not support offset > 0"),
+            "{error}"
+        );
+        assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    }
 }
 
 #[tokio::test]
@@ -2968,8 +3662,6 @@ async fn test_query_table_rejects_invalid_query_vectors(
 
 #[tokio::test]
 async fn test_explain_table_query_plan_multi_vector() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
     let query = QueryTableRequest {
         k: 2,
@@ -3096,10 +3788,73 @@ async fn test_query_table_vector_search_with_nprobes_and_refine() {
     assert_eq!(total_rows, 2);
 }
 
+#[rstest]
+#[case::ef(Some(-1), None, "ef must be non-negative, got -1")]
+#[case::refine_factor(None, Some(-2), "refine_factor must be non-negative, got -2")]
+#[tokio::test]
+async fn test_query_plan_rejects_negative_vector_search_parameters(
+    #[case] ef: Option<i32>,
+    #[case] refine_factor: Option<i32>,
+    #[case] expected_message: &str,
+) {
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    let query = QueryTableRequest {
+        id: Some(table_id.clone()),
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            multi_vector: None,
+        }),
+        k: 2,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let analyze = AnalyzeTableQueryPlanRequest {
+        id: query.id.clone(),
+        vector: query.vector.clone(),
+        k: query.k,
+        ef,
+        refine_factor,
+        ..Default::default()
+    };
+    let mut explain = ExplainTableQueryPlanRequest::new(query.clone());
+    explain.id = Some(table_id);
+
+    for (endpoint, result) in [
+        (
+            "query_table",
+            namespace.query_table(query).await.map(|_| ()),
+        ),
+        (
+            "explain_table_query_plan",
+            namespace
+                .explain_table_query_plan(explain)
+                .await
+                .map(|_| ()),
+        ),
+        (
+            "analyze_table_query_plan",
+            namespace
+                .analyze_table_query_plan(analyze)
+                .await
+                .map(|_| ()),
+        ),
+    ] {
+        let error = result.expect_err(endpoint);
+        assert!(
+            error.to_string().contains(expected_message),
+            "{endpoint}: {error}"
+        );
+        assert_eq!(
+            mutation_error_code(error),
+            ErrorCode::InvalidInput,
+            "{endpoint}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_explain_vector_probe_fields_are_applied_independently() {
-    use lance_namespace::models::ExplainTableQueryPlanRequest;
-
     let (namespace, temp_dir, table_id) = create_ns_with_vector_table().await;
     let table_uri = format!("{}/vector_table.lance", temp_dir.to_str().unwrap());
     let mut dataset = Dataset::open(&table_uri).await.unwrap();

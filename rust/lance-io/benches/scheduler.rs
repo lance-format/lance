@@ -5,43 +5,115 @@
 use bytes::Bytes;
 use lance_core::Result;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::Path,
+    storage::Storage,
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 use rand::{RngCore, seq::SliceRandom};
-use std::{fmt::Display, process::Command, sync::Arc};
+use std::{fmt::Display, num::NonZeroU32, process::Command, sync::Arc};
 use tokio::{runtime::Runtime, sync::mpsc, task::JoinHandle};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
 
+/// The scheduler a case reads through and its limit on requests in flight.
+#[derive(Clone, Copy, Debug)]
+enum SchedulerKind {
+    /// The standard scheduler at the store's default parallelism, which is
+    /// what callers get unless they configure one.
+    StoreDefault,
+    /// The standard scheduler with an explicit limit on requests in flight. A
+    /// limit above the number of requests a case submits measures no limit.
+    Capped(u32),
+    /// The lite scheduler. It has no limit on requests in flight but advances a
+    /// request only while its caller polls it, so it is not the standard
+    /// scheduler without a limit.
+    Lite,
+}
+
+const SCHEDULER_KINDS: [SchedulerKind; 4] = [
+    SchedulerKind::StoreDefault,
+    SchedulerKind::Capped(64),
+    SchedulerKind::Capped(1024),
+    SchedulerKind::Lite,
+];
+
+impl SchedulerKind {
+    fn create(self, obj_store: Arc<Storage>) -> Arc<ScanScheduler> {
+        // Pin the queue type so `LANCE_USE_LITE_SCHEDULER` cannot change a case.
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(matches!(self, Self::Lite)),
+            ..SchedulerConfig::default_for_testing()
+        };
+        match self {
+            Self::StoreDefault | Self::Lite => ScanScheduler::new(obj_store, config),
+            Self::Capped(io_parallelism) => ScanScheduler::new_with_io_parallelism(
+                obj_store,
+                config,
+                NonZeroU32::new(io_parallelism).expect("benchmark cap must be nonzero"),
+            ),
+        }
+    }
+}
+
+impl Display for SchedulerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StoreDefault => write!(f, "scheduler=standard,parallel=default"),
+            Self::Capped(io_parallelism) => {
+                write!(f, "scheduler=standard,parallel={io_parallelism}")
+            }
+            Self::Lite => write!(f, "scheduler=lite"),
+        }
+    }
+}
+
+/// Evict `path` from the page cache so local reads hit the disk. GNU `dd` is
+/// required, so on other platforms local reads are served from the page cache
+/// and measure scheduler overhead rather than disk latency.
+fn drop_page_cache(obj_store: &Storage, path: &Path) {
+    if !cfg!(target_os = "linux") || !obj_store.is_local() {
+        return;
+    }
+    let output = Command::new("dd")
+        .arg(format!("of=/{path}"))
+        .arg("oflag=nocache")
+        .arg("conv=notrunc,fdatasync")
+        .arg("count=0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "failed to drop the page cache for /{path}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FullReadParams {
-    io_parallelism: u32,
     page_size: u64,
-    use_lite_scheduler: Option<bool>,
+    scheduler: SchedulerKind,
 }
 
 impl Display for FullReadParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "full_read,parallel={},read_size={},use_lite_scheduler={:?}",
-            self.io_parallelism, self.page_size, self.use_lite_scheduler
+            "full_read,read_size={},{}",
+            self.page_size, self.scheduler
         )
     }
 }
 
-async fn create_data(num_bytes: u64) -> (Arc<ObjectStore>, Path) {
+async fn create_data(num_bytes: u64) -> (Arc<Storage>, Path) {
     let store_uri = std::env::var("STORE_URI").unwrap_or("/tmp/lance_bench".to_string());
     println!(
         "Reading from {}, use the environment variable STORE_URI to change this",
         store_uri
     );
-    let (obj_store, path) = ObjectStore::from_uri(&store_uri).await.unwrap();
+    let (obj_store, path) = Storage::from_uri(&store_uri).await.unwrap();
     let tmp_file = path.clone().join("foo.file");
 
     let mut some_data = vec![0; num_bytes as usize];
@@ -74,62 +146,38 @@ fn bench_full_read(c: &mut Criterion) {
     let runtime = Runtime::new().unwrap();
     let (obj_store, tmp_file) = runtime.block_on(create_data(DATA_SIZE));
 
-    for use_lite_scheduler in [Some(false), Some(true)] {
-        for io_parallelism in [1, 16] {
-            for page_size in [4096, 1024 * 1024] {
-                let params = FullReadParams {
-                    io_parallelism,
-                    page_size,
-                    use_lite_scheduler,
-                };
-                group.bench_with_input(
-                    BenchmarkId::from_parameter(params),
-                    &params,
-                    |b, params| {
-                        b.iter(|| {
-                            let obj_store = obj_store.clone();
-                            if obj_store.is_local() {
-                                let path_str = format!("/{}", tmp_file);
-                                Command::new("dd")
-                                    .arg(format!("of={}", path_str))
-                                    .arg("oflag=nocache")
-                                    .arg("conv=notrunc,fdatasync")
-                                    .arg("count=0")
-                                    .output()
-                                    .unwrap();
-                            }
-                            unsafe {
-                                std::env::set_var("IO_THREADS", io_parallelism.to_string());
-                            }
-                            let config = SchedulerConfig {
-                                use_lite_scheduler,
-                                ..SchedulerConfig::default_for_testing()
-                            };
-                            runtime.block_on(async {
-                                let scheduler = ScanScheduler::new(obj_store, config);
-                                let file_scheduler = scheduler
-                                    .open_file(&tmp_file, &CachedFileSize::unknown())
-                                    .await
-                                    .unwrap();
+    for scheduler in SCHEDULER_KINDS {
+        for page_size in [4096, 1024 * 1024] {
+            let params = FullReadParams {
+                page_size,
+                scheduler,
+            };
+            group.bench_with_input(BenchmarkId::from_parameter(params), &params, |b, params| {
+                b.iter(|| {
+                    drop_page_cache(&obj_store, &tmp_file);
+                    runtime.block_on(async {
+                        let scheduler = params.scheduler.create(obj_store.clone());
+                        let file_scheduler = scheduler
+                            .open_file(&tmp_file, &CachedFileSize::unknown())
+                            .await
+                            .unwrap();
 
-                                let (tx, rx) = mpsc::channel(1024);
-                                let drainer = tokio::spawn(drain_task(rx));
-                                let mut offset = 0;
-                                while offset < DATA_SIZE {
-                                    #[allow(clippy::single_range_in_vec_init)]
-                                    let req = vec![offset..(offset + params.page_size)];
-                                    let req = file_scheduler.submit_request(req, 0);
-                                    tx.send(req).await.unwrap();
-                                    offset += params.page_size;
-                                }
-                                drop(tx);
-                                let bytes_received = drainer.await.unwrap();
-                                assert_eq!(bytes_received, DATA_SIZE);
-                            });
-                        });
-                    },
-                );
-            }
+                        let (tx, rx) = mpsc::channel(1024);
+                        let drainer = tokio::spawn(drain_task(rx));
+                        let mut offset = 0;
+                        while offset < DATA_SIZE {
+                            #[allow(clippy::single_range_in_vec_init)]
+                            let req = vec![offset..(offset + params.page_size)];
+                            let req = file_scheduler.submit_request(req, 0);
+                            tx.send(req).await.unwrap();
+                            offset += params.page_size;
+                        }
+                        drop(tx);
+                        let bytes_received = drainer.await.unwrap();
+                        assert_eq!(bytes_received, DATA_SIZE);
+                    });
+                });
+            });
         }
     }
 }
@@ -139,10 +187,9 @@ const INDICES_PER_BATCH: u32 = 10;
 
 #[derive(Clone, Debug)]
 struct RandomReadParams {
-    io_parallelism: u32,
     item_size: u32,
     indices: Arc<Vec<u32>>,
-    use_lite_scheduler: Option<bool>,
+    scheduler: SchedulerKind,
     noisy_runtime: bool,
 }
 
@@ -150,8 +197,8 @@ impl Display for RandomReadParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "random_read,parallel={},item_size={},use_lite_scheduler={:?},noisy={}",
-            self.io_parallelism, self.item_size, self.use_lite_scheduler, self.noisy_runtime
+            "random_read,item_size={},{},noisy={}",
+            self.item_size, self.scheduler, self.noisy_runtime
         )
     }
 }
@@ -187,106 +234,82 @@ fn bench_random_read(c: &mut Criterion) {
     ));
 
     for noisy_runtime in [false, true] {
-        for use_lite_scheduler in [Some(false), Some(true)] {
-            for io_parallelism in [1, 16] {
-                for item_size in [4096, 32 * 1024] {
-                    let runtime = Runtime::new().unwrap();
-                    let (obj_store, tmp_file) = runtime.block_on(create_data(DATA_SIZE));
+        for scheduler in SCHEDULER_KINDS {
+            for item_size in [4096, 32 * 1024] {
+                let runtime = Runtime::new().unwrap();
+                let (obj_store, tmp_file) = runtime.block_on(create_data(DATA_SIZE));
 
-                    let num_indices = DATA_SIZE as u32 / item_size;
-                    let mut rng = rand::rng();
-                    let mut indices = (0..num_indices).collect::<Vec<_>>();
-                    let (shuffled, _) = indices.partial_shuffle(&mut rng, INDICES_PER_ITER);
-                    let mut indices = shuffled.to_vec();
-                    indices.sort_unstable();
+                let num_indices = DATA_SIZE as u32 / item_size;
+                let mut rng = rand::rng();
+                let mut indices = (0..num_indices).collect::<Vec<_>>();
+                let (shuffled, _) = indices.partial_shuffle(&mut rng, INDICES_PER_ITER);
+                let mut indices = shuffled.to_vec();
+                indices.sort_unstable();
 
-                    let params = RandomReadParams {
-                        io_parallelism,
-                        item_size,
-                        indices: Arc::new(indices),
-                        use_lite_scheduler,
-                        noisy_runtime,
-                    };
-                    group.bench_with_input(
-                        BenchmarkId::from_parameter(&params),
-                        &params,
-                        |b, params| {
-                            b.iter(|| {
-                                let obj_store = obj_store.clone();
-                                if obj_store.is_local() {
-                                    let path_str = format!("/{}", tmp_file);
-                                    Command::new("dd")
-                                        .arg(format!("of={}", path_str))
-                                        .arg("oflag=nocache")
-                                        .arg("conv=notrunc,fdatasync")
-                                        .arg("count=0")
-                                        .output()
-                                        .unwrap();
+                let params = RandomReadParams {
+                    item_size,
+                    indices: Arc::new(indices),
+                    scheduler,
+                    noisy_runtime,
+                };
+                group.bench_with_input(
+                    BenchmarkId::from_parameter(&params),
+                    &params,
+                    |b, params| {
+                        b.iter(|| {
+                            drop_page_cache(&obj_store, &tmp_file);
+                            runtime.block_on(async {
+                                // Spawn background CPU tasks if noisy_runtime is enabled
+                                let mut noise_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+                                if params.noisy_runtime {
+                                    for _ in 0..12 {
+                                        let task = tokio::spawn(cpu_busy_work());
+                                        noise_tasks.push(task);
+                                    }
                                 }
-                                unsafe {
-                                    std::env::set_var(
-                                        "IO_THREADS",
-                                        params.io_parallelism.to_string(),
+
+                                let scheduler = params.scheduler.create(obj_store.clone());
+                                let file_scheduler = scheduler
+                                    .open_file(&tmp_file, &CachedFileSize::unknown())
+                                    .await
+                                    .unwrap();
+
+                                // Perform 100 takes
+                                for _ in 0..100 {
+                                    let (tx, rx) = mpsc::channel(1024);
+                                    let drainer = tokio::spawn(drain_task(rx));
+                                    let mut idx = 0;
+                                    while idx < params.indices.len() {
+                                        let iops = (idx..(idx + INDICES_PER_BATCH as usize))
+                                            .map(|idx| {
+                                                let start = idx as u64 * params.item_size as u64;
+                                                let end = start + params.item_size as u64;
+                                                start..end
+                                            })
+                                            .collect::<Vec<_>>();
+                                        idx += INDICES_PER_BATCH as usize;
+                                        let req = file_scheduler.submit_request(iops, 0);
+                                        tx.send(req).await.unwrap();
+                                    }
+                                    drop(tx);
+                                    let bytes_received = drainer.await.unwrap();
+                                    assert_eq!(
+                                        bytes_received,
+                                        INDICES_PER_ITER as u64 * item_size as u64
                                     );
                                 }
-                                runtime.block_on(async {
-                                    // Spawn background CPU tasks if noisy_runtime is enabled
-                                    let mut noise_tasks: Vec<JoinHandle<()>> = Vec::new();
 
-                                    if params.noisy_runtime {
-                                        for _ in 0..12 {
-                                            let task = tokio::spawn(cpu_busy_work());
-                                            noise_tasks.push(task);
-                                        }
+                                // Stop background tasks
+                                if params.noisy_runtime {
+                                    for task in noise_tasks {
+                                        task.abort();
                                     }
-
-                                    let config = SchedulerConfig {
-                                        use_lite_scheduler,
-                                        ..SchedulerConfig::default_for_testing()
-                                    };
-                                    let scheduler = ScanScheduler::new(obj_store, config);
-                                    let file_scheduler = scheduler
-                                        .open_file(&tmp_file, &CachedFileSize::unknown())
-                                        .await
-                                        .unwrap();
-
-                                    // Perform 100 takes
-                                    for _ in 0..100 {
-                                        let (tx, rx) = mpsc::channel(1024);
-                                        let drainer = tokio::spawn(drain_task(rx));
-                                        let mut idx = 0;
-                                        while idx < params.indices.len() {
-                                            let iops = (idx..(idx + INDICES_PER_BATCH as usize))
-                                                .map(|idx| {
-                                                    let start =
-                                                        idx as u64 * params.item_size as u64;
-                                                    let end = start + params.item_size as u64;
-                                                    start..end
-                                                })
-                                                .collect::<Vec<_>>();
-                                            idx += INDICES_PER_BATCH as usize;
-                                            let req = file_scheduler.submit_request(iops, 0);
-                                            tx.send(req).await.unwrap();
-                                        }
-                                        drop(tx);
-                                        let bytes_received = drainer.await.unwrap();
-                                        assert_eq!(
-                                            bytes_received,
-                                            INDICES_PER_ITER as u64 * item_size as u64
-                                        );
-                                    }
-
-                                    // Stop background tasks
-                                    if params.noisy_runtime {
-                                        for task in noise_tasks {
-                                            task.abort();
-                                        }
-                                    }
-                                });
+                                }
                             });
-                        },
-                    );
-                }
+                        });
+                    },
+                );
             }
         }
     }

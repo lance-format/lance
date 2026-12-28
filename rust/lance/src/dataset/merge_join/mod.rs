@@ -20,8 +20,8 @@ use arrow_array::types::{
 };
 use arrow_array::{
     Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, LargeBinaryArray,
-    MapArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array,
-    new_null_array,
+    MapArray, PrimitiveArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray,
+    UInt64Array, new_null_array,
 };
 use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
@@ -36,6 +36,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SessionStateBuilder;
 #[cfg(test)]
 use datafusion::execution::context::SessionContext;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::{SendableRecordBatchStream, SpillFile};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue, SpillMetrics};
@@ -48,7 +49,7 @@ use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, stream};
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
-use lance_arrow::memory::MemoryAccumulator;
+use lance_arrow::memory::{MemoryAccumulator, RetainedBatchMemory};
 use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch, Schema};
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::address::RowAddress;
@@ -57,7 +58,7 @@ use lance_datafusion::exec::{
     ExecutionStatsCallback, ExecutionSummaryCounts, HardCapBatchSizeExec, LanceExecutionOptions,
     OneShotExec, collect_execution_metrics, new_session_context,
 };
-use lance_datafusion::spill::materialize_stream;
+use lance_datafusion::spill::{materialize_stream, reserved_batch_stream};
 use lance_datafusion::utils::reader_to_stream;
 use lance_table::format::Fragment;
 
@@ -67,10 +68,11 @@ use super::hash_joiner::HashJoiner;
 use lance_table::transaction::merge_introduces_required_field;
 
 use super::schema_evolution::cleanup_new_column_data_files;
-use super::transaction::{Operation, Transaction};
+use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
+use super::utils::trim_source_dictionaries;
 
 pub(in crate::dataset) mod accounting;
 pub(in crate::dataset) mod spill;
@@ -206,7 +208,8 @@ enum PreparedRhs {
 }
 
 enum LocalStreamStorage {
-    Memory(Arc<[RecordBatch]>),
+    /// The optional reservation includes the last batch yielded until replay is polled again.
+    Memory(Vec<RecordBatch>, Option<MemoryReservation>),
     Spill {
         manager: SpillManager,
         files: VecDeque<Arc<dyn SpillFile>>,
@@ -222,13 +225,12 @@ impl LocalMaterializedStream {
     pub(in crate::dataset) fn into_stream(self) -> DataFusionResult<SendableRecordBatchStream> {
         let schema = self.schema;
         match self.storage {
-            LocalStreamStorage::Memory(batches) => {
-                let batches = batches.to_vec();
-                Ok(Box::pin(RecordBatchStreamAdapter::new(
-                    schema,
-                    stream::iter(batches.into_iter().map(Ok)),
-                )))
+            LocalStreamStorage::Memory(batches, Some(reservation)) => {
+                Ok(reserved_batch_stream(schema, batches, reservation))
             }
+            LocalStreamStorage::Memory(batches, None) => Ok(Box::pin(
+                RecordBatchStreamAdapter::new(schema, stream::iter(batches.into_iter().map(Ok))),
+            )),
             LocalStreamStorage::Spill { manager, files } => {
                 struct SpillFilesState {
                     manager: SpillManager,
@@ -336,23 +338,38 @@ pub(super) async fn merge_dataset(
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    merge_dataset_with_options(
+    merge_dataset_with_options_and_properties(
         dataset,
         stream,
         left_on,
         right_on,
         MergeJoinOptions::resolve_default(),
+        transaction_properties,
     )
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn merge_dataset_with_options(
     dataset: &mut Dataset,
     stream: Box<dyn RecordBatchReader + Send>,
     left_on: &str,
     right_on: &str,
     options: MergeJoinOptions,
+) -> Result<()> {
+    merge_dataset_with_options_and_properties(dataset, stream, left_on, right_on, options, None)
+        .await
+}
+
+async fn merge_dataset_with_options_and_properties(
+    dataset: &mut Dataset,
+    stream: Box<dyn RecordBatchReader + Send>,
+    left_on: &str,
+    right_on: &str,
+    options: MergeJoinOptions,
+    transaction_properties: Option<HashMap<String, String>>,
 ) -> Result<()> {
     let original_fragments = dataset.get_fragments();
     let (updated_fragments, new_schema) = merge_fragments_with_options(
@@ -366,15 +383,16 @@ pub(super) async fn merge_dataset_with_options(
     .await?;
 
     let preserves_nullability = !merge_introduces_required_field(dataset.schema(), &new_schema);
-    let transaction = Transaction::new(
+    let transaction = TransactionBuilder::new(
         dataset.manifest.version,
         Operation::Merge {
             fragments: updated_fragments,
             schema: new_schema,
             preserves_nullability,
         },
-        None,
-    );
+    )
+    .transaction_properties(transaction_properties.map(Arc::new))
+    .build();
 
     // Once `apply_commit` has been invoked, an error does not prove the commit did not land;
     // leave newly written files for dataset GC rather than risking live-data loss.
@@ -981,6 +999,7 @@ async fn run_external_merge(
     options: MergeJoinOptions,
     preparation_stats: RhsPreparationStats,
 ) -> Result<Vec<Fragment>> {
+    let right_stream = trim_source_dictionaries(right_stream);
     // Run the single-partition external sort-merge pipeline on an isolated `current_thread`
     // Tokio runtime (with at most 2 blocking threads) so all DataFusion/Arrow allocations stay
     // concentrated in 1-2 glibc arenas instead of scattering across every host worker thread.
@@ -1120,6 +1139,7 @@ async fn run_external_merge_inner(
         input_batch_cap,
         materialization_memory_limit,
         sync_dirty,
+        None,
     )
     .await?;
 
@@ -1255,6 +1275,7 @@ async fn run_external_merge_inner(
         &rhs_row_id_name,
         out_schema.clone(),
         materialization_memory_limit,
+        None,
     )?;
 
     // DataFusion's `SortPreservingMergeStream` emits by row count (`batch_size`) while holding
@@ -1546,13 +1567,11 @@ fn key_contains_dictionary(data_type: &DataType) -> bool {
     }
 }
 
-/// Compacts a `DictionaryArray<K>` using `O(dict.len())` workspace (never allocating
-/// `O(dict.values().len())`) so a small slice backed by a multi-million-entry dictionary
-/// drops unreferenced values cheaply before `RowConverter`.
-fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
-    dict: &DictionaryArray<K>,
-) -> Result<ArrayRef> {
-    let keys = dict.keys();
+/// Remap keys and return the referenced value indices in first-seen order.
+/// Workspace scales with the selected keys, even for a large backing dictionary.
+pub(super) fn compact_dictionary_keys<K: ArrowDictionaryKeyType>(
+    keys: &PrimitiveArray<K>,
+) -> Result<(PrimitiveArray<K>, UInt64Array)> {
     let mut remap: HashMap<usize, usize> = HashMap::with_capacity(keys.len().min(1024));
     let mut used_value_indices: Vec<u64> = Vec::with_capacity(keys.len().min(1024));
     let mut new_keys = PrimitiveBuilder::<K>::with_capacity(keys.len());
@@ -1576,11 +1595,17 @@ fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
         }
     }
 
-    let take_indices = UInt64Array::from(used_value_indices);
+    Ok((new_keys.finish(), UInt64Array::from(used_value_indices)))
+}
+
+fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+) -> Result<ArrayRef> {
+    let (new_keys, take_indices) = compact_dictionary_keys(dict.keys())?;
     let compacted_values = take(dict.values().as_ref(), &take_indices, None)?;
     let compacted_values = compact_key_dictionaries(compacted_values)?;
     Ok(Arc::new(DictionaryArray::<K>::try_new(
-        new_keys.finish(),
+        new_keys,
         compacted_values,
     )?))
 }
@@ -1692,6 +1717,9 @@ pub(in crate::dataset) fn encode_key_column(column: &ArrayRef) -> Result<ArrayRe
 
 /// Lazily slices each incoming RHS batch one piece at a time (never allocating a `Vec` of all
 /// slices simultaneously) and splits it into narrow encoded keys + wide payload spill buffers.
+///
+/// With a `reservation`, each buffer can spill on a refused request while the other
+/// continues to reserve memory independently.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::dataset) async fn materialize_split_rhs_stream(
     mut right_stream: SendableRecordBatchStream,
@@ -1703,6 +1731,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
     input_batch_cap: usize,
     materialization_memory_limit: usize,
     sync_dirty: bool,
+    reservation: Option<&MemoryReservation>,
 ) -> Result<SplitRhsResult> {
     let right_schema = right_stream.schema();
     let narrow_schema = Arc::new(ArrowSchema::new(vec![
@@ -1726,7 +1755,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
     let spill_roll_bytes = materialization_memory_limit.clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
 
     macro_rules! append_spill_buf {
-        ($batch:expr, $is_spilled:expr, $spill_manager:expr, $spill_file:expr, $spill_files:expr, $spill_chunk_bytes:expr, $buffered_batches:expr, $buffered_memory:expr, $limit:expr, $desc:expr) => {{
+        ($batch:expr, $is_spilled:expr, $spill_manager:expr, $spill_file:expr, $spill_files:expr, $spill_chunk_bytes:expr, $buffered_batches:expr, $buffered_memory:expr, $reservation:expr, $limit:expr, $desc:expr) => {{
             let batch = $batch;
             if batch.num_rows() > 0 {
                 let batch_bytes = batch.get_array_memory_size();
@@ -1736,11 +1765,23 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
                 } else {
                     $buffered_memory.record_batch(&batch);
                     $buffered_batches.push(batch);
-                    if $buffered_memory.total() > $limit {
+                    // A reservation charges for batch structures too, so the limit must cover them.
+                    let buffered_bytes = match &$reservation {
+                        Some(_) => $buffered_memory.total(),
+                        None => $buffered_memory.buffer_bytes(),
+                    };
+                    if buffered_bytes > $limit
+                        || $reservation
+                            .as_ref()
+                            .is_some_and(|r| r.try_resize(buffered_bytes).is_err())
+                    {
                         for buffered in $buffered_batches.drain(..) {
                             let b_bytes = buffered.get_array_memory_size();
                             $spill_file.append_batch(&buffered)?;
                             $spill_chunk_bytes = $spill_chunk_bytes.saturating_add(b_bytes);
+                        }
+                        if let Some(reservation) = &$reservation {
+                            reservation.free();
                         }
                         $is_spilled = true;
                     }
@@ -1767,8 +1808,9 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
     let mut narrow_spill_files = VecDeque::new();
     let mut narrow_spill_chunk_bytes = 0usize;
     let mut narrow_buffered_batches = Vec::new();
-    let mut narrow_buffered_memory = MemoryAccumulator::default();
+    let mut narrow_buffered_memory = RetainedBatchMemory::default();
     let mut narrow_is_spilled = false;
+    let narrow_reservation = reservation.map(MemoryReservation::new_empty);
 
     let payload_metrics = ExecutionPlanMetricsSet::new();
     let payload_spill_metrics = SpillMetrics::new(&payload_metrics, 0);
@@ -1780,8 +1822,9 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
     let mut payload_spill_files = VecDeque::new();
     let mut payload_spill_chunk_bytes = 0usize;
     let mut payload_buffered_batches = Vec::new();
-    let mut payload_buffered_memory = MemoryAccumulator::default();
+    let mut payload_buffered_memory = RetainedBatchMemory::default();
     let mut payload_is_spilled = false;
+    let payload_reservation = reservation.map(MemoryReservation::new_empty);
 
     let mut next_row_id = 0u64;
     let mut max_payload_row_bytes = 1usize;
@@ -1840,6 +1883,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
                 narrow_spill_chunk_bytes,
                 narrow_buffered_batches,
                 narrow_buffered_memory,
+                narrow_reservation,
                 materialization_memory_limit,
                 "materializing merge RHS narrow keys"
             );
@@ -1862,6 +1906,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
                 payload_spill_chunk_bytes,
                 payload_buffered_batches,
                 payload_buffered_memory,
+                payload_reservation,
                 materialization_memory_limit,
                 "materializing merge RHS payloads"
             );
@@ -1877,7 +1922,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
             narrow_spill_files.push_back(file);
         }
         if narrow_spill_files.is_empty() {
-            LocalStreamStorage::Memory(Arc::new([]))
+            LocalStreamStorage::Memory(Vec::new(), None)
         } else {
             LocalStreamStorage::Spill {
                 manager: narrow_spill_manager,
@@ -1885,7 +1930,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
             }
         }
     } else {
-        LocalStreamStorage::Memory(narrow_buffered_batches.into())
+        LocalStreamStorage::Memory(narrow_buffered_batches, narrow_reservation)
     };
     let payload_storage = if payload_is_spilled {
         if let Some(file) = payload_spill_file.finish()? {
@@ -1893,7 +1938,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
             payload_spill_files.push_back(file);
         }
         if payload_spill_files.is_empty() {
-            LocalStreamStorage::Memory(Arc::new([]))
+            LocalStreamStorage::Memory(Vec::new(), None)
         } else {
             LocalStreamStorage::Spill {
                 manager: payload_spill_manager,
@@ -1901,7 +1946,7 @@ pub(in crate::dataset) async fn materialize_split_rhs_stream(
             }
         }
     } else {
-        LocalStreamStorage::Memory(payload_buffered_batches.into())
+        LocalStreamStorage::Memory(payload_buffered_batches, payload_reservation)
     };
     Ok(SplitRhsResult {
         narrow_keys: LocalMaterializedStream {

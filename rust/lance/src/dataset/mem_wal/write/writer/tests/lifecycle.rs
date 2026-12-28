@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Auto-flush, close, freeze fences, grace retention, and row-headroom limits.
+//! Auto-flush, shutdown, freeze fences, grace retention, and row-headroom limits.
 
 use super::super::*;
 use super::support::*;
@@ -15,10 +15,13 @@ use crate::dataset::mem_wal::write::backpressure::{
 };
 use crate::dataset::mem_wal::write::tasks::MessageHandler;
 use crate::dataset::mem_wal::write::test_support::*;
-use arrow_array::{Array, FixedSizeListArray, Float32Array, Int32Array, StringArray};
+use arrow_array::types::Int8Type;
+use arrow_array::{
+    Array, DictionaryArray, FixedSizeListArray, Float32Array, Int32Array, StringArray,
+};
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 use rstest::rstest;
 
 #[tokio::test]
@@ -294,7 +297,7 @@ async fn test_abort_wakes_flush_waiting_for_index_apply() {
 #[tokio::test]
 async fn test_shard_writer_auto_flush_repeatedly_memory_store() {
     let base_uri = "memory:///bench_test_flush";
-    let (store, base_path) = ObjectStore::from_uri(base_uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(base_uri).await.unwrap();
     let base_uri = base_uri.to_string();
     let schema = create_test_schema();
 
@@ -493,7 +496,7 @@ async fn test_close_propagates_final_wal_persistence_failure(#[case] enable_memt
         durable_write: false,
         enable_memtable,
         max_wal_buffer_size: usize::MAX,
-        max_wal_flush_interval: None,
+        max_wal_flush_interval: Some(crate::dataset::mem_wal::MAX_WAL_FLUSH_INTERVAL),
         max_wal_persist_retries: 0,
         max_memtable_size: usize::MAX,
         max_unflushed_memtable_bytes: usize::MAX,
@@ -700,6 +703,55 @@ async fn test_force_freeze_active_fence_ignores_manifest_generation_advance() {
             .is_err(),
         "generation {frozen} never became an SSTable; a manifest advance past it must not satisfy its fence"
     );
+}
+
+#[rstest]
+#[case::memtable(true, Duration::ZERO)]
+#[case::grace(true, Duration::from_secs(30))]
+#[case::wal_only(false, Duration::ZERO)]
+#[tokio::test(start_paused = true)]
+async fn test_drop_releases_writer_tasks(
+    #[case] enable_memtable: bool,
+    #[case] frozen_memtable_grace: Duration,
+) {
+    let (store, base_path) = Storage::from_uri("memory://").await.unwrap();
+    let config = ShardWriterConfig {
+        shard_id: Uuid::new_v4(),
+        enable_memtable,
+        frozen_memtable_grace,
+        ..Default::default()
+    };
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        "memory://",
+        config,
+        create_test_schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let wal_flusher = Arc::downgrade(&writer.wal_flusher);
+    let memtable_state = match &writer.mode {
+        WriterMode::MemTable { state, .. } => Some(Arc::downgrade(state)),
+        WriterMode::WalOnly { .. } => None,
+    };
+
+    // The runtime that owns the tasks stays alive, but drop runs on a thread
+    // with no current runtime, like synchronous cache eviction.
+    std::thread::spawn(move || drop(writer)).join().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while wal_flusher.strong_count() != 0
+            || memtable_state
+                .as_ref()
+                .is_some_and(|state| state.strong_count() != 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping the writer must release state retained by its background tasks");
 }
 
 /// `abort` tears down the background flush tasks WITHOUT flushing —
@@ -917,13 +969,10 @@ async fn test_close_propagates_frozen_memtable_flush_failure() {
 async fn test_close_shuts_down_after_sstable_failure_during_index_drain() {
     let (_store, _base_path, base_uri, _temp) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let schema = schema_with_pk();
     let config = ShardWriterConfig {
         store_params: Some(params),
@@ -985,13 +1034,10 @@ async fn test_close_shuts_down_after_sstable_failure_during_index_drain() {
 async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_generations() {
     let (_store, _base_path, base_uri, _temp) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let schema = create_test_schema();
     let config = ShardWriterConfig {
         store_params: Some(params),
@@ -1425,13 +1471,14 @@ async fn test_put_freezes_on_max_memtable_rows() {
 /// A put is never split across memtables, so one larger than the cap is
 /// rejected as invalid input rather than overflowing a fresh memtable.
 #[tokio::test]
-async fn test_put_rejects_more_rows_than_a_memtable_holds() {
+async fn test_rejected_writes_preserve_memtable_capacity() {
     let (store, base_path, base_uri, _t) = create_local_store().await;
-    let schema = create_test_schema();
+    let schema = create_pk_test_schema();
     let config = ShardWriterConfig {
         shard_id: Uuid::new_v4(),
         durable_write: false,
         max_memtable_rows: 8,
+        max_memtable_batches: 2,
         ..Default::default()
     };
     let writer = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
@@ -1455,11 +1502,75 @@ async fn test_put_rejects_more_rows_than_a_memtable_holds() {
         "the error must name the knob and its value, got: {err}"
     );
 
-    // Exactly the cap still goes through, and the writer is unharmed.
-    writer
-        .put(vec![create_test_batch(&schema, 0, 8)])
+    // One slot remains. An invalid last batch must not cause a rotation.
+    let batch = create_test_batch(&schema, 0, 1);
+    writer.put(vec![batch.clone()]).await.unwrap();
+    let before = writer.memtable_stats().await.unwrap();
+    let invalid = batch.project(&[1]).unwrap();
+    let err = writer.put(vec![batch, invalid.clone()]).await.unwrap_err();
+    assert!(err.to_string().contains("batch 1 column 0"));
+    let err = writer
+        .delete(vec![id_only_keys(&[0]), invalid])
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("missing primary key column 'id'"));
+    let after = writer.memtable_stats().await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.row_count, 1);
+
+    // Exactly both caps still go through on a fresh memtable.
+    let write = writer
+        .put(vec![
+            create_test_batch(&schema, 1, 4),
+            create_test_batch(&schema, 5, 4),
+        ])
         .await
         .unwrap();
+    assert_eq!(write.batch_positions, 0..2);
+    writer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_dictionary_capacity_before_rotation() {
+    let (store, base_path, base_uri, _temp) = create_local_store().await;
+    let batch = |start: usize, count: usize| {
+        let values = (start..start + count)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>();
+        let names = values
+            .iter()
+            .map(String::as_str)
+            .collect::<DictionaryArray<Int8Type>>();
+        RecordBatch::try_from_iter([("name", Arc::new(names) as ArrayRef)]).unwrap()
+    };
+    let first = batch(0, 1);
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        ShardWriterConfig {
+            max_memtable_batches: 2,
+            max_wal_buffer_size: 1,
+            ..Default::default()
+        },
+        first.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    writer.put(vec![first]).await.unwrap();
+    let before = writer.memtable_stats().await.unwrap();
+
+    // Both requests need a new generation. Only the first overflows it.
+    let overflow = vec![batch(1, 64), batch(65, 65)];
+    let err = writer.put(overflow).await.unwrap_err();
+    assert!(err.to_string().contains("129 distinct encoded values"));
+    let after = writer.memtable_stats().await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.row_count, 1);
+
+    // Including the outgoing generation's value would incorrectly reject this write.
+    writer.put(vec![batch(1, 64), batch(65, 64)]).await.unwrap();
     writer.close().await.unwrap();
 }
 
@@ -1585,6 +1696,16 @@ async fn test_index_growth_after_the_freeze_check_still_drains() {
     assert!(
         writer.memory().index_bytes() > writer.memory().row_bytes(),
         "the fixture must be index-dominated, or it is not testing this path"
+    );
+
+    // Even the freeze that relieves pressure before admission needs valid input.
+    assert!(writer.memory().unflushed_bytes() >= ceiling);
+    let generation = writer.memtable_stats().await.unwrap().generation;
+    let err = writer.put(vec![id_only_keys(&[0])]).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert_eq!(
+        writer.memtable_stats().await.unwrap().generation,
+        generation
     );
 
     writer.close().await.unwrap();

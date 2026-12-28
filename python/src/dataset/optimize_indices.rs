@@ -27,11 +27,16 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
     let Some(kwargs) = kwargs else {
         return Ok(options);
     };
+    let mut transaction_properties: Option<HashMap<String, String>> = None;
+    let mut commit_message: Option<String> = None;
     for (key, value) in kwargs.iter() {
         let key: String = key.extract()?;
         match key.as_str() {
             "num_indices_to_merge" => {
                 options.num_indices_to_merge = value.extract()?;
+            }
+            "segment_size_ratio" => {
+                options.segment_size_ratio = value.extract()?;
             }
             "enable_partition_rebalancing" => {
                 options.enable_partition_rebalancing =
@@ -60,12 +65,25 @@ pub(crate) fn optimize_options(kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<O
             "segments_to_consolidate" => {
                 options.segments_to_consolidate = parse_segments_to_consolidate(&value)?;
             }
+            "transaction_properties" => {
+                transaction_properties = value.extract()?;
+            }
+            "commit_message" => {
+                commit_message = value.extract()?;
+            }
             _ => {
                 return Err(PyValueError::new_err(format!(
                     "Invalid optimize_indices option: {key}"
                 )));
             }
         }
+    }
+    if transaction_properties.is_some() || commit_message.is_some() {
+        let mut props = transaction_properties.unwrap_or_default();
+        if let Some(message) = commit_message {
+            props.insert(LANCE_COMMIT_MESSAGE_KEY.to_string(), message);
+        }
+        options.transaction_properties = Some(Arc::new(props));
     }
     Ok(options)
 }

@@ -271,7 +271,8 @@ impl ImpactSkipData {
                 let bytes = self.0.entries.value(entry_idx);
                 let mut max_doc_weight = 0.0_f32;
                 match for_each_entry_pair(bytes, |freq, doc_len| {
-                    max_doc_weight = max_doc_weight.max(scorer.doc_weight(freq, doc_len));
+                    max_doc_weight =
+                        max_doc_weight.max(scorer.impact_doc_weight_upper_bound(freq, doc_len));
                 }) {
                     Ok(()) => max_doc_weight,
                     Err(_) => f32::INFINITY,
@@ -292,9 +293,8 @@ impl ImpactSkipData {
         ImpactBounds { per_entry, global }
     }
 
-    /// List-wide max doc weight, from the scorer-specific cached bounds. The
-    /// tightest valid global score bound is `query_weight * this`, matching what
-    /// the non-impact format stores as `max_score` at build time.
+    /// List-wide upper bound from the scorer-specific cached bounds. Scaling
+    /// by the non-negative query weight gives a global score upper bound.
     pub fn global_max_doc_weight_cached<S: Scorer + ?Sized>(
         &self,
         scorer: &S,
@@ -486,6 +486,8 @@ pub struct ImpactSkipDataBuilder {
     level0_len: usize,
     level1_entries: Vec<Vec<u8>>,
     level1_docs: Vec<(u32, u32, u32)>,
+    scratch_frontier: Vec<(u32, u8)>,
+    scratch_entry: Vec<u8>,
 }
 
 impl ImpactSkipDataBuilder {
@@ -498,12 +500,14 @@ impl ImpactSkipDataBuilder {
             level0_len: 0,
             level1_entries: Vec::with_capacity(level1_len(level0_blocks)),
             level1_docs: Vec::with_capacity(IMPACT_LEVEL1_BLOCKS * block_size),
+            scratch_frontier: Vec::new(),
+            scratch_entry: Vec::new(),
         }
     }
 
     pub fn append_block(&mut self, docs: &[(u32, u32, u32)]) -> Result<()> {
-        let bytes = encode_impact_entry(docs)?;
-        self.entries.append_value(bytes.as_slice());
+        encode_impact_entry_into(docs, &mut self.scratch_frontier, &mut self.scratch_entry)?;
+        self.entries.append_value(self.scratch_entry.as_slice());
         self.level0_len += 1;
         self.level1_docs.extend_from_slice(docs);
         if self.level0_len.is_multiple_of(IMPACT_LEVEL1_BLOCKS) {
@@ -523,7 +527,12 @@ impl ImpactSkipDataBuilder {
     }
 
     fn flush_level1(&mut self) -> Result<()> {
-        let bytes = encode_impact_entry(self.level1_docs.as_slice())?;
+        let mut bytes = Vec::new();
+        encode_impact_entry_into(
+            self.level1_docs.as_slice(),
+            &mut self.scratch_frontier,
+            &mut bytes,
+        )?;
         self.level1_entries.push(bytes);
         self.level1_docs.clear();
         Ok(())
@@ -540,7 +549,19 @@ pub fn build_impact_skip_data(blocks: &[Vec<(u32, u32, u32)>]) -> Result<ImpactS
     builder.finish()
 }
 
+#[cfg(test)]
 fn encode_impact_entry(docs: &[(u32, u32, u32)]) -> Result<Vec<u8>> {
+    let mut frontier = Vec::new();
+    let mut bytes = Vec::new();
+    encode_impact_entry_into(docs, &mut frontier, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn encode_impact_entry_into(
+    docs: &[(u32, u32, u32)],
+    frontier: &mut Vec<(u32, u8)>,
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
     if docs.is_empty() {
         return Err(Error::index(
             "cannot encode an empty impact entry".to_owned(),
@@ -550,16 +571,17 @@ fn encode_impact_entry(docs: &[(u32, u32, u32)]) -> Result<Vec<u8>> {
         .last()
         .map(|(doc_id, _, _)| *doc_id)
         .expect("non-empty impact entry was validated above");
-    let frontier = quantized_impact_frontier(docs);
+    quantized_impact_frontier_into(docs, frontier);
     let pair_count = u32::try_from(frontier.len()).map_err(|_| {
         Error::index("impact frontier too large to encode as u32 pair count".to_string())
     })?;
-    let mut bytes = Vec::with_capacity(5 + frontier.len() * 2);
-    super::encoding::encode_varint_u32(&mut bytes, doc_up_to);
-    super::encoding::encode_varint_u32(&mut bytes, pair_count);
+    bytes.clear();
+    bytes.reserve(5 + frontier.len() * 2);
+    super::encoding::encode_varint_u32(bytes, doc_up_to);
+    super::encoding::encode_varint_u32(bytes, pair_count);
     let mut previous_freq = 0u32;
     let mut previous_norm = 0u8;
-    for (pair_idx, (freq, norm)) in frontier.into_iter().enumerate() {
+    for (pair_idx, &(freq, norm)) in frontier.iter().enumerate() {
         let freq_delta_minus_one = freq
             .checked_sub(previous_freq)
             .and_then(|delta| delta.checked_sub(1))
@@ -582,14 +604,14 @@ fn encode_impact_entry(docs: &[(u32, u32, u32)]) -> Result<Vec<u8>> {
         let has_explicit_norm_delta = norm_delta != 1;
         let packed_freq_delta =
             (u64::from(freq_delta_minus_one) << 1) | u64::from(has_explicit_norm_delta);
-        encode_varint_u64(&mut bytes, packed_freq_delta);
+        encode_varint_u64(bytes, packed_freq_delta);
         if has_explicit_norm_delta {
             bytes.push(norm_delta);
         }
         previous_freq = freq;
         previous_norm = norm;
     }
-    Ok(bytes)
+    Ok(())
 }
 
 fn decode_entry_doc_up_to(bytes: &[u8]) -> Result<u32> {
@@ -705,14 +727,26 @@ fn decode_varint_u64(src: &[u8], offset: &mut usize) -> Result<u64> {
     ))
 }
 
+#[cfg(test)]
 fn quantized_impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u8)> {
-    let raw_frontier = impact_frontier(docs);
-    let mut frontier: Vec<(u32, u8)> = Vec::with_capacity(raw_frontier.len());
+    let mut frontier = Vec::new();
+    quantized_impact_frontier_into(docs, &mut frontier);
+    frontier
+}
+
+fn quantized_impact_frontier_into(docs: &[(u32, u32, u32)], frontier: &mut Vec<(u32, u8)>) {
+    frontier.clear();
+    if quantized_impact_frontier_small_into(docs, frontier) {
+        return;
+    }
+
+    let raw_frontier = impact_frontier_sparse_freq(docs);
+    frontier.reserve(raw_frontier.len());
     for (freq, doc_len) in raw_frontier {
         let norm = super::index::quantize_doc_length(doc_len);
         match frontier.last_mut() {
             Some((last_freq, last_norm)) if *last_norm == norm => {
-                // At the same quantized norm, the larger frequency dominates.
+                // The larger frequency and shared norm bound either pair.
                 *last_freq = freq;
             }
             Some((_, last_norm)) => {
@@ -725,9 +759,44 @@ fn quantized_impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u8)> {
             None => frontier.push((freq, norm)),
         }
     }
-    frontier
 }
 
+fn quantized_impact_frontier_small_into(
+    docs: &[(u32, u32, u32)],
+    frontier: &mut Vec<(u32, u8)>,
+) -> bool {
+    let mut min_doc_len_by_freq = [u32::MAX; SMALL_FRONTIER_FREQ_LIMIT + 1];
+    let mut max_freq = 0usize;
+    for &(_, freq, doc_len) in docs {
+        let freq_idx = freq as usize;
+        if freq_idx > SMALL_FRONTIER_FREQ_LIMIT {
+            return false;
+        }
+        max_freq = max_freq.max(freq_idx);
+        let slot = &mut min_doc_len_by_freq[freq_idx];
+        *slot = (*slot).min(doc_len);
+    }
+
+    let mut best_doc_len = u32::MAX;
+    for (freq, &doc_len) in min_doc_len_by_freq[..=max_freq].iter().enumerate().rev() {
+        if doc_len < best_doc_len {
+            best_doc_len = doc_len;
+            let norm = super::index::quantize_doc_length(doc_len);
+            if frontier
+                .last()
+                .is_none_or(|&(_, last_norm)| norm < last_norm)
+            {
+                // Reverse scan visits larger frequencies first, so keeping only
+                // strictly smaller norms preserves the larger freq on ties.
+                frontier.push((freq as u32, norm));
+            }
+        }
+    }
+    frontier.reverse();
+    true
+}
+
+#[cfg(test)]
 fn impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u32)> {
     let max_freq = docs.iter().map(|(_, freq, _)| *freq).max().unwrap_or(0) as usize;
     if max_freq <= SMALL_FRONTIER_FREQ_LIMIT {
@@ -737,6 +806,7 @@ fn impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u32)> {
     impact_frontier_sparse_freq(docs)
 }
 
+#[cfg(test)]
 fn impact_frontier_small_freq(docs: &[(u32, u32, u32)], max_freq: usize) -> Vec<(u32, u32)> {
     let mut min_doc_len_by_freq = [u32::MAX; SMALL_FRONTIER_FREQ_LIMIT + 1];
     for (_, freq, doc_len) in docs {
@@ -797,6 +867,10 @@ mod tests {
     use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 
     use super::*;
+    use crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    use crate::scalar::inverted::compound::residual_competitive_score_floor;
+    use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
+    use crate::scalar::inverted::index::{dequantize_doc_length, quantize_doc_length};
     use crate::scalar::inverted::scorer::{MemBM25Scorer, Scorer};
 
     struct KeyedCountingScorer {
@@ -816,6 +890,10 @@ mod tests {
 
         fn doc_weight_cache_key(&self) -> Option<u64> {
             Some(self.key)
+        }
+
+        fn impact_doc_weight_upper_bound(&self, max_freq: u32, min_doc_tokens: u32) -> f32 {
+            self.doc_weight(max_freq, min_doc_tokens)
         }
     }
 
@@ -850,6 +928,71 @@ mod tests {
                 (3, super::super::index::quantize_doc_length(24)),
             ]
         );
+    }
+
+    #[rstest::rstest]
+    #[case::exact_128(LEGACY_BLOCK_SIZE)]
+    #[case::quantized_256(MAX_POSTING_BLOCK_SIZE)]
+    fn impact_upper_bound_covers_near_saturation(#[case] block_size: usize) {
+        let doc_length = 3734;
+        let docs = [(0, 3733, doc_length), (1, 3734, doc_length)];
+        let norm = quantize_doc_length(doc_length);
+        let decoded_length = dequantize_doc_length(norm);
+        assert_eq!(decoded_length, 3584);
+        assert_eq!(quantized_impact_frontier(&docs), vec![(3734, norm)]);
+
+        let scorer = Arc::new(MemBM25Scorer::new(
+            2 * u64::from(doc_length),
+            docs.len(),
+            HashMap::from([("token".into(), docs.len())]),
+        ));
+        let scoring_length = if block_size == MAX_POSTING_BLOCK_SIZE {
+            decoded_length
+        } else {
+            doc_length
+        };
+        let [lower_freq_weight, higher_freq_weight] =
+            docs.map(|(_, freq, _)| scorer.doc_weight(freq, scoring_length));
+
+        let mut builder = ImpactSkipDataBuilder::with_capacity(1, block_size);
+        builder.append_block(&docs).unwrap();
+        let impacts = builder.finish().unwrap();
+        let mut cache = ImpactScoreCache::default();
+        for query_weight in [
+            0.0,
+            f32::from_bits(1),
+            scorer.query_weight("token"),
+            1.0,
+            8.5,
+        ] {
+            let lower_freq_score = query_weight * lower_freq_weight;
+            let higher_freq_score = query_weight * higher_freq_weight;
+            let block_bound = impacts.level0_score_cached(0, query_weight, &scorer, &mut cache);
+            let group_bound = impacts.level1_score_cached(0, query_weight, &scorer, &mut cache);
+            let global_bound =
+                query_weight * impacts.global_max_doc_weight_cached(&scorer, &mut cache);
+            assert_eq!(block_bound, group_bound);
+            assert_eq!(block_bound, global_bound);
+            assert!(block_bound >= lower_freq_score.max(higher_freq_score));
+        }
+
+        if block_size == MAX_POSTING_BLOCK_SIZE {
+            let query_weight = scorer.query_weight("token");
+            let lower_freq_score = query_weight * lower_freq_weight;
+            let higher_freq_score = query_weight * higher_freq_weight;
+            assert!(lower_freq_score > higher_freq_score);
+            let child_score = 0.0625;
+            let floor = child_score + lower_freq_score;
+            assert!(
+                residual_competitive_score_floor(floor, f64::from(higher_freq_score), 2).unwrap()
+                    > child_score
+            );
+            let bound = impacts.level0_score_cached(0, query_weight, &scorer, &mut cache);
+            assert!(
+                residual_competitive_score_floor(floor, f64::from(bound), 2)
+                    .is_none_or(|child_floor| child_floor <= child_score)
+            );
+        }
     }
 
     #[test]
@@ -986,6 +1129,44 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::bounded(Some(2.0), 2.0)]
+    #[case::unknown(None, f32::INFINITY)]
+    #[case::negative(Some(-1.0), f32::INFINITY)]
+    #[case::nan(Some(f32::NAN), f32::INFINITY)]
+    fn default_impact_bound_covers_non_monotone_weights(
+        #[case] global: Option<f32>,
+        #[case] expected: f32,
+    ) {
+        struct PeakAtOne(Option<f32>);
+
+        impl Scorer for PeakAtOne {
+            fn query_weight(&self, _token: &str) -> f32 {
+                1.0
+            }
+
+            fn doc_weight(&self, freq: u32, _doc_tokens: u32) -> f32 {
+                if freq == 1 { 2.0 } else { 1.0 }
+            }
+
+            fn doc_weight_upper_bound(&self) -> Option<f32> {
+                self.0
+            }
+        }
+
+        let scorer = PeakAtOne(global);
+        // Only frequency 2 survives, but frequency 1 scores higher.
+        let impacts = build_impact_skip_data(&[vec![(0, 1, 2), (1, 2, 2)]]).unwrap();
+        let mut cache = ImpactScoreCache::default();
+        let bound = impacts.global_max_doc_weight_cached(&scorer, &mut cache);
+        assert_eq!(bound, expected);
+        assert!(bound >= scorer.doc_weight(1, 2));
+        assert_eq!(
+            impacts.level0_score_cached(0, 0.0, &scorer, &mut cache),
+            0.0
+        );
+    }
+
     #[test]
     fn impact_bounds_reuse_same_scorer_key_across_queries() {
         let impacts = build_impact_skip_data(&[vec![(0, 2, 10)]]).unwrap();
@@ -1001,6 +1182,7 @@ mod tests {
 
         let first = impacts.global_max_doc_weight_cached(&scorer, &mut first_query);
         let baked_calls = calls.load(Ordering::Relaxed);
+        assert_eq!(first, 2.0 / 10.0);
         assert!(baked_calls > 0);
         let second = cloned.global_max_doc_weight_cached(&scorer, &mut second_query);
 
@@ -1151,7 +1333,7 @@ mod tests {
                 .map(|(_, freq, doc_len)| query_weight * scorer.doc_weight(*freq, *doc_len))
                 .fold(0.0_f32, f32::max);
             assert!(
-                upper_bound.score + 1e-6 >= exact_max,
+                upper_bound.score >= exact_max,
                 "upper bound {} should cover exact max {} from block {} up to doc {}",
                 upper_bound.score,
                 exact_max,
@@ -1241,5 +1423,119 @@ mod tests {
             + 4 * size_of::<ArcSwapOption<ImpactSkipDataInner>>()
             + 4 * ImpactSkipData::derived_cache_bytes_for_entries(2);
         assert_eq!(SingleBlockImpactCache::capacity_bytes(3), expected_cap);
+    }
+
+    fn oracle_quantized_impact_frontier(docs: &[(u32, u32, u32)]) -> Vec<(u32, u8)> {
+        let raw_frontier = impact_frontier(docs);
+        let mut frontier: Vec<(u32, u8)> = Vec::with_capacity(raw_frontier.len());
+        for (freq, doc_len) in raw_frontier {
+            let norm = quantize_doc_length(doc_len);
+            match frontier.last_mut() {
+                Some((last_freq, last_norm)) if *last_norm == norm => {
+                    *last_freq = freq;
+                }
+                Some((_, last_norm)) => {
+                    assert!(*last_norm < norm);
+                    frontier.push((freq, norm));
+                }
+                None => frontier.push((freq, norm)),
+            }
+        }
+        frontier
+    }
+
+    #[test]
+    fn quantized_impact_frontier_matches_oracle_edge_cases() {
+        let edge_cases: Vec<Vec<(u32, u32, u32)>> = vec![
+            vec![],
+            vec![(0, 0, 10)],
+            vec![(0, 1, 0)],
+            vec![(0, 1, u32::MAX)],
+            vec![(0, 1, u32::MAX - 1)],
+            vec![(0, 1, u32::MAX), (1, 1, 10)],
+            vec![(0, 1, 10), (1, 2, u32::MAX)],
+            vec![(0, 1, u32::MAX), (1, 2, u32::MAX)],
+            // Equal quantized norm keeps the larger frequency.
+            vec![(0, 1, 16), (1, 2, 17), (2, 3, 24)],
+            vec![(0, 1, 100), (1, 2, 101), (2, 3, 102)],
+            // Frequency boundary around SMALL_FRONTIER_FREQ_LIMIT (256).
+            vec![(0, 255, 10)],
+            vec![(0, 256, 10)],
+            vec![(0, 257, 10)],
+            vec![(0, 1, 20), (1, 256, 40)],
+            vec![(0, 1, 20), (1, 256, 40), (2, 257, 80)],
+            // High freq first triggers sparse fallback immediately.
+            vec![(0, 300, 10), (1, 5, 20), (2, 1024, 5)],
+            // Monotonic increasing, decreasing, and all-equal sequences.
+            (0..64).map(|i| (i, i + 1, (i + 1) * 8)).collect(),
+            (0..64).map(|i| (i, i + 1, (64 - i) * 8)).collect(),
+            (0..64).map(|i| (i, i + 1, 42)).collect(),
+            (0..64).map(|i| (i, 7, 42 + i)).collect(),
+        ];
+
+        for docs in &edge_cases {
+            let expected_frontier = oracle_quantized_impact_frontier(docs);
+            assert_eq!(quantized_impact_frontier(docs), expected_frontier);
+        }
+
+        // Empty and non-positive-frequency inputs still return errors.
+        assert!(encode_impact_entry(&[]).is_err());
+        assert!(encode_impact_entry(&[(0, 0, 10)]).is_err());
+    }
+
+    #[test]
+    fn impact_skip_data_builder_reuses_scratch_buffers_across_blocks() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u32
+        };
+
+        let block_count = IMPACT_LEVEL1_BLOCKS + 3;
+        let mut blocks = Vec::with_capacity(block_count);
+        for block_idx in 0..block_count {
+            let max_freq = match block_idx % 5 {
+                0 => 8,
+                1 => 32,
+                2 => 256,
+                3 => 257,
+                _ => 1024,
+            };
+            let len = if block_idx + 1 == block_count {
+                19
+            } else {
+                128
+            };
+            let block: Vec<(u32, u32, u32)> = (0..len)
+                .map(|i| {
+                    let doc_id = (block_idx * 128 + i) as u32;
+                    let freq = (next() % max_freq) + 1;
+                    let doc_len = if next() % 64 == 0 {
+                        u32::MAX
+                    } else {
+                        next() % 4000
+                    };
+                    (doc_id, freq, doc_len)
+                })
+                .collect();
+            blocks.push(block);
+        }
+
+        let built = build_impact_skip_data(&blocks).unwrap();
+        assert_eq!(built.level0_len(), block_count);
+        for (idx, block) in blocks.iter().enumerate() {
+            let expected = encode_impact_entry(block).unwrap();
+            assert_eq!(built.entries().value(idx), expected.as_slice());
+        }
+        for (l1_idx, chunk) in blocks.chunks(IMPACT_LEVEL1_BLOCKS).enumerate() {
+            let merged: Vec<(u32, u32, u32)> = chunk.iter().flatten().copied().collect();
+            let expected = encode_impact_entry(&merged).unwrap();
+            assert_eq!(
+                built.entries().value(block_count + l1_idx),
+                expected.as_slice()
+            );
+        }
     }
 }

@@ -8,7 +8,7 @@ use chrono::TimeDelta;
 use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{StorageParams, StorageRegistry};
 use lance_table::format::BasePath;
 use lance_table::io::commit::CommitHandler;
 
@@ -114,12 +114,12 @@ pub struct WriteParams<S> {
     /// Storage options may carry base-scoped entries (`base_<id>.<key>`) that
     /// apply only to the registered base path with that id, overriding the
     /// unscoped options that every base inherits.
-    pub store_params: Option<ObjectStoreParams>,
+    pub store_params: Option<StorageParams>,
 
-    /// Exact object store params per base path URI, taking precedence over
-    /// `base_<id>.<key>` storage options in [`Self::store_params`]. See
+    /// Object store params per base path URI or URI prefix, taking precedence
+    /// over `base_<id>.<key>` storage options in [`Self::store_params`]. See
     /// [`Self::with_base_store_params`].
-    pub base_store_params: Option<HashMap<String, ObjectStoreParams>>,
+    pub base_store_params: Option<HashMap<String, StorageParams>>,
 
     pub progress: Arc<dyn WriteFragmentProgress>,
 
@@ -134,9 +134,6 @@ pub struct WriteParams<S> {
     ///
     /// If not set, the default will be based on the object store.  Generally this will
     /// be RenameCommitHandler unless the object store does not handle atomic renames (e.g. S3)
-    ///
-    /// If a custom object store is provided (via store_params.object_store) then this
-    /// must also be provided.
     pub commit_handler: Option<Arc<dyn CommitHandler>>,
 
     /// The format version to use when writing data.
@@ -159,6 +156,10 @@ pub struct WriteParams<S> {
     /// disable the feature after creation; to enable it later, use the
     /// `migrate_to_stable_row_ids` method. Default is false.
     pub enable_stable_row_ids: bool,
+
+    /// Assign a persistent UUID when creating a table. Defaults to false.
+    /// Existing tables keep their setting. Upgrade all writers before enabling this.
+    pub enable_table_uuid: bool,
 
     /// If set to true, and this is a new dataset, field IDs are never reused:
     /// a field added after another is dropped gets an ID above every ID the
@@ -222,6 +223,15 @@ pub struct WriteParams<S> {
     /// Default is false.
     pub disable_transaction_file: bool,
 
+    /// If true, eligible small single-PUT `Append` and committed `MergeInsert`
+    /// writes overlap background data-file uploads with pre-commit `_versions/`
+    /// catch-up, rebase, and manifest staging, strictly gating final manifest
+    /// publication on a durability barrier so readers never observe an
+    /// uncommitted data file.
+    ///
+    /// Default is false.
+    pub overlap_data_manifest_write: bool,
+
     /// Configuration key-value pairs for this write operation.
     /// This can include commit messages, engine information, etc.
     /// this properties map will be persisted as part of Transaction object.
@@ -229,16 +239,18 @@ pub struct WriteParams<S> {
 
     /// New base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not
-    /// collide with existing bases or each other.
-    /// Only used in CREATE/OVERWRITE modes for manifest registration.
+    /// collide with existing bases or each other. Names (when set) and paths
+    /// must not repeat or match those of an existing base.
+    /// Only accepted in CREATE mode.
     pub initial_bases: Option<Vec<BasePath>>,
 
     /// Target base IDs for writing data files.
     /// When provided, all new data files will be written to bases with these IDs.
     /// Used in all modes (CREATE, APPEND, OVERWRITE) to specify where data should be written.
     /// The IDs must correspond to either:
-    /// - IDs in initial_bases (for CREATE/OVERWRITE modes)
-    /// - IDs already registered in the existing dataset manifest (for APPEND mode)
+    /// - IDs in initial_bases (CREATE mode)
+    /// - IDs already registered in the existing dataset manifest (APPEND and
+    ///   OVERWRITE modes)
     /// - [`crate::write::PRIMARY_BASE_ID`] (0), which targets the dataset's primary storage
     ///   and participates in the round-robin like any other entry
     pub target_bases: Option<Vec<u32>>,
@@ -292,12 +304,14 @@ impl<S> Default for WriteParams<S> {
             commit_handler: None,
             data_storage_version: None,
             enable_stable_row_ids: false,
+            enable_table_uuid: false,
             enable_non_reusable_field_ids: false,
             enable_v2_manifest_paths: true,
             session: None,
             auto_cleanup: None,
             skip_auto_cleanup: false,
             disable_transaction_file: false,
+            overlap_data_manifest_write: false,
             transaction_properties: None,
             initial_bases: None,
             target_bases: None,
@@ -327,12 +341,14 @@ impl<S> WriteParams<S> {
             commit_handler: self.commit_handler,
             data_storage_version: self.data_storage_version,
             enable_stable_row_ids: self.enable_stable_row_ids,
+            enable_table_uuid: self.enable_table_uuid,
             enable_non_reusable_field_ids: self.enable_non_reusable_field_ids,
             enable_v2_manifest_paths: self.enable_v2_manifest_paths,
             session,
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
             disable_transaction_file: self.disable_transaction_file,
+            overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,
             initial_bases: self.initial_bases,
             target_bases: self.target_bases,
@@ -358,7 +374,7 @@ impl<S> WriteParams<S> {
         self.data_storage_version.unwrap_or_default().resolve()
     }
 
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry>
+    pub fn store_registry(&self) -> Arc<StorageRegistry>
     where
         S: AsRef<TableSession>,
     {
@@ -368,16 +384,17 @@ impl<S> WriteParams<S> {
             .unwrap_or_default()
     }
 
-    /// Set exact runtime object store params for a registered base path.
+    /// Set runtime object store params for a registered base path.
     ///
-    /// These params are used as-is for that base, taking precedence over
+    /// `base_path` is a base path URI or a prefix of one; the most specific
+    /// match applies. The params are used as-is, taking precedence over
     /// `base_<id>.<key>` storage options in `store_params`. The write-level
     /// default `store_params` remain the fallback for bases without an
     /// explicit binding.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.base_store_params
             .get_or_insert_with(HashMap::new)
@@ -397,8 +414,9 @@ impl<S> WriteParams<S> {
     ///
     /// This specifies new base paths to register in the manifest during dataset creation.
     /// An id of 0 requests an unused id; explicit non-zero ids must not collide
-    /// with existing bases or each other.
-    /// Only used in CREATE/OVERWRITE modes for manifest registration.
+    /// with existing bases or each other. Names (when set) and paths must not
+    /// repeat or match those of an existing base.
+    /// Only accepted in CREATE mode.
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
             initial_bases: Some(bases),
@@ -410,8 +428,9 @@ impl<S> WriteParams<S> {
     ///
     /// This specifies the base IDs where data files should be written.
     /// The IDs must correspond to either:
-    /// - IDs in initial_bases (for CREATE/OVERWRITE modes)
-    /// - IDs already registered in the existing dataset manifest (for APPEND mode)
+    /// - IDs in initial_bases (CREATE mode)
+    /// - IDs already registered in the existing dataset manifest (APPEND and
+    ///   OVERWRITE modes)
     pub fn with_target_bases(self, base_ids: Vec<u32>) -> Self {
         Self {
             target_bases: Some(base_ids),
@@ -424,11 +443,10 @@ impl<S> WriteParams<S> {
     /// This method stores the references in `target_base_names_or_paths` field
     /// to be resolved later at execution time when the dataset manifest is available.
     ///
-    /// Resolution will happen at write execution time and will try to match:
-    /// 1. initial_bases by name
-    /// 2. initial_bases by path
-    /// 3. existing manifest by name
-    /// 4. existing manifest by path
+    /// At write execution time an entry equal to the dataset's URI targets the
+    /// dataset's primary storage. Every other entry must match exactly one base
+    /// in `initial_bases` or the existing manifest, by name or by path; an entry
+    /// that matches more than one base is rejected.
     ///
     /// # Arguments
     ///

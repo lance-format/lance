@@ -105,19 +105,48 @@ impl DecodedColumnWidths {
                 field.name
             )));
         }
-        self.0
-            .insert(field.id, (WidthProjection::new(field), bytes_per_row));
+        self.insert_projection(WidthProjection::new(field), bytes_per_row);
         Ok(())
+    }
+
+    pub(crate) fn insert_projection(&mut self, projection: WidthProjection, bytes_per_row: f64) {
+        self.0
+            .insert(projection.field_ids[0], (projection, bytes_per_row));
+    }
+
+    /// Returns true when no fields have a width.
+    ///
+    /// ```
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// assert!(DecodedColumnWidths::default().is_empty());
+    /// ```
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns the bytes per row for this exact field projection, if known.
+    ///
+    /// ```
+    /// # use lance_core::{Result, datatypes::Field};
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// # fn example(field: &Field) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// assert_eq!(widths.get(field), None);
+    /// widths.insert(field, 128.0)?;
+    /// assert_eq!(widths.get(field), Some(128.0));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn get(&self, field: &Field) -> Option<f64> {
+        let (projection, width) = self.0.get(&field.id)?;
+        (*projection == WidthProjection::new(field)).then_some(*width)
     }
 
     pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
         schema
             .fields
             .iter()
-            .filter_map(|field| {
-                let (projection, width) = self.0.get(&field.id)?;
-                (*projection == WidthProjection::new(field)).then_some((field.id, *width))
-            })
+            .filter_map(|field| self.get(field).map(|width| (field.id, width)))
             .collect()
     }
 }
@@ -360,7 +389,7 @@ struct DecodedRatio {
     /// read loads whole chunks and dictionaries, so its decoded size per byte
     /// read understates a larger read's; its size per row does not.
     decoded_per_row: AtomicU64,
-    /// Bytes actually requested from storage per row; NaN until observed.
+    /// Encoded input bytes per row; NaN until observed.
     requested_per_row: AtomicU64,
     /// Whether a batch with bytes of unknown decoded size has been measured.
     measured: AtomicBool,
@@ -648,7 +677,7 @@ impl ScanBudget {
         self.decoded.decoded_per_row()
     }
 
-    /// Learned storage bytes requested per row, once a batch has been observed.
+    /// Learned encoded input bytes per row, once a batch has been observed.
     pub fn requested_per_row(&self) -> Option<f64> {
         self.decoded.requested_per_row()
     }
@@ -788,7 +817,7 @@ impl std::fmt::Debug for UnitReservation {
 struct UnitLoad {
     /// Whether the first batch has resized the reservation.
     measured: bool,
-    /// Bytes requested from storage.
+    /// Encoded bytes loaded into the unit from storage or shared pages.
     requested: u64,
     /// Bytes of the reservation that are for pages: the estimate, or what was
     /// requested once that is more.
@@ -877,7 +906,18 @@ impl IoStatsRecorder for UnitReservation {
     /// first batch has measured it. Never waits: the requests are already
     /// submitted.
     fn record_request(&self, ranges: &[Range<u64>]) {
-        let bytes = range_rows(ranges);
+        self.record_loaded(range_rows(ranges));
+    }
+
+    fn record_cached_bytes(&self, bytes: u64) {
+        self.record_loaded(bytes);
+    }
+}
+
+impl UnitReservation {
+    // Learn the decode ratio from all encoded inputs. Counting only misses
+    // makes cache hits look like a higher compression ratio and shrinks units.
+    fn record_loaded(&self, bytes: u64) {
         let mut loaded = self.loaded.lock().unwrap();
         loaded.requested += bytes;
         let extra = loaded.requested.saturating_sub(loaded.reserved_pages);
@@ -1179,6 +1219,7 @@ mod tests {
         #[case] width: Option<u64>,
         #[case] initial_reservation: u64,
         #[case] grown: u64,
+        #[values(false, true)] from_cache: bool,
     ) {
         let (budget, scan) = scan_budget();
         let estimates = ReadEstimates {
@@ -1188,7 +1229,11 @@ mod tests {
         let unit = scan.admission().reserve(100, estimates).await;
         unit.record_request(&[0..400, 400..1000]);
         assert_eq!(budget.reserved_bytes(), initial_reservation);
-        unit.record_request(&[1000..1300]);
+        if from_cache {
+            unit.record_cached_bytes(300);
+        } else {
+            unit.record_request(&[1000..1300]);
+        }
         assert_eq!(budget.reserved_bytes(), initial_reservation + grown);
         assert_eq!(budget.stats().grown_bytes, grown);
 
@@ -1197,7 +1242,8 @@ mod tests {
         let decoded = (batch.get_array_memory_size() as f64 * 10.0) as u64;
         unit.observe_decoded(&batch);
         assert_eq!(budget.reserved_bytes(), 1300 + decoded);
-        // 1300 bytes read, of which the 500 of known pages decode to 100.
+        assert_eq!(scan.requested_per_row(), Some(13.0));
+        // 1300 input bytes, of which the 500 of known pages decode to 100.
         let per_unknown = (decoded as f64 - 100.0) / 800.0;
         assert_eq!(scan.decoded.learned(), Some(per_unknown));
         // Once measured, later requests add only their bytes.

@@ -5,7 +5,7 @@
 
 #[cfg(all(test, feature = "metrics"))]
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -14,6 +14,28 @@ use std::time::Instant;
 /// Additional names are attributed to the `other` bucket. Exported type labels
 /// have the same process-wide bound.
 pub const MAX_CACHE_TYPE_SERIES: usize = 64;
+
+/// Probes the reader's `Arc`, returning `None` if the entry has an unexpected type.
+pub(super) type EntryProbe = fn(&super::CacheEntry) -> Option<super::HolderProbe>;
+
+/// Context equality ignores the probe callback. Function addresses are unreliable identifiers,
+/// and different key implementations can share a diagnostic type name.
+#[derive(Clone, Copy, Default)]
+struct HolderProbeSource(Option<EntryProbe>);
+
+impl PartialEq for HolderProbeSource {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for HolderProbeSource {}
+
+impl std::fmt::Debug for HolderProbeSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HolderProbeSource({})", self.0.is_some())
+    }
+}
 
 /// Stable context passed from typed cache APIs to a physical backend.
 ///
@@ -28,6 +50,7 @@ pub struct CacheOperationContext {
     pub(super) expected_size_bytes: Option<usize>,
     pub(super) owner: Option<super::CacheEntryOwner>,
     pub(super) index_file: Option<super::InternalCacheKey>,
+    holder_probe: HolderProbeSource,
 }
 
 impl CacheOperationContext {
@@ -38,7 +61,32 @@ impl CacheOperationContext {
             expected_size_bytes: None,
             owner: None,
             index_file: None,
+            holder_probe: HolderProbeSource::default(),
         }
+    }
+
+    pub(super) fn with_holder_probe(mut self, probe: EntryProbe) -> Self {
+        self.holder_probe = HolderProbeSource(Some(probe));
+        self
+    }
+
+    /// Create a probe for the exact entry being admitted or promoted. Record
+    /// the probe before publishing the entry because a reader can get the
+    /// value even if the insert is later cancelled.
+    ///
+    /// Use the context passed with the entry. For an [`UnsizedCacheKey`](super::UnsizedCacheKey)
+    /// it selects the inner `Arc` returned by the cache. A default context or
+    /// a failed downcast falls back to tracking the stored `Arc`.
+    ///
+    /// Readers can keep a buffer, a scalar index, or a legacy vector index
+    /// after dropping the cached wrapper. The probe cannot see those references.
+    /// Summing the weights of held entries can also count shared allocations twice.
+    #[doc(hidden)]
+    pub fn holder_probe(&self, entry: &super::CacheEntry) -> super::HolderProbe {
+        self.holder_probe
+            .0
+            .and_then(|probe| probe(entry))
+            .unwrap_or_else(|| super::HolderProbe::of(entry))
     }
 
     /// Return the stable type name, or `None` for an untagged backend call.
@@ -390,11 +438,23 @@ struct TypeRegistration {
     event_metric_keys: OnceLock<Box<super::telemetry::EventMetricKeys>>,
 }
 
+#[derive(Debug, Default)]
+struct TypeHitMissStripe {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+fn alloc_type_stripes(stripe_count: usize) -> Box<[super::CachePadded<TypeHitMissStripe>]> {
+    debug_assert!(stripe_count.is_power_of_two());
+    (0..stripe_count)
+        .map(|_| super::CachePadded::default())
+        .collect()
+}
+
 #[derive(Debug)]
 pub(super) struct TypeActivitySlot {
     registration: OnceLock<TypeRegistration>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    stripes: OnceLock<Box<[super::CachePadded<TypeHitMissStripe>]>>,
     activity: ActivityCounters,
 }
 
@@ -405,10 +465,15 @@ impl TypeActivitySlot {
     fn new() -> Self {
         Self {
             registration: OnceLock::new(),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
+            stripes: OnceLock::new(),
             activity: ActivityCounters::default(),
         }
+    }
+
+    fn init_stripes(&self, stripe_count: usize) {
+        let _ = self
+            .stripes
+            .get_or_init(|| alloc_type_stripes(stripe_count));
     }
 
     fn registration(&self) -> &TypeRegistration {
@@ -421,28 +486,44 @@ impl TypeActivitySlot {
         self.registration().diagnostic_name
     }
 
+    fn total_hits(&self) -> u64 {
+        self.stripes.get().map_or(0, |stripes| {
+            stripes
+                .iter()
+                .map(|stripe| stripe.0.hits.load(Ordering::Relaxed))
+                .sum()
+        })
+    }
+
+    fn total_misses(&self) -> u64 {
+        self.stripes.get().map_or(0, |stripes| {
+            stripes
+                .iter()
+                .map(|stripe| stripe.0.misses.load(Ordering::Relaxed))
+                .sum()
+        })
+    }
+
     fn has_activity(&self) -> bool {
-        self.hits.load(Ordering::Relaxed) != 0
-            || self.misses.load(Ordering::Relaxed) != 0
-            || !self.activity.is_empty()
+        self.total_hits() != 0 || self.total_misses() != 0 || !self.activity.is_empty()
     }
 
     fn snapshot(&self) -> CacheActivity {
-        self.activity.snapshot(
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-        )
+        self.activity
+            .snapshot(self.total_hits(), self.total_misses())
     }
 }
 
 /// A fixed-size registry. Registration takes a lock once per new local type;
-/// activity on an existing type uses bounded `OnceLock` reads and atomics.
+/// activity on an existing type uses bounded `OnceLock` reads and striped atomics.
 #[derive(Debug)]
 pub(super) struct TypeActivityRegistry {
     // Published once, separately from counters that readers continuously write.
     names: Box<[OnceLock<&'static str>]>,
     slots: Box<[TypeActivitySlot]>,
     other: TypeActivitySlot,
+    stripe_count: usize,
+    registered_len: AtomicUsize,
     registration: Mutex<()>,
     full: AtomicBool,
     type_label_overflow_events: AtomicU64,
@@ -455,19 +536,32 @@ pub(super) struct TypeActivityRegistry {
 }
 
 impl TypeActivityRegistry {
-    pub(super) fn new(cache_kind: CacheMetricsKind, backend_kind: CacheBackendKind) -> Self {
-        Self::with_capacity(MAX_CACHE_TYPE_SERIES, cache_kind, backend_kind)
+    pub(super) fn new(
+        cache_kind: CacheMetricsKind,
+        backend_kind: CacheBackendKind,
+        stripe_count: usize,
+    ) -> Self {
+        Self::with_capacity(
+            MAX_CACHE_TYPE_SERIES,
+            cache_kind,
+            backend_kind,
+            stripe_count,
+        )
     }
 
     fn with_capacity(
         capacity: usize,
         cache_kind: CacheMetricsKind,
         backend_kind: CacheBackendKind,
+        stripe_count: usize,
     ) -> Self {
         #[cfg(not(feature = "metrics"))]
         let _ = (cache_kind, backend_kind);
         assert!(capacity > 0);
         assert!(capacity < u8::MAX as usize);
+        assert!(stripe_count.is_power_of_two());
+        // `other` registers its metadata eagerly, while its counter stripes stay
+        // lazily allocated until the first hit/miss on `other`.
         let other = TypeActivitySlot::new();
         other
             .registration
@@ -491,6 +585,8 @@ impl TypeActivityRegistry {
             names: (0..capacity).map(|_| OnceLock::new()).collect(),
             slots: (0..capacity).map(|_| TypeActivitySlot::new()).collect(),
             other,
+            stripe_count,
+            registered_len: AtomicUsize::new(0),
             registration: Mutex::new(()),
             full: AtomicBool::new(false),
             type_label_overflow_events: AtomicU64::new(0),
@@ -509,8 +605,9 @@ impl TypeActivityRegistry {
             return self.other_handle();
         }
         if self.full.load(Ordering::Acquire) {
-            // The final slot was published before `full`, so this scan sees
-            // every registered type and can classify an unknown type as other.
+            // The final slot and `registered_len` were published before `full`,
+            // so this scan sees every registered type and can classify an
+            // unknown type as other.
             return self.find(type_name).unwrap_or_else(|| self.other_handle());
         }
         if let Some(handle) = self.find(type_name) {
@@ -534,6 +631,7 @@ impl TypeActivityRegistry {
         };
         #[cfg(feature = "metrics")]
         let (export_name, export_overflow) = super::telemetry::register_type_label(type_name);
+        slot.init_stripes(self.stripe_count);
         slot.registration
             .set(TypeRegistration {
                 diagnostic_name: type_name,
@@ -554,6 +652,7 @@ impl TypeActivityRegistry {
         self.names[index]
             .set(type_name)
             .unwrap_or_else(|_| unreachable!());
+        self.registered_len.store(index + 1, Ordering::Release);
         if index + 1 == self.slots.len() {
             self.full.store(true, Ordering::Release);
         }
@@ -567,9 +666,13 @@ impl TypeActivityRegistry {
 
     #[inline]
     fn find(&self, type_name: &str) -> Option<TypeActivityHandle> {
-        self.names.iter().enumerate().find_map(|(index, name)| {
-            Self::same_type(name.get()?, type_name).then_some(TypeActivityHandle(index as u8))
-        })
+        let len = self.registered_len.load(Ordering::Acquire);
+        self.names[..len]
+            .iter()
+            .enumerate()
+            .find_map(|(index, name)| {
+                Self::same_type(name.get()?, type_name).then_some(TypeActivityHandle(index as u8))
+            })
     }
 
     #[inline]
@@ -642,12 +745,32 @@ impl TypeActivityRegistry {
         }
     }
 
-    pub(super) fn record_hit(&self, handle: TypeActivityHandle) {
-        self.slot(handle).hits.fetch_add(1, Ordering::Relaxed);
+    #[inline]
+    fn slot_stripes<'a>(
+        &self,
+        slot: &'a TypeActivitySlot,
+    ) -> &'a [super::CachePadded<TypeHitMissStripe>] {
+        let stripe_count = self.stripe_count;
+        slot.stripes
+            .get_or_init(|| alloc_type_stripes(stripe_count))
     }
 
-    pub(super) fn record_miss(&self, handle: TypeActivityHandle) {
-        self.slot(handle).misses.fetch_add(1, Ordering::Relaxed);
+    #[inline]
+    pub(super) fn record_hit(&self, handle: TypeActivityHandle, stripe_idx: usize) {
+        let stripes = self.slot_stripes(self.slot(handle));
+        stripes[stripe_idx & (stripes.len() - 1)]
+            .0
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn record_miss(&self, handle: TypeActivityHandle, stripe_idx: usize) {
+        let stripes = self.slot_stripes(self.slot(handle));
+        stripes[stripe_idx & (stripes.len() - 1)]
+            .0
+            .misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn record_lookup_error(&self, handle: TypeActivityHandle) {
@@ -978,14 +1101,19 @@ mod tests {
             capacity,
             CacheMetricsKind::Other,
             CacheBackendKind::Quick,
+            4,
         );
+        // `other` keeps its stripes lazily unallocated until used.
+        assert!(registry.other.stripes.get().is_none());
         for index in 0..=capacity {
             let type_name = Box::leak(format!("test.Type{index}").into_boxed_str());
             let slot = registry.get(type_name);
-            registry.record_hit(slot);
+            registry.record_hit(slot, index);
             #[cfg(feature = "metrics")]
             registry.note_event(slot, CacheMetricsKind::Other, CacheBackendKind::Quick);
         }
+        assert!(registry.other.stripes.get().is_some());
+        assert_eq!(registry.registered_len.load(Ordering::Acquire), capacity);
 
         let (activity, overflow_events) = registry.snapshot();
         assert_eq!(
@@ -1018,6 +1146,7 @@ mod tests {
             2,
             CacheMetricsKind::Index,
             CacheBackendKind::Quick,
+            4,
         );
         let first = registry.get("test.First");
         assert!(
@@ -1039,6 +1168,7 @@ mod tests {
                 .is_some()
         );
         assert!(registry.slots[1].registration.get().is_none());
+        assert!(registry.slots[1].stripes.get().is_none());
     }
 
     #[cfg(feature = "metrics")]
@@ -1048,6 +1178,7 @@ mod tests {
             2,
             CacheMetricsKind::Index,
             CacheBackendKind::Quick,
+            4,
         );
         registry.registration_pause = Some((Barrier::new(2), Barrier::new(2)));
         std::thread::scope(|scope| {

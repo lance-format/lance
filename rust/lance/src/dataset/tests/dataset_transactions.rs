@@ -6,15 +6,17 @@ use std::sync::{Arc, Mutex};
 use std::vec;
 
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
     ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
     UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
 };
-use crate::io::ObjectStoreParams;
+use crate::io::StorageParams;
 use crate::session::Session;
 use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
+use lance_io::storage::Path;
 use lance_table::feature_flags::{
     FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
 };
@@ -24,9 +26,9 @@ use lance_table::io::commit::{
     ManifestNamingScheme, ManifestWriter,
 };
 use lance_table::transaction::action::{
-    Action, AddDataFile, AddFragment, AddFragmentParts, CompositeOperation, FieldRef, Ref, UserStep,
+    Action, AddDataFile, AddField, AddFragment, AddFragmentParts, CompositeOperation, FieldRef,
+    Ref, UserStep,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Notify;
@@ -34,6 +36,7 @@ use uuid::Uuid;
 
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
+use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 use arrow_array::Array;
 use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
@@ -47,9 +50,9 @@ use lance_core::Error;
 use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::{TempDir, TempStrDir};
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
 use lance_datagen::{BatchCount, RowCount, array};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 use crate::datafusion::LanceTableProvider;
 use datafusion::physical_plan::SendableRecordBatchStream;
@@ -60,7 +63,6 @@ use lance_datafusion::udf::register_functions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::tracking_store::IoStats;
-use object_store::ObjectStoreExt;
 
 #[tokio::test]
 async fn test_read_transaction_properties() {
@@ -209,15 +211,17 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    assert!(
+        dataset
+            .table_state
+            .storage
+            .same_backend(&dataset2.table_state.storage)
     );
 
     // If we create another with **different parameters**, it should create a new store.
     let write_params2 = WriteParams {
         session: Some(session.clone()),
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             block_size: Some(10_000),
             ..Default::default()
         }),
@@ -229,9 +233,11 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
+    assert!(
+        !dataset
+            .table_state
+            .storage
+            .same_backend(&dataset3.table_state.storage)
     );
 
     // Remove both datasets
@@ -279,7 +285,7 @@ async fn rewrite_inline_transaction(
 
     assert!(dataset.manifest.index_section.is_none());
     let path = &dataset.manifest_location().path;
-    let mut writer = ObjectWriter::new(dataset.table_state.object_store.as_ref(), path)
+    let mut writer = ObjectWriter::new(dataset.table_state.storage.as_ref(), path)
         .await
         .unwrap();
     let tx_pos = writer.write_protobuf(inline_tx).await.unwrap() as u64;
@@ -332,6 +338,8 @@ async fn test_open_version_with_unknown_operation() {
     let tx = dataset.read_transaction().await.unwrap().unwrap();
     assert!(matches!(tx.operation, Operation::Unknown { .. }));
     assert_eq!(tx.uuid, "future");
+    let page = dataset.transaction_history(1, None, &[]).await.unwrap();
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Unknown"));
 
     // It can be neither re-encoded nor committed.
     assert!(lance_table::format::pb::Transaction::try_from(&tx).is_err());
@@ -367,7 +375,7 @@ async fn test_inline_transaction_written_to_new_field() {
     let dataset = two_version_dataset(&test_uri).await;
     let bytes = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&dataset.manifest_location().path)
         .await
         .unwrap();
@@ -399,13 +407,7 @@ async fn test_read_inline_transaction_from_deprecated_field() {
         .clone()
         .join(TRANSACTIONS_DIR)
         .join(dataset.manifest.transaction_file.as_deref().unwrap());
-    dataset
-        .table_state
-        .object_store
-        .inner
-        .delete(&tx_path)
-        .await
-        .unwrap();
+    dataset.table_state.storage.delete(&tx_path).await.unwrap();
 
     let dataset = Dataset::open(&test_uri).await.unwrap();
     assert!(dataset.manifest.transaction_section.is_some());
@@ -531,7 +533,7 @@ async fn test_migrate_v2_manifest_paths(
         .commit_handler
         .list_manifest_locations(
             &reopened.table_state.base,
-            &reopened.table_state.object_store,
+            &reopened.table_state.storage,
             true,
         )
         .map_ok(|location| {
@@ -613,6 +615,80 @@ async fn write_versions(uri: &str, versions: usize, enable_v2_manifest_paths: bo
 }
 
 #[tokio::test]
+async fn test_retained_transactions_after_cleanup() {
+    let dir = TempStrDir::default();
+    let ds = write_versions(&dir, 10, true).await;
+    ds.tags().create("baseline", 1).await.unwrap();
+    let policy = || {
+        CleanupPolicyBuilder::default()
+            .versions((1..=8).collect())
+            .unwrap()
+            .error_if_tagged_old_versions(false)
+            .build()
+    };
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        7
+    );
+
+    let ds = reopen(&dir).await;
+    assert_eq!(ds.get_transactions(10).await.unwrap().len(), 2);
+    let delta = ds.delta().compared_against_version(1).build().unwrap();
+    assert!(matches!(
+        delta.list_transactions().await,
+        Err(Error::VersionNotFound { .. })
+    ));
+
+    let store = &ds.table_state.storage;
+    store.io_stats_incremental();
+    let empty = ds.transaction_history(0, None, &[]).await.unwrap();
+    assert!(empty.entries.is_empty() && empty.gaps.is_empty());
+    assert!(store.io_stats_incremental().requests.is_empty());
+    let page = ds.transaction_history(2, None, &[]).await.unwrap();
+    let stats = store.io_stats_incremental();
+    let reads = stats
+        .requests
+        .iter()
+        .filter(|r| r.method == "get_opts")
+        .count();
+    assert_eq!(
+        reads, 2,
+        "expected one tail per selected manifest: {stats:?}"
+    );
+    assert_eq!(
+        page.entries.iter().map(|t| t.version).collect::<Vec<_>>(),
+        [10, 9]
+    );
+    assert!(page.gaps.is_empty());
+    assert_eq!(page.entries[0].operation.as_deref(), Some("Append"));
+    assert_eq!(page.entries[0].timestamp, ds.version().timestamp);
+    let boundary = page.entries[1].version;
+    let last = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert_eq!(last.gaps, [2..=8]);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(last.entries[0].version, 1);
+    assert_eq!(last.entries[0].operation.as_deref(), Some("Overwrite"));
+    let partial = ds.transaction_history(1, Some(6), &[]).await.unwrap();
+    assert_eq!(partial.gaps, [2..=5]);
+    assert!(ds.transaction_history(1, Some(12), &[]).await.is_err());
+
+    ds.tags().delete("baseline").await.unwrap();
+    assert_eq!(
+        ds.cleanup(policy()).execute().await.unwrap().old_versions,
+        1
+    );
+    let tail = ds
+        .transaction_history(2, Some(boundary), &[])
+        .await
+        .unwrap();
+    assert!(tail.entries.is_empty());
+    assert_eq!(tail.gaps, [1..=8]);
+}
+
+#[tokio::test]
 async fn test_inline_transaction() {
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -653,7 +729,7 @@ async fn test_inline_transaction() {
                 .clone()
                 .join(TRANSACTIONS_DIR)
                 .join(tx_file.as_str());
-            let _ = ds.table_state.object_store.inner.delete(&tx_path).await; // ignore errors
+            let _ = ds.table_state.storage.delete(&tx_path).await; // ignore errors
         }
     }
 
@@ -677,20 +753,12 @@ async fn test_inline_transaction() {
         .load()
         .await
         .unwrap();
-    let stats = read_ds2
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // Reset
+    let stats = read_ds2.table_state.storage.as_ref().io_stats_incremental(); // Reset
     assert!(stats.read_bytes < 64 * 1024);
     // Because the manifest is so small, we should have opportunistically
     // cached the transaction in memory already.
     let inline_tx = read_ds2.read_transaction().await.unwrap().unwrap();
-    let stats = read_ds2
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = read_ds2.table_state.storage.as_ref().io_stats_incremental();
     assert_eq!(stats.read_iops, 0);
     assert_eq!(stats.read_bytes, 0);
     assert_eq!(inline_tx, tx);
@@ -699,7 +767,7 @@ async fn test_inline_transaction() {
     let ds = create_dataset(2).await;
     let tx = make_tx(ds.manifest().version);
     let tx_file = crate::io::commit::write_transaction_file(
-        ds.table_state.object_store.as_ref(),
+        ds.table_state.storage.as_ref(),
         &ds.table_state.base,
         &lance_table::format::pb::Transaction::try_from(&tx).unwrap(),
     )
@@ -715,7 +783,7 @@ async fn test_inline_transaction() {
         )
         .unwrap();
     let location = write_manifest_file(
-        ds.table_state.object_store.as_ref(),
+        ds.table_state.storage.as_ref(),
         ds.table_state.commit_handler.as_ref(),
         &ds.table_state.base,
         &mut manifest,
@@ -738,12 +806,12 @@ async fn test_inline_transaction() {
 
     // The handle's own version takes the same external-file fallback without
     // touching the manifest again.
-    ds_new.table_state.object_store.io_stats_incremental();
+    ds_new.table_state.storage.io_stats_incremental();
     let version_transaction = ds_new
         .read_version_transaction(location.version)
         .await
         .unwrap();
-    let stats = ds_new.table_state.object_store.io_stats_incremental();
+    let stats = ds_new.table_state.storage.io_stats_incremental();
     assert_eq!(version_transaction.transaction, Some(tx.clone()));
     assert!(
         stats.read_iops >= 1,
@@ -876,7 +944,7 @@ fn ranged_read_bytes(stats: &IoStats) -> u64 {
 /// Manifest body bytes of the dataset handle's current version.
 async fn manifest_size(ds: &Dataset) -> u64 {
     ds.table_state
-        .object_store
+        .storage
         .stat(&ds.manifest_location().path)
         .await
         .unwrap()
@@ -926,19 +994,19 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    yardstick.table_state.object_store.io_stats_incremental();
+    yardstick.table_state.storage.io_stats_incremental();
     let expected_transaction = yardstick
         .table_state
         .read_transaction_from_storage(yardstick.manifest(), yardstick.manifest_location())
         .await
         .unwrap();
-    let yardstick_stats = yardstick.table_state.object_store.io_stats_incremental();
+    let yardstick_stats = yardstick.table_state.storage.io_stats_incremental();
 
     // Same version as the handle: no resolve, no manifest body, just the
     // transaction message (one block).
-    ds.table_state.object_store.io_stats_incremental();
+    ds.table_state.storage.io_stats_incremental();
     let same_version = ds.read_version_transaction(latest).await.unwrap();
-    let stats = ds.table_state.object_store.io_stats_incremental();
+    let stats = ds.table_state.storage.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
     assert_eq!(stats.read_bytes, yardstick_stats.read_bytes);
     assert!(
@@ -953,7 +1021,7 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     assert!(same_version.transaction.is_some());
     // Reading the numbered record leaves the session's transaction cache cold.
     assert_eq!(ds.read_transaction().await.unwrap(), expected_transaction);
-    let stats = ds.table_state.object_store.io_stats_incremental();
+    let stats = ds.table_state.storage.io_stats_incremental();
     assert_eq!(stats.read_iops, yardstick_stats.read_iops);
     assert_eq!(stats.read_bytes, yardstick_stats.read_bytes);
 
@@ -965,9 +1033,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    historical.table_state.object_store.io_stats_incremental();
+    historical.table_state.storage.io_stats_incremental();
     let via_fallback = historical.read_version_transaction(latest).await.unwrap();
-    let stats = historical.table_state.object_store.io_stats_incremental();
+    let stats = historical.table_state.storage.io_stats_incremental();
     assert!(
         ranged_read_bytes(&stats) > MANIFEST_PADDING_BYTES as u64,
         "fallback should read the manifest body: {:#?}",
@@ -988,9 +1056,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
     // and still resolves latest through the fallback.
     let old_version = 3;
     let old = ds.checkout_version(old_version).await.unwrap();
-    old.table_state.object_store.io_stats_incremental();
+    old.table_state.storage.io_stats_incremental();
     let old_transaction = old.read_version_transaction(old_version).await.unwrap();
-    let stats = old.table_state.object_store.io_stats_incremental();
+    let stats = old.table_state.storage.io_stats_incremental();
     assert!(
         stats.read_bytes <= 4 * 1024,
         "expected at most one 4 KiB block, read {} bytes",
@@ -1018,9 +1086,9 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .unwrap();
     assert_eq!(other.version().version, latest);
     let metadata_stats_before = session.metadata_cache_stats().await;
-    other.table_state.object_store.io_stats_incremental();
+    other.table_state.storage.io_stats_incremental();
     let via_cached_manifest = other.read_version_transaction(old_version).await.unwrap();
-    let stats = other.table_state.object_store.io_stats_incremental();
+    let stats = other.table_state.storage.io_stats_incremental();
     // Resolving the location still costs a HEAD, but the manifest body is not
     // fetched.
     assert!(
@@ -1044,12 +1112,12 @@ async fn test_read_version_transaction_same_version_skips_manifest_read() {
         .load()
         .await
         .unwrap();
-    uncached.table_state.object_store.io_stats_incremental();
+    uncached.table_state.storage.io_stats_incremental();
     let via_uncached_manifest = uncached
         .read_version_transaction(old_version)
         .await
         .unwrap();
-    let stats = uncached.table_state.object_store.io_stats_incremental();
+    let stats = uncached.table_state.storage.io_stats_incremental();
     assert!(
         ranged_read_bytes(&stats) > MANIFEST_PADDING_BYTES as u64,
         "uncached manifest should be read in full: {:#?}",
@@ -1080,9 +1148,9 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
         .with_version(1);
     let old_reader = reader.clone().load().await.unwrap();
     assert_eq!(old_reader.manifest_location().e_tag.is_some(), has_etag);
-    old_reader.table_state.object_store.io_stats_incremental();
+    old_reader.table_state.storage.io_stats_incremental();
     let old_tx = old_reader.read_transaction().await.unwrap().unwrap();
-    let old_read = old_reader.table_state.object_store.io_stats_incremental();
+    let old_read = old_reader.table_state.storage.io_stats_incremental();
     assert_eq!(old_tx, first.read_transaction().await.unwrap().unwrap());
     std::fs::remove_dir_all(uri.as_str()).unwrap();
 
@@ -1126,9 +1194,9 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
     );
 
     let another = reader.load().await.unwrap();
-    another.table_state.object_store.io_stats_incremental();
+    another.table_state.storage.io_stats_incremental();
     assert_eq!(another.read_transaction().await.unwrap(), Some(expected));
-    let new_read = another.table_state.object_store.io_stats_incremental();
+    let new_read = another.table_state.storage.io_stats_incremental();
     assert_eq!(old_read.read_iops == 0, has_etag, "inline prefetch");
     assert_eq!(new_read.read_iops == 0, has_etag, "shared-session reuse");
     if !has_etag {
@@ -1136,6 +1204,349 @@ async fn test_read_transaction_after_recreate_at_same_uri(#[case] has_etag: bool
         // has no size, so a transaction insert would be visible here.
         assert_eq!(session.metadata_cache_stats().await.num_entries, 0);
     }
+}
+
+#[rstest::rstest]
+#[case::v1(false, false)]
+#[case::v2_inline_only(true, true)]
+#[tokio::test]
+async fn transaction_history_rejects_a_replaced_table(
+    #[case] enable_v2_manifest_paths: bool,
+    #[case] disable_transaction_file: bool,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let params = || {
+        Some(WriteParams {
+            enable_table_uuid: true,
+            enable_v2_manifest_paths,
+            disable_transaction_file,
+            ..Default::default()
+        })
+    };
+    let mut original = Dataset::write(gen_rows(), &dir, params()).await?;
+    original.append(gen_rows(), params()).await?;
+    let reader = DatasetBuilder::from_uri(&dir).with_session(Arc::new(Session::default()));
+    let held = reader.clone().load().await?;
+    let history = held.get_transactions(2).await?;
+    let supplied = reader
+        .clone()
+        .with_serialized_manifest(&held.manifest().serialized())?
+        .load()
+        .await?;
+    assert_eq!(supplied.read_transaction().await?, history[0]);
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0], held.read_transaction().await?);
+    assert_eq!(history[1], held.read_transaction_by_version(1).await?);
+
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    let mut replacement = Dataset::write(gen_rows(), &dir, params()).await?;
+    replacement.append(gen_rows(), params()).await?;
+    assert_ne!(
+        held.manifest().table_uuid,
+        replacement.manifest().table_uuid
+    );
+
+    let cold = held.read_version_transaction(1).await;
+    let current = reader.clone().load().await?;
+    let first = current.checkout_version(1).await?;
+    assert_ne!(first.read_transaction().await?, history[1]);
+    let warm = held.read_transaction_by_version(1).await;
+    let recent = held.get_transactions(2).await;
+    let same = held.read_version_transaction(2).await;
+    let supplied = reader
+        .with_serialized_manifest(&held.manifest().serialized())?
+        .load()
+        .await?;
+    assert!(matches!(
+        supplied.read_transaction().await,
+        Err(Error::CorruptFile { .. })
+    ));
+    assert!(matches!(
+        same,
+        Err(Error::RefConflict { .. } | Error::CorruptFile { .. })
+    ));
+    assert!(matches!(cold, Err(Error::CorruptFile { .. })));
+    assert!(matches!(warm, Err(Error::CorruptFile { .. })));
+    assert!(matches!(recent, Err(Error::CorruptFile { .. })));
+    assert_eq!(held.get_transactions(1).await?, &history[..1]);
+    assert_eq!(
+        current.get_transactions(2).await?,
+        [
+            current.read_transaction().await?,
+            first.read_transaction().await?
+        ]
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::predecessor(false, false)]
+#[case::tag(true, false)]
+#[case::same_header(true, true)]
+#[tokio::test]
+async fn transaction_history_after_storage_rebind(
+    #[values(false, true)] wrap: bool,
+    #[case] tagged: bool,
+    #[case] same_header: bool,
+) -> Result<()> {
+    use lance_io::storage::BackendWrapper;
+    use lance_io::utils::testing::TestBackendWrapper;
+
+    async fn write(tagged: bool) -> Result<Dataset> {
+        let uri = format!("shared-memory://{}/table", uuid::Uuid::new_v4());
+        let params = WriteParams {
+            enable_table_uuid: true,
+            enable_v2_manifest_paths: true,
+            ..Default::default()
+        };
+        let mut ds = Dataset::write(gen_rows(), &uri, Some(params)).await?;
+        if tagged {
+            let mut branch = ds.create_branch("dev", 1, None).await?;
+            branch
+                .append(
+                    gen_rows(),
+                    Some(WriteParams {
+                        disable_transaction_file: true,
+                        ..Default::default()
+                    }),
+                )
+                .await?;
+            branch.tags().create("release", 2).await?;
+            return Ok(ds);
+        }
+        ds.append(gen_rows(), None).await?;
+        Ok(ds)
+    }
+
+    let a = write(tagged).await?;
+    let b = write(tagged).await?;
+    let (a, b) = if tagged {
+        if same_header {
+            // Republish the same header on both backends, changing only the
+            // inline transaction. Each store issues the same local ETag.
+            let branch = a.checkout_branch("dev").await?;
+            let mut tx = branch.read_transaction().await?.unwrap();
+            for target in [&a, &b] {
+                let copy = branch.with_storage(target.table_state.storage.clone(), None);
+                rewrite_inline_transaction(
+                    &copy,
+                    &lance_table::format::pb::Transaction::try_from(&tx)?,
+                    false,
+                )
+                .await;
+                tx.uuid = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        let open = |ds: &Dataset| {
+            DatasetBuilder::from_uri(ds.uri())
+                .with_session(Arc::new(Session::new(0, 0, ds.session.store_registry())))
+                .with_tag("release")
+        };
+        (
+            open(&a).load().await?,
+            open(&b)
+                .with_base_store_params(a.uri(), StorageParams::default())
+                .load()
+                .await?,
+        )
+    } else {
+        (a, b)
+    };
+    let (first, other) = if tagged {
+        (a.clone(), b.clone())
+    } else {
+        (a.checkout_version(1).await?, b.checkout_version(1).await?)
+    };
+    if same_header {
+        assert_eq!(first.manifest(), other.manifest());
+        assert_ne!(
+            first.read_transaction().await?,
+            other.read_transaction().await?
+        );
+    } else {
+        assert_ne!(first.manifest().table_uuid, other.manifest().table_uuid);
+    }
+    assert_eq!(
+        first.manifest_location().path,
+        other.manifest_location().path
+    );
+    assert!(first.manifest_location().e_tag.is_some());
+    assert_eq!(
+        first.manifest_location().e_tag,
+        other.manifest_location().e_tag
+    );
+
+    let rebound = if wrap {
+        let target = std::sync::OnceLock::new();
+        let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(move |backend| {
+            target.get_or_init(|| backend).clone()
+        }));
+        let _ = b.with_backend_wrappers([wrapper.clone()]);
+        a.with_backend_wrappers([wrapper])
+    } else {
+        a.with_storage(b.table_state.storage.clone(), None)
+    };
+    if tagged {
+        assert!(matches!(
+            rebound.get_transactions(1).await,
+            Err(Error::CorruptFile { .. } | Error::RefConflict { .. })
+        ));
+        assert!(rebound.read_transaction().await.is_err());
+        return Ok(());
+    }
+    assert!(matches!(
+        rebound.read_version_transaction(1).await,
+        Err(Error::CorruptFile { .. })
+    ));
+    assert_eq!(
+        a.read_transaction_by_version(1).await?,
+        first.read_transaction().await?
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::tokenless(false, false, false)]
+#[case::conditional(true, false, false)]
+#[case::cache_hit(true, false, true)]
+#[case::outside_tail(true, true, false)]
+#[tokio::test]
+async fn rebound_branch_tag_rejects_replaced_transaction(
+    #[case] etag: bool,
+    #[case] outside_tail: bool,
+    #[case] warm: bool,
+) -> Result<()> {
+    use lance_io::storage::BackendWrapper;
+    use lance_io::utils::testing::TestBackendWrapper;
+
+    let dir = TempStrDir::default();
+    let mut root = Dataset::write(gen_rows(), &dir, None).await?;
+    let mut branch = root.create_branch("dev", 1, None).await?;
+    branch
+        .append(
+            gen_rows(),
+            Some(WriteParams {
+                disable_transaction_file: true,
+                transaction_properties: outside_tail
+                    .then(|| Arc::new(HashMap::from([("padding".into(), "a".repeat(8192))]))),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    branch.tags().create("release", 2).await?;
+    let mut policy = ProxyBackendPolicy::new();
+    if !etag {
+        policy.set_obj_meta_policy(
+            "no_etag",
+            Arc::new(|_, mut meta| {
+                meta.e_tag = None;
+                Ok(meta)
+            }),
+        );
+    }
+    let policy = Arc::new(Mutex::new(policy));
+    let reader = DatasetBuilder::from_uri(&dir)
+        .with_metadata_cache_size_bytes(0)
+        .with_store_params(StorageParams {
+            block_size: Some(2048),
+            backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |backend| {
+                Arc::new(ProxyBackend::new(backend, policy.clone()))
+            }))],
+            ..Default::default()
+        })
+        .with_tag("release");
+    let held = if warm {
+        let reader = reader.with_session(Arc::new(Session::default()));
+        let first = reader.clone().load().await?;
+        let second = reader.load().await?;
+        assert!(Arc::ptr_eq(&first.manifest, &second.manifest));
+        second
+    } else {
+        reader.load().await?
+    };
+    assert_eq!(held.manifest_location().e_tag.is_some(), etag);
+    let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(|backend| {
+        Arc::new(ProxyBackend::new(
+            backend,
+            Arc::new(Mutex::new(ProxyBackendPolicy::new())),
+        ))
+    }));
+    let rebound = held.with_backend_wrappers([wrapper]);
+    assert!(
+        !held
+            .table_state
+            .storage
+            .same_backend(&rebound.table_state.storage)
+    );
+    let mut tx = branch.read_transaction().await?.unwrap();
+    if outside_tail {
+        // No transaction bytes were captured. Only the original backend can
+        // use its validator to read a transaction beyond the tail.
+        assert_eq!(held.read_transaction().await?, Some(tx));
+        assert!(matches!(
+            rebound.read_transaction().await,
+            Err(Error::RefConflict { .. })
+        ));
+        return Ok(());
+    }
+    assert_eq!(rebound.read_transaction().await?, Some(tx.clone()));
+    tx.uuid = uuid::Uuid::new_v4().to_string();
+    rewrite_inline_transaction(
+        &branch,
+        &lance_table::format::pb::Transaction::try_from(&tx)?,
+        false,
+    )
+    .await;
+    assert_eq!(
+        root.checkout_version("release")
+            .await?
+            .read_transaction()
+            .await?,
+        Some(tx)
+    );
+    assert!(matches!(
+        rebound.get_transactions(1).await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert!(matches!(
+        rebound.read_transaction().await,
+        Err(Error::RefConflict { .. })
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn transaction_history_with_legacy_dictionary() -> Result<()> {
+    let dir = TempStrDir::default();
+    let values = arrow_array::Int32DictionaryArray::from_iter(["a", "b"]);
+    let rows = RecordBatch::try_from_iter([("key", Arc::new(values) as arrow_array::ArrayRef)])?;
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::Legacy),
+        enable_v2_manifest_paths: false,
+        ..Default::default()
+    };
+    let input = || RecordBatchIterator::new([Ok(rows.clone())], rows.schema());
+    Dataset::write(input(), &dir, Some(params.clone())).await?;
+    let ds = Dataset::open(&dir).await?;
+    let expected = ds.read_transaction().await?;
+    assert!(expected.is_some());
+    let supplied = DatasetBuilder::from_uri(&dir)
+        .with_serialized_manifest(&ds.manifest().serialized())?
+        .load()
+        .await?;
+    assert_eq!(supplied.read_transaction().await?, expected);
+    let path_only = DatasetBuilder::from_uri(&dir)
+        .with_version(1)
+        .load()
+        .await?;
+    assert_eq!(path_only.read_transaction_by_version(1).await?, expected);
+    std::fs::remove_dir_all(dir.as_str()).unwrap();
+    Dataset::write(input(), &dir, Some(params)).await?;
+    assert!(matches!(
+        supplied.read_transaction().await,
+        Err(Error::RefConflict { .. })
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -1183,9 +1594,9 @@ async fn test_read_version_transaction_v1_manifest_naming() {
 }
 
 #[tokio::test]
-async fn test_historical_inline_transaction_reuses_manifest_size() {
+async fn test_historical_inline_transaction_uses_one_tail_read() {
     let ds = write_versions("memory://", 3, false).await;
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     store.io_stats_incremental();
     let record = ds.read_version_transaction(2).await.unwrap();
     let stats = store.io_stats_incremental();
@@ -1193,12 +1604,9 @@ async fn test_historical_inline_transaction_reuses_manifest_size() {
     assert_eq!(record.version, 2);
     assert!(record.transaction.is_some());
     let path = ManifestNamingScheme::V1.manifest_path(&ds.table_state.base, 2);
-    let heads = stats
-        .requests
-        .iter()
-        .filter(|r| r.method == "head" && r.path == path)
-        .count();
-    assert_eq!(heads, 1, "{:?}", stats.requests);
+    assert_eq!(stats.requests.len(), 1, "{:?}", stats.requests);
+    assert_eq!(stats.requests[0].path, path);
+    assert_eq!(stats.requests[0].method, "get_opts");
 
     let historical = ds.checkout_version(2).await.unwrap();
     assert!(historical.manifest().transaction_section.is_some());
@@ -1295,10 +1703,14 @@ async fn test_read_version_transaction_on_branch() {
 }
 
 #[rstest::rstest]
-#[case::historical(false)]
-#[case::held(true)]
+#[case::historical(false, false)]
+#[case::held(true, false)]
+#[case::history(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_read_version_transaction_on_branch_during_recreation(#[case] held: bool) {
+async fn test_read_version_transaction_on_branch_during_recreation(
+    #[case] held: bool,
+    #[case] history: bool,
+) {
     use mock_instant::thread_local::MockClock;
     use prost::Message;
     use std::time::Duration;
@@ -1315,7 +1727,7 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
     let replace = Arc::new(AtomicBool::new(false));
     let pending = replace.clone();
     let writer = root.clone();
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "no_etag",
         Arc::new(|_, mut meta| {
@@ -1341,10 +1753,10 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
             Ok(())
         }),
     );
-    let store = Arc::make_mut(&mut reader.table_state.object_store);
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner.clone(),
-        Arc::new(Mutex::new(policy)),
+    let store = Arc::make_mut(&mut reader.table_state.storage);
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        move |inner| Arc::new(ProxyBackend::new(inner, policy.clone())),
     ));
     let cached = reader.checkout_version(2).await.unwrap();
     assert!(cached.manifest_location().size.is_some());
@@ -1352,7 +1764,14 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     replace.store(true, Ordering::SeqCst);
     let in_flight = if held { &cached } else { &reader };
-    let result = in_flight.read_version_transaction(2).await;
+    let result = if history {
+        in_flight
+            .transaction_history(1, None, &[])
+            .await
+            .map(|_| ())
+    } else {
+        in_flight.read_version_transaction(2).await.map(|_| ())
+    };
     assert!(!replace.load(Ordering::SeqCst));
     assert!(matches!(result, Err(Error::RefNotFound { .. })));
 
@@ -1378,14 +1797,14 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
     assert_eq!(actual.transaction, expected.transaction);
 
     let mut shared = root.clone();
-    shared.table_state.object_store = reader.table_state.object_store.clone();
+    shared.table_state.storage = reader.table_state.storage.clone();
     let reopened = shared.checkout_version(("dev", 2)).await.unwrap();
     assert!(reopened.manifest_location().e_tag.is_none());
     let actual = reopened.read_version_transaction(2).await.unwrap();
     assert_eq!(actual.timestamp, expected.timestamp);
     assert_eq!(actual.transaction, expected.transaction);
     let mut first = fresh.checkout_version(1).await.unwrap();
-    first.table_state.object_store = reader.table_state.object_store;
+    first.table_state.storage = reader.table_state.storage;
     let actual = first.read_version_transaction(2).await.unwrap();
     assert_eq!(actual.timestamp, expected.timestamp);
     assert_eq!(actual.transaction, expected.transaction);
@@ -1600,6 +2019,31 @@ async fn test_large_transaction_spills_to_external_file() {
     .unwrap();
     let ds = reopen(&test_uri).await;
     assert!(ds.manifest.transaction_section.is_some());
+
+    let page = ds
+        .transaction_history(1, Some(2), &["payload".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        page.entries[0].transaction_properties["payload"].len(),
+        2 * MAX_INLINE_TRANSACTION_BYTES
+    );
+    let first = ds.checkout_version(1).await.unwrap();
+    let sidecar = ds
+        .transactions_dir()
+        .join(first.manifest.transaction_file.as_deref().unwrap());
+    ds.table_state.storage.delete(&sidecar).await.unwrap();
+    assert_eq!(ds.versions_before(3, None).await.unwrap().len(), 2);
+    assert_eq!(
+        ds.transaction_history(1, None, &[]).await.unwrap().entries[0].version,
+        2
+    );
+    assert!(
+        ds.transaction_history(2, None, &[])
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
 }
 
 /// With the transaction file disabled, the inline copy is the only durable
@@ -1789,6 +2233,87 @@ async fn restore_fence_dataset() -> (TempStrDir, Dataset) {
     (dir, dataset)
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn restore_rejects_a_replaced_source(
+    #[values(false, true)] strict: bool,
+    #[values(false, true)] disable_transaction_file: bool,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let batch = |id: i32| {
+        let rows = record_batch!(("id", Int32, [id, id + 1])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let params = || {
+        Some(WriteParams {
+            enable_table_uuid: false,
+            disable_transaction_file,
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+    };
+    let mut old = Dataset::write(batch(10), &dir, params()).await?;
+    old.append(batch(12), params()).await?;
+    let mut target = old.checkout_version(1).await?;
+    old.table_state
+        .storage
+        .remove_dir_all(old.table_state.base.clone())
+        .await?;
+
+    let mut current = Dataset::write(batch(90), &dir, params()).await?;
+    current.append(batch(92), params()).await?;
+    let err = if strict {
+        target.restore_from(2).await
+    } else {
+        target.restore().await
+    }
+    .unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert_eq!(target.version_id(), 1);
+
+    let latest = reopen(&dir).await;
+    assert_eq!(latest.version_id(), 2);
+    let rows = latest.scan().try_into_batch().await?;
+    assert_eq!(
+        rows["id"].as_primitive::<Int32Type>().values(),
+        &[90, 91, 92, 93]
+    );
+    let mut valid = latest.checkout_version(1).await?;
+    valid.restore_from(2).await?;
+    assert_eq!(valid.version_id(), 3);
+    assert_eq!(valid.count_rows(None).await?, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_checks_the_supplied_manifest_even_with_a_transaction_file() -> Result<()> {
+    let (dir, current) = restore_fence_dataset().await;
+    let mut supplied = current.manifest().clone();
+    assert!(supplied.transaction_file.is_some());
+    assert_eq!(supplied.fragments.len(), 2);
+    Arc::make_mut(&mut supplied.fragments).truncate(1);
+    let mut target = DatasetBuilder::from_uri(dir.as_str())
+        .with_serialized_manifest(&supplied.serialized())?
+        .load()
+        .await?;
+    assert_eq!(target.count_rows(None).await?, 1);
+    assert!(matches!(
+        target.restore_from(2).await,
+        Err(Error::RefConflict { .. })
+    ));
+    let latest = reopen(&dir).await;
+    assert_eq!(latest.version_id(), 2);
+    assert_eq!(latest.count_rows(None).await?, 2);
+    let mut original = DatasetBuilder::from_uri(dir.as_str())
+        .with_serialized_manifest(&current.manifest().serialized())?
+        .load()
+        .await?;
+    original.restore_from(2).await?;
+    assert_eq!(original.version_id(), 3);
+    assert_eq!(original.count_rows(None).await?, 2);
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_restore_from_requires_the_expected_latest_version() {
     let (dir, _) = restore_fence_dataset().await;
@@ -1870,9 +2395,17 @@ async fn test_restore_from_rejects_a_concurrent_commit(#[case] commit: Concurren
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum CommitPause {
+    Before,
+    AfterPublication,
+    BeforeAndAfterConflict,
+}
+
 #[derive(Debug)]
 struct GateNextCommitHandler {
     inner: Arc<dyn CommitHandler>,
+    pause_at: CommitPause,
     gate_next: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -1903,27 +2436,88 @@ impl CommitHandler for GateNextCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &lance_io::object_store::ObjectStore,
+        storage: &lance_io::storage::Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<ManifestTransaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        if self.gate_next.swap(false, Ordering::SeqCst) {
+        let pause = self.gate_next.swap(false, Ordering::SeqCst);
+        if pause && self.pause_at != CommitPause::AfterPublication {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        self.inner
+        let result = self
+            .inner
             .commit(
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
             )
-            .await
+            .await;
+        if pause
+            && (self.pause_at == CommitPause::AfterPublication
+                || (self.pause_at == CommitPause::BeforeAndAfterConflict
+                    && matches!(result, Err(CommitError::CommitConflict))))
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        result
     }
+}
+
+#[rstest::rstest]
+#[case::acknowledged(false)]
+#[case::lost_acknowledgement(true)]
+#[tokio::test]
+async fn test_reader_before_commit_acknowledgement(#[case] lose_ack: bool) {
+    let dir = TempStrDir::default();
+    let first = record_batch!(("id", Int32, [1, 2])).unwrap();
+    let base = InsertBuilder::new(dir.as_str())
+        .execute(vec![first.clone()])
+        .await
+        .unwrap();
+    let inner = Arc::new(AmbiguousCommitHandler::default());
+    if lose_ack {
+        inner.fail_next(AmbiguousFailure::LandAndError);
+    }
+    let gate = Arc::new(GateNextCommitHandler {
+        inner,
+        pause_at: CommitPause::AfterPublication,
+        gate_next: AtomicBool::new(true),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        commit_handler: Some(gate.clone()),
+        ..Default::default()
+    };
+    let writer = InsertBuilder::new(dir.as_str()).with_params(&params);
+    let published = record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(
+            writer.execute(vec![record_batch!(("id", Int32, [3, 4])).unwrap()]),
+            async {
+                gate.entered.notified().await;
+                let reader = Dataset::open(dir.as_str()).await.unwrap();
+                assert_eq!(reader.version_id(), 2);
+                assert_eq!(reader.scan().try_into_batch().await.unwrap(), published);
+                assert_eq!(base.scan().try_into_batch().await.unwrap(), first);
+                gate.release.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("writer must reach the acknowledgement boundary");
+    assert_eq!(result.unwrap().version_id(), 2);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.versions().await.unwrap().len(), 2);
+    assert_eq!(latest.scan().try_into_batch().await.unwrap(), published);
 }
 
 async fn stage_one_row_update(dir: &str) -> (Dataset, UncommittedMergeInsert) {
@@ -1963,6 +2557,7 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
 
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(true),
         entered: Notify::new(),
         release: Notify::new(),
@@ -1995,6 +2590,23 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         dataset.delete("id = 2").await.unwrap();
     }
     handler.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            _ = handler.entered.notified() => {}
+            result = &mut commit => panic!("expected a conflict before retry: {result:?}"),
+        }
+    })
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = Dataset::open(dir.as_str()).await.unwrap();
+    let winning_rows = if restore {
+        vec![(0, 0), (1, 0), (2, 0), (3, 0)]
+    } else {
+        vec![(1, 0), (3, 0)]
+    };
+    assert_eq!(observer.version_id(), 3);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    handler.release.notify_one();
     let committed = commit
         .await
         .expect("expected staged disjoint rows to commit after retry");
@@ -2005,6 +2617,10 @@ async fn test_staged_merge_row_conflicts_retry_after_publication_race(
         vec![(1, 10), (3, 0)]
     };
     assert_eq!(sorted_id_values(&committed).await, expected);
+    assert_eq!(sorted_id_values(&observer).await, winning_rows);
+    let latest = Dataset::open(dir.as_str()).await.unwrap();
+    assert_eq!(latest.version_id(), 4);
+    assert_eq!(sorted_id_values(&latest).await, expected);
 }
 
 async fn sorted_id_values(dataset: &Dataset) -> Vec<(i32, i32)> {
@@ -2176,6 +2792,7 @@ async fn test_restore_from_does_not_rebase_after_predecessor_validation() {
     let (dir, _) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::Before,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2236,6 +2853,7 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
     let (dir, dataset) = restore_fence_dataset().await;
     let handler = Arc::new(GateNextCommitHandler {
         inner: Arc::new(ConditionalPutCommitHandler),
+        pause_at: CommitPause::BeforeAndAfterConflict,
         gate_next: AtomicBool::new(false),
         entered: Notify::new(),
         release: Notify::new(),
@@ -2275,12 +2893,30 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
         .unwrap();
 
     handler.release.notify_one();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        handler.entered.notified(),
+    )
+    .await
+    .expect("losing publication must report a conflict");
+    let observer = reopen(&dir).await;
+    assert_eq!(observer.version_id(), 3);
+    let winning_rows = observer.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        winning_rows["id"].as_primitive::<Int32Type>().values(),
+        &[1, 2, 4]
+    );
+    handler.release.notify_one();
     let error = commit.await.unwrap().unwrap_err();
     assert!(
         matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
         "staged commit must not rebase after a scan: {error:?}"
     );
 
+    assert_eq!(
+        observer.scan().try_into_batch().await.unwrap(),
+        winning_rows
+    );
     let latest = reopen(&dir).await;
     assert_eq!(latest.version().version, 3);
     let rows = latest.scan().try_into_batch().await.unwrap();
@@ -2749,6 +3385,10 @@ async fn stage_action_append(read: &Arc<Dataset>, batch: RecordBatch) -> Transac
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: fragment
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(fragment.metadata),
                 data_change: true,
             },
         )));
@@ -2935,6 +3575,91 @@ async fn test_append_allows_compatible_concurrent_schema_change(#[case] change: 
     if change == "add" {
         assert_eq!(rows["y"].null_count(), 4);
     }
+}
+
+/// While field ids are reusable, a column added after a drop can take the
+/// dropped column's id. An append that read the table before both must not
+/// land its values for the dropped column in the new one.
+#[rstest::rstest]
+#[case::same_type(DataType::Int64, false)]
+#[case::other_type(DataType::Utf8, false)]
+#[case::same_type_action_set(DataType::Int64, true)]
+#[case::other_type_action_set(DataType::Utf8, true)]
+#[tokio::test]
+async fn test_append_conflicts_with_concurrent_drop_and_reused_field_id(
+    #[case] new_type: DataType,
+    #[case] add_as_action_set: bool,
+) {
+    let batch = record_batch!(("id", Int64, [1, 2])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    // A data file of its own, so the drop removes the file and nothing
+    // references the id any more.
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("x".into(), "id * 10".into())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut stale = dataset.clone();
+    let x_id = dataset.schema().field("x").unwrap().id;
+    dataset.drop_columns(&["x"]).await.unwrap();
+    let y = ArrowField::new("y", new_type, true);
+    if add_as_action_set {
+        // The column comes back through an `AddField` action, whose id is
+        // only minted when it applies.
+        let read_version = dataset.version().version;
+        let transaction = Transaction::new(
+            read_version,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "add y",
+                vec![Action::AddField(AddField::new(
+                    0,
+                    LanceCoreField::try_from(&y).unwrap(),
+                ))],
+            )])),
+            None,
+        );
+        dataset = CommitBuilder::new(Arc::new(dataset))
+            .with_experimental_composite_operations(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+    } else {
+        dataset
+            .add_columns(
+                NewColumnTransform::AllNulls(Arc::new(ArrowSchema::new(vec![y]))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(dataset.schema().field("y").unwrap().id, x_id);
+
+    let append_batch = record_batch!(("id", Int64, [3]), ("x", Int64, [7])).unwrap();
+    let result = stale
+        .append(
+            RecordBatchIterator::new([Ok(append_batch.clone())], append_batch.schema()),
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+
+    dataset.checkout_latest().await.unwrap();
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(rows["id"].as_ref(), &Int64Array::from(vec![1, 2]));
+    assert_eq!(rows["y"].null_count(), 2);
 }
 
 // Which clause rejects the lossy round-trip depends on the hole's
@@ -3648,7 +4373,8 @@ mod composite {
     };
     use lance_linalg::distance::DistanceType;
     use lance_table::feature_flags::{
-        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, MANAGED_BLOBS_META_KEY,
+        FLAG_COVERED_INDEX_METADATA, FLAG_MANAGED_BLOBS, FLAG_OBJECT_METADATA,
+        MANAGED_BLOBS_META_KEY,
     };
     use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -3672,6 +4398,9 @@ mod composite {
     use roaring::RoaringBitmap;
     use std::collections::{HashMap, HashSet};
     use uuid::Uuid;
+
+    mod isolation;
+    mod reserved_ids;
 
     /// A two-fragment dataset, so its two data files can stand in for the files an
     /// action set would otherwise have had to write. Its column is nullable, so
@@ -3889,6 +4618,8 @@ mod composite {
                             row_id_meta: None,
                             last_updated_at_version_meta: None,
                             created_at_version_meta: None,
+                            clustering_id: None,
+                            metadata: Default::default(),
                             data_change: true,
                         })),
                     ],
@@ -3911,6 +4642,8 @@ mod composite {
                         row_id_meta: None,
                         last_updated_at_version_meta: None,
                         created_at_version_meta: None,
+                        clustering_id: None,
+                        metadata: Default::default(),
                         data_change: true,
                     })),
                     Action::AddDataFile(
@@ -4167,6 +4900,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4403,6 +5138,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
@@ -4411,6 +5148,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
             ],
@@ -4463,6 +5202,8 @@ mod composite {
                     )),
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -4503,6 +5244,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 },
             ))]
@@ -4751,6 +5494,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4774,6 +5519,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -4938,6 +5685,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -5290,6 +6039,8 @@ mod composite {
             base: None,
             created_at: None,
             dataset_version: None,
+            clustering_id: None,
+            metadata: Default::default(),
             data_change: false,
             minor_version: 0,
         })
@@ -5310,11 +6061,34 @@ mod composite {
             .collect()
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::metadata(true)]
     #[tokio::test]
-    async fn test_one_commit_appends_and_indexes_what_it_appended() {
-        let dataset = test_dataset(false).await;
+    async fn test_one_commit_appends_and_indexes_what_it_appended(#[case] has_metadata: bool) {
+        let dir = TempStrDir::default();
+        let data =
+            arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
+        let dataset = InsertBuilder::new(dir.as_str())
+            .with_params(&WriteParams {
+                max_rows_per_file: 5,
+                ..Default::default()
+            })
+            .execute(vec![data])
+            .await
+            .unwrap();
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
+        let fragment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "fragment".into())])
+        } else {
+            HashMap::new()
+        });
+        let segment_metadata = Arc::new(if has_metadata {
+            HashMap::from([("org.example.unknown".into(), "segment".into())])
+        } else {
+            HashMap::new()
+        });
 
         let dataset = commit(
             dataset,
@@ -5325,6 +6099,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: fragment_metadata.clone(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -5339,10 +6115,14 @@ mod composite {
                 ),
                 // The index covers the fragment this same commit minted, which
                 // has no id until the commit lands.
-                Action::AddIndexSegment(index_segment(
-                    "by_a",
-                    vec![Ref::Committed(existing), Ref::Local(0)],
-                )),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        metadata: segment_metadata.clone(),
+                        ..index_segment("by_a", vec![Ref::Committed(existing), Ref::Local(0)])
+                            .into_parts()
+                    })
+                    .unwrap(),
+                ),
             ],
         )
         .await;
@@ -5351,6 +6131,28 @@ mod composite {
         assert_eq!(
             index_coverage(&dataset, "by_a").await,
             vec![existing as u32, appended as u32]
+        );
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.fragments().len(), 3);
+        assert_eq!(reopened.count_rows(None).await.unwrap(), 15);
+        assert_eq!(
+            &reopened.fragments().last().unwrap().metadata,
+            fragment_metadata.as_ref()
+        );
+        let indices = load_all_indices(&reopened).await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(&indices[0].metadata, segment_metadata.as_ref());
+        assert_eq!(
+            index_coverage(&reopened, "by_a").await,
+            vec![existing as u32, appended as u32]
+        );
+        assert_eq!(
+            reopened.manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
+            has_metadata
+        );
+        assert_eq!(
+            reopened.manifest.reader_feature_flags & FLAG_OBJECT_METADATA,
+            0
         );
     }
 
@@ -5636,15 +6438,22 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_a_commit_extends_an_index_segments_coverage() {
-        let dataset = test_dataset(false).await;
-        let segment = index_segment("by_a", vec![Ref::Committed(0)]);
-        let uuid = segment.parts().uuid;
-        let dataset = commit(dataset, vec![Action::AddIndexSegment(segment)]).await;
+    async fn test_a_commit_cannot_swap_index_coverage_onto_unrelated_rows() {
+        let mut dataset = test_dataset(false).await;
+        let segment = dataset
+            .create_index_builder(&["a"], IndexType::BTree, &ScalarIndexParams::default())
+            .name("by_a".into())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let uuid = segment.uuid;
+        let mut dataset = commit(dataset, vec![add_built_segment(segment)]).await;
         assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
 
-        let dataset = commit(
-            dataset,
+        let version = dataset.version_id();
+        let error = try_commit(
+            dataset.clone(),
             vec![Action::AdjustIndexCoverage(
                 AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
                     uuid,
@@ -5657,9 +6466,27 @@ mod composite {
                 .unwrap(),
             )],
         )
-        .await;
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("fragment 1"), "{message}");
+        assert!(message.contains("rewrite"), "{message}");
 
-        assert_eq!(index_coverage(&dataset, "by_a").await, vec![1]);
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+        assert_eq!(index_coverage(&dataset, "by_a").await, vec![0]);
+        // The second fragment must still be scanned for rows missing from the B-tree.
+        let mut scan = dataset.scan();
+        scan.filter("a = 7").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["a"].as_ref(),
+            &Int32Array::from(vec![7]) as &dyn arrow_array::Array
+        );
     }
 
     /// Commit a segment a builder staged, as the action set a writer would
@@ -5684,6 +6511,10 @@ mod composite {
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
+                clustering_id: metadata
+                    .clustering_id
+                    .map(|id| Ref::Committed(u64::from(id))),
+                metadata: Arc::new(metadata.metadata),
                 data_change: false,
                 minor_version: 0,
             })
@@ -5837,6 +6668,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6133,6 +6966,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6279,6 +7114,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6477,6 +7314,8 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
                     data_change: true,
                 })),
                 Action::AddDataFile(
@@ -6604,6 +7443,8 @@ mod composite {
                 row_id_meta: None,
                 last_updated_at_version_meta: None,
                 created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Default::default(),
                 data_change: true,
             })),
             Action::AddDataFile(
@@ -6723,6 +7564,10 @@ mod composite {
                     row_id_meta: None,
                     last_updated_at_version_meta: None,
                     created_at_version_meta: None,
+                    clustering_id: written
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(written.metadata.clone()),
                     data_change: false,
                 },
             )));

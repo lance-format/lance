@@ -97,39 +97,58 @@ async fn test_filter(original: &RecordBatch, ds: &Dataset, predicate: &str) {
     assert_eq!(&expected, &scanned);
 }
 
-/// Assert a filtered scan returns exactly `expected_ids`, once through whatever
-/// index the dataset has and once with scalar indices turned off.
+/// Assert a filtered scan returns exactly `expected_ids`, using whatever index
+/// the dataset has.
 ///
 /// Use this instead of [`test_filter`] for predicates whose correct answer
 /// differs from what the pinned DataFusion release computes, so there is no
-/// reference implementation to compare against. The unindexed pass also covers
-/// callers that create indexed datasets directly instead of using `DatasetTestCases`.
+/// reference implementation to compare against. `DatasetTestCases` callers get
+/// the unindexed answer from their no-index combination; datasets built
+/// directly should use [`assert_filter_ids_with_and_without_index`].
 async fn assert_filter_ids(ds: &Dataset, predicate: &str, expected_ids: &[i32]) {
+    assert_scan_ids(ds, predicate, expected_ids, true).await;
+}
+
+/// [`assert_filter_ids`], plus the same scan with scalar indices turned off.
+async fn assert_filter_ids_with_and_without_index(
+    ds: &Dataset,
+    predicate: &str,
+    expected_ids: &[i32],
+) {
     for use_scalar_index in [true, false] {
-        let mut scanner = ds.scan();
-        scanner
-            .project(&["id"])
-            .unwrap()
-            .filter(predicate)
-            .unwrap()
-            .use_scalar_index(use_scalar_index)
-            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
-                "id".to_string(),
-            )]))
-            .unwrap();
-        let scanned = scanner.try_into_batch().await.unwrap();
-        // Collected as options so a NULL id cannot read back as a real id, and so
-        // a length mismatch fails here rather than silently comparing a prefix.
-        let ids = scanned["id"]
-            .as_primitive::<Int32Type>()
-            .iter()
-            .collect::<Vec<_>>();
-        let expected = expected_ids.iter().copied().map(Some).collect::<Vec<_>>();
-        assert_eq!(
-            ids, expected,
-            "predicate: {predicate}, index: {use_scalar_index}"
-        );
+        assert_scan_ids(ds, predicate, expected_ids, use_scalar_index).await;
     }
+}
+
+async fn assert_scan_ids(
+    ds: &Dataset,
+    predicate: &str,
+    expected_ids: &[i32],
+    use_scalar_index: bool,
+) {
+    let mut scanner = ds.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .filter(predicate)
+        .unwrap()
+        .use_scalar_index(use_scalar_index)
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap();
+    let scanned = scanner.try_into_batch().await.unwrap();
+    // Collected as options so a NULL id cannot read back as a real id, and so
+    // a length mismatch fails here rather than silently comparing a prefix.
+    let ids = scanned["id"]
+        .as_primitive::<Int32Type>()
+        .iter()
+        .collect::<Vec<_>>();
+    let expected = expected_ids.iter().copied().map(Some).collect::<Vec<_>>();
+    assert_eq!(
+        ids, expected,
+        "predicate: {predicate}, use_scalar_index: {use_scalar_index}"
+    );
 }
 
 // Rebuild a batch using only columns present in the schema (drops _score from FTS results).

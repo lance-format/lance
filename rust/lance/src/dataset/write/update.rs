@@ -10,21 +10,21 @@ mod staging;
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use super::{
-    CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_with_file_row_counts,
+    CommitArtifacts, CommitBuilder, TargetBaseInfo, WriteParams, write_fragments_internal_impl,
 };
-use crate::dataset::blob::logical_blob_field;
+use crate::dataset::blob::{BlobPayloadInventory, logical_blob_field};
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
 };
 use crate::dataset::transaction::UpdateMode::RewriteRows;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
-use crate::dataset::utils::make_rowid_capture_stream;
+use crate::dataset::utils::capture_unordered_rowids;
 use crate::{Dataset, io::exec::Planner};
 use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, LargeListArray, ListArray, RecordBatch, StructArray,
-    new_null_array,
+    new_empty_array, new_null_array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::CastOptions;
@@ -33,12 +33,15 @@ use arrow_select::nullif::nullif;
 use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::ExprSchemable;
+use datafusion::logical_expr::{ColumnarValue, ExprSchemable};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
-use lance_arrow::FieldExt;
-use lance_arrow::json::{JsonArray, is_json_field};
+use lance_arrow::json::{
+    JsonArray, convert_json_columns, convert_lance_json_to_arrow, has_arrow_json_fields,
+    has_json_fields, is_arrow_json_field, is_json_field, lance_json_to_arrow_json, try_decode_json,
+};
+use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, FieldExt};
 use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
 use lance_core::datatypes::{
     Field as LanceField, Schema as LanceSchema, format_field_path_minimal,
@@ -122,6 +125,14 @@ impl UpdateBuilder {
         }
     }
 
+    pub(crate) fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
+    }
+
+    pub(crate) fn condition(&self) -> Option<&Expr> {
+        self.condition.as_ref()
+    }
+
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
         let extra_columns = ArrowSchema::new(vec![
             ROW_ID_FIELD.clone(),
@@ -187,6 +198,9 @@ impl UpdateBuilder {
     /// and `size`, in any order. `uri` is a string that must fall under a
     /// registered external base; `position` and `size` are integers selecting
     /// a byte range of that object. Any other struct is refused.
+    ///
+    /// A JSON column takes null, JSON text, or bytes that hold JSONB or JSON text.
+    /// The update fails on any other value. Cast a number to a string to store it.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -303,7 +317,12 @@ impl UpdateBuilder {
             retry_timeout: self.retry_timeout,
             write_version,
             carry_created_at: false,
+            fragments: None,
+            preserve_row_lineage: true,
+            write_deletions: true,
             deletion_options: DeletionWriteOptions::default(),
+            write_params: None,
+            target_bases_info: None,
             transaction_properties: self.transaction_properties,
         })
     }
@@ -344,6 +363,31 @@ impl UncommittedUpdate {
     /// Returns `true` when no rows matched the update.
     pub fn is_noop(&self) -> bool {
         self.deletions.is_empty() && self.new_fragments.is_empty()
+    }
+}
+
+/// Physical update outputs paired with non-fragment storage artifacts owned
+/// by this update execution.
+pub(in crate::dataset) struct ExecutedUpdate {
+    pub uncommitted: UncommittedUpdate,
+    pub blob_payloads: Option<BlobPayloadInventory>,
+    pub target_bases_info: Option<Vec<TargetBaseInfo>>,
+}
+
+impl ExecutedUpdate {
+    pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
+        let mut artifacts = CommitArtifacts::new()
+            .with_data_fragments(self.uncommitted.new_fragments.clone())
+            .with_target_bases(self.target_bases_info.clone())
+            .with_deletion_files(self.uncommitted.deletions.external_relative_paths());
+        if let Some(payloads) = self
+            .blob_payloads
+            .as_ref()
+            .filter(|payloads| !payloads.is_empty())
+        {
+            artifacts = artifacts.with_blob_payloads(Some(payloads.clone()));
+        }
+        artifacts
     }
 }
 
@@ -393,7 +437,7 @@ fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowD
         .map_err(|e| Error::internal(format!("Failed to encode carried created-at versions: {e}")))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdateJob {
     dataset: Arc<Dataset>,
     condition: Option<Expr>,
@@ -402,8 +446,33 @@ pub struct UpdateJob {
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
     carry_created_at: bool,
+    fragments: Option<Vec<Fragment>>,
+    preserve_row_lineage: bool,
+    write_deletions: bool,
     deletion_options: DeletionWriteOptions,
+    write_params: Option<WriteParams>,
+    target_bases_info: Option<Vec<TargetBaseInfo>>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+}
+
+impl std::fmt::Debug for UpdateJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateJob")
+            .field("condition", &self.condition)
+            .field("conflict_retries", &self.conflict_retries)
+            .field("retry_timeout", &self.retry_timeout)
+            .field("write_version", &self.write_version)
+            .field("carry_created_at", &self.carry_created_at)
+            .field("preserve_row_lineage", &self.preserve_row_lineage)
+            .field("write_deletions", &self.write_deletions)
+            .field("deletion_options", &self.deletion_options)
+            .field("write_params", &self.write_params)
+            .field(
+                "target_bases_count",
+                &self.target_bases_info.as_ref().map(Vec::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// An update planned against one dataset version, so a retry after a
@@ -615,6 +684,7 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
         .context(InvalidInputSnafu {})?;
 
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let declared = Field::from(field);
     let src_type = expr
         .get_type(&df_schema)
         .map_err(box_error)
@@ -622,12 +692,24 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
     // Cast expression to the column's data type if necessary. Blob v2 fields
     // take bytes or an external reference struct, which `apply_updates` lays
     // out in the logical layout.
-    let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
-        .data_type()
-        .clone();
+    let assigned = assignment_field(&declared, Some(&src_type), &field.name)?;
+    let dest_type = assigned.data_type().clone();
+    if has_json_fields(&assigned) {
+        // A `CASE` has the type of its first branch until optimization coerces all
+        // branches to one type, which is the type that is cast. Use it only for this
+        // check: coercion drops the markers of JSON fields.
+        let coerced_type = planner
+            .optimize_expr(expr.clone())
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?
+            .get_type(&df_schema)
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?;
+        check_json_source(&assigned, &coerced_type, &field.name)?;
+    }
     // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
     // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
-    let is_json_string = is_json_field(&Field::from(field))
+    let is_json_string = is_json_field(&declared)
         && matches!(
             &src_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -670,20 +752,53 @@ fn relax_nested_nullability(data_type: &DataType) -> DataType {
     }
 }
 
-/// Cast `values` assigned to `column` back to its `declared` type when they
-/// only differ because `UpdateBuilder::set` relaxed nested nullability. Arrow
-/// validates the result, so a null in a non-nullable nested field fails.
-fn restore_nested_nullability(
+/// The evaluator can relax nullability and discard item names/metadata from
+/// list literals. Restore the declared fields only when the storage types
+/// match; keep struct names and logical extension types significant.
+fn assignment_types_match(actual: &DataType, expected: &DataType) -> bool {
+    fn fields_match(actual: &Field, expected: &Field) -> bool {
+        let metadata = actual.metadata();
+        let declared = expected.metadata();
+        let extensions_match = metadata.get(ARROW_EXT_NAME_KEY) == declared.get(ARROW_EXT_NAME_KEY)
+            && metadata.get(ARROW_EXT_META_KEY) == declared.get(ARROW_EXT_META_KEY);
+        // Update planning deliberately keeps JSON text as strings. Attaching
+        // the Arrow JSON marker here only prepares those strings for validation
+        // and encoding, not for direct storage as Lance JSONB.
+        let json_text = is_arrow_json_field(expected)
+            && !metadata.contains_key(ARROW_EXT_NAME_KEY)
+            && !metadata.contains_key(ARROW_EXT_META_KEY);
+        (extensions_match || json_text)
+            && assignment_types_match(actual.data_type(), expected.data_type())
+    }
+    match (actual, expected) {
+        (DataType::List(actual), DataType::List(expected))
+        | (DataType::LargeList(actual), DataType::LargeList(expected)) => {
+            fields_match(actual, expected)
+        }
+        (DataType::FixedSizeList(actual, size), DataType::FixedSizeList(expected, len)) => {
+            size == len && fields_match(actual, expected)
+        }
+        (DataType::Struct(actual), DataType::Struct(expected)) => {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected).all(|(actual, expected)| {
+                    actual.name() == expected.name() && fields_match(actual, expected)
+                })
+        }
+        _ => actual == expected,
+    }
+}
+
+/// Restore nested field names, metadata and nullability. Arrow rechecks the
+/// nullability constraints when it rebuilds the nested array.
+fn restore_assignment_type(
     values: ArrayRef,
-    declared: &DataType,
+    expected: &DataType,
     column: &str,
 ) -> DFResult<ArrayRef> {
-    if values.data_type() == declared
-        || relax_nested_nullability(declared) != relax_nested_nullability(values.data_type())
-    {
+    if values.data_type() == expected || !assignment_types_match(values.data_type(), expected) {
         return Ok(values);
     }
-    arrow_cast::cast(values.as_ref(), declared).map_err(|error| {
+    arrow_cast::cast(values.as_ref(), expected).map_err(|error| {
         DataFusionError::ArrowError(
             Box::new(error),
             Some(format!("update for column '{column}'")),
@@ -691,10 +806,123 @@ fn restore_nested_nullability(
     })
 }
 
+/// Validate and encode JSON text inside assigned composite values before
+/// restoring the on-disk field type. Already-typed JSON values need no work.
+fn restore_assignment_values(
+    mut values: ArrayRef,
+    declared: &Field,
+    column: &str,
+) -> DFResult<ArrayRef> {
+    if values.data_type() == declared.data_type() {
+        return Ok(values);
+    }
+    if has_json_fields(declared) {
+        let field = assignment_field(declared, Some(values.data_type()), column)
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if has_arrow_json_fields(&field) {
+            let transport = field
+                .clone()
+                .with_data_type(relax_nested_nullability(field.data_type()))
+                .with_nullable(true);
+            values = restore_assignment_type(values, transport.data_type(), column)?;
+            let schema = Arc::new(ArrowSchema::new(vec![transport]));
+            let batch = RecordBatch::try_new(schema, vec![values])?;
+            let converted = convert_json_columns(&batch).map_err(|error| {
+                DataFusionError::ArrowError(
+                    Box::new(error),
+                    Some(format!("encode update for JSON in column '{column}'")),
+                )
+            })?;
+            values = converted.column(0).clone();
+        }
+    }
+    restore_assignment_type(values, declared.data_type(), column)
+}
+
+/// Fail for a value of `declared` that holds JSON a read could not decode. An
+/// expression does not say what its bytes hold, and one such value fails every
+/// read that includes its row.
+fn check_json_values(values: &ArrayRef, declared: &Field, column: &str) -> DFResult<()> {
+    if !has_json_fields(declared) || values.data_type() != declared.data_type() {
+        return Ok(());
+    }
+    let checked = if is_json_field(declared) {
+        values
+            .as_binary::<i64>()
+            .iter()
+            .flatten()
+            .try_for_each(|value| try_decode_json(value).map(|_| ()))
+    } else {
+        // The caller rejects nulls that the column does not allow.
+        let field = declared.clone().with_nullable(true);
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![values.clone()],
+        )
+        .and_then(|batch| convert_lance_json_to_arrow(&batch))
+        .map(|_| ())
+    };
+    checked.map_err(|error| {
+        DataFusionError::External(Box::new(Error::invalid_input(format!(
+            "Cannot update JSON in column '{column}' with a value that is not JSON: {error}"
+        ))))
+    })
+}
+
 impl UpdateJob {
     /// Configure how deletion artifacts for source fragments are written.
     pub fn with_deletion_options(mut self, deletion_options: DeletionWriteOptions) -> Self {
         self.deletion_options = deletion_options;
+        self
+    }
+
+    pub(in crate::dataset) fn with_fragments(mut self, fragments: Vec<Fragment>) -> Self {
+        self.fragments = Some(fragments);
+        self
+    }
+
+    pub(in crate::dataset) fn with_preserve_row_lineage(mut self, preserve: bool) -> Self {
+        self.preserve_row_lineage = preserve;
+        self
+    }
+
+    pub(in crate::dataset) fn write_version(&self) -> ConcreteFileVersion {
+        self.write_version
+    }
+
+    pub(in crate::dataset) fn fragment_copy(
+        dataset: Arc<Dataset>,
+        fragments: Vec<Fragment>,
+        write_version: ConcreteFileVersion,
+    ) -> Self {
+        Self {
+            dataset,
+            condition: None,
+            updates: Arc::new(HashMap::new()),
+            conflict_retries: 0,
+            retry_timeout: Duration::from_secs(0),
+            write_version,
+            carry_created_at: false,
+            fragments: Some(fragments),
+            preserve_row_lineage: true,
+            write_deletions: false,
+            deletion_options: DeletionWriteOptions::default(),
+            write_params: None,
+            target_bases_info: None,
+            transaction_properties: None,
+        }
+    }
+
+    pub(in crate::dataset) fn with_write_params(mut self, write_params: WriteParams) -> Self {
+        self.write_params = Some(write_params);
+        self
+    }
+
+    pub(in crate::dataset) fn with_target_bases(
+        mut self,
+        target_bases: Vec<TargetBaseInfo>,
+    ) -> Self {
+        self.target_bases_info = Some(target_bases);
         self
     }
 
@@ -707,7 +935,13 @@ impl UpdateJob {
             retry_timeout: self.retry_timeout,
         };
 
-        let result = Box::pin(execute_with_retry(self, dataset, config, &scope.stages())).await?;
+        let result = Box::pin(execute_with_retry(
+            UpdateRetryJob(self),
+            dataset,
+            config,
+            &scope.stages(),
+        ))
+        .await?;
         scope.finish();
         Ok(result)
     }
@@ -719,17 +953,24 @@ impl UpdateJob {
     /// `created_at_version_meta` even when row lineage stays inline, so
     /// action-based callers (such as staged transactions publishing via
     /// `AddFragment`) preserve original row creation versions.
-    pub async fn execute_uncommitted(mut self) -> Result<UncommittedUpdate> {
+    pub async fn execute_uncommitted(self) -> Result<UncommittedUpdate> {
+        let executed = self.execute_uncommitted_with_artifacts().await?;
+        Ok(executed.uncommitted)
+    }
+
+    pub(in crate::dataset) async fn execute_uncommitted_with_artifacts(
+        mut self,
+    ) -> Result<ExecutedUpdate> {
         let scope = OperationScope::start(ObservedOperation::Update, || None)?;
         let stage = scope.stages().start("execute");
         self.carry_created_at = true;
-        let uncommitted = self.execute_impl().await?;
+        let executed = self.execute_impl().await?;
         stage.complete();
         scope.finish();
-        Ok(uncommitted)
+        Ok(executed)
     }
 
-    async fn execute_impl(self) -> Result<UncommittedUpdate> {
+    pub(in crate::dataset) async fn execute_impl(self) -> Result<ExecutedUpdate> {
         let plan = UpdatePlan::try_new(&self.dataset, &self.updates)?;
         // Resolved before any IO, so a malformed budget fails the update
         // before it rewrites the rows rather than after. Only a table with
@@ -741,6 +982,9 @@ impl UpdateJob {
             None
         };
         let mut scanner = self.dataset.scan();
+        if let Some(fragments) = &self.fragments {
+            scanner.with_fragments(fragments.clone());
+        }
         let legacy_blob_ids = self
             .dataset
             .schema()
@@ -774,7 +1018,8 @@ impl UpdateJob {
             // their row ids spill the commit can no longer look them up. Elsewhere
             // the commit looks them up from the inline row ids, and reading them
             // would only build a column for every scanned row.
-            if self.dataset.manifest.uses_stable_row_ids()
+            if self.preserve_row_lineage
+                && self.dataset.manifest.uses_stable_row_ids()
                 && (spill_budget.is_some() || self.carry_created_at)
             {
                 projection
@@ -805,7 +1050,7 @@ impl UpdateJob {
             )?;
             (stream, CapturedUpdateRows::RowAddrs(rx))
         } else {
-            let (stream, rx) = make_rowid_capture_stream(
+            let (stream, rx) = capture_unordered_rowids(
                 from_datafusion_stream(stream),
                 self.dataset.manifest.uses_stable_row_ids(),
             )?;
@@ -870,10 +1115,8 @@ impl UpdateJob {
                     .then_some(column_idx)
             })
             .collect::<Vec<_>>();
-        let write_params = WriteParams {
-            allow_external_blob_outside_bases: has_blob_v2_columns,
-            ..Default::default()
-        };
+        let mut write_params = self.write_params.clone().unwrap_or_default();
+        write_params.allow_external_blob_outside_bases |= has_blob_v2_columns;
         let external_base_resolver = if updated_blob_column_indices.is_empty() {
             None
         } else {
@@ -923,15 +1166,22 @@ impl UpdateJob {
             });
         let stream = RecordBatchStreamAdapter::new(schema, stream);
 
-        let (mut new_fragments, _) = write_fragments_internal_with_file_row_counts(
+        let created_blob_payloads = Some(BlobPayloadInventory::default());
+        let (mut new_fragments, _) = write_fragments_internal_impl(
             self.write_version,
             Some(&self.dataset),
-            self.dataset.table_state.object_store.clone(),
+            self.dataset.table_state.storage.clone(),
             &self.dataset.table_state.base,
             self.dataset.schema().clone(),
             Box::pin(stream),
             write_params,
-            None, // TODO: support multiple bases for update
+            self.target_bases_info.clone(),
+            None,
+            None,
+            false,
+            false,
+            created_blob_payloads.clone(),
+            None,
             None,
         )
         .await?;
@@ -946,13 +1196,8 @@ impl UpdateJob {
                 let captured_addrs = match addr_rx.try_recv() {
                     Ok(captured) => captured,
                     Err(err) => {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
-                            &new_fragments,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(Error::internal(format!(
                             "Failed to receive row addresses: {}",
                             err
@@ -962,7 +1207,7 @@ impl UpdateJob {
                 let stage_result = async {
                     let (row_addrs, touched_fragment_ids) =
                         staging::resolve_captured_row_addrs(&captured_addrs, num_updated_rows)?;
-                    if row_addrs.is_empty() {
+                    if !self.preserve_row_lineage || row_addrs.is_empty() {
                         return Ok(row_addrs);
                     }
                     let include_created_at = spill_budget.is_some() || self.carry_created_at;
@@ -990,23 +1235,28 @@ impl UpdateJob {
                 match stage_result {
                     Ok(row_addrs) => row_addrs,
                     Err(e) => {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
-                            &new_fragments,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(e);
                     }
                 }
             }
             CapturedUpdateRows::RowIds(row_id_rx) => {
-                let removed_row_ids = row_id_rx.try_recv().map_err(|err| {
-                    Error::internal(format!("Failed to receive row ids: {}", err))
-                })?;
+                let removed_row_ids = match row_id_rx.try_recv() {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
+                        return Err(Error::internal(format!(
+                            "Failed to receive row ids: {}",
+                            err
+                        )));
+                    }
+                };
 
-                if let Some(row_id_sequence) = removed_row_ids.row_id_sequence() {
+                if self.preserve_row_lineage
+                    && let Some(row_id_sequence) = removed_row_ids.row_id_sequence()
+                {
                     let placed = self
                         .place_rewritten_lineage(
                             &mut new_fragments,
@@ -1016,35 +1266,71 @@ impl UpdateJob {
                         )
                         .await;
                     if let Err(e) = placed {
-                        cleanup_data_fragments(
-                            &self.dataset.table_state.object_store,
-                            &self.dataset.table_state.base,
-                            None,
-                            &new_fragments,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(e);
                     }
                 }
 
-                // Apply deletions
-                let row_id_index = get_row_id_index(&self.dataset).await?;
-                removed_row_ids
-                    .row_addrs(row_id_index.as_deref())?
-                    .into_owned()
+                if !self.write_deletions {
+                    roaring::RoaringTreemap::new()
+                } else {
+                    // Apply deletions
+                    let row_id_index = match get_row_id_index(&self.dataset).await {
+                        Ok(idx) => idx,
+                        Err(e) => {
+                            self.cleanup_uncommitted_artifacts(
+                                &new_fragments,
+                                &created_blob_payloads,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    };
+                    match removed_row_ids.row_addrs(row_id_index.as_deref()) {
+                        Ok(addrs) => addrs.into_owned(),
+                        Err(e) => {
+                            self.cleanup_uncommitted_artifacts(
+                                &new_fragments,
+                                &created_blob_payloads,
+                            )
+                            .await;
+                            return Err(e);
+                        }
+                    }
+                }
             }
         };
 
         let read_version = self.dataset.manifest.version;
 
         if row_addrs.is_empty() && new_fragments.is_empty() {
-            return Ok(UncommittedUpdate {
-                deletions: DeletionArtifacts::default(),
-                new_fragments,
-                affected_rows: RowAddrTreeMap::new(),
-                rows_updated: 0,
-                fields_for_preserving_frag_bitmap: Vec::new(),
-                read_version,
+            return Ok(ExecutedUpdate {
+                uncommitted: UncommittedUpdate {
+                    deletions: DeletionArtifacts::default(),
+                    new_fragments,
+                    affected_rows: RowAddrTreeMap::new(),
+                    rows_updated: 0,
+                    fields_for_preserving_frag_bitmap: Vec::new(),
+                    read_version,
+                },
+                blob_payloads: created_blob_payloads,
+                target_bases_info: self.target_bases_info,
+            });
+        }
+
+        if !self.write_deletions {
+            return Ok(ExecutedUpdate {
+                uncommitted: UncommittedUpdate {
+                    deletions: DeletionArtifacts::default(),
+                    new_fragments,
+                    affected_rows: RowAddrTreeMap::new(),
+                    rows_updated: num_updated_rows,
+                    fields_for_preserving_frag_bitmap: Vec::new(),
+                    read_version,
+                },
+                blob_payloads: created_blob_payloads,
+                target_bases_info: self.target_bases_info,
             });
         }
 
@@ -1057,13 +1343,8 @@ impl UpdateJob {
         {
             Ok(v) => v,
             Err(e) => {
-                cleanup_data_fragments(
-                    &self.dataset.table_state.object_store,
-                    &self.dataset.table_state.base,
-                    None,
-                    &new_fragments,
-                )
-                .await;
+                self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                    .await;
                 return Err(e);
             }
         };
@@ -1080,13 +1361,17 @@ impl UpdateJob {
             }
         }
 
-        Ok(UncommittedUpdate {
-            deletions,
-            new_fragments,
-            affected_rows,
-            rows_updated: num_updated_rows,
-            fields_for_preserving_frag_bitmap,
-            read_version,
+        Ok(ExecutedUpdate {
+            uncommitted: UncommittedUpdate {
+                deletions,
+                new_fragments,
+                affected_rows,
+                rows_updated: num_updated_rows,
+                fields_for_preserving_frag_bitmap,
+                read_version,
+            },
+            blob_payloads: created_blob_payloads,
+            target_bases_info: self.target_bases_info,
         })
     }
 
@@ -1160,15 +1445,16 @@ impl UpdateJob {
         Ok(())
     }
 
-    /// Commit `uncommitted` against `dataset` as an `Update` transaction.
+    /// Commit `executed` against `dataset` as an `Update` transaction.
     async fn commit_impl(
         &self,
         dataset: Arc<Dataset>,
-        uncommitted: UncommittedUpdate,
+        executed: ExecutedUpdate,
     ) -> Result<UpdateResult> {
+        let artifacts = executed.commit_artifacts();
+        let uncommitted = executed.uncommitted;
         let rows_updated = uncommitted.rows_updated;
         let affected_rows = uncommitted.affected_rows.clone();
-        let cleanup_fragments = uncommitted.new_fragments.clone();
         let Some(transaction) = build_update_transaction(
             uncommitted,
             dataset.table_view(),
@@ -1184,7 +1470,7 @@ impl UpdateJob {
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
-            .with_artifacts(CommitArtifacts::new().with_data_fragments(cleanup_fragments))
+            .with_artifacts(artifacts)
             .execute(transaction)
             .await?;
 
@@ -1235,11 +1521,17 @@ impl UpdateJob {
                             )
                         })?;
                         Arc::new(json_array.into_inner())
-                    } else if let Some(declared) = blob_columns.get(column) {
-                        map_blob_values(&new_values, declared, None, column)?
-                    } else if let Some(field) = output_field {
-                        restore_nested_nullability(new_values, field.data_type(), column)?
                     } else {
+                        let new_values = if let Some(declared) = blob_columns.get(column) {
+                            map_blob_values(&new_values, declared, None, column)?
+                        } else if let Some(field) = output_field {
+                            restore_assignment_values(new_values, field, column)?
+                        } else {
+                            new_values
+                        };
+                        if let Some(field) = output_field {
+                            check_json_values(&new_values, field, column)?;
+                        }
                         new_values
                     }
                 }
@@ -1276,22 +1568,42 @@ impl UpdateJob {
         }
         Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
     }
+
+    async fn cleanup_uncommitted_artifacts(
+        &self,
+        new_fragments: &[Fragment],
+        blob_payloads: &Option<BlobPayloadInventory>,
+    ) {
+        cleanup_data_fragments(
+            &self.dataset.table_state.storage,
+            &self.dataset.table_state.base,
+            self.target_bases_info.as_deref(),
+            new_fragments,
+        )
+        .await;
+        if let Some(blob_payloads) = blob_payloads {
+            blob_payloads.delete_all().await;
+        }
+    }
 }
 
-impl RetryExecutor<Dataset> for UpdateJob {
-    type Data = UncommittedUpdate;
+#[derive(Clone)]
+struct UpdateRetryJob(UpdateJob);
+
+impl RetryExecutor<Dataset> for UpdateRetryJob {
+    type Data = ExecutedUpdate;
     type Result = UpdateResult;
 
     async fn execute_impl(&self) -> Result<Self::Data> {
-        self.clone().execute_impl().await
+        self.0.clone().execute_impl().await
     }
 
     async fn commit(&self, dataset: Arc<Dataset>, data: Self::Data) -> Result<Self::Result> {
-        self.commit_impl(dataset, data).await
+        self.0.commit_impl(dataset, data).await
     }
 
     fn update_dataset(&mut self, dataset: Arc<Dataset>) {
-        self.dataset = dataset;
+        self.0.dataset = dataset;
     }
 }
 
@@ -1343,9 +1655,9 @@ fn assign_fields(
         .map(|(field, child)| {
             let field_path = format!("{path}.{}", format_field_path_minimal(&[field.name()]));
             let new_values = match assignments.get(field.name()) {
-                Some(Assignment::Value(expr)) => restore_nested_nullability(
+                Some(Assignment::Value(expr)) => restore_assignment_values(
                     expr.evaluate(batch)?.into_array(batch.num_rows())?,
-                    field.data_type(),
+                    field,
                     &field_path,
                 )?,
                 Some(Assignment::Fields(nested)) => {
@@ -1384,13 +1696,42 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
         };
         return Ok(Field::new(field.name(), data_type, field.is_nullable()));
     }
-    let child = |child: &Arc<Field>, source: Option<&DataType>| {
-        assignment_field(child, source, column).map(Arc::new)
+    let child = |child: &Arc<Field>, source: Option<&Field>| {
+        if is_json_field(child) {
+            match source {
+                Some(source) if is_json_field(source) => return Ok(child.clone()),
+                // Preserve text for the JSON encoder rather than letting
+                // DataFusion cast it to the large-binary storage type.
+                Some(source)
+                    if matches!(
+                        source.data_type(),
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) =>
+                {
+                    return Ok(Arc::new(
+                        lance_json_to_arrow_json(child).with_data_type(source.data_type().clone()),
+                    ));
+                }
+                None => return Ok(Arc::new(lance_json_to_arrow_json(child))),
+                Some(source) if source.data_type() == &DataType::Null => {
+                    return Ok(Arc::new(lance_json_to_arrow_json(child)));
+                }
+                Some(source) => {
+                    return Err(Error::invalid_input(format!(
+                        "Cannot assign {} to JSON field '{}' of column '{column}': \
+                         expected JSON text or a typed JSON value",
+                        source.data_type(),
+                        child.name()
+                    )));
+                }
+            }
+        }
+        assignment_field(child, source.map(Field::data_type), column).map(Arc::new)
     };
     let source_item = match source {
         Some(
             DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
-        ) => Some(item.data_type()),
+        ) => Some(item.as_ref()),
         _ => None,
     };
     let data_type = match field.data_type() {
@@ -1405,7 +1746,7 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
                     .map(|field| {
                         let source = source_children
                             .and_then(|source_children| source_children.find(field.name()))
-                            .map(|(_, source)| source.data_type());
+                            .map(|(_, source)| source.as_ref());
                         child(field, source)
                     })
                     .collect::<Result<_>>()?,
@@ -1416,6 +1757,69 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
         _ => return Ok(field.clone()),
     };
     Ok(field.clone().with_data_type(data_type))
+}
+
+/// Refuse a source type whose cast to `assigned` would store the raw bytes of a
+/// number in a JSON field. Arrow casts integers to `LargeBinary` but not to
+/// `BinaryView`, which takes the same text and bytes.
+fn check_json_source(assigned: &Field, source: &DataType, column: &str) -> Result<()> {
+    fn with_json_views(field: &Field) -> Field {
+        if is_json_field(field) {
+            return field.clone().with_data_type(DataType::BinaryView);
+        }
+        let child = |child: &FieldRef| Arc::new(with_json_views(child));
+        let data_type = match field.data_type() {
+            DataType::Struct(children) => DataType::Struct(children.iter().map(child).collect()),
+            DataType::List(item) => DataType::List(child(item)),
+            DataType::LargeList(item) => DataType::LargeList(child(item)),
+            DataType::FixedSizeList(item, size) => DataType::FixedSizeList(child(item), *size),
+            DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
+            _ => return field.clone(),
+        };
+        field.clone().with_data_type(data_type)
+    }
+    if !can_build_array(source) {
+        return Ok(());
+    }
+    // Run the cast of the update on no rows. `can_cast_types` is not enough: it can
+    // match the fields of a struct by position where the cast matches them by name.
+    let no_rows = ColumnarValue::Array(new_empty_array(source));
+    let casts_to = |field: &Field| {
+        let data_type = relax_nested_nullability(field.data_type());
+        no_rows.cast_to(&data_type, None).is_ok()
+    };
+    if casts_to(assigned) && !casts_to(&with_json_views(assigned)) {
+        return Err(Error::invalid_input(format!(
+            "Cannot assign {source} to column '{column}': JSON must be text, or bytes that \
+             hold JSON. Cast a number to a string first"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `new_empty_array` takes this type. It panics on types that no array can
+/// have but SQL can name, such as `Dictionary(Utf8, Int64)`. Their casts fail later.
+fn can_build_array(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(keys, values) => {
+            keys.is_dictionary_key_type() && can_build_array(values)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            run_ends.data_type().is_run_ends_type() && can_build_array(values.data_type())
+        }
+        DataType::Map(entries, _) => {
+            matches!(entries.data_type(), DataType::Struct(fields) if fields.len() == 2)
+                && can_build_array(entries.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().all(|f| can_build_array(f.data_type())),
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _) => can_build_array(item.data_type()),
+        DataType::Union(..) => false,
+        _ => true,
+    }
 }
 
 /// Refuse a struct assigned to the blob v2 field `blob` of `column` unless it
@@ -1621,25 +2025,28 @@ mod tests {
     use arrow_array::record_batch;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        Int32Array, Int64Array, RecordBatchIterator, StringArray, StructArray, UInt32Array,
+        Decimal128Array, FixedSizeListArray, Float64Array, Int32Array, Int64Array, MapArray,
+        RecordBatchIterator, StringArray, StructArray, TimestampMicrosecondArray, UInt32Array,
         UInt64Array,
     };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_cast::display::array_value_to_string;
     use arrow_schema::{Field, Schema as ArrowSchema};
     use arrow_select::concat::concat_batches;
     use futures::{TryStreamExt, future::try_join_all};
     use lance_arrow::ARROW_EXT_NAME_KEY;
-    use lance_arrow::json::{ARROW_JSON_EXT_NAME, is_arrow_json_field};
+    use lance_arrow::json::{ARROW_JSON_EXT_NAME, is_arrow_json_field, json_field};
     use lance_core::ROW_ID;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{Dimension, RowCount};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
+    use lance_io::utils::testing::DelayConfig;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
-    use object_store::throttle::ThrottleConfig;
     use rstest::rstest;
     use tokio::sync::Barrier;
 
@@ -1824,6 +2231,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_ifnull_on_large_unsigned_integers() {
+        let ids = UInt64Array::from(vec![
+            Some(1 << 24),
+            Some((1 << 24) + 1),
+            Some(u64::MAX >> 1),
+            None,
+        ]);
+        let batch = RecordBatch::try_from_iter([("id", Arc::new(ids) as ArrayRef)]).unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let mut dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("id", "ifnull(id, 0)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, (1 << 24) + 1, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+
+        dataset.delete("ifnull(id, 0) = 16777217").await.unwrap();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = UInt64Array::from(vec![1 << 24, u64::MAX >> 1, 0]);
+        assert_eq!(batch["id"].as_ref(), &expected);
+    }
+
+    #[tokio::test]
+    async fn test_ifnull_with_float_and_decimal() {
+        let values = Float64Array::from(vec![Some(1e-16), Some(0.125), None]);
+        let defaults = Decimal128Array::from(vec![Some(100), Some(200), Some(456)])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("v", Arc::new(values) as ArrayRef),
+            ("d", Arc::new(defaults) as ArrayRef),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("v", "ifnull(v, d)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let expected = Float64Array::from(vec![1e-16, 0.125, 4.56]);
+        assert_eq!(batch["v"].as_ref(), &expected);
+    }
+
+    #[tokio::test]
     async fn test_update_validation() {
         let (dataset, _test_dir) = make_test_dataset(LanceFileVersion::Legacy, false).await;
 
@@ -1966,6 +2438,97 @@ mod tests {
         assert_eq!(actual_batch, expected);
 
         assert_eq!(dataset.get_fragments().len(), 1);
+    }
+
+    /// `||` returns null for a null operand, but the result can still hold the bytes
+    /// of the other operand in that slot.
+    #[rstest]
+    #[tokio::test]
+    async fn test_update_concat_keeps_nulls(
+        #[values(LanceFileVersion::Legacy, LanceFileVersion::V2_0)] version: LanceFileVersion,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("name", Utf8, [Some("a"), None, Some("b"), None])
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("name", "name || '!'")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        let actual = updated.scan().try_into_batch().await.unwrap();
+        let expected = StringArray::from(vec![Some("a!"), None, Some("b!"), None]);
+        assert_eq!(actual["name"].as_string::<i32>(), &expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_update_with_partial_scalar_index(
+        #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)] version: LanceFileVersion,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let (dataset, _test_dir) = make_test_dataset(version, enable_stable_row_ids).await;
+        let mut dataset = dataset.as_ref().clone();
+        // The index leaves out the middle fragment, so the scan reads that one apart
+        // from its neighbours and the matched rows arrive out of address order.
+        let segment = dataset
+            .create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .fragments(vec![0, 2])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("id_idx", "id", vec![segment])
+            .await
+            .unwrap();
+
+        let result = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id >= 5")
+            .unwrap()
+            .set("name", "'bar' || cast(id as string)")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(result.rows_updated, 25);
+
+        let dataset = result.new_dataset;
+        dataset.validate().await.unwrap();
+        let batch = dataset.scan().try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int64Type>().values();
+        let names = batch["name"].as_string::<i32>();
+        let mut actual = ids
+            .iter()
+            .zip(names)
+            .map(|(id, name)| (*id, name.unwrap().to_string()))
+            .collect::<Vec<_>>();
+        actual.sort_unstable();
+        let expected = (0..30)
+            .map(|id| match id {
+                0..5 => (id, "foo".to_string()),
+                _ => (id, format!("bar{id}")),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
     }
 
     #[rstest]
@@ -2140,6 +2703,238 @@ mod tests {
         assert_eq!(filtered_batch["id"].as_primitive::<Int64Type>().value(0), 2);
     }
 
+    #[test]
+    fn test_check_json_source_skips_types_without_arrays() {
+        let source = "Dictionary(Utf8, Int64)".parse().unwrap();
+        check_json_source(&json_field("j", true), &source, "j").unwrap();
+    }
+
+    /// `expected` is the stored value of the first row, or part of the error.
+    #[rstest]
+    #[case::text_bytes("j", "X'7b226b223a20317d'", Ok(r#"{"k": 1}"#))]
+    #[case::jsonb("j", "j2", Ok(r#"{"n":1}"#))]
+    #[case::empty("j", "X''", Ok("null"))]
+    #[case::null("j", "NULL", Ok(""))]
+    #[case::null_bytes("j", "CAST(NULL AS BINARY)", Ok(""))]
+    #[case::number_as_text("j", "CAST(id AS STRING)", Ok("1"))]
+    #[case::dictionary("j", "arrow_cast('5', 'Dictionary(Int32, Utf8)')", Ok("5"))]
+    #[case::mixed_case("j", "CASE WHEN id = 1 THEN 5 ELSE '6' END", Ok("5"))]
+    #[case::list("l", "array_append(l, j2)", Ok(r#"[1, {"n":1}]"#))]
+    // The type of the first branch differs from the type of both.
+    #[case::list_or_stored("l", "CASE WHEN id > 0 THEN ['5'] ELSE l END", Ok("[5]"))]
+    #[case::list_number_as_text("l", "CASE WHEN id = 2 THEN [NULL] ELSE [5] END", Ok("[5]"))]
+    #[case::map("m", "map(['a'], [j2])", Ok(r#"{a: {"n":1}}"#))]
+    #[case::map_text("m", "map(['a'], ['5'])", Ok("{a: 5}"))]
+    #[case::map_of_lists("ml", "map(['a'], [named_struct('j', '5')])", Ok("{a: [{j: 5}]}"))]
+    #[case::map_reordered_struct_text(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', '32')])",
+        Ok("{a: {j: 32, n: 1}}")
+    )]
+    #[case::map_partial_positional_struct(
+        "ms",
+        "map(['a'], [named_struct('x', '1', 'j', 32)])",
+        Ok("{a: {j: 1, n: 32}}")
+    )]
+    #[case::list_partial_positional_struct(
+        "f",
+        "make_array(named_struct('x', '1', 'j', 32))",
+        Ok("[{j: 1, n: 32}]")
+    )]
+    #[case::bad_bytes("j", "X'6e6f74'", Err("is not JSON"))]
+    #[case::bad_bytes_in_one_row(
+        "j",
+        "CASE WHEN id = 2 THEN X'6e6f74' ELSE j END",
+        Err("is not JSON")
+    )]
+    #[case::bad_list(
+        "l",
+        "array_append(l, arrow_cast('not', 'LargeBinary'))",
+        Err("is not JSON")
+    )]
+    #[case::bad_map("m", "map(['a'], [X'6e6f74'])", Err("is not JSON"))]
+    #[case::bad_map_text("m", "map(['a'], ['not'])", Err("is not JSON"))]
+    #[case::bad_map_beside_blob(
+        "b",
+        "named_struct('blob', X'00', 'm', map(['a'], ['not']))",
+        Err("is not JSON")
+    )]
+    // The bytes of the integer 32 read as JSON null.
+    #[case::integer("j", "32", Err("Cast a number to a string first"))]
+    #[case::integer_column("j", "id", Err("Cast a number to a string first"))]
+    #[case::integer_in_one_row(
+        "j",
+        "CASE WHEN id = 1 THEN 5 END",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map_of_lists(
+        "ml",
+        "map(['a'], [named_struct('j', 32)])",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map_in_partial_struct(
+        "b",
+        "named_struct('m', map(['a'], [32]))",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map("m", "map(['a'], [32])", Err("Cast a number to a string first"))]
+    #[case::integer_map_after_null(
+        "m",
+        "CASE WHEN id = 1 THEN map(['a'], [NULL]) ELSE map(['a'], [32]) END",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_map(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', 32)])",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_fixed_size_list(
+        "f",
+        "named_struct('n', '1', 'j', 32)",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_dictionary(
+        "f",
+        r#"arrow_cast(named_struct('n', '1', 'j', 32), 'Dictionary(Int32, Struct("n": Utf8, "j": Int64))')"#,
+        Err("Cast a number to a string first")
+    )]
+    #[tokio::test]
+    async fn test_update_json_values(
+        #[case] column: &str,
+        #[case] value: &str,
+        #[case] expected: std::result::Result<&str, &str>,
+    ) {
+        let jsonb = |values: [&str; 2]| -> ArrayRef {
+            let values = JsonArray::try_from_iter(values.map(Some)).unwrap();
+            Arc::new(values.into_inner())
+        };
+        let list = ListArray::new(
+            Arc::new(json_field("item", true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            jsonb(["1", "2"]),
+            None,
+        );
+        let map = |value: Field, values: ArrayRef| {
+            let entries = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+                ),
+                (Arc::new(value), values),
+            ]);
+            MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([1, 1]),
+                entries,
+                None,
+                false,
+            )
+        };
+        let structs = StructArray::from(vec![(Arc::new(json_field("j", true)), jsonb(["1", "2"]))]);
+        let structs = ListArray::new(
+            Arc::new(Field::new("item", structs.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::new(structs),
+            None,
+        );
+        let map_of_lists = map(
+            Field::new("value", structs.data_type().clone(), true),
+            Arc::new(structs),
+        );
+        let named_structs: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(json_field("j", true)), jsonb(["1", "2"])),
+            (
+                Arc::new(Field::new("n", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["x", "y"])) as ArrayRef,
+            ),
+        ]));
+        let map_of_structs = map(
+            Field::new("value", named_structs.data_type().clone(), true),
+            named_structs.clone(),
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new("item", named_structs.data_type().clone(), true)),
+            1,
+            named_structs,
+            None,
+        );
+        let map = map(json_field("value", true), jsonb(["1", "2"]));
+        let mut blobs = crate::BlobArrayBuilder::new(2);
+        blobs.push_bytes(b"zero").unwrap();
+        blobs.push_bytes(b"one").unwrap();
+        let blob_and_map = StructArray::from(vec![
+            (
+                Arc::new(crate::blob_field("blob", true)),
+                blobs.finish().unwrap(),
+            ),
+            (
+                Arc::new(Field::new("m", map.data_type().clone(), true)),
+                Arc::new(map.clone()) as ArrayRef,
+            ),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            json_field("j", true),
+            json_field("j2", true),
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+            Field::new("ms", map_of_structs.data_type().clone(), true),
+            Field::new("ml", map_of_lists.data_type().clone(), true),
+            Field::new("f", fixed_size_list.data_type().clone(), true),
+            Field::new("b", blob_and_map.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                jsonb(["1", "2"]),
+                jsonb([r#"{"n":1}"#, r#"{"n":2}"#]),
+                Arc::new(list),
+                Arc::new(map),
+                Arc::new(map_of_structs),
+                Arc::new(map_of_lists),
+                Arc::new(fixed_size_list),
+                Arc::new(blob_and_map),
+            ],
+        )
+        .unwrap();
+        let test_dir = TempStrDir::default();
+        let params = WriteParams {
+            // Map columns need it.
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let batches = RecordBatchIterator::new([Ok(batch)], schema);
+        let dataset = Dataset::write(batches, &test_dir, Some(params))
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let result = async {
+            UpdateBuilder::new(Arc::new(dataset))
+                .set(column, value)?
+                .build()?
+                .execute()
+                .await
+        }
+        .await;
+
+        match expected {
+            Ok(expected) => {
+                let stored = result.unwrap().new_dataset.scan().try_into_batch().await;
+                let stored = array_value_to_string(&stored.unwrap()[column], 0).unwrap();
+                assert_eq!(stored, expected);
+            }
+            Err(expected) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+                assert!(error.to_string().contains(expected), "{error}");
+                let latest = Dataset::open(&test_dir).await.unwrap();
+                assert_eq!(latest.version().version, version);
+            }
+        }
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_update_concurrency(#[values(false, true)] enable_stable_row_ids: bool) {
@@ -2162,7 +2957,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -2172,8 +2967,8 @@ mod tests {
 
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -2193,8 +2988,8 @@ mod tests {
             let handle = tokio::task::spawn(async move {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
-                        store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                        store_params: Some(StorageParams {
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),
@@ -2228,7 +3023,7 @@ mod tests {
             .as_primitive::<UInt32Type>()
             .values()
             .iter()
-            .cloned()
+            .copied()
             .collect::<Vec<_>>();
         ids.sort();
         assert_eq!(ids, vec![0, 1, 2],);
@@ -2256,7 +3051,7 @@ mod tests {
 
         // Increase likelihood of contention by throttling the store
         let throttled = Arc::new(ThrottledStoreWrapper {
-            config: ThrottleConfig {
+            config: DelayConfig {
                 wait_list_per_call: Duration::from_millis(1),
                 wait_get_per_call: Duration::from_millis(1),
                 ..Default::default()
@@ -2266,8 +3061,8 @@ mod tests {
 
         let mut dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
-                store_params: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(throttled.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![throttled.clone()],
                     ..Default::default()
                 }),
                 session: Some(session.clone()),
@@ -2287,8 +3082,8 @@ mod tests {
             let handle = tokio::task::spawn(async move {
                 let dataset = DatasetBuilder::from_uri("memory://")
                     .with_read_params(ReadParams {
-                        store_options: Some(ObjectStoreParams {
-                            object_store_wrapper: Some(throttled_ref.clone()),
+                        store_params: Some(StorageParams {
+                            backend_wrappers: vec![throttled_ref.clone()],
                             ..Default::default()
                         }),
                         session: Some(session_ref.clone()),
@@ -2447,17 +3242,17 @@ mod tests {
             orig_row_ids
                 .values()
                 .iter()
-                .cloned()
+                .copied()
                 .collect::<HashSet<_>>(),
             updated_row_ids
                 .values()
                 .iter()
-                .cloned()
+                .copied()
                 .collect::<HashSet<_>>()
         );
         assert_eq!(
-            orig_ids.values().iter().cloned().collect::<HashSet<_>>(),
-            updated_ids.values().iter().cloned().collect::<HashSet<_>>()
+            orig_ids.values().iter().copied().collect::<HashSet<_>>(),
+            updated_ids.values().iter().copied().collect::<HashSet<_>>()
         );
 
         for i in 0..orig_row_ids.len() {
@@ -3122,7 +3917,7 @@ mod tests {
     #[tokio::test]
     async fn test_update_cleans_up_data_on_apply_deletions_failure() {
         use crate::utils::test::FailingProxyStore;
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
 
         let schema = Arc::new(ArrowSchema::new(vec![
             Field::new("id", DataType::Int64, false),
@@ -3168,8 +3963,8 @@ mod tests {
 
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -3225,7 +4020,8 @@ mod tests {
             .unwrap()
             .execute_impl()
             .await
-            .unwrap();
+            .unwrap()
+            .uncommitted;
 
         assert!(!update_data.new_fragments.is_empty());
         for fragment in &update_data.new_fragments {
@@ -3273,8 +4069,8 @@ mod tests {
         failing.fail_when("put_multipart", "/data/", "injected data write failure");
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4980,7 +5776,7 @@ mod tests {
         )
         .await
         .unwrap();
-        ds.table_state.object_store.io_stats_incremental();
+        ds.table_state.storage.io_stats_incremental();
         Arc::new(ds)
     }
 
@@ -5006,11 +5802,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.rows_updated, 32);
-        let read_bytes = ds
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_bytes;
+        let read_bytes = ds.table_state.storage.io_stats_incremental().read_bytes;
         assert_eq!(
             read_bytes >= MATCHED_PAYLOAD_BYTES,
             reads_payload,
@@ -5280,9 +6072,10 @@ mod tests {
     #[tokio::test]
     async fn test_update_execute_uncommitted_and_commit() {
         let batch = record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "y", "z"])).unwrap();
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
         let ds = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            "memory://",
+            dir.as_str(),
             None,
         )
         .await
@@ -5311,6 +6104,10 @@ mod tests {
             "staging an update must not publish before CommitBuilder::execute"
         );
 
+        let observer = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(observer.version_id(), initial_version);
+        assert_eq!(observer.scan().try_into_batch().await.unwrap(), batch);
+
         let affected_rows = uncommitted.affected_rows.clone();
         let tx = build_update_transaction(uncommitted, ds.table_view(), None)
             .unwrap()
@@ -5326,6 +6123,10 @@ mod tests {
         let mut scanner = committed.scan();
         scanner.scan_in_order(true);
         let actual = scanner.try_into_batch().await.unwrap();
+        assert_eq!(observer.scan().try_into_batch().await.unwrap(), batch);
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.version_id(), initial_version + 1);
+        assert_eq!(latest.scan().try_into_batch().await.unwrap(), actual);
         assert_eq!(
             actual,
             record_batch!(("a", Int32, [1, 2, 3]), ("b", Utf8, ["x", "w", "w"])).unwrap()
@@ -5402,6 +6203,10 @@ mod tests {
                     row_id_meta: fragment.row_id_meta,
                     last_updated_at_version_meta: fragment.last_updated_at_version_meta,
                     created_at_version_meta: fragment.created_at_version_meta,
+                    clustering_id: fragment
+                        .clustering_id
+                        .map(|id| Ref::Committed(u64::from(id))),
+                    metadata: Arc::new(fragment.metadata),
                     data_change: true,
                 },
             )));
@@ -5649,5 +6454,153 @@ mod tests {
             .unwrap()
             .expect("expected update transaction");
         assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
+    }
+
+    #[tokio::test]
+    async fn update_reclaims_managed_blob_payloads_on_confirmed_conflict() {
+        use arrow_array::LargeBinaryArray;
+        use lance_arrow::BLOB_META_KEY;
+
+        let dir = TempStrDir::default();
+        let blob_meta = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(blob_meta),
+        ]));
+        let make_batch = |id: i32, payload: &[u8]| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                    Arc::new(LargeBinaryArray::from(vec![Some(payload)])) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let committed_payload = vec![b'a'; 100 * 1024];
+        let ds = Dataset::write(
+            RecordBatchIterator::new([Ok(make_batch(1, &committed_payload))], schema.clone()),
+            dir.as_str(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let blobs_dir = std::path::Path::new(dir.as_str()).join("_blobs");
+        let committed_blobs: std::collections::BTreeSet<String> = std::fs::read_dir(&blobs_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(committed_blobs.len(), 1);
+
+        let ds = Arc::new(ds);
+        let large_hex_1 = format!("X'{}'", "aa".repeat(100 * 1024));
+        let executed = UpdateBuilder::new(ds.clone())
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &large_hex_1)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute_impl()
+            .await
+            .unwrap();
+        let artifacts = executed.commit_artifacts();
+        assert!(
+            artifacts
+                .blob_payloads
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+        );
+
+        // Force a confirmed NotPublished conflict on UpdateJob::execute by updating the same row concurrently.
+        let racer_hex = format!("X'{}'", "cc".repeat(100 * 1024));
+        UpdateBuilder::new(ds.clone())
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &racer_hex)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        let blobs_before_conflicting_update: std::collections::BTreeSet<String> =
+            std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(blobs_before_conflicting_update.len(), 3);
+
+        let large_hex_2 = format!("X'{}'", "bb".repeat(100 * 1024));
+        let err = UpdateBuilder::new(ds)
+            .update_where("id = 1")
+            .unwrap()
+            .set("blob", &large_hex_2)
+            .unwrap()
+            .conflict_retries(0)
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Too many concurrent writers")
+                || matches!(
+                    err,
+                    Error::CommitConflict { .. }
+                        | Error::RetryableCommitConflict { .. }
+                        | Error::IncompatibleTransaction { .. }
+                ),
+            "{err}"
+        );
+
+        let blobs_after_failed_update: std::collections::BTreeSet<String> =
+            std::fs::read_dir(&blobs_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            blobs_after_failed_update, blobs_before_conflicting_update,
+            "confirmed NotPublished conflict on UpdateJob must reclaim newly written managed blob payloads"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_fills_zoned_timestamp_from_utc_literal() {
+        let start = 1_704_110_400_000_000_i64; // 2024-01-01T12:00:00Z
+        let zoned = |values: Vec<Option<i64>>| {
+            Arc::new(TimestampMicrosecondArray::from(values).with_timezone("America/New_York"))
+                as ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([("ts", zoned(vec![Some(start + 1_000_000), None]))])
+                .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let literal = "TIMESTAMP '2024-01-01T12:00:00Z'";
+        let dataset = UpdateBuilder::new(Arc::new(dataset))
+            .set("ts", &format!("coalesce(ts, {literal})"))
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        let actual = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            &actual["ts"],
+            &zoned(vec![Some(start + 1_000_000), Some(start)])
+        );
+        let filter = format!("coalesce(ts > {literal}, FALSE)");
+        assert_eq!(dataset.count_rows(Some(filter)).await.unwrap(), 1);
     }
 }
