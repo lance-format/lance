@@ -4641,6 +4641,65 @@ async fn test_index_join_string_key(
     }
 }
 
+fn merge_keys(start: u32, rows: u64) -> impl RecordBatchReader + Send {
+    lance_datagen::gen_batch()
+        .col("id", array::step_custom::<UInt32Type>(start, 1))
+        .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
+}
+
+async fn indexed_key_table(uri: &str) -> Result<Dataset> {
+    let mut ds = Dataset::write(merge_keys(1, 2), uri, None).await?;
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await?;
+    Ok(ds)
+}
+
+#[tokio::test]
+async fn test_index_join_reports_uncovered_scan_io() -> Result<()> {
+    let mut ds = indexed_key_table("memory://").await?;
+    ds.append(merge_keys(3, 100_000), None).await?;
+
+    // Warm file metadata so the reference scan and the merge pay the same I/O.
+    let mut scan = ds.scan();
+    scan.with_fragments(vec![ds.fragments()[1].clone()])
+        .with_row_id()
+        .with_row_address();
+    scan.try_into_batch().await?;
+    let expected = Arc::new(std::sync::OnceLock::new());
+    let captured = expected.clone();
+    scan.scan_stats_callback(Arc::new(move |summary| {
+        captured
+            .set((summary.bytes_read, summary.iops, summary.requests))
+            .unwrap();
+    }))
+    .try_into_batch()
+    .await?;
+
+    // An empty source avoids index probes, leaving only the uncovered scan.
+    let source = RecordBatch::new_empty(Arc::new(ds.schema().into()));
+    let report = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])?
+        .when_matched(WhenMatched::UpdateAll)
+        .try_build()?
+        .analyze_plan_report_batches(vec![source])
+        .await?;
+    assert_eq!(report.joins[0].strategy, MergeInsertJoinStrategy::Index);
+    assert_eq!(report.target_rows_read, Some(100_000));
+    assert_eq!(report.fragments_read, Some(1));
+    let summary = report.execution.summary;
+    assert!(summary.bytes_read > 0 && summary.iops > 0 && summary.requests > 0);
+    assert_eq!(
+        (summary.bytes_read, summary.iops, summary.requests),
+        *expected.get().unwrap()
+    );
+    Ok(())
+}
+
 /// The index join answers matches from the index alone, so a merge into a
 /// fully indexed table reads none of the table's data files, and the
 /// structured analysis reports it as index use.

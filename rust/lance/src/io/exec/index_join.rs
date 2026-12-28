@@ -38,6 +38,8 @@ use lance_core::{
     datatypes::escape_field_path_for_project,
     utils::{address::RowAddress, deletion::DeletionVector},
 };
+use lance_index::metrics::MetricsCollector;
+use lance_io::scheduler::ScanStats;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
@@ -304,7 +306,7 @@ impl ExecutionPlan for IndexJoinExec {
             // Finish the uncovered scan before starting a source scan that
             // may compete for the same session's read budget.
             let mut prepared =
-                Prepared::load(&joiner.spec, &memory_pool, analysis, &metrics, partition).await?;
+                Prepared::load(&joiner, &memory_pool, analysis, &metrics, partition).await?;
             let mut input = input.execute(0, context)?;
             while let Some(batch) = input.try_next().await? {
                 joiner.join(batch, &mut prepared, &output).await?;
@@ -634,12 +636,13 @@ fn fixed_bytes(rows: usize) -> usize {
 
 impl Prepared {
     async fn load(
-        spec: &IndexJoinSpec,
+        joiner: &BatchJoiner,
         memory_pool: &Arc<dyn MemoryPool>,
         analysis: Option<Arc<AnalysisScope>>,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> DFResult<Self> {
+        let spec = &joiner.spec;
         let fragments = FragmentStates::new(spec.provider.dataset());
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
@@ -659,7 +662,24 @@ impl Prepared {
             let time =
                 MetricBuilder::new(metrics).subset_time("uncovered_map_build_time", partition);
             let _timer = time.timer();
-            let map = UncoveredRows::load(spec, memory_pool, analysis).await?;
+            let mut scanner = spec.uncovered_scanner()?;
+            if let Some(scope) = analysis {
+                let io = joiner.index_metrics.io_stats();
+                scanner.scan_stats_callback(Arc::new(move |summary| {
+                    scope.record_uncovered_reads(summary);
+                    if let Some(io) = &io {
+                        io.add_scan_stats(&ScanStats {
+                            bytes_read: summary.bytes_read as u64,
+                            iops: summary.iops as u64,
+                            requests: summary.requests as u64,
+                        });
+                    }
+                }));
+            }
+            let map = UncoveredRows::load(spec, memory_pool, scanner).await?;
+            // Publish the completed scan before a source error can skip the
+            // final flush. Both flushes report cumulative I/O.
+            joiner.index_metrics.flush_io();
             MetricBuilder::new(metrics)
                 .gauge("uncovered_map_bytes", partition)
                 .set(map.reservation.size());
@@ -747,7 +767,7 @@ impl UncoveredRows {
     async fn load(
         spec: &IndexJoinSpec,
         memory_pool: &Arc<dyn MemoryPool>,
-        analysis: Option<Arc<AnalysisScope>>,
+        scanner: Scanner,
     ) -> Result<Self> {
         let dataset = spec.provider.dataset();
         let column = &spec.key.column;
@@ -761,12 +781,6 @@ impl UncoveredRows {
             })?;
         let converter = RowConverter::new(vec![SortField::new(field.data_type())])?;
 
-        let mut scanner = spec.uncovered_scanner()?;
-        if let Some(scope) = analysis {
-            scanner.scan_stats_callback(Arc::new(move |summary| {
-                scope.record_uncovered_reads(summary)
-            }));
-        }
         let mut stream = scanner.try_into_stream().await?;
         // The manifest records how many rows there are, so everything but the
         // keys is reserved and allocated once, at its final size.
@@ -1523,7 +1537,7 @@ mod tests {
         assert_eq!(options.io_buffer_size_bytes, Some(1024 * 1024));
 
         let ctx = SessionContext::new().task_ctx();
-        let rows = UncoveredRows::load(&spec, ctx.memory_pool(), None)
+        let rows = UncoveredRows::load(&spec, ctx.memory_pool(), scanner)
             .await
             .unwrap();
         assert_eq!(rows.row_addrs.len() as u64, spec.uncovered_rows);
