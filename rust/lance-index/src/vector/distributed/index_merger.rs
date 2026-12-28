@@ -668,9 +668,36 @@ pub async fn ensure_segment_quantizer_models_match(
     reference_dir: &lance_io::storage::Path,
     candidate_dir: &lance_io::storage::Path,
 ) -> Result<()> {
-    let reference = read_segment_quantizer_models(storage, reference_dir).await?;
-    let candidate = read_segment_quantizer_models(storage, candidate_dir).await?;
-    ensure_quantizer_models_compatible(&reference, &candidate)
+    let reference = SegmentQuantizerModels::read(storage, reference_dir).await?;
+    let candidate = SegmentQuantizerModels::read(storage, candidate_dir).await?;
+    reference.ensure_compatible_with(&candidate)
+}
+
+/// A segment's durable quantizer models, decoded once.
+///
+/// Fencing many sources to one output would otherwise reopen and re-decode the
+/// output's metadata and global buffers (an RQ rotation matrix is `dim x dim`
+/// floats) for every source. Read the reference once and compare each candidate
+/// against it.
+pub struct SegmentQuantizerModels {
+    models: Vec<SegmentQuantizerModel>,
+}
+
+impl SegmentQuantizerModels {
+    /// Open a segment's auxiliary file and decode every durable model it carries.
+    pub async fn read(
+        storage: &lance_io::storage::Storage,
+        segment_dir: &lance_io::storage::Path,
+    ) -> Result<Self> {
+        Ok(Self {
+            models: read_segment_quantizer_models(storage, segment_dir).await?,
+        })
+    }
+
+    /// Prove this segment's models match the candidate's corresponding models.
+    pub fn ensure_compatible_with(&self, candidate: &Self) -> Result<()> {
+        ensure_quantizer_models_compatible(&self.models, &candidate.models)
+    }
 }
 
 /// Fence two segments to the same IVF centroid model.
