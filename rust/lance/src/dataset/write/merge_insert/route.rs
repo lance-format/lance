@@ -110,8 +110,8 @@ pub(super) enum EngineRoute {
 pub(super) enum PlanJoinStrategy {
     /// Let DataFusion choose the physical join algorithm.
     Default,
-    /// Probe the loaded scalar index.
-    Index,
+    /// Probe the loaded scalar index with the budget available at routing time.
+    Index { max_uncovered_map_bytes: u64 },
 }
 
 /// How the plan engine runs a merge.
@@ -194,7 +194,7 @@ pub(super) fn resolve_route(
     source: &Schema,
     target: &TargetFacts,
     shape: SourceShape,
-    can_join_index: bool,
+    join_strategy: PlanJoinStrategy,
 ) -> Result<MergeRoute> {
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
@@ -249,16 +249,14 @@ pub(super) fn resolve_route(
             .iter()
             .all(|key| target.indexed_keys.contains(key));
 
-    if (!probes_index || can_join_index) && shape != SourceShape::Unplannable {
+    if (!probes_index || matches!(join_strategy, PlanJoinStrategy::Index { .. }))
+        && shape != SourceShape::Unplannable
+    {
         return Ok(MergeRoute {
             shape,
             engine: EngineRoute::Plan(PlanRoute {
                 join_type: plan_join_type(params),
-                join_strategy: if can_join_index {
-                    PlanJoinStrategy::Index
-                } else {
-                    PlanJoinStrategy::Default
-                },
+                join_strategy,
                 write: plan_write(params, source, target.schema)?,
             }),
         });
@@ -830,7 +828,7 @@ mod tests {
             indexed_keys: indexed_keys.iter().map(|key| key.to_string()).collect(),
         };
         let shape = classify_source(params, source, &facts)?;
-        resolve_route(params, source, &facts, shape, false)
+        resolve_route(params, source, &facts, shape, PlanJoinStrategy::Default)
     }
 
     fn plan(join_type: JoinType, write: MergeInsertWriteStrategy) -> EngineRoute {
@@ -1073,13 +1071,16 @@ mod tests {
         };
         let shape = classify_source(&params, &source, &target).unwrap();
         assert!(may_join_index(&params, &shape, &target));
-        let route = resolve_route(&params, &source, &target, shape, true).unwrap();
+        let join_strategy = PlanJoinStrategy::Index {
+            max_uncovered_map_bytes: 1024,
+        };
+        let route = resolve_route(&params, &source, &target, shape, join_strategy).unwrap();
         assert_eq!(
             route.engine,
             EngineRoute::Plan(PlanRoute {
                 join_type: JoinType::Left,
                 write: MergeInsertWriteStrategy::RewriteRows,
-                join_strategy: PlanJoinStrategy::Index,
+                join_strategy,
             })
         );
     }

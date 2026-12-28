@@ -53,7 +53,10 @@ async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsert
 async fn test_index_join_route_rewrite(#[case] insert: bool, #[case] expected: JoinType) {
     let (job, source) = indexed_merge_job("customerId", "other", insert).await;
     let route = job.plan_route(&source.schema()).await.unwrap().unwrap();
-    assert_eq!(route.join_strategy, PlanJoinStrategy::Index);
+    assert!(matches!(
+        route.join_strategy,
+        PlanJoinStrategy::Index { .. }
+    ));
     assert_eq!(route.join_type, expected);
 
     let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();

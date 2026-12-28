@@ -4,7 +4,7 @@
 use super::*;
 use datafusion::execution::{
     disk_manager::{DiskManagerBuilder, DiskManagerMode},
-    memory_pool::{FairSpillPool, PeakRecordingPool},
+    memory_pool::{FairSpillPool, MemoryConsumer, PeakRecordingPool},
     runtime_env::RuntimeEnvBuilder,
 };
 use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
@@ -4989,8 +4989,8 @@ async fn test_index_join_declines_to_legacy_path(#[case] decline: IndexJoinDecli
     let unindexed: Option<i64> = match decline {
         // About 72 MB of map for the 50 MiB limit.
         IndexJoinDecline::TooManyUncoveredRows => Some(1_000_000),
-        // About 20 MB of map: under the limit, over the caller's 8 MiB pool.
-        IndexJoinDecline::SmallCallerPool => Some(300_000),
+        // Fits until a concurrent operation reserves the pool.
+        IndexJoinDecline::SmallCallerPool => Some(10),
         _ => None,
     };
     if let Some(unindexed) = unindexed {
@@ -5023,20 +5023,34 @@ async fn test_index_join_declines_to_legacy_path(#[case] decline: IndexJoinDecli
         }
         builder.try_build().unwrap()
     };
-    let error = merge().explain_plan(None, false).await.unwrap_err();
+    let job = merge();
+    let mut reservation = runtime
+        .as_ref()
+        .map(|runtime| MemoryConsumer::new("other operation").register(&runtime.memory_pool));
+    if let Some(reservation) = &mut reservation {
+        assert!(
+            job.explain_plan(None, false)
+                .await
+                .unwrap()
+                .contains("IndexJoin")
+        );
+        reservation.try_grow(8 * 1024 * 1024).unwrap();
+    }
+    let error = job.explain_plan(None, false).await.unwrap_err();
     assert!(
         matches!(&error, Error::NotSupported { source, .. } if source.to_string().contains("scalar-index execution path")),
         "{error:?}"
     );
 
+    drop(reservation);
     if unindexed.is_some() {
-        // 5 is indexed, 200,000 is not, and 2,000,000 is new.
+        // 5 is indexed, 15 is not, and 2,000,000 is new.
         let source = record_batch!(
-            ("id", Int64, [5, 200_000, 2_000_000]),
+            ("id", Int64, [5, 15, 2_000_000]),
             ("value", Int32, [-1, -1, -1])
         )
         .unwrap();
-        let (merged, stats) = merge()
+        let (merged, stats) = job
             .execute_reader(Box::new(RecordBatchIterator::new(
                 [Ok(source.clone())],
                 source.schema(),

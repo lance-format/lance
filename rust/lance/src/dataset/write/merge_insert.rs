@@ -641,7 +641,7 @@ pub struct MergeInsertJob {
     // merge it may send to the index join, and handed to the index join rule
     // so both decide from the same state. Cleared when a retry replaces the dataset.
     key_lookup_index:
-        tokio::sync::OnceCell<Option<(Arc<crate::datafusion::lookup_index::LookupIndex>, u64)>>,
+        tokio::sync::OnceCell<Option<Arc<crate::datafusion::lookup_index::LookupIndex>>>,
 }
 
 /// Build a merge insert operation.

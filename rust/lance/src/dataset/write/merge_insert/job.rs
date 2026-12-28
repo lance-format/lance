@@ -207,25 +207,34 @@ impl MergeInsertJob {
             indexed_keys: indexed_keys.iter().map(|(key, _)| key.clone()).collect(),
         };
         let shape = route::classify_source(&self.params, source_schema, &facts)?;
-        let can_join_index = if route::may_join_index(&self.params, &shape, &facts) {
+        let join_strategy = if route::may_join_index(&self.params, &shape, &facts) {
             let lookup = self
                 .key_lookup_index
                 .get_or_try_init(|| async {
                     Ok::<_, Error>(
                         load_lookup_index(&self.dataset, &self.params.on[0])
                             .await?
-                            .map(|key| (Arc::new(key), self.uncovered_map_limit())),
+                            .map(Arc::new),
                     )
                 })
                 .await?;
-            lookup
+            // A previous explain or analysis can have seen a different pool reservation.
+            let max_uncovered_map_bytes = self.uncovered_map_limit();
+            if lookup
                 .as_ref()
-                .is_some_and(|(key, limit)| index_join::serves_key(key, *limit))
+                .is_some_and(|key| index_join::serves_key(key, max_uncovered_map_bytes))
+            {
+                PlanJoinStrategy::Index {
+                    max_uncovered_map_bytes,
+                }
+            } else {
+                PlanJoinStrategy::Default
+            }
         } else {
-            false
+            PlanJoinStrategy::Default
         };
         let route =
-            route::resolve_route(&self.params, source_schema, &facts, shape, can_join_index)?;
+            route::resolve_route(&self.params, source_schema, &facts, shape, join_strategy)?;
         Ok((route, indexed_keys))
     }
 
@@ -1247,7 +1256,8 @@ impl MergeInsertJob {
         );
         // A paused one-shot source can hold the only read overdraft while
         // the index join waits for an uncovered scan or a cold index read.
-        let provider = if route.join_strategy == PlanJoinStrategy::Index
+        let use_index_join = matches!(route.join_strategy, PlanJoinStrategy::Index { .. });
+        let provider = if use_index_join
             && source_mode == SourceProviderMode::OneShot
             && self.dataset.session.read_budget().is_some()
         {
@@ -1317,7 +1327,7 @@ impl MergeInsertJob {
 
         let (budget, logical_plan, build_plan) = match build_side {
             // Index probes stream the source without building a hash table on either side.
-            _ if route.join_strategy == PlanJoinStrategy::Index => {
+            _ if use_index_join => {
                 let plan = self.merge_logical_plan(&inputs, &source_budget).await?;
                 (
                     source_budget,
@@ -1571,12 +1581,18 @@ impl MergeInsertJob {
             node: Arc::new(write_node),
         });
 
-        let session_state = if inputs.route.join_strategy == PlanJoinStrategy::Index {
-            let Some(Some((key, limit))) = self.key_lookup_index.get() else {
+        let session_state = if let PlanJoinStrategy::Index {
+            max_uncovered_map_bytes,
+        } = inputs.route.join_strategy
+        {
+            let Some(Some(key)) = self.key_lookup_index.get() else {
                 return Err(Error::internal("Missing lookup index for index join"));
             };
             SessionStateBuilder::new_from_existing(session_state)
-                .with_optimizer_rule(Arc::new(IndexJoinRule::new(key.clone(), *limit)))
+                .with_optimizer_rule(Arc::new(IndexJoinRule::new(
+                    key.clone(),
+                    max_uncovered_map_bytes,
+                )))
                 .build()
         } else {
             session_state
