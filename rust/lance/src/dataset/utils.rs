@@ -7,7 +7,7 @@ use arrow_schema::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datafusion::physical_plan::SendableRecordBatchStream as DataFusionRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter as DataFusionStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
-use lance_arrow::dictionary::trim_batch_dictionaries;
+use lance_arrow::dictionary::{DictionaryDeduplicator, holds_dictionary, trim_batch_dictionaries};
 use lance_arrow::json::{convert_lance_json_to_arrow, has_json_fields, lance_json_to_arrow_json};
 pub use lance_table_runtime::rowids::{CapturedRowIds, capture_unordered_rowids};
 pub use lance_table_runtime::write::SchemaAdapter;
@@ -28,8 +28,22 @@ fn requires_logical_conversion(schema: &ArrowSchemaRef) -> bool {
     schema.fields().iter().any(|field| has_json_fields(field))
 }
 
+/// Drop the dictionary entries that repeat another one, which older files store and which
+/// operators that combine batches, such as a sort, add.
+fn dedup_stream_dictionaries(stream: DataFusionRecordBatchStream) -> DataFusionRecordBatchStream {
+    let schema = stream.schema();
+    let mut fields = schema.fields().iter();
+    if !fields.any(|field| holds_dictionary(field.data_type())) {
+        return stream;
+    }
+    let mut dictionaries = DictionaryDeduplicator::default();
+    let deduplicated = stream.map_ok(move |batch| dictionaries.dedup_batch(batch));
+    Box::pin(DataFusionStreamAdapter::new(schema, deduplicated))
+}
+
 /// Convert a physical stream into a logical stream.
 pub fn to_logical_stream(stream: DataFusionRecordBatchStream) -> DataFusionRecordBatchStream {
+    let stream = dedup_stream_dictionaries(stream);
     if !requires_logical_conversion(&stream.schema()) {
         return stream;
     }

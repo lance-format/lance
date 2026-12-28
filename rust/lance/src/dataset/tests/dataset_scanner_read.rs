@@ -5465,3 +5465,185 @@ async fn test_scan_literal_column_names(#[values(false, true)] filtered: bool) {
     let actual = scanner.try_into_batch().await.unwrap();
     assert_eq!(actual, expected);
 }
+
+/// Rows `ids` with a city from `cities`, and a null city every seventh row.
+fn city_batch(ids: std::ops::Range<i32>, cities: &[&str]) -> RecordBatch {
+    let keys = ids
+        .clone()
+        .map(|id| (id % 7 != 6).then_some((id % cities.len() as i32) as i8))
+        .collect::<Int8Array>();
+    let cities = StringArray::from(cities.to_vec());
+    RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+        ),
+        (
+            "city",
+            Arc::new(DictionaryArray::new(keys, Arc::new(cities))) as ArrayRef,
+        ),
+    ])
+    .unwrap()
+}
+
+/// The rows of `batches`, which must all have a city column without a repeated category.
+fn unique_city_rows(batches: &[RecordBatch]) -> Vec<(i32, Option<String>)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let cities = batch["city"].as_dictionary::<arrow_array::types::Int8Type>();
+        let categories = cities.values().as_string::<i32>();
+        let distinct = categories.iter().collect::<BTreeSet<_>>();
+        assert_eq!(distinct.len(), categories.len(), "{categories:?}");
+        let cities = cities.downcast_dict::<StringArray>().unwrap();
+        rows.extend(
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(cities.into_iter().map(|city| city.map(str::to_string))),
+        );
+    }
+    rows
+}
+
+/// pandas refuses a categorical column that lists a category twice.
+#[rstest]
+#[tokio::test]
+async fn reads_list_each_dictionary_category_once(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+    #[values(
+        "scan",
+        "scan_to_batch",
+        "filter",
+        "take",
+        "take_unsorted",
+        "fragment_take",
+        "order_by",
+        "sql",
+        "compact",
+        "update"
+    )]
+    operation: &str,
+    // Whether a file already stores a repeated category, as older writers left it.
+    #[values(false, true)] stored_repeated: bool,
+) {
+    let batches = if stored_repeated {
+        // One batch is stored with the dictionary it comes with.
+        vec![city_batch(
+            0..300,
+            &["Austin", "Boston", "Boston", "Chicago"],
+        )]
+    } else {
+        vec![
+            city_batch(0..100, &["Austin", "Boston"]),
+            city_batch(100..200, &["Boston", "Chicago"]),
+            city_batch(200..300, &["Austin", "Chicago"]),
+        ]
+    };
+    let mut expected = batches
+        .iter()
+        .flat_map(|batch| {
+            let cities = arrow_cast::cast(&batch["city"], &DataType::Utf8).unwrap();
+            let cities = cities.as_string::<i32>();
+            (0..batch.num_rows())
+                .map(|row| {
+                    let id = batch["id"].as_primitive::<Int32Type>().value(row);
+                    let city = cities.is_valid(row).then(|| cities.value(row).to_string());
+                    (id, city)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    let uri = TempStrDir::default();
+    let mut dataset = None;
+    for batch in batches {
+        let schema = batch.schema();
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            data_storage_version: Some(version),
+            ..Default::default()
+        };
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        dataset = Some(
+            Dataset::write(reader, uri.as_str(), Some(params))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut dataset = dataset.unwrap();
+
+    if operation == "compact" {
+        compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        if !stored_repeated {
+            assert_eq!(dataset.get_fragments().len(), 1);
+        }
+    }
+    if operation == "update" {
+        dataset = UpdateBuilder::new(Arc::new(dataset))
+            .update_where("id >= 150")
+            .unwrap()
+            .set("id", "id + 1000")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        for (id, _) in &mut expected {
+            *id += if *id >= 150 { 1000 } else { 0 };
+        }
+    }
+
+    let mut scan = dataset.scan();
+    let actual = match operation {
+        "scan" | "compact" | "update" => {
+            let stream = scan.try_into_stream().await.unwrap();
+            stream.try_collect::<Vec<_>>().await.unwrap()
+        }
+        "scan_to_batch" => vec![scan.try_into_batch().await.unwrap()],
+        "filter" => {
+            expected.retain(|(id, _)| *id >= 50);
+            let stream = scan.filter("id >= 50").unwrap().try_into_stream().await;
+            stream.unwrap().try_collect::<Vec<_>>().await.unwrap()
+        }
+        "take" | "take_unsorted" => {
+            let mut rows = (0..300).step_by(3).collect::<Vec<u64>>();
+            if operation == "take_unsorted" {
+                rows.reverse();
+            }
+            expected = rows
+                .iter()
+                .map(|row| expected[*row as usize].clone())
+                .collect();
+            let schema = dataset.schema().clone();
+            vec![dataset.take(&rows, schema).await.unwrap()]
+        }
+        "fragment_take" => {
+            let fragment = &dataset.get_fragments()[0];
+            expected = [3, 0, 5].map(|row| expected[row].clone()).to_vec();
+            vec![fragment.take(&[3, 0, 5], dataset.schema()).await.unwrap()]
+        }
+        "order_by" => {
+            expected.reverse();
+            let order = ColumnOrdering::desc_nulls_last("id".to_string());
+            let stream = scan.order_by(Some(vec![order])).unwrap().try_into_stream();
+            stream.await.unwrap().try_collect::<Vec<_>>().await.unwrap()
+        }
+        "sql" => {
+            expected.reverse();
+            let query = "SELECT id, city FROM dataset ORDER BY id DESC";
+            let query = dataset.sql(query).build().await.unwrap();
+            query.into_batch_records().await.unwrap()
+        }
+        other => unreachable!("{other}"),
+    };
+    assert_eq!(unique_city_rows(&actual), expected);
+}

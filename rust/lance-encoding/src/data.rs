@@ -35,7 +35,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
 use lance_arrow::DataTypeExt;
-use lance_arrow::dictionary::addressable_dictionary_values;
+use lance_arrow::dictionary::{DictionaryDeduplicator, addressable_dictionary_values};
 
 use lance_core::{Error, Result};
 
@@ -2819,13 +2819,14 @@ fn concat_dict_arrays(arrays: &[ArrayRef]) -> ArrayRef {
     // many entries as there are rows or more than the keys can address.  Arrays that each
     // carry their own copy of the same values, as the write queue's copies of one input do,
     // would repeat them once per array, yet only need their keys concatenated.
-    if !shares_one_dictionary(&array_refs)
-        && let Some(concatenated) = concat_keys_of_equal_dictionaries(&array_refs)
-    {
+    let is_shared = shares_one_dictionary(&array_refs);
+    if !is_shared && let Some(concatenated) = concat_keys_of_equal_dictionaries(&array_refs) {
         return concatenated;
     }
     match arrow_select::concat::concat(&array_refs) {
-        Ok(array) => array,
+        Ok(array) if is_shared => array,
+        // Values that several of the dictionaries hold are now listed once for each.
+        Ok(array) => DictionaryDeduplicator::default().dedup_array(&array),
         Err(arrow_schema::ArrowError::DictionaryKeyOverflowError) => {
             // Arrow's concat merges dictionaries with a lossy, fixed-size
             // interner.  Hash collisions can inflate the merged dictionary
@@ -3867,19 +3868,16 @@ mod tests {
         assert_eq!(indices.num_values, 5);
         assert_eq!(
             indices.data,
-            // You might expect 0, 0, 1, 1, 2 but it seems that arrow's dictionary concat does
-            // not actually collapse dictionaries.  This is an arrow problem however, and we don't
-            // need to fix it here.
-            LanceBuffer::reinterpret_vec::<i8>(vec![0, 0, 1, 2, 3])
+            LanceBuffer::reinterpret_vec::<i8>(vec![0, 0, 1, 1, 2])
         );
 
         let items = data.dictionary.as_variable_width().unwrap();
         assert_eq!(items.bits_per_offset, 32);
-        assert_eq!(items.num_values, 4);
-        assert_eq!(items.data, LanceBuffer::copy_slice(b"abbc"));
+        assert_eq!(items.num_values, 3);
+        assert_eq!(items.data, LanceBuffer::copy_slice(b"abc"));
         assert_eq!(
             items.offsets,
-            LanceBuffer::reinterpret_vec(vec![0, 1, 2, 3, 4],)
+            LanceBuffer::reinterpret_vec(vec![0, 1, 2, 3])
         );
     }
 

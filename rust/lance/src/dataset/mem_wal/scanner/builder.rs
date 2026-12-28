@@ -1005,7 +1005,7 @@ impl LsmScanner {
         }
 
         let schema = batches[0].schema();
-        arrow_select::concat::concat_batches(&schema, &batches)
+        lance_arrow::dictionary::concat_batches(&schema, &batches)
             .map_err(|e| Error::io(format!("Failed to concatenate batches: {}", e)))
     }
 

@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use arrow_array::{RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::Schema as ArrowSchema;
-use arrow_select::concat::concat_batches;
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, join, stream};
 use lance_arrow::SchemaExt;
+use lance_arrow::dictionary::concat_batches;
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::io_stats::IoStatsRecorder;
