@@ -175,6 +175,26 @@ pub(crate) fn overlay_stale_coverage(dataset: &Dataset, segment: &IndexMetadata)
     coverage - fresh
 }
 
+/// Whether a scalar merge still has to catch `segment` up with overlays it masks.
+///
+/// Without stable row ids a compaction keeps an overlay newer than a segment on
+/// the rewritten fragment instead of withdrawing the fragment, so the merge
+/// that re-reads the overlaid rows is how the segment catches up. Only a
+/// remapping merge re-reads them; full-text and vector segments catch up
+/// through their own coverage.
+pub(crate) fn scalar_overlay_catch_up_pending(dataset: &Dataset, segment: &IndexMetadata) -> bool {
+    !dataset.manifest.uses_stable_row_ids()
+        && !segment_has_inverted_details(segment)
+        && !segment_may_be_vector(segment)
+        && segment.index_details.as_ref().is_some_and(|details| {
+            IndexDetails(details.clone())
+                .get_plugin()
+                .and_then(|plugin| plugin.can_remap(details.as_ref()))
+                .unwrap_or(false)
+        })
+        && !overlay_stale_coverage(dataset, segment).is_empty()
+}
+
 /// A vector search can try legacy segments without type details.
 pub(crate) fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
     segment.index_details.is_none() || segment_has_vector_details(segment)

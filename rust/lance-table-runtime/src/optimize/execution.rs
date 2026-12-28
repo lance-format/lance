@@ -21,7 +21,7 @@ use super::planning::{
     CompactionTaskKind, TaskData, needs_row_addrs, validate_rewrite_output_base,
 };
 use super::reader::{RewriteReader, prepare_reader};
-use super::{CompactionHooks, repack};
+use super::{CompactionHooks, carry, repack};
 use crate::Table;
 use crate::blob::{BlobPayloadInventory, BlobV2BatchRewritePlan, SidecarRewrite};
 use crate::commit::migrate_fragments;
@@ -669,6 +669,7 @@ pub(crate) async fn rewrite_files_with_policy(
     // num deletions recorded. If that's the case, we need to grab and set that
     // information.
     let fragments = migrate_fragments(dataset, &task.fragments, recompute_stats).await?;
+    let carry_segments = carry::carry_segments(dataset, &fragments, hooks).await?;
     let num_rows = fragments
         .iter()
         .map(|f| f.physical_rows.unwrap() as u64)
@@ -1010,6 +1011,9 @@ pub(crate) async fn rewrite_files_with_policy(
     // Wrap in an async block so `?` returns into `row_addrs_result` and we can
     // run cleanup before propagating the error.
     let row_addrs_result: Result<Option<Vec<u8>>> = async {
+        if let Some(segments) = &carry_segments {
+            carry::carry_overlays(dataset, &fragments, &mut new_fragments, segments).await?;
+        }
         if uses_stable_row_ids {
             log::info!("Compaction task {}: rechunking stable row ids", task_id);
             match lineage_plan {

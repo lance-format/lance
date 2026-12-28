@@ -90,6 +90,7 @@ fn merge_candidate_byte_threshold(
         physical_rows: 10,
         num_deletions: 0,
         sidecar_bytes: 0,
+        overlays_kept_by_rewrite: 0,
     };
     assert_eq!(
         planner

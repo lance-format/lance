@@ -4,6 +4,7 @@
 //! Compaction tests for the overlays contract area.
 
 use super::*;
+use lance_index::optimize::OptimizeOptions;
 use lance_table_runtime::frag_reuse::normalize_source_fragments;
 
 #[rstest]
@@ -217,12 +218,27 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
         defer_index_remap,
         ..overlay_only_options(2)
     };
+    // Every overlay is newer than the val index, which still serves fragment 0:
+    // a rewrite would carry all three back, so the trigger waits for the index
+    // to catch up instead of withdrawing it from the fragment.
+    let version = dataset.version().version;
+    compact_files(&mut dataset, options.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.version().version, version);
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
     compact_files(&mut dataset, options, None).await.unwrap();
+    assert!(
+        dataset
+            .get_fragments()
+            .iter()
+            .all(|fragment| fragment.metadata().overlays.is_empty())
+    );
 
-    // The stale val index no longer covers the compacted fragment, so its
-    // rows fall back to a flat scan instead of serving stale values. A
-    // deferred remap leaves the old fragment id in the bitmap for the
-    // reuse index to translate later, so it must be gone too.
+    // The caught-up val index keeps covering the compacted fragment.
     let indices = dataset.load_indices().await.unwrap();
     let val_index = indices
         .iter()
@@ -235,16 +251,12 @@ async fn test_overlay_compaction_reconciles_stale_index(#[case] defer_index_rema
         .find(|id| *id != 1)
         .unwrap();
     assert!(
-        !val_index
+        val_index
             .fragment_bitmap
             .as_ref()
             .unwrap()
             .contains(compacted_id),
-        "stale index must drop the compacted fragment from its coverage"
-    );
-    assert!(
-        !val_index.fragment_bitmap.as_ref().unwrap().contains(0),
-        "stale index must drop the source fragment from its coverage"
+        "the caught-up index must keep covering the compacted fragment"
     );
 
     // The indexed query is correct: the materialized value is found and the

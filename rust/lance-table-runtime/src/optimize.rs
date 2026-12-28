@@ -26,6 +26,7 @@ mod binary_copy;
 pub(crate) mod budget;
 #[cfg(test)]
 mod budget_tests;
+mod carry;
 mod column_layout;
 #[doc(hidden)]
 pub mod commit;

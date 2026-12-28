@@ -151,10 +151,11 @@ use super::provenance::{
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, needs_deletion_cleanup,
-    overlay_stale_coverage, rebuild_changes_index_version, segment_has_bloomfilter_details,
-    segment_has_inverted_details, segment_has_label_list_details, segment_has_merge_primitive,
-    segment_has_minhashlsh_details, segment_has_vector_details, segment_has_zonemap_details,
-    segment_is_behind, unsupported_index_version, validate_segment_metadata,
+    overlay_stale_coverage, rebuild_changes_index_version, scalar_overlay_catch_up_pending,
+    segment_has_bloomfilter_details, segment_has_inverted_details, segment_has_label_list_details,
+    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
+    segment_has_zonemap_details, segment_is_behind, unsupported_index_version,
+    validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -306,13 +307,17 @@ pub(crate) fn optimizable_indices<'a>(
                 && deltas
                     .iter()
                     .any(|index| plain_fts_coverage_requires_verification(index)))
-            // Without stable row ids, an FTS segment that still claims a
-            // fragment with a newer overlay on its field has rows to index.
+            // Without stable row ids, an FTS or remapping scalar segment that
+            // still claims a fragment with a newer overlay on its field has
+            // rows to index.
             && !(!dataset.manifest.uses_stable_row_ids()
                 && deltas.iter().any(|index| {
                     segment_has_inverted_details(index)
                         && !overlay_stale_coverage(dataset, index).is_empty()
                 }))
+            && !deltas
+                .iter()
+                .any(|index| scalar_overlay_catch_up_pending(dataset, index))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;
@@ -5093,11 +5098,15 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
+        // The committed value segments predate the overlay and keep serving the
+        // compacted rows, so the rewrite carries the overlay along.
+        assert_eq!(
             current
                 .fragments()
                 .iter()
-                .all(|fragment| fragment.overlays.is_empty())
+                .map(|fragment| fragment.overlays.len())
+                .collect::<Vec<_>>(),
+            vec![1]
         );
         let mut destination = RoaringBitmap::from_iter([0, 1]);
         current

@@ -10,7 +10,9 @@
 //! returns stale rows from the index -- so each rule here is paired with a test.
 
 use crate::format::clustering::ChangedReferences;
-use crate::format::overlay::staleness::{collect_overlay_stale_frags, field_affects_index};
+use crate::format::overlay::staleness::{
+    carried_overlay_fields, collect_overlay_stale_frags, field_affects_index,
+};
 use crate::format::{Fragment, IndexMetadata};
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::system_index::frag_reuse::lineage::TaggedLineage;
@@ -697,19 +699,25 @@ impl Transaction {
     /// Both the old and the new ids are dropped: an eager remap has already
     /// moved the bitmap to the new ids, while a deferred remap leaves the old
     /// ids for the fragment reuse index to translate at load time.
+    ///
+    /// An overlay field the rewrite re-attached to the new fragments, at the
+    /// same `committed_version`, still marks its rows stale there, so it does
+    /// not count.
     pub(super) fn prune_overlay_stale_fields_from_indices(
         indices: &mut [IndexMetadata],
         groups: &[RewriteGroup],
         schema: &Schema,
     ) {
         for group in groups {
-            // field id -> newest overlay committed_version supplying that field
+            let carried = carried_overlay_fields(&group.new_fragments);
+            // field id -> newest uncarried overlay committed_version supplying that field
             let mut overlaid_field_versions: HashMap<i32, u64> = HashMap::new();
             for old_frag in &group.old_fragments {
                 for overlay in &old_frag.overlays {
                     for &field_id in overlay.data_file.fields.iter() {
-                        if field_id < 0 {
-                            // Tombstoned (obsolete) overlay field: supplies nothing.
+                        // A tombstoned (obsolete) field supplies nothing.
+                        if field_id < 0 || carried.contains(&(overlay.committed_version, field_id))
+                        {
                             continue;
                         }
                         let entry = overlaid_field_versions.entry(field_id).or_insert(0);
@@ -2201,6 +2209,43 @@ mod tests {
             indices[3].fragment_bitmap.as_ref().unwrap().is_empty(),
             "stale index must drop the old fragment when the remap is deferred"
         );
+
+        // The rewrite re-attached the v5 overlay to fragment 7: it keeps
+        // marking those rows stale, so no index loses the fragment. A carried
+        // overlay at another version does not stand in for it.
+        for (carried_version, keeps) in [(5, true), (6, false)] {
+            let mut new_frag = Fragment::new(7);
+            new_frag.overlays = vec![overlay_with_field(1, carried_version)];
+            let groups = vec![RewriteGroup {
+                old_fragments: groups[0].old_fragments.clone(),
+                new_fragments: vec![new_frag],
+            }];
+            let mut indices = vec![
+                create_test_index("stale", 1, 2, covering(), false),
+                create_test_index(
+                    "deferred",
+                    1,
+                    2,
+                    Some(RoaringBitmap::from_iter([0u32])),
+                    false,
+                ),
+            ];
+            Transaction::prune_overlay_stale_fields_from_indices(
+                &mut indices,
+                &groups,
+                &create_test_schema(&[1, 2]),
+            );
+            assert_eq!(
+                indices[0].fragment_bitmap.as_ref().unwrap().contains(7),
+                keeps,
+                "carried at v{carried_version}"
+            );
+            assert_eq!(
+                indices[1].fragment_bitmap.as_ref().unwrap().contains(0),
+                keeps,
+                "carried at v{carried_version}"
+            );
+        }
     }
 
     /// `s: struct<x: int32, y: int32>, b: int32`, ids assigned pre-order:

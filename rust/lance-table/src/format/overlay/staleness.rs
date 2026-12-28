@@ -12,7 +12,7 @@
 //! overlay coverage bitmaps, the overlay `committed_version`, and the indexed field
 //! ids — so it lives here rather than in the read path that consumes it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lance_core::Result;
 use lance_core::datatypes::Schema;
@@ -197,6 +197,68 @@ pub fn remove_overlay_stale_frags(
             coverage.remove(fragment.id as u32);
         }
     }
+}
+
+/// The overlays of `fragment` that a rewrite folding them into new base data
+/// must also re-attach to the rewritten rows, each with the fields to carry.
+///
+/// A field is carried when one of `segments` covers the fragment, predates the
+/// overlay and depends on the field: that segment keeps serving the rewritten
+/// rows, and only a newer overlay still marks those rows stale for it.
+/// `segments` are the user index segments, with coverage in the fragment's id
+/// space.
+pub fn overlay_fields_to_carry<'a>(
+    fragment: &'a Fragment,
+    segments: &[&IndexMetadata],
+    schema: &Schema,
+) -> Vec<(&'a DataOverlayFile, Vec<i32>)> {
+    let frag_id = fragment.id as u32;
+    let covering = segments
+        .iter()
+        .filter(|segment| covers_fragment(segment.fragment_bitmap.as_ref(), frag_id))
+        .map(|segment| (segment.dataset_version, segment.dependency_fields()))
+        .collect::<Vec<_>>();
+    if covering.is_empty() {
+        return Vec::new();
+    }
+    fragment
+        .overlays
+        .iter()
+        .filter_map(|overlay| {
+            let fields = overlay
+                .data_file
+                .fields
+                .iter()
+                .copied()
+                .filter(|&field_id| {
+                    field_id >= 0
+                        && covering.iter().any(|(version, fields)| {
+                            overlay.committed_version > *version
+                                && field_affects_index(field_id, fields, schema)
+                        })
+                })
+                .collect::<Vec<_>>();
+            (!fields.is_empty()).then_some((overlay, fields))
+        })
+        .collect()
+}
+
+/// The `(committed_version, field id)` pairs a rewrite re-attached to its
+/// `new_fragments`. An overlay field folded into the rewrite and re-attached
+/// at the same `committed_version` still marks its rows stale on the new
+/// fragment, so the fold leaves nothing unmasked for it.
+pub fn carried_overlay_fields(new_fragments: &[Fragment]) -> HashSet<(u64, i32)> {
+    new_fragments
+        .iter()
+        .flat_map(|fragment| fragment.overlays.iter())
+        .flat_map(|overlay| {
+            overlay
+                .data_file
+                .fields
+                .iter()
+                .map(move |&field_id| (overlay.committed_version, field_id))
+        })
+        .collect()
 }
 
 #[cfg(test)]

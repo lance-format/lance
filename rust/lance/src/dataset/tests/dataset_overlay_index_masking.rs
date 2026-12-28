@@ -13,7 +13,7 @@ use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+    ArrayRef, Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use chrono::DateTime;
@@ -54,6 +54,7 @@ use crate::dataset::{
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
+use crate::index::segment::overlay_stale_coverage;
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::io::exec::filtered_read::FilteredReadExec;
@@ -1651,20 +1652,27 @@ async fn test_vector_overlay_fragment_search(
         )
         .await
         .unwrap();
-        assert_eq!(metrics.fragments_removed, 1);
-        let compacted = dataset.fragments().iter().find(|f| f.id > 2).unwrap();
-        assert!(compacted.overlays.is_empty());
-        let indices = dataset.load_indices().await.unwrap();
-        assert!(
-            indices
-                .iter()
-                .filter(|index| index.fields == vec![1])
-                .all(|index| !index
-                    .fragment_bitmap
-                    .as_ref()
-                    .unwrap()
-                    .contains(compacted.id as u32))
-        );
+        if stable_row_ids {
+            assert_eq!(metrics.fragments_removed, 1);
+            let compacted = dataset.fragments().iter().find(|f| f.id > 2).unwrap();
+            assert!(compacted.overlays.is_empty());
+            let indices = dataset.load_indices().await.unwrap();
+            assert!(
+                indices
+                    .iter()
+                    .filter(|index| index.fields == vec![1])
+                    .all(|index| !index
+                        .fragment_bitmap
+                        .as_ref()
+                        .unwrap()
+                        .contains(compacted.id as u32))
+            );
+        } else {
+            // Every overlay of fragment 1 is newer than the index, which still serves it:
+            // a rewrite would carry them all back, so overlays alone do not trigger one.
+            assert_eq!(metrics.fragments_removed, 0);
+            assert_only_carried_overlays_remain(&dataset).await;
+        }
     }
     let fragments: Vec<_> = dataset
         .fragments()
@@ -2108,8 +2116,9 @@ async fn test_update_nonindexed_column_preserves_overlay_masking(
     dataset.delete("id = 2").await.unwrap();
     assert_ids_match_oracle(&dataset, "age = 10 OR age = 20", &[]).await;
     assert_ids_match_oracle(&dataset, "age = 999", &[100]).await;
-    // Once compaction materializes the overlays, coverage must remain honest
-    // without the overlay metadata that previously masked the stale entry.
+    // Once compaction materializes the overlays, coverage must remain honest:
+    // the overlay either comes back on the rewritten fragment, still masking
+    // the stale entry, or the fragment leaves the stale index.
     for _ in 0..2 {
         compact_files(
             &mut dataset,
@@ -2122,12 +2131,7 @@ async fn test_update_nonindexed_column_preserves_overlay_masking(
         )
         .await
         .unwrap();
-        assert!(
-            dataset
-                .fragments()
-                .iter()
-                .all(|fragment| fragment.overlays.is_empty())
-        );
+        assert_only_carried_overlays_remain(&dataset).await;
         assert_ids_match_oracle(&dataset, "age = 10 OR age = 20", &[]).await;
         assert_ids_match_oracle(&dataset, "age = 999", &[100]).await;
         dataset
@@ -5184,7 +5188,9 @@ async fn append_age_fragment(dataset: &mut Dataset, ids: std::ops::Range<i32>) {
 /// as a false *negative* -- the stale zone prunes the overlaid value -- rather than the resurfaced
 /// stale entry the other two produce.
 ///
-/// With one segment and nothing unindexed the optimize is a no-op and the overlay stays masked.
+/// With one segment and nothing unindexed, a type that remaps on a table without stable row
+/// ids catches up by re-reading the overlaid row; otherwise the optimize is a no-op and the
+/// overlay stays masked.
 #[rstest]
 #[case::btree(IndexType::BTree)]
 #[case::bitmap(IndexType::Bitmap)]
@@ -5220,7 +5226,21 @@ async fn test_optimize_preserves_scalar_overlay_masking(
     assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
 
-    assert_optimize_is_noop(&mut dataset, &OptimizeOptions::merge(1), &source).await;
+    if has_stable_row_ids || index_type == IndexType::ZoneMap {
+        assert_optimize_is_noop(&mut dataset, &OptimizeOptions::merge(1), &source).await;
+    } else {
+        let caught_up_at = dataset.manifest.version;
+        dataset
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        let caught_up = dataset.load_indices_by_name("age_idx").await.unwrap();
+        assert_eq!(caught_up.len(), 1);
+        assert_eq!(caught_up[0].dataset_version, caught_up_at);
+        assert_eq!(caught_up[0].fragment_bitmap, source.fragment_bitmap);
+        assert_eq!(age_hits(&dataset, 999).await, 1);
+        assert_eq!(age_hits(&dataset, 10).await, 0);
+    }
     assert_eq!(ids_matching(&dataset, "age = 10").await, Vec::<i32>::new());
     assert_eq!(ids_matching(&dataset, "age = 999").await, vec![1]);
 
@@ -6048,4 +6068,337 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         .await
         .unwrap();
     assert_eq!(hits.first(), Some(&1), "{hits:?}");
+}
+
+/// Overlays a compaction left in place: only without stable row ids, and only on fragments
+/// an index older than them still serves.
+async fn assert_only_carried_overlays_remain(dataset: &Dataset) {
+    let stale = dataset
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .fold(RoaringBitmap::new(), |stale, segment| {
+            stale | overlay_stale_coverage(dataset, segment)
+        });
+    for fragment in dataset
+        .fragments()
+        .iter()
+        .filter(|fragment| !fragment.overlays.is_empty())
+    {
+        assert!(
+            !dataset.manifest.uses_stable_row_ids() && stale.contains(fragment.id as u32),
+            "{fragment:?}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CarriedIndex {
+    Fts,
+    Vector,
+    BTree,
+}
+
+impl CarriedIndex {
+    fn column(self) -> &'static str {
+        match self {
+            Self::Fts => "text",
+            Self::Vector => "vec",
+            Self::BTree => "age",
+        }
+    }
+
+    /// What the overlay writes onto ids 35, 40 and 42: 35 leaves the query, 40 and 42 join it.
+    fn overlay_values(self) -> ArrayRef {
+        match self {
+            Self::Fts => Arc::new(StringArray::from(vec!["zzz", "apple", "apple"])),
+            Self::Vector => {
+                let far = vec![0.0_f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                fsl(vec![far, vec_query(), vec_query()], VEC_DIM)
+            }
+            Self::BTree => i32_array([Some(5000), Some(350), Some(350)]),
+        }
+    }
+
+    /// The answer once the overlay applies and id 42 is deleted. Under `fast_search` a vector
+    /// or FTS search drops the stale hit for id 35 but skips the flat re-score that finds id
+    /// 40, so only what the index itself still serves comes back.
+    fn expected(self, fast_search: bool) -> Vec<i32> {
+        match (self, fast_search) {
+            (Self::Vector, false) => vec![40, 0, 1],
+            (Self::Vector, true) => vec![0, 1, 2],
+            (Self::Fts, false) => vec![0, 40],
+            (Self::Fts, true) => vec![0],
+            (Self::BTree, _) => vec![40],
+        }
+    }
+}
+
+/// 64 rows in two fragments, without stable row ids. Row 35 matches every query: text
+/// "apple", age 350 and the query vector; every other vector is orthogonal and far. Row 0
+/// is "apple" too, so an FTS search under `fast_search` still shows what the index serves.
+async fn create_carry_dataset() -> Dataset {
+    let vectors = (0..64)
+        .map(|i| {
+            if i == 35 {
+                vec_query()
+            } else {
+                let mut v = vec![0.0_f32; VEC_DIM as usize];
+                v[1] = (i + 2) as f32;
+                v
+            }
+        })
+        .collect::<Vec<_>>();
+    let texts = (0..64)
+        .map(|i| {
+            if i == 0 || i == 35 {
+                "apple".to_string()
+            } else {
+                format!("filler{i}")
+            }
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, true),
+        ArrowField::new("age", DataType::Int32, true),
+        ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                VEC_DIM,
+            ),
+            true,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..64)),
+            Arc::new(Int32Array::from_iter_values((0..64).map(|i| i * 10))),
+            Arc::new(StringArray::from(texts)),
+            fsl(vectors, VEC_DIM),
+        ],
+    )
+    .unwrap();
+    let write_params = WriteParams {
+        max_rows_per_file: 32,
+        ..Default::default()
+    };
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::write(reader, "memory://", Some(write_params))
+        .await
+        .unwrap()
+}
+
+async fn build_carried_index(dataset: &mut Dataset, kind: CarriedIndex) {
+    let column = kind.column();
+    match kind {
+        CarriedIndex::Fts => dataset
+            .create_index(
+                &[column],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+        CarriedIndex::Vector => dataset
+            .create_index(
+                &[column],
+                IndexType::Vector,
+                None,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                true,
+            )
+            .await
+            .unwrap(),
+        CarriedIndex::BTree => dataset
+            .create_index(
+                &[column],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap(),
+    };
+}
+
+async fn carried_query_ids(dataset: &Dataset, kind: CarriedIndex, fast_search: bool) -> Vec<i32> {
+    let mut scanner = dataset.scan();
+    match kind {
+        CarriedIndex::Fts => {
+            scanner
+                .full_text_search(FullTextSearchQuery::new("apple".to_owned()))
+                .unwrap();
+        }
+        CarriedIndex::Vector => {
+            scanner
+                .nearest("vec", &Float32Array::from(vec_query()), 3)
+                .unwrap()
+                .minimum_nprobes(1);
+        }
+        CarriedIndex::BTree => {
+            scanner.filter("age = 350").unwrap();
+        }
+    }
+    scanner.project(&["id"]).unwrap();
+    if fast_search {
+        scanner.fast_search();
+    }
+    let batches = scanner
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut ids = ids_from_batches(&batches);
+    if !matches!(kind, CarriedIndex::Vector) {
+        ids.sort_unstable();
+    }
+    ids
+}
+
+/// The answer a fresh index over the current rows gives.
+async fn fresh_index_ids(dataset: &Dataset, kind: CarriedIndex) -> Vec<i32> {
+    let rows = dataset.scan().try_into_batch().await.unwrap();
+    let schema = rows.schema();
+    let mut fresh = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(rows)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    build_carried_index(&mut fresh, kind).await;
+    carried_query_ids(&fresh, kind, true).await
+}
+
+/// Compacting a fragment whose overlay is newer than an index on its field keeps that index
+/// serving the rewritten rows: the overlay comes back on the new fragment at the rows' new
+/// positions, so only those rows are corrected, exactly as before the compaction. Index
+/// catch-up then ends the correction and the next compaction folds the overlay away.
+#[rstest]
+#[case::fts_eager(CarriedIndex::Fts, false)]
+#[case::fts_deferred(CarriedIndex::Fts, true)]
+#[case::vector_eager(CarriedIndex::Vector, false)]
+#[case::vector_deferred(CarriedIndex::Vector, true)]
+#[case::btree_eager(CarriedIndex::BTree, false)]
+#[case::btree_deferred(CarriedIndex::BTree, true)]
+#[tokio::test]
+async fn test_compaction_keeps_older_index_serving_overlaid_rows(
+    #[case] kind: CarriedIndex,
+    #[case] deferred: bool,
+) {
+    let mut dataset = create_carry_dataset().await;
+    build_carried_index(&mut dataset, kind).await;
+    let field_id = dataset.schema().field(kind.column()).unwrap().id;
+    // Fragment 1 offsets 3, 8 and 10 are ids 35, 40 and 42.
+    dataset = commit_overlay(
+        dataset,
+        "carried",
+        1,
+        &[field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([3, 8, 10])),
+        vec![kind.overlay_values()],
+    )
+    .await;
+    let overlay_version = dataset.version().version;
+    dataset.delete("id = 33 OR id = 42").await.unwrap();
+    for fast_search in [false, true] {
+        assert_eq!(
+            carried_query_ids(&dataset, kind, fast_search).await,
+            kind.expected(fast_search),
+            "before compaction, fast_search={fast_search}"
+        );
+    }
+
+    let compaction = |max_overlays_per_fragment| CompactionOptions {
+        target_rows_per_fragment: 64,
+        max_overlays_per_fragment,
+        defer_index_remap: deferred,
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, compaction(None), None)
+        .await
+        .unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+    assert_eq!(dataset.fragments().len(), 1);
+    let compacted = &dataset.fragments()[0];
+    assert_eq!(compacted.overlays.len(), 1, "{:?}", compacted.overlays);
+    let carried = &compacted.overlays[0];
+    assert_eq!(carried.committed_version, overlay_version);
+    let position = carried
+        .data_file
+        .fields
+        .iter()
+        .position(|&id| id == field_id)
+        .unwrap();
+    // 32 rows of fragment 0, then fragment 1 without offsets 1 and 10: 35 -> 34, 40 -> 39.
+    assert_eq!(
+        carried
+            .coverage_for_field(position)
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>(),
+        vec![34, 39]
+    );
+    // Fast search reads only indexed fragments: the old index still serves the rows.
+    for fast_search in [false, true] {
+        assert_eq!(
+            carried_query_ids(&dataset, kind, fast_search).await,
+            kind.expected(fast_search),
+            "fast_search={fast_search}"
+        );
+    }
+    assert_eq!(fresh_index_ids(&dataset, kind).await, kind.expected(false));
+
+    // A compaction that could only fold the carried overlay waits for catch-up.
+    let version = dataset.version().version;
+    compact_files(&mut dataset, compaction(Some(0)), None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.version().version, version);
+
+    if deferred {
+        remapping::remap_column_index(&mut dataset, &[kind.column()], None)
+            .await
+            .unwrap();
+    }
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    for segment in dataset.load_indices().await.unwrap().iter() {
+        assert!(
+            overlay_stale_coverage(&dataset, segment).is_empty(),
+            "{segment:?}"
+        );
+    }
+    for fast_search in [false, true] {
+        assert_eq!(
+            carried_query_ids(&dataset, kind, fast_search).await,
+            kind.expected(false),
+            "after catch-up, fast_search={fast_search}"
+        );
+    }
+
+    compact_files(&mut dataset, compaction(Some(0)), None)
+        .await
+        .unwrap();
+    assert!(
+        dataset
+            .fragments()
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    );
+    assert_eq!(
+        carried_query_ids(&dataset, kind, true).await,
+        kind.expected(false)
+    );
 }

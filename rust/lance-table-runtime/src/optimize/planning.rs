@@ -29,7 +29,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{CompactionHooks, CompactionIndexSegment, RewriteResult, repack};
+use super::{CompactionHooks, CompactionIndexSegment, RewriteResult, carry, repack};
 use crate::commit::index::{index_usability, open_v0_frag_reuse_index};
 use crate::commit::load_all_indices;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
@@ -275,8 +275,14 @@ pub struct CompactionOptions {
     /// Maximum number of data overlay files a fragment may carry before it is
     /// fully compacted. When set, any fragment with more than this many overlays
     /// is rewritten into a fresh fragment with its overlays (and deletions)
-    /// materialized into the base data, dropping the fragment from any index
-    /// left stale by those overlays.
+    /// materialized into the base data. On a table without stable row ids, an
+    /// overlay newer than an index that still serves the fragment, other than
+    /// a zone map or bloom filter, comes back on the rewritten fragment, so the
+    /// index keeps serving it and only the overlaid rows are re-evaluated until
+    /// `optimize_indices` catches the index up; a rewrite that could fold none
+    /// of the fragment's overlays is not triggered.
+    /// Otherwise the fragment is dropped from any index left stale by those
+    /// overlays.
     /// Defaults to `Some(10)`. Set to `Some(0)` to compact every fragment that
     /// carries any overlay, or `None` to disable the overlay-count trigger
     /// entirely.
@@ -1031,6 +1037,19 @@ impl DefaultCompactionPlanner {
 }
 
 impl DefaultCompactionPlanner {
+    /// Per overlaid fragment, the overlays a rewrite would re-attach; empty
+    /// when the overlay trigger is off, as nothing else reads it.
+    async fn overlays_kept_by_rewrite(
+        &self,
+        dataset: &Table,
+        hooks: &CompactionHooks<'_>,
+    ) -> Result<HashMap<u64, usize>> {
+        if self.options.max_overlays_per_fragment.is_none() {
+            return Ok(HashMap::new());
+        }
+        carry::overlays_kept_by_rewrite(dataset, hooks).await
+    }
+
     /// Why one fragment is a compaction candidate, if it is: the same rule for
     /// ordinary planning and for caller-chosen groups.
     #[doc(hidden)]
@@ -1041,10 +1060,12 @@ impl DefaultCompactionPlanner {
         schema_field_ids: &HashSet<i32>,
         is_binary_copy_only: bool,
     ) -> Option<CompactionCandidacy> {
-        let over_overlay_limit = self
-            .options
-            .max_overlays_per_fragment
-            .is_some_and(|max| fragment.overlays.len() > max);
+        // A rewrite only reduces the overlays it can fold: the ones an older
+        // index still serves come back on the rewritten fragment.
+        let over_overlay_limit = self.options.max_overlays_per_fragment.is_some_and(|max| {
+            fragment.overlays.len() > max
+                && fragment.overlays.len() > metrics.overlays_kept_by_rewrite
+        });
         if over_overlay_limit {
             // Too many overlays: fully compact this fragment on its own,
             // regardless of its size or deletion count.
@@ -1397,13 +1418,14 @@ impl DefaultCompactionPlanner {
                 })
             })
             .collect::<Vec<_>>();
+        let kept_overlays = &self.overlays_kept_by_rewrite(dataset, hooks).await?;
         let mut measured: Vec<(usize, Option<(Fragment, FragmentMetrics)>)> =
             futures::stream::iter(members)
                 .map(|(group_index, fragment)| async move {
                     let Some(fragment) = fragment else {
                         return Ok((group_index, None));
                     };
-                    collect_metrics(&fragment)
+                    collect_metrics(&fragment, kept_overlays)
                         .await
                         .map(|metrics| (group_index, Some((fragment.into(), metrics))))
                 })
@@ -1821,6 +1843,7 @@ impl DefaultCompactionPlanner {
             excluded_fragment_ids |= unremappable;
         }
         let excluded_fragment_ids = &excluded_fragment_ids;
+        let kept_overlays = &self.overlays_kept_by_rewrite(dataset, hooks).await?;
 
         let mut fragment_metrics = futures::stream::iter(fragments)
             .map(|fragment| async move {
@@ -1829,7 +1852,7 @@ impl DefaultCompactionPlanner {
                 {
                     Ok(None)
                 } else {
-                    collect_metrics(&fragment)
+                    collect_metrics(&fragment, kept_overlays)
                         .await
                         .map(|metrics| Some((fragment.into(), metrics)))
                 }
@@ -2247,6 +2270,9 @@ pub struct FragmentMetrics {
     pub num_deletions: usize,
     /// Bytes of the blob sidecars next to the fragment's data files
     pub sidecar_bytes: u64,
+    /// Overlays a rewrite would re-attach because an index older than them
+    /// still serves the fragment
+    pub overlays_kept_by_rewrite: usize,
 }
 
 impl FragmentMetrics {
@@ -2286,7 +2312,10 @@ pub fn describe_held(ids: &BTreeSet<u64>) -> String {
     }
 }
 
-async fn collect_metrics(fragment: &FileFragment) -> Result<FragmentMetrics> {
+async fn collect_metrics(
+    fragment: &FileFragment,
+    kept_overlays: &HashMap<u64, usize>,
+) -> Result<FragmentMetrics> {
     let physical_rows = fragment.physical_rows();
     let num_deletions = fragment.count_deletions();
     let (physical_rows, num_deletions, sidecar_bytes) =
@@ -2295,6 +2324,10 @@ async fn collect_metrics(fragment: &FileFragment) -> Result<FragmentMetrics> {
         physical_rows,
         num_deletions,
         sidecar_bytes,
+        overlays_kept_by_rewrite: kept_overlays
+            .get(&fragment.metadata().id)
+            .copied()
+            .unwrap_or_default(),
     })
 }
 

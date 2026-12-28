@@ -18,7 +18,7 @@ use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
 use lance_table::format::Manifest;
 use lance_table::format::overlay::OverlayCoverage;
-use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
+use lance_table::format::overlay::staleness::{carried_overlay_fields, field_affects_index};
 use lance_table::format::pb::fragment_reuse_index_details::{InlineContent, Transition};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::system_index::frag_reuse::FragReuseVersion;
@@ -525,7 +525,8 @@ impl UntaggedReuse {
     }
 
     /// Withdraws from each index the groups that folded in an overlay on one of
-    /// its fields newer than it: nothing is left to mask the stale values.
+    /// its fields newer than it, unless the group re-attached that field at the
+    /// same version: otherwise nothing is left to mask the stale values.
     /// Returns false if an index with no fragment bitmap, which covers every
     /// fragment, needs a group withdrawn.
     fn withdraw_folded_overlays(
@@ -534,16 +535,21 @@ impl UntaggedReuse {
         indices: &mut [IndexMetadata],
     ) -> bool {
         for group in groups {
+            let carried = carried_overlay_fields(&group.new_fragments);
             for index in indices.iter_mut() {
                 let dependency_fields = index.dependency_fields();
                 let folded = group.old_fragments.iter().any(|fragment| {
                     fragment.overlays.iter().any(|overlay| {
-                        overlay_affects_index(
-                            overlay,
-                            &dependency_fields,
-                            index.dataset_version,
-                            &self.manifest.schema,
-                        )
+                        overlay.committed_version > index.dataset_version
+                            && overlay.data_file.fields.iter().any(|&field_id| {
+                                field_id >= 0
+                                    && !carried.contains(&(overlay.committed_version, field_id))
+                                    && field_affects_index(
+                                        field_id,
+                                        &dependency_fields,
+                                        &self.manifest.schema,
+                                    )
+                            })
                     })
                 });
                 if !folded {

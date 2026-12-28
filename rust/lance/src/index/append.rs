@@ -38,7 +38,8 @@ use uuid::Uuid;
 
 use super::provenance::plain_fts_merge_source_coverage;
 use super::segment::{
-    merged_minor_version, needs_deletion_cleanup, overlay_stale_coverage, written_minor_version,
+    merged_minor_version, needs_deletion_cleanup, overlay_stale_coverage,
+    scalar_overlay_catch_up_pending, written_minor_version,
 };
 use super::vector::ivf::{
     IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
@@ -997,8 +998,9 @@ pub fn select_segments_to_merge<'a>(
 }
 
 /// Select the old segments for scalar optimize. With no new fragments, at
-/// least two old segments must be selected. An empty selection with new
-/// fragments is an append-only build.
+/// least two old segments must be selected; failing that, the segments that
+/// mask overlaid rows are, so a merge re-reads those rows. An empty selection
+/// with new fragments is an append-only build.
 pub(super) fn select_scalar_segments_to_optimize<'a>(
     dataset: &Dataset,
     segments: &[&'a IndexMetadata],
@@ -1006,7 +1008,29 @@ pub(super) fn select_scalar_segments_to_optimize<'a>(
     options: &OptimizeOptions,
 ) -> Option<Vec<&'a IndexMetadata>> {
     let selected = select_segments_to_merge(dataset, segments, options);
-    (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
+    if !unindexed.is_empty() || selected.len() > 1 {
+        return Some(selected);
+    }
+    // Append mode leaves existing segments as they are.
+    if options.num_indices_to_merge == Some(0) {
+        return None;
+    }
+    let mut picked = segments
+        .iter()
+        .filter(|segment| scalar_overlay_catch_up_pending(dataset, segment))
+        .map(|segment| segment.uuid)
+        .collect::<HashSet<_>>();
+    if picked.is_empty() {
+        return None;
+    }
+    picked.extend(selected.iter().map(|segment| segment.uuid));
+    Some(
+        segments
+            .iter()
+            .copied()
+            .filter(|segment| picked.contains(&segment.uuid))
+            .collect(),
+    )
 }
 
 /// Whether a scalar index can merge multiple segments without rescanning their data.
