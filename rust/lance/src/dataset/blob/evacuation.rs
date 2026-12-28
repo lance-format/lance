@@ -17,7 +17,7 @@ use lance_table_runtime::blob::evacuation::{
 use lance_table_runtime::refs::BranchContents;
 
 use crate::{
-    Dataset, Result,
+    Dataset, Error, Result,
     dataset::{
         version_retention::{ProtectedVersions, RetentionTags},
         write::{CommitArtifacts, CommitBuilder},
@@ -91,7 +91,7 @@ async fn discover_branch_targets(
     Ok(targets)
 }
 
-async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
+async fn open_retained_snapshot(target: RetainedTarget) -> Result<Option<Table>> {
     match target {
         RetainedTarget::Detached { head, location } => {
             let manifest =
@@ -99,11 +99,19 @@ async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
             head.table_view()
                 .open_manifest_at(Arc::new(manifest), location)
                 .await
+                .map(Some)
         }
-        RetainedTarget::Version { head, version } => {
-            let snapshot = head.checkout_version(version).await?;
-            Ok(snapshot.table_view().to_table())
-        }
+        RetainedTarget::Version { head, version } => match head.checkout_version(version).await {
+            Ok(snapshot) => Ok(Some(snapshot.table_view().to_table())),
+            // Cleanup can remove a fork point, and a missing version pins nothing.
+            // The branches created from it are scanned on their own.
+            Err(
+                Error::DatasetNotFound { .. }
+                | Error::NotFound { .. }
+                | Error::VersionNotFound { .. },
+            ) => Ok(None),
+            Err(error) => Err(error),
+        },
     }
 }
 
@@ -132,7 +140,7 @@ async fn retained_objects(dataset: &Dataset) -> Result<PinnedObjects> {
             )
             .await?;
             let mut scanner = PinnedScanner::new(&mut pinned);
-            for snapshot in snapshots {
+            for snapshot in snapshots.into_iter().flatten() {
                 scanner.scan_table(snapshot).await?;
             }
             scanner.finish().await?;

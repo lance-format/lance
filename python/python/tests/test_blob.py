@@ -4624,6 +4624,35 @@ def test_evacuate_blob_packs_pins_and_force_purge(tmp_path, pin):
     assert [data for _, data in ds.read_blobs("blob", indices=range(4))] == payloads[6:]
 
 
+def test_evacuate_blob_packs_after_cleanup_of_fork_point(tmp_path):
+    from datetime import timedelta
+
+    uri = tmp_path / "evacuate_fork_point.lance"
+    payloads = [bytes([i]) * 100 for i in range(10)]
+    ds = lance.write_dataset(
+        _make_managed_blob_table(range(10), payloads),
+        uri,
+        data_storage_version="2.2",
+    )
+    parent = ds.create_branch("parent")
+    fork_point = parent.version
+    parent.create_branch("child")
+    parent.insert(_make_managed_blob_table([10], payloads[:1]))
+    parent.cleanup_old_versions(older_than=timedelta(0))
+    assert fork_point not in [v["version"] for v in parent.versions()]
+
+    ds.insert(_make_managed_blob_table(range(10, 20), payloads))
+    ds.delete("id >= 10 AND id < 16")
+    metrics = ds.optimize.evacuate_blob_packs()
+
+    # Only the new pack moves: both branches still use the first one.
+    assert metrics.objects_evacuated == 1
+    assert metrics.live_bytes_rewritten == 400
+    assert [data for _, data in ds.read_blobs("blob", indices=range(10, 14))] == (
+        payloads[6:]
+    )
+
+
 def test_evacuate_blob_packs_dense_pack_requires_force(tmp_path):
     from lance.optimize import PackEvacuationMetrics
 
