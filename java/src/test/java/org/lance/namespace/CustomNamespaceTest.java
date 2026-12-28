@@ -15,16 +15,27 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.LockManager;
+import org.lance.namespace.model.AlterColumnsEntry;
+import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.AlterTableAlterColumnsResponse;
+import org.lance.namespace.model.AnalyzeTableQueryPlanRequest;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableVersionRequest;
 import org.lance.namespace.model.CreateTableVersionResponse;
+import org.lance.namespace.model.IndexContent;
+import org.lance.namespace.model.ListTableIndicesRequest;
+import org.lance.namespace.model.ListTableIndicesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.openapitools.jackson.nullable.JsonNullable;
 
 import java.nio.file.Path;
+import java.time.OffsetDateTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -144,5 +155,80 @@ public class CustomNamespaceTest extends DirectoryNamespaceTest {
     assertNotNull(customNs.getInner(), "inner namespace should not be null");
     assertSame(
         innerNamespaceClient, customNs.getInner(), "inner namespace should be the same instance");
+  }
+
+  static class EnrichedListTableVersionsResponse extends ListTableVersionsResponse {
+    private final OffsetDateTime fetchedAt = OffsetDateTime.parse("2026-01-15T10:30:00Z");
+    private final JsonNullable<String> unsetNote = JsonNullable.undefined();
+
+    public OffsetDateTime getFetchedAt() {
+      return fetchedAt;
+    }
+
+    public JsonNullable<String> getUnsetNote() {
+      return unsetNote;
+    }
+  }
+
+  private static native void nativeVerifyJavaNamespaceSerde(LanceNamespace namespace);
+
+  @Test
+  void testJavaLanceNamespaceJsonCompatibility(@TempDir Path root) throws Exception {
+    try (DirectoryNamespace inner = createManagedVersioningNamespace(root)) {
+      List<String> id = Collections.singletonList("serde_table");
+      inner.createTable(new CreateTableRequest().id(id), createTestTableData());
+      CustomNamespace custom =
+          new CustomNamespace(inner) {
+            @Override
+            public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
+              ListTableVersionsResponse base = super.listTableVersions(request);
+              EnrichedListTableVersionsResponse enriched = new EnrichedListTableVersionsResponse();
+              enriched.setVersions(base.getVersions());
+              enriched.setPageToken(base.getPageToken());
+              return enriched;
+            }
+
+            @Override
+            public ListTableIndicesResponse listTableIndices(ListTableIndicesRequest request) {
+              return new ListTableIndicesResponse()
+                  .addIndexesItem(
+                      new IndexContent()
+                          .indexName("idx_vec")
+                          .indexUuid("00000000-0000-0000-0000-000000000001")
+                          .columns(Collections.singletonList("id"))
+                          .status("indexed")
+                          .createdAt(OffsetDateTime.parse("2026-01-15T10:30:00Z")));
+            }
+
+            @Override
+            public AlterTableAlterColumnsResponse alterTableAlterColumns(
+                AlterTableAlterColumnsRequest request) {
+              assertEquals(2, request.getAlterations().size());
+              AlterColumnsEntry first = request.getAlterations().get(0);
+              assertEquals("col_a", first.getPath());
+              assertTrue(first.getRename_JsonNullable().isPresent());
+              assertEquals("col_a_new", first.getRename());
+              assertFalse(first.getNullable_JsonNullable().isPresent());
+
+              AlterColumnsEntry second = request.getAlterations().get(1);
+              assertEquals("col_b", second.getPath());
+              assertTrue(second.getRename_JsonNullable().isPresent());
+              assertNull(second.getRename());
+              assertTrue(second.getNullable_JsonNullable().isPresent());
+              assertEquals(Boolean.FALSE, second.getNullable());
+
+              return new AlterTableAlterColumnsResponse().version(7L);
+            }
+
+            @Override
+            public String analyzeTableQueryPlan(AnalyzeTableQueryPlanRequest request) {
+              return "plan-k=" + request.getK();
+            }
+          };
+      try (Dataset ds = Dataset.open().namespaceClient(custom).tableId(id).build()) {
+        assertEquals(3, ds.countRows());
+      }
+      nativeVerifyJavaNamespaceSerde(custom);
+    }
   }
 }

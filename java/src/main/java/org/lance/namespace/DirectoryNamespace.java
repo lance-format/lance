@@ -110,13 +110,10 @@ import org.lance.namespace.model.UpdateTableTagRequest;
 import org.lance.namespace.model.UpdateTableTagResponse;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.apache.arrow.memory.BufferAllocator;
-import org.openapitools.jackson.nullable.JsonNullableModule;
 
 import java.io.Closeable;
 import java.lang.reflect.Constructor;
@@ -251,15 +248,7 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
     JniLoader.ensureLoaded();
   }
 
-  private static final ObjectMapper OBJECT_MAPPER = createObjectMapper();
-
-  private static ObjectMapper createObjectMapper() {
-    ObjectMapper mapper = new ObjectMapper();
-    mapper.registerModule(new JavaTimeModule());
-    mapper.registerModule(new JsonNullableModule());
-    mapper.configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
-    return mapper;
-  }
+  private static final ObjectMapper OBJECT_MAPPER = NamespaceObjectMapper.INSTANCE;
 
   private long nativeDirectoryNamespaceHandle;
   // Native calls hold the read lock so close() cannot free the handle underneath them.
