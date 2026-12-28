@@ -2215,44 +2215,32 @@ fn test_create_index_build_manifest_keeps_unremoved_same_name_indices() {
 }
 
 #[test]
-fn test_create_index_build_manifest_deduplicates_relisted_indices_by_uuid() {
-    let manifest = sample_manifest();
-    let first_index = sample_index_metadata("vector_idx");
-    let second_index = sample_index_metadata("vector_idx");
-    let third_index = sample_index_metadata("vector_idx");
+fn create_index_replaces_relisted_segments_by_uuid_in_request_order() {
+    let manifest = sample_manifest_with_fragments(0..4);
+    let original = sample_index_metadata("vector_idx");
+    let mut retained = sample_index_metadata("vector_idx");
+    retained.fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
+    let mut removed = sample_index_metadata("vector_idx");
+    removed.fragment_bitmap = Some(RoaringBitmap::from_iter([2]));
+    let mut replacement = original.clone();
+    replacement.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 3]));
+    let mut added = sample_index_metadata("vector_idx");
+    added.fragment_bitmap = removed.fragment_bitmap.clone();
 
     let transaction = Transaction::new(
         manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![first_index.clone(), third_index.clone()],
-            removed_indices: vec![second_index.clone()],
+            new_indices: vec![replacement.clone(), added.clone()],
+            removed_indices: vec![removed.clone()],
         },
         None,
     );
-
+    let parent = vec![original, removed, retained.clone()];
+    let expected = vec![retained, replacement, added];
     let (_, final_indices) = transaction
-        .build_manifest(
-            Some(&manifest),
-            vec![first_index.clone(), second_index.clone()],
-            "txn",
-            &default_build_config(),
-        )
+        .build_manifest(Some(&manifest), parent, "txn", &default_build_config())
         .unwrap();
-
-    assert_eq!(final_indices.len(), 2);
-    assert_eq!(
-        final_indices
-            .iter()
-            .filter(|idx| idx.uuid == first_index.uuid)
-            .count(),
-        1
-    );
-    assert!(final_indices.iter().any(|idx| idx.uuid == third_index.uuid));
-    assert!(
-        !final_indices
-            .iter()
-            .any(|idx| idx.uuid == second_index.uuid)
-    );
+    assert_eq!(final_indices, expected);
 }
 
 #[test]
