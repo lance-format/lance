@@ -18,7 +18,7 @@ use lance_core::datatypes::{
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_file::writer::FileWriterOptions;
+use lance_file::writer::{FileWriterOptions, read_env_max_page_bytes};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchTaskStream;
 
@@ -164,11 +164,7 @@ pub fn writer_options_for_memory_budget(
 ) -> FileWriterOptions {
     let budget = budget.max(1);
     let data_cache_bytes = bounded_writer_data_cache_bytes(version, write_schema, budget);
-    let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(32 * 1024 * 1024);
-    let max_page_bytes = (budget < default_max_page).then_some(budget);
+    let max_page_bytes = (budget < read_env_max_page_bytes()).then_some(budget);
     FileWriterOptions {
         data_cache_bytes,
         max_page_bytes,
@@ -684,14 +680,10 @@ impl Updater {
                 self.file_writer_options.data_cache_bytes =
                     bounded_writer_data_cache_bytes(self.write_version, &write_schema, budget);
             }
-            if self.file_writer_options.max_page_bytes.is_none() {
-                let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(32 * 1024 * 1024);
-                if budget < default_max_page {
-                    self.file_writer_options.max_page_bytes = Some(budget);
-                }
+            if self.file_writer_options.max_page_bytes.is_none()
+                && budget < read_env_max_page_bytes()
+            {
+                self.file_writer_options.max_page_bytes = Some(budget);
             }
         }
 
@@ -2230,7 +2222,7 @@ mod tests {
 
     use super::{
         BlankPlan, DeletionRestorer, Error, Fragment, Updater, add_blanks, blank_plans,
-        compact_blank_source, new_children,
+        compact_blank_source, new_children, writer_options_for_memory_budget,
     };
 
     /// For tests that do not care which version they run against: the blank a
@@ -2243,6 +2235,46 @@ mod tests {
 
     fn nonzero(rows: u32) -> NonZeroU32 {
         NonZeroU32::new(rows).unwrap()
+    }
+
+    #[rstest]
+    #[case::unset(None, 1 << 20, Some(1 << 20))]
+    #[case::zero(Some("0"), 1 << 20, Some(1 << 20))]
+    #[case::padded(Some(" 67108864 "), 40 << 20, Some(40 << 20))]
+    #[case::smaller_default(Some("1024"), 1 << 20, None)]
+    fn memory_budget_caps_pages_like_the_writer_default(
+        #[case] setting: Option<&str>,
+        #[case] budget: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        const CHILD: &str = "LANCE_TEST_UPDATER_MAX_PAGE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let schema = Schema::new(vec![Field::new("v", DataType::Int32, true)]);
+            let options = writer_options_for_memory_budget(
+                ANY_VERSION,
+                &LanceSchema::try_from(&schema).unwrap(),
+                budget,
+            );
+            assert_eq!(options.max_page_bytes, expected);
+            return;
+        }
+        // A child gets its own environment without affecting concurrent tests.
+        let name = std::thread::current().name().unwrap().to_owned();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", &name])
+            .env(CHILD, "1")
+            .env_remove("LANCE_FILE_WRITER_MAX_PAGE_BYTES");
+        if let Some(value) = setting {
+            command.env("LANCE_FILE_WRITER_MAX_PAGE_BYTES", value);
+        }
+        let child = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 
     /// Materialize every blank the restorer still owes, planning them from `source`.

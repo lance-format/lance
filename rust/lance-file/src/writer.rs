@@ -37,7 +37,21 @@ pub(crate) fn parse_max_page_bytes(raw: &str) -> u64 {
         })
 }
 
-pub(crate) fn read_env_max_page_bytes() -> u64 {
+/// Page size limit a file writer uses when [`FileWriterOptions::max_page_bytes`] is unset.
+///
+/// Reads `LANCE_FILE_WRITER_MAX_PAGE_BYTES`. An unset, unparsable, or zero value gives 32 MiB.
+///
+/// ```
+/// use lance_file::writer::{FileWriterOptions, read_env_max_page_bytes};
+///
+/// // Cap pages at 1 MiB without raising a smaller configured default.
+/// let options = FileWriterOptions {
+///     max_page_bytes: Some(read_env_max_page_bytes().min(1024 * 1024)),
+///     ..Default::default()
+/// };
+/// assert!(options.max_page_bytes.unwrap() <= 1024 * 1024);
+/// ```
+pub fn read_env_max_page_bytes() -> u64 {
     std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
         .map(|value| parse_max_page_bytes(&value))
         .unwrap_or(MAX_PAGE_BYTES as u64)
