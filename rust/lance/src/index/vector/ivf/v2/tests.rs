@@ -5417,16 +5417,28 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
         .await
         .unwrap();
 
+    let index_files = || {
+        dataset
+            .table_state
+            .storage
+            .list(Some(&dataset.indices_dir()))
+            .map_ok(|file| (file.location, file.size))
+            .try_collect::<HashSet<_>>()
+    };
+    let source_files = index_files().await.unwrap();
     let error = dataset
         .merge_existing_index_segments(vec![first_segment, second_segment])
         .await
         .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(
         error
             .to_string()
             .contains("HNSW build parameters mismatch while merging index segments"),
         "{error}"
     );
+    // The mismatch is detected after the merged auxiliary file has been written.
+    assert_eq!(index_files().await.unwrap(), source_files);
 }
 
 #[tokio::test]

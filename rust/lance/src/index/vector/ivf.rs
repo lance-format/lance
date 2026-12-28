@@ -2957,6 +2957,7 @@ async fn merge_segments_inner(
         .unwrap_or(merged_segment.dataset_version);
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
+    reset_final_segment_dir(storage, &final_dir).await?;
     let files = merge_segments_to_dir(
         storage,
         indices_dir,
@@ -2967,7 +2968,14 @@ async fn merge_segments_inner(
         None,
         progress,
     )
-    .await?;
+    .await;
+    // Only the new output belongs to this attempt. Keep the sources for retries.
+    if files.is_err()
+        && let Err(error) = reset_final_segment_dir(storage, &final_dir).await
+    {
+        warn!("Failed to remove incomplete IVF segment '{final_dir}': {error}");
+    }
+    let files = files?;
     merged_segment = TableIndexMetadata {
         uuid: segment_uuid,
         fragment_bitmap: Some(fragment_bitmap),
@@ -3077,8 +3085,6 @@ async fn merge_segments_to_dir(
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
-    reset_final_segment_dir(storage, final_dir).await?;
-
     debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
     // `source_dirs` already point at each segment directory; the fallback
@@ -3140,7 +3146,7 @@ fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
     Ok(first)
 }
 
-/// Best-effort reset of one target directory before rewriting it.
+/// Remove the merge destination if it exists.
 async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<()> {
     match storage.remove_dir_all(final_dir.clone()).await {
         Ok(()) => {}
