@@ -200,6 +200,7 @@ public class WriteDatasetBuilder {
    * @return this builder instance
    */
   public WriteDatasetBuilder schema(Schema schema) {
+    Preconditions.checkNotNull(schema, "schema must not be null");
     this.schema = schema;
     return this;
   }
@@ -408,7 +409,7 @@ public class WriteDatasetBuilder {
     boolean hasUri = uri != null;
     boolean hasNamespaceClient = namespaceClient != null && tableId != null;
 
-    if (hasUri && hasNamespaceClient) {
+    if (hasUri && (namespaceClient != null || tableId != null)) {
       throw new IllegalArgumentException(
           "Cannot specify both uri() and namespaceClient()+tableId(). Use one or the other.");
     }
@@ -429,7 +430,7 @@ public class WriteDatasetBuilder {
     int dataSourceCount = 0;
     if (reader != null) dataSourceCount++;
     if (stream != null) dataSourceCount++;
-    if (schema != null && reader == null && stream == null) dataSourceCount++;
+    if (schema != null) dataSourceCount++;
 
     if (dataSourceCount == 0) {
       throw new IllegalArgumentException(

@@ -317,6 +317,54 @@ public class DatasetTest {
   }
 
   @Test
+  void testWriteDatasetBuilderRejectsConflictingDataSourcesAndTargets(@TempDir Path tempDir)
+      throws Exception {
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    String targetUri = tempDir.resolve("conflict_target").toString();
+
+    NullPointerException nullSchema =
+        assertThrows(NullPointerException.class, () -> new WriteDatasetBuilder().schema(null));
+    assertEquals("schema must not be null", nullSchema.getMessage());
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+        ArrowReader reader = singleBatchReader(allocator, root);
+        ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+      IllegalArgumentException readerAndSchema =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new WriteDatasetBuilder()
+                      .allocator(allocator)
+                      .uri(targetUri)
+                      .reader(reader)
+                      .schema(schema)
+                      .execute());
+      assertTrue(readerAndSchema.getMessage().contains("Cannot specify multiple data sources"));
+
+      IllegalArgumentException streamAndSchema =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new WriteDatasetBuilder()
+                      .allocator(allocator).uri(targetUri).stream(stream).schema(schema).execute());
+      assertTrue(streamAndSchema.getMessage().contains("Cannot specify multiple data sources"));
+    }
+
+    IllegalArgumentException uriAndTableId =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                new WriteDatasetBuilder()
+                    .uri(targetUri)
+                    .tableId(Collections.singletonList("tbl"))
+                    .schema(schema)
+                    .execute());
+    assertTrue(uriAndTableId.getMessage().contains("Cannot specify both uri()"));
+  }
+
+  @Test
   void testGetLanceFileFormatVersion(@TempDir Path tempDir) {
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       // Test default version (V2_2)
