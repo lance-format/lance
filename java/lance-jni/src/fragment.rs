@@ -496,6 +496,7 @@ fn inner_merge_column<'local>(
     right_on: JString,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
+    let ffi_stream = unsafe { crate::ffi::take_ffi_arrow_array_stream(arrow_array_stream_addr) };
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
@@ -510,8 +511,7 @@ fn inner_merge_column<'local>(
         }
     };
 
-    let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
     let reader =
@@ -561,6 +561,7 @@ fn inner_update_column<'local>(
     right_on: JString,
     skip_null: bool,
 ) -> Result<JObject<'local>> {
+    let ffi_stream = unsafe { crate::ffi::take_ffi_arrow_array_stream(arrow_array_stream_addr) };
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
@@ -574,8 +575,7 @@ fn inner_update_column<'local>(
             )));
         }
     };
-    let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
     let mut target: ArrowSchema = fragment.schema().into();
@@ -766,6 +766,7 @@ fn inner_add_columns_by_reader<'local>(
     batch_size: JObject,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
+    let ffi_stream = unsafe { crate::ffi::take_ffi_arrow_array_stream(arrow_array_stream_addr) };
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
@@ -780,8 +781,7 @@ fn inner_add_columns_by_reader<'local>(
         }
     };
 
-    let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
     let reader = prepare_new_columns_reader(env, reader, &target_decimal_schema, None)?;
     let batch_size = match env.get_long_opt(&batch_size)? {
         Some(value) => Some(

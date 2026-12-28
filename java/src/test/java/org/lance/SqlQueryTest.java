@@ -13,6 +13,12 @@
  */
 package org.lance;
 
+import org.lance.index.IndexOptions;
+import org.lance.index.IndexParams;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
+import org.lance.merge.MergeInsertParams;
+
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
@@ -39,6 +45,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 public class SqlQueryTest {
   private static final String NAME = "sqlquery_test_dataset";
@@ -240,11 +247,130 @@ public class SqlQueryTest {
     }
   }
 
+  @Test
+  public void testEarlyErrorsReleaseExportedArrowStreams() throws Exception {
+    try (BufferAllocator childAlloc =
+        allocator.newChildAllocator("stream-leak-check", 0, Long.MAX_VALUE)) {
+      // 1. SqlQuery with multiple streams where the first fails registration must still release
+      // subsequent streams (zeroing ArrowArrayStream.release and closing the underlying reader).
+      try (ArrowArrayStream s1 = toOwnedRootStream(childAlloc, 1, 2);
+          ArrowArrayStream s2 = toOwnedRootStream(childAlloc, 3, 4)) {
+        SqlQuery q =
+            dataset
+                .sql("select id from " + NAME)
+                .tableName(NAME)
+                .registerArrow(NAME, s1)
+                .registerArrow("valid_other", s2);
+        Assertions.assertThrows(IllegalArgumentException.class, q::intoBatchRecords);
+        Assertions.assertEquals(0L, s1.snapshot().release);
+        Assertions.assertEquals(0L, s2.snapshot().release);
+      }
+      Assertions.assertEquals(0, childAlloc.getAllocatedMemory());
+
+      // 2. Dataset.createIndex failing early on invalid indexUUID must release preprocessedData.
+      try (ArrowArrayStream stream = toOwnedRootStream(childAlloc, 1, 2)) {
+        IndexParams params =
+            IndexParams.builder()
+                .setScalarIndexParams(ScalarIndexParams.create("btree", "{}"))
+                .build();
+        IndexOptions opts =
+            IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, params)
+                .withIndexUUID("not-a-valid-uuid")
+                .withPreprocessedData(stream)
+                .build();
+        Assertions.assertThrows(IllegalArgumentException.class, () -> dataset.createIndex(opts));
+        Assertions.assertEquals(0L, stream.snapshot().release);
+      }
+      Assertions.assertEquals(0, childAlloc.getAllocatedMemory());
+
+      // 3. Dataset.mergeInsert failing job creation (unknown key column) must release stream.
+      try (ArrowArrayStream stream = toOwnedRootStream(childAlloc, 1, 2)) {
+        Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                dataset.mergeInsert(
+                    new MergeInsertParams(Collections.singletonList("missing_key_col")), stream));
+        Assertions.assertEquals(0L, stream.snapshot().release);
+      }
+      Assertions.assertEquals(0, childAlloc.getAllocatedMemory());
+
+      // 4. Stale Fragment column operations failing fragment lookup must release stream.
+      Fragment staleFragment =
+          new Fragment(
+              dataset, new FragmentMetadata(9999, Collections.emptyList(), 0L, null, null));
+      try (ArrowArrayStream sAdd = toOwnedRootStream(childAlloc, 1, 2);
+          ArrowArrayStream sMerge = toOwnedRootStream(childAlloc, 1, 2);
+          ArrowArrayStream sUpdate = toOwnedRootStream(childAlloc, 1, 2)) {
+        Assertions.assertThrows(
+            IllegalArgumentException.class, () -> staleFragment.addColumns(sAdd, Optional.empty()));
+        Assertions.assertEquals(0L, sAdd.snapshot().release);
+
+        Assertions.assertThrows(
+            IllegalArgumentException.class, () -> staleFragment.mergeColumns(sMerge, "id", "id"));
+        Assertions.assertEquals(0L, sMerge.snapshot().release);
+
+        Assertions.assertThrows(
+            IllegalArgumentException.class, () -> staleFragment.updateColumns(sUpdate, "id", "id"));
+        Assertions.assertEquals(0L, sUpdate.snapshot().release);
+      }
+      Assertions.assertEquals(0, childAlloc.getAllocatedMemory());
+    }
+  }
+
+  /**
+   * Export an {@link ArrowReader} that owns an already-allocated {@link VectorSchemaRoot}, so
+   * failing to invoke the C Data stream release callback leaks both the JNI callback handle and
+   * off-heap Arrow buffers on {@code targetAlloc}.
+   */
+  private ArrowArrayStream toOwnedRootStream(BufferAllocator targetAlloc, int... ids) {
+    VectorSchemaRoot ownedRoot = idTable(targetAlloc, ids);
+    ArrowReader reader =
+        new ArrowReader(targetAlloc) {
+          private boolean first = true;
+
+          @Override
+          public boolean loadNextBatch() {
+            if (first) {
+              first = false;
+              return true;
+            }
+            return false;
+          }
+
+          @Override
+          public long bytesRead() {
+            return 0;
+          }
+
+          @Override
+          protected void closeReadSource() {
+            ownedRoot.close();
+          }
+
+          @Override
+          protected Schema readSchema() {
+            return ownedRoot.getSchema();
+          }
+
+          @Override
+          public VectorSchemaRoot getVectorSchemaRoot() {
+            return ownedRoot;
+          }
+        };
+    ArrowArrayStream stream = ArrowArrayStream.allocateNew(targetAlloc);
+    Data.exportArrayStream(targetAlloc, reader, stream);
+    return stream;
+  }
+
   /** Build a single-column (`id`: Int32) in-memory relation. */
   private VectorSchemaRoot idTable(int... ids) {
+    return idTable(allocator, ids);
+  }
+
+  private VectorSchemaRoot idTable(BufferAllocator targetAlloc, int... ids) {
     Schema schema =
         new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
-    VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+    VectorSchemaRoot root = VectorSchemaRoot.create(schema, targetAlloc);
     root.allocateNew();
     IntVector idVector = (IntVector) root.getVector("id");
     for (int i = 0; i < ids.length; i++) {
@@ -259,6 +385,11 @@ public class SqlQueryTest {
    * MergeInsertTest).
    */
   private ArrowArrayStream toStream(VectorSchemaRoot root) throws IOException {
+    return toStream(root, allocator);
+  }
+
+  private ArrowArrayStream toStream(VectorSchemaRoot root, BufferAllocator targetAlloc)
+      throws IOException {
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
       writer.start();
@@ -266,9 +397,9 @@ public class SqlQueryTest {
       writer.end();
     }
     ArrowStreamReader reader =
-        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
-    ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator);
-    Data.exportArrayStream(allocator, reader, stream);
+        new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), targetAlloc);
+    ArrowArrayStream stream = ArrowArrayStream.allocateNew(targetAlloc);
+    Data.exportArrayStream(targetAlloc, reader, stream);
     return stream;
   }
 }

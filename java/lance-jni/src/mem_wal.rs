@@ -278,10 +278,10 @@ fn inner_write_pk_sidecar(
     stream_addr: jlong,
     pk_columns: JObject,
 ) -> Result<()> {
+    let ffi_stream = unsafe { crate::ffi::take_ffi_arrow_array_stream(stream_addr) };
     let gen_path: String = env.get_string(&gen_path)?.into();
     let pk_columns = env.get_strings(&pk_columns)?;
-    let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
-    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
     reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let batches: Vec<RecordBatch> = reader.collect::<std::result::Result<_, _>>()?;
     let pk_refs: Vec<&str> = pk_columns.iter().map(String::as_str).collect();

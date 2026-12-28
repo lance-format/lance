@@ -8,7 +8,7 @@ use crate::traits::import_vec_to_rust;
 use crate::traits::{FromJString, IntoJava};
 use crate::transaction::{CommitMetadata, convert_to_java_transaction};
 use crate::{Error, JNIEnvExt, block_on};
-use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow_schema::Schema as ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValueGen};
@@ -99,9 +99,9 @@ fn inner_merge_insert<'local>(
     batch_address: jlong,
     action: MergeAction,
 ) -> Result<JObject<'local>> {
+    let ffi_stream = unsafe { crate::ffi::take_ffi_arrow_array_stream(batch_address) };
     let (job, dataset_schema) = create_merge_insert_job(env, &jdataset, &jparam)?;
-    let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
-    let source_stream = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let source_stream = ArrowArrayStreamReader::try_new(ffi_stream)?;
 
     let source_stream = narrow_reader_for_lance(Box::new(source_stream), &dataset_schema)?;
 

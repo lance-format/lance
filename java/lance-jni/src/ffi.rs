@@ -14,6 +14,15 @@ use jni::sys::{jlong, jobjectArray};
 use jni::{JNIEnv, objects::JObject};
 use lance_index::scalar::inverted::query::{Occur, Operator};
 
+/// Move an exported C Data `ArrowArrayStream` out of `stream_addr` so its
+/// release callback runs on `Drop` even when an earlier JNI check returns an error.
+pub(crate) unsafe fn take_ffi_arrow_array_stream(
+    stream_addr: jlong,
+) -> arrow::ffi_stream::FFI_ArrowArrayStream {
+    let stream_ptr = stream_addr as *mut arrow::ffi_stream::FFI_ArrowArrayStream;
+    unsafe { std::ptr::replace(stream_ptr, arrow::ffi_stream::FFI_ArrowArrayStream::empty()) }
+}
+
 /// Extend JNIEnv with helper functions.
 pub trait JNIEnvExt {
     /// Get integers from Java `List<Integer>` object.

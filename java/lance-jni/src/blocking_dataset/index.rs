@@ -618,6 +618,9 @@ fn inner_create_index<'local>(
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
     progress: Option<Arc<dyn IndexBuildProgress>>,
 ) -> Result<JObject<'local>> {
+    let raw_ffi_stream = env
+        .get_long_opt(&arrow_stream_addr_jobj)?
+        .map(|addr| unsafe { crate::ffi::take_ffi_arrow_array_stream(addr) });
     let columns = env.get_strings(&columns_jobj)?;
     let index_type = IndexType::try_from(index_type_code_jobj)?;
     let name = env.get_string_opt(&name_jobj)?;
@@ -634,10 +637,8 @@ fn inner_create_index<'local>(
                 .map_err(|e| Error::input_error(format!("Invalid UUID string for index_uuid: {e}")))
         })
         .transpose()?;
-    let arrow_stream_addr_opt = env.get_long_opt(&arrow_stream_addr_jobj)?;
-    let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
-        let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
-        let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    let batch_reader = if let Some(ffi_stream) = raw_ffi_stream {
+        let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
         reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         Some(reader)
     } else {
