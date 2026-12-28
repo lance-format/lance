@@ -28,7 +28,10 @@ use lance_io::{
     scheduler::{ScanScheduler, SchedulerConfig},
     utils::CachedFileSize,
 };
-use lance_table::format::{IndexMetadata, Manifest, pb};
+use lance_table::{
+    feature_flags::CoveringContract,
+    format::{IndexMetadata, Manifest, pb},
+};
 use prost::Message;
 
 use crate::{Dataset, dataset::transaction::Transaction, session::Session};
@@ -129,12 +132,13 @@ pub(super) async fn read_indices(
     )
     .await?;
     let decode = input.clone();
+    let contract = CoveringContract::of(&dataset.manifest);
     let indices: MemoryOwned<Vec<IndexMetadata>> =
         cpu_task_with_resources(pool, "index metadata", workspace, input, move || {
             pb::IndexSection::decode(decode.as_ref().as_ref())?
                 .indices
                 .into_iter()
-                .map(IndexMetadata::try_from)
+                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
                 .collect()
         })?
         .await?;

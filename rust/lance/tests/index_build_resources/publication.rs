@@ -12,14 +12,24 @@ use std::{
 };
 
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use futures::future::BoxFuture;
 use lance_core::{ROW_ID, utils::address::RowAddress};
+use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_index::{
     progress::IndexBuildProgress,
-    scalar::{bitmap::BITMAP_ROW_ID_DOMAIN_VERSION, btree::BTREE_ROW_ID_DOMAIN_VERSION},
+    scalar::{
+        FullTextSearchQuery, bitmap::BITMAP_ROW_ID_DOMAIN_VERSION,
+        btree::BTREE_ROW_ID_DOMAIN_VERSION,
+    },
 };
-use lance_io::storage::{StorageParams, StorageRegistry};
+use lance_io::{
+    object_writer::{ObjectWriter, WriteResult},
+    storage::{StorageParams, StorageRegistry},
+    traits::{WriteExt, Writer},
+};
 use lance_table::{
-    format::{IndexMetadata, Manifest, Transaction},
+    feature_flags::CoveringContract,
+    format::{IndexMetadata, Manifest, Transaction, pb},
     io::{
         commit::{
             CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
@@ -39,6 +49,128 @@ fn bounded_options() -> IndexBuildOptions {
         memory_limit_bytes: Some(64 << 20),
         spill_limit_bytes: Some(16 << 20),
     }
+}
+
+fn write_manifest_with_inflated_fts_bitmap<'a>(
+    storage: &'a Storage,
+    manifest: &'a mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    path: &'a StorePath,
+    _transaction: Option<Transaction>,
+) -> BoxFuture<'a, lance::Result<WriteResult>> {
+    Box::pin(async move {
+        let contract = CoveringContract::of(manifest);
+        let mut section = pb::IndexSection {
+            indices: indices
+                .unwrap()
+                .iter()
+                .map(|index| index.to_manifest_proto(contract))
+                .collect::<lance::Result<_>>()?,
+        };
+        let fts = section
+            .indices
+            .iter_mut()
+            .find(|index| index.name == "fts")
+            .unwrap();
+        assert!(fts.metadata.contains_key("lance.fts.v4_indexed_fragments"));
+        // Simulate an older writer expanding the advertised bitmap without
+        // updating the v4 index's recorded physical fragment membership.
+        let fragments: RoaringBitmap = manifest.fragments.iter().map(|f| f.id as u32).collect();
+        let mut bitmap = Vec::new();
+        fragments.serialize_into(&mut bitmap)?;
+        fts.fragment_bitmap = bitmap;
+
+        let mut writer = ObjectWriter::new(storage, path).await?;
+        manifest.index_section = Some(writer.write_protobuf(&section).await?);
+        manifest.transaction_section = None;
+        let position = writer
+            .write_protobuf(&pb::Manifest::from(&*manifest))
+            .await?;
+        writer
+            .write_magics(position, MAJOR_VERSION, MINOR_VERSION, MAGIC)
+            .await?;
+        Writer::shutdown(&mut writer).await
+    })
+}
+
+#[rstest::rstest]
+#[case::ordinary(IndexBuildOptions::default())]
+#[case::bounded(bounded_options())]
+#[tokio::test]
+async fn btree_publication_preserves_covering_fts_membership(#[case] options: IndexBuildOptions) {
+    let dir = TempStrDir::default();
+    let uri = dir.as_str();
+    let batch = |id| {
+        let batch = record_batch!(("id", Int32, [id]), ("text", Utf8, ["red"])).unwrap();
+        let schema = batch.schema();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let mut dataset = Dataset::write(
+        batch(0),
+        uri,
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let indexed_fragment = dataset.manifest().fragments[0].id as u32;
+    let fts_params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &fts_params)
+        .name("fts".into())
+        .await
+        .unwrap();
+    dataset.append(batch(1), None).await.unwrap();
+
+    let mut manifest = dataset.manifest().clone();
+    manifest.version += 1;
+    let indices = dataset.load_indices().await.unwrap();
+    RenameCommitHandler
+        .commit(
+            &mut manifest,
+            Some(indices.as_ref().clone()),
+            &StorePath::from_absolute_path(uri).unwrap(),
+            &Storage::local(),
+            write_manifest_with_inflated_fts_bitmap,
+            dataset.manifest_location().naming_scheme,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut dataset = Dataset::open(uri).await.unwrap();
+    assert_eq!(dataset.version_id(), manifest.version);
+    let before = dataset.load_indices().await.unwrap();
+    assert_eq!(
+        before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([indexed_fragment])),
+    );
+
+    CreateIndexBuilder::new(
+        &mut dataset,
+        &["id"],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .with_index_build_options(options)
+    .await
+    .unwrap();
+
+    let dataset = Dataset::open(uri).await.unwrap();
+    let matches = dataset
+        .scan()
+        .full_text_search(
+            FullTextSearchQuery::new("red".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = matches["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, [0, 1]);
 }
 
 fn read_sidecar(dataset: &Dataset, uri: &str) -> lance_table::format::pb::Transaction {
