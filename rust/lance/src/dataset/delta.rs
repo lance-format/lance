@@ -589,9 +589,8 @@ impl DatasetDelta {
         let begin = Arc::new(self.base_dataset.checkout_version(begin_version).await?);
         let end = Arc::new(self.base_dataset.checkout_version(end_version).await?);
         check_deleted_endpoints(&begin, &end)?;
-        Ok(DatasetRecordBatchStream::new(deleted_id_stream(
-            begin, end,
-        )?))
+        let (ids, _) = deleted_id_stream(begin, end)?;
+        Ok(DatasetRecordBatchStream::new(ids))
     }
 
     /// Get the rows deleted between the two versions, read as of the begin
@@ -658,20 +657,21 @@ impl DatasetDelta {
         // Version 0 is the empty snapshot, so its columns resolve against the
         // end snapshot and nothing is deleted relative to it.
         let end = Arc::new(self.base_dataset.checkout_version(end_version).await?);
-        let (dataset, ids): (Arc<Dataset>, SendableRecordBatchStream) = if begin_version == 0 {
-            let empty = Box::pin(RecordBatchStreamAdapter::new(
-                deleted_id_schema(),
-                stream::empty(),
-            ));
-            (end.clone(), empty)
-        } else {
-            let begin = Arc::new(self.base_dataset.checkout_version(begin_version).await?);
-            check_deleted_endpoints(&begin, &end)?;
-            let ids = deleted_id_stream(begin.clone(), end.clone())?;
-            (begin, ids)
-        };
+        let (dataset, ids, scope): (Arc<Dataset>, SendableRecordBatchStream, Vec<Fragment>) =
+            if begin_version == 0 {
+                let empty = Box::pin(RecordBatchStreamAdapter::new(
+                    deleted_id_schema(),
+                    stream::empty(),
+                ));
+                (end.clone(), empty, Vec::new())
+            } else {
+                let begin = Arc::new(self.base_dataset.checkout_version(begin_version).await?);
+                check_deleted_endpoints(&begin, &end)?;
+                let (ids, scope) = deleted_id_stream(begin.clone(), end.clone())?;
+                (begin, ids, scope)
+            };
         let projection = delta_projection(&dataset, options, dataset.manifest.version)?;
-        take_snapshot_rows(dataset, ids, projection)
+        take_snapshot_rows(dataset, ids, projection, Some(scope))
     }
 
     /// Get inserted rows between the two versions.
@@ -1425,8 +1425,12 @@ fn check_deleted_endpoints(begin: &Arc<Dataset>, end: &Arc<Dataset>) -> Result<(
 /// Stable row ids live at the begin version and absent at the end version, as
 /// a bounded stream of batches carrying a single [`ROW_ID`] column. Shared by
 /// the id reader and the begin-version image reader so both report the same
-/// rows.
-fn deleted_id_stream(begin: Arc<Dataset>, end: Arc<Dataset>) -> Result<SendableRecordBatchStream> {
+/// rows. The begin fragments that can hold them come back with the stream: a
+/// take keyed on these logical ids only needs their row-id sequences.
+fn deleted_id_stream(
+    begin: Arc<Dataset>,
+    end: Arc<Dataset>,
+) -> Result<(SendableRecordBatchStream, Vec<Fragment>)> {
     let schema = deleted_id_schema();
     let begin_frags = begin.get_fragments();
     let end_frags = end.get_fragments();
@@ -1434,6 +1438,11 @@ fn deleted_id_stream(begin: Arc<Dataset>, end: Arc<Dataset>) -> Result<SendableR
         begin_frags.iter().map(|f| f.metadata()),
         end_frags.iter().map(|f| f.metadata()),
     );
+    let candidate_fragments = delta
+        .candidates
+        .iter()
+        .map(|(before, _)| before.clone())
+        .collect();
     let candidate_end = end.clone();
     let candidate_begin = begin.clone();
     let batches = stream::iter(delta.candidates)
@@ -1453,7 +1462,7 @@ fn deleted_id_stream(begin: Arc<Dataset>, end: Arc<Dataset>) -> Result<SendableR
     let candidates: SendableRecordBatchStream =
         Box::pin(RecordBatchStreamAdapter::new(deleted_id_schema(), batches));
     if delta.added.is_empty() && delta.changed.is_empty() {
-        return Ok(candidates);
+        return Ok((candidates, candidate_fragments));
     }
 
     // A candidate is only deleted if it is live nowhere at end: a moved
@@ -1462,14 +1471,15 @@ fn deleted_id_stream(begin: Arc<Dataset>, end: Arc<Dataset>) -> Result<SendableR
     // anti join, run the way merge_insert runs its joins: sorted with
     // spilling past the memory pool, so a delta of any size is bounded.
     let live = live_id_batches(begin, end, delta.added, delta.changed, deleted_id_schema());
-    anti_join(
+    let ids = anti_join(
         candidates,
         live,
         LanceExecutionOptions {
             use_spilling: true,
             ..Default::default()
         },
-    )
+    )?;
+    Ok((ids, candidate_fragments))
 }
 
 /// User columns in the requested order plus the three system columns, read
@@ -1542,14 +1552,23 @@ fn delta_projection(
 /// Read the projected columns for the row ids in `ids` from `dataset`, one
 /// bounded batch at a time. The restore comparison and the begin-version
 /// image reader share this row-stream take.
+///
+/// `fragments` scopes a logical-id take to the fragments that can hold the
+/// ids. Without it the row-stream read collects a row-id sequence for every
+/// fragment in the snapshot and keeps them for the stream's lifetime, so a
+/// sparse delete poll pays table-wide lineage I/O and memory for one row.
 fn take_snapshot_rows(
     dataset: Arc<Dataset>,
     ids: SendableRecordBatchStream,
     projection: ProjectionPlan,
+    fragments: Option<Vec<Fragment>>,
 ) -> Result<DatasetRecordBatchStream> {
     let input = Arc::new(OneShotExec::new(ids));
     let physical_projection = projection.physical_projection.clone();
     let mut scanner = Scanner::new(dataset);
+    if let Some(fragments) = fragments {
+        scanner.with_fragments(fragments);
+    }
     scanner.set_projection_plan(projection);
     let plan = scanner.take(input, physical_projection)?;
     let output = scanner.calculate_final_projection(plan.schema().as_ref())?;

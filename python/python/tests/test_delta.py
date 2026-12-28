@@ -437,6 +437,48 @@ def test_delta_get_deleted_rows_reads_begin_snapshot(tmp_path):
         ).read_all()
 
 
+def test_delta_deleted_rows_take_is_scoped_to_affected_fragments(tmp_path):
+    # A cold poll for one deleted row must not load every begin fragment's
+    # row-id lineage. Spilled sequences make the reads observable; growing the
+    # untouched fragments while keeping the delete fixed keeps them comparable.
+    overheads = []
+    for n in (2, 16, 64):
+        path = tmp_path / f"sparse_{n}"
+        ds = write_dataset(
+            pa.table({"id": list(range(n * 8)), "value": ["value"] * (n * 8)}),
+            path,
+            enable_stable_row_ids=True,
+            max_rows_per_file=2,
+        )
+        ds.update_config(
+            {
+                "lance.row_lineage.spill": "true",
+                "lance.row_lineage.inline_max_bytes": "0",
+            }
+        )
+        ds.optimize.compact_files(target_rows_per_fragment=8)
+        assert len(ds.get_fragments()) == n
+        assert all(
+            f.metadata.row_id_meta.asdict() == "Column" for f in ds.get_fragments()
+        )
+        begin = ds.version
+        ds.delete("id = 0")
+
+        counts = []
+        for method in ("get_deleted_row_ids", "get_deleted_rows"):
+            cold = lance.dataset(
+                path, metadata_cache_size_bytes=0, index_cache_size_bytes=0
+            )
+            cold.io_stats_incremental()
+            delta = cold.delta(begin_version=begin, end_version=ds.version)
+            kwargs = {"columns": ["id"]} if method == "get_deleted_rows" else {}
+            assert getattr(delta, method)(**kwargs).read_all().num_rows == 1
+            counts.append(cold.io_stats_incremental().read_iops)
+        overheads.append(counts[1] - counts[0])
+
+    assert overheads[-1] <= overheads[0] + 4, overheads
+
+
 def test_delta_get_upserted_rows():
     table = pa.table(
         {

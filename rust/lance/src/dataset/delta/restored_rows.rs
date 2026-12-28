@@ -87,7 +87,7 @@ pub(super) fn compare_snapshot_rows(
         })
         .map_err(DataFusionError::from);
     let ids = Box::pin(RecordBatchStreamAdapter::new(schema, rows));
-    super::take_snapshot_rows(end, ids, projection)
+    super::take_snapshot_rows(end, ids, projection, None)
 }
 
 pub(super) async fn snapshot_row_mask(
