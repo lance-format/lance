@@ -7,10 +7,10 @@ import datetime
 import decimal
 import itertools
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
 from numbers import Number
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -362,7 +362,11 @@ def _arrow_sequence_items(value):
         if value.ndim == 1:
             return (np.ndarray.__getitem__(value, i) for i in range(len(value)))
         return None
-    if not isinstance(value, Mapping) and hasattr(value, "__getitem__"):
+    # Python-defined mappings such as UserDict and ChainMap expose indexed
+    # sequence access to Arrow. Actual dicts and mapping proxies do not.
+    if not isinstance(value, (dict, MappingProxyType)) and hasattr(
+        value, "__getitem__"
+    ):
         try:
             size = len(value)
         except TypeError:
@@ -566,15 +570,20 @@ def _table_from_dict_columns(data_obj, schema: pa.Schema) -> pa.Table:
                     check(values)
             else:
                 items = _arrow_sequence_items(values)
-                if items is None:
+                if items is not None:
+                    check(items)
+                elif isinstance(values, (dict, MappingProxyType)) or not hasattr(
+                    values, "__getitem__"
+                ):
+                    # Arrow materializes non-sequence iterables. Do not replace
+                    # unsupported indexed inputs (e.g. 2-D NumPy columns) with
+                    # lists, which would change Arrow's conversion semantics.
                     try:
                         values = list(iter(values))
                     except TypeError:
                         pass
                     else:
                         check(values)
-                else:
-                    check(items)
         columns.append(values)
     return pa.Table.from_arrays(columns, schema=schema)
 
