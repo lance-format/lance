@@ -1478,12 +1478,17 @@ def test_validate_vector_index_multiple_metrics(tmp_path):
     validate_vector_index(dataset, "vector")
 
 
-def test_validate_vector_index_null_vectors(tmp_path):
-    # Null vectors are not indexed, so they are skipped like NaN vectors.
-    tbl = create_table(nvec=256, ndim=16, nullify=True)
-    dataset = lance.write_dataset(tbl, tmp_path)
-    dataset = dataset.create_index("vector", index_type="IVF_FLAT", num_partitions=1)
-    validate_vector_index(dataset, "vector")
+@pytest.mark.parametrize("metric", ["l2", "dot", "cosine"])
+def test_validate_vector_index_unsearchable_vectors(tmp_path, metric):
+    vectors = pa.array(
+        [[1, 0], [0, 0], None, [0, 1], [-1, 0], [np.nan, 1]],
+        type=pa.list_(pa.float32(), 2),
+    )
+    dataset = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path, max_rows_per_file=3
+    )
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1, metric=metric)
+    validate_vector_index(dataset, "vector", pass_threshold=1.0)
 
 
 @pytest.mark.parametrize("sample_size", [None, 31])
