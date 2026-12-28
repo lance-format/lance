@@ -31,6 +31,7 @@ use tracing::warn;
 use super::{CompactionHooks, CompactionIndexSegment, RewriteResult, repack};
 use crate::commit::index::{index_usability, open_v0_frag_reuse_index};
 use crate::commit::load_all_indices;
+use crate::frag_reuse::history::indices_needing_remap;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
 use crate::fragment::validate_write_version;
 use crate::write::PRIMARY_BASE_ID;
@@ -2812,7 +2813,8 @@ async fn index_fragment_coverage(dataset: &Table, index: &IndexMetadata) -> Resu
     }
     // Stored bitmaps are already translated by load_all_indices. The legacy
     // fallback reconstructs an old bitmap, so project it through v0 history.
-    if let Some(history) = legacy_frag_reuse_index(dataset).await? {
+    let indices = dataset.load_index_metadata().await?;
+    if let Some(history) = legacy_frag_reuse_index(dataset, &indices).await? {
         history.remap_fragment_bitmap_for_index(&mut coverage, &index.name)?;
     }
     Ok(coverage)
@@ -2913,8 +2915,8 @@ pub(super) async fn ensure_frag_reuse_recording_allowed(
 
 async fn legacy_frag_reuse_index(
     dataset: &Table,
+    indices: &[IndexMetadata],
 ) -> Result<Option<Arc<lance_table::system_index::frag_reuse::CompactFragReuseIndex>>> {
-    let indices = dataset.load_index_metadata().await?;
     let Some(entry) = indices
         .iter()
         .find(|index| index.name == FRAG_REUSE_INDEX_NAME)
@@ -2944,15 +2946,26 @@ async fn legacy_frag_reuse_index(
 /// and cleaning up the FRI first, or compacting with `defer_index_remap` set
 /// instead, keeps the index's pages in step with its coverage.
 pub(super) async fn reject_eager_remap_over_undrained_fri(dataset: &Table) -> Result<()> {
-    if let Some(fri) = legacy_frag_reuse_index(dataset).await?
+    // Cleanup checks the stored coverage, before applying the recorded moves.
+    let indices = dataset.load_index_metadata().await?;
+    if let Some(fri) = legacy_frag_reuse_index(dataset, &indices).await?
         && !fri.is_empty()
     {
-        return Err(Error::not_supported(
+        let names = indices_needing_remap(&fri.details.versions, &indices);
+        let recovery = if names.is_empty() {
+            "Run cleanup_frag_reuse_index() to remove the unused remaps before retrying.".to_owned()
+        } else {
+            format!(
+                "Remap the indices {names:?} or rebuild them with their original options \
+                 (replace=True in Python), then run cleanup_frag_reuse_index() before retrying. \
+                 optimize_indices alone may leave pending remaps."
+            )
+        };
+        return Err(Error::not_supported(format!(
             "Cannot eagerly compact while the fragment reuse index has pending remaps from \
-             an earlier compaction. Continue compacting with defer_index_remap=true, or \
-             explicitly remap the indices and clean up the fragment reuse index first. \
-             optimize_indices alone may leave pending remaps.",
-        ));
+             an earlier compaction. {recovery} You can also continue compacting with \
+             defer_index_remap=true."
+        )));
     }
     Ok(())
 }

@@ -152,7 +152,8 @@ class DatasetOptimizer:
 
             If either requirement fails, the error lists the blocking indices.
             Set ``defer_index_remap=False`` for eager compaction only if there
-            are no pending remaps from an earlier compaction.
+            are no pending remaps from an earlier compaction. To clear pending
+            remaps, see :meth:`cleanup_frag_reuse_index`.
 
             The first deferred compaction on a dataset with stable row IDs also
             sets a feature flag. Lance releases older than 17 cannot open that
@@ -599,11 +600,20 @@ class DatasetOptimizer:
 
         Compaction with ``defer_index_remap=True`` records row-address
         movements in the ``__lance_frag_reuse`` system index so existing
-        indices can translate old addresses without immediate remapping. Once
-        all user indices have caught up (for example after rebuilding with
-        ``replace=True`` or retraining/merging via :meth:`optimize_indices`),
-        this method trims generations that are no longer needed so opening
-        indices does not keep loading stale remap history.
+        indices can translate old addresses without immediate remapping.
+        This method trims obsolete generations but does not remap indices.
+
+        If eager compaction reports pending remaps, rebuild each index named
+        in the error with its original options and ``replace=True``, then call
+        this method. If no indices are named, just run cleanup. The fragment
+        reuse index itself remains. On tables with stable row IDs, new indices
+        must still store row addresses and support fragment reuse.
+
+        :meth:`optimize_indices` can update scalar and full-text indices by
+        merging old segments with new data. With no new data, those segments
+        may remain unchanged. Adding a new vector segment does not update
+        older segments. The ``retrain=True`` option rebuilds vector indices
+        only.
 
         This is a no-op if the dataset has no fragment-reuse index or if every
         recorded generation is still required by at least one index.

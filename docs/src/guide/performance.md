@@ -594,6 +594,46 @@ need a complete translation must verify coverage and destinations themselves.
 For details on the index format and usage patterns, see the
 [Fragment Reuse Index specification](../format/index/system/frag_reuse.md).
 
+#### Returning to eager compaction
+
+Each deferred compaction that moves rows records a generation of address
+mappings in the FRI. A generation is needed as long as any index segment
+still relies on it to translate old row addresses.
+
+With new data, `optimize_indices()` can bring scalar and full-text indices
+up to date if it merges the old segments. With no new data it can leave them
+unchanged. Adding a vector segment does not update the older ones, and even
+merged vector segments can still use old addresses. To rebuild vector indices
+from the current data, use `optimize_indices(retrain=True)`. This does not
+retrain scalar or full-text indices.
+
+If `compact_files()` reports pending remaps, you can keep compacting with
+`defer_index_remap=True` or switch back to eager compaction in two steps.
+
+1. Rebuild each named index with `replace=True`, keeping its original name,
+   columns and options. Skip this step if the error lists no indices.
+2. Run `dataset.optimize.cleanup_frag_reuse_index()`. This removes history that
+   indices no longer need. It cannot update an index that still uses an old
+   address. Cleaning up old dataset versions does not clear pending remaps.
+
+On [tables with stable row IDs](#tables-with-stable-row-ids), the FRI entry
+remains even after cleanup. As long as it exists, vector builds must store
+row addresses. Lance rejects the default vector build on these tables
+because it stores stable row IDs.
+
+For example, suppose the only index named in the error is a Bitmap index
+called `by_value` on `val`, built with the default options.
+
+```python
+dataset.create_scalar_index("val", "BITMAP", name="by_value", replace=True)
+dataset.optimize.cleanup_frag_reuse_index()
+if dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0:
+    dataset.optimize.compact_files(defer_index_remap=False)
+```
+
+The count measures recorded generations. Several indices can depend on the same
+generation, so rebuilding just one of them may leave the count unchanged.
+
 ## Indexes
 
 Training and searching indexes can have unique requirements for compute and memory. This section provides some

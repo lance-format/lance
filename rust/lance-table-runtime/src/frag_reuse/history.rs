@@ -10,7 +10,7 @@
 //! replaces the fragment reuse index, may remove versions: the oldest ones, and
 //! only those no index of the published manifest still needs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -434,6 +434,35 @@ fn index_needs_version(
     !is_system_index(index)
         && overlaps_reach
         && !matches!(index_postdates_rewrite(version, index), Ok(true))
+}
+
+/// Logical indices that still need at least one recorded move. Report every
+/// name, even when several segments or indices depend on the same version.
+pub(crate) fn indices_needing_remap<'a>(
+    versions: &[FragReuseVersion],
+    indices: &'a [IndexMetadata],
+) -> BTreeSet<&'a str> {
+    let reach = ReuseVersionReachIndex::new(versions.iter());
+    let mut names = BTreeSet::new();
+    for index in indices {
+        if is_system_index(index) || names.contains(index.name.as_str()) {
+            continue;
+        }
+        let overlaps = index
+            .fragment_bitmap
+            .as_ref()
+            .map(|bitmap| reach.versions_overlapping_bitmap(bitmap));
+        if versions.iter().enumerate().any(|(pos, version)| {
+            index_needs_version(
+                version,
+                index,
+                overlaps.as_ref().is_none_or(|hits| hits[pos]),
+            )
+        }) {
+            names.insert(index.name.as_str());
+        }
+    }
+    names
 }
 
 /// For each position in `0..prefix_len`, the first index in `indices` that
@@ -1441,6 +1470,36 @@ mod tests {
 
         // Rebuilt after v1 over [6], disjoint from v2: neither version is needed.
         assert_eq!(trimmable_versions(&[v1, v2], &[rebuilt_after_v1]), 2);
+    }
+
+    #[test]
+    fn test_indices_needing_remap_checks_all_segments_and_only_reachable_versions() {
+        let versions = [
+            test_version(10, &[1, 2], &[3]),
+            test_version(20, &[4], &[5]),
+        ];
+        let indices = [
+            test_index_meta(uuid::Uuid::new_v4(), "rebuilt", 15, &[3]),
+            test_index_meta(uuid::Uuid::new_v4(), "unrelated", 1, &[9]),
+            IndexMetadata {
+                fragment_bitmap: None,
+                ..frag_reuse_entry()
+            },
+            test_index_meta(uuid::Uuid::new_v4(), "multi", 21, &[5]),
+            test_index_meta(uuid::Uuid::new_v4(), "multi", 10, &[3]),
+            test_index_meta(uuid::Uuid::new_v4(), "multi", 9, &[1]),
+            test_index_meta(uuid::Uuid::new_v4(), "other", 8, &[3]),
+            test_index_meta(uuid::Uuid::new_v4(), "straddling", 21, &[1]),
+            IndexMetadata {
+                fragment_bitmap: None,
+                ..test_index_meta(uuid::Uuid::new_v4(), "unknown", 17, &[])
+            },
+        ];
+        assert!(indices_needing_remap(&versions, &indices[..4]).is_empty());
+        assert_eq!(
+            indices_needing_remap(&versions, &indices),
+            BTreeSet::from(["multi", "other", "straddling", "unknown"])
+        );
     }
 
     #[test]

@@ -2434,35 +2434,66 @@ def test_compaction_while_the_handle_is_borrowed(tmp_path: Path):
     assert sorted(ds.to_table()["a"].to_pylist()) == list(range(40))
 
 
-def test_cleanup_frag_reuse_index(tmp_path: Path):
+@pytest.mark.parametrize("stable", [False, True])
+def test_cleanup_frag_reuse_index(tmp_path: Path, stable: bool):
     base_dir = tmp_path / "dataset"
-    data = pa.table({"i": range(6_000), "val": range(6_000)})
-    dataset = lance.write_dataset(data, base_dir, max_rows_per_file=1_000)
+    data = pa.table({"i": range(96), "val": [i % 4 for i in range(96)]})
+    dataset = lance.write_dataset(
+        data, base_dir, max_rows_per_file=12, enable_stable_row_ids=stable
+    )
     dataset.create_scalar_index("i", "BTREE")
-    dataset.delete("i < 500")
+    dataset.create_scalar_index("val", "BITMAP", name="by_value")
+    dataset.delete("i < 8")
     dataset.optimize.compact_files(
-        target_rows_per_fragment=2_000, defer_index_remap=True, num_threads=1
+        target_rows_per_fragment=30, defer_index_remap=True, num_threads=1
     )
     assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+
+    def eager_error() -> str:
+        version = dataset.version
+        with pytest.raises(OSError, match="pending remaps") as exc:
+            dataset.optimize.compact_files(target_rows_per_fragment=100, num_threads=1)
+        assert lance.dataset(base_dir).version == version
+        assert "cleanup_frag_reuse_index()" in str(exc.value)
+        return str(exc.value)
 
     # Before indices catch up, cleanup must retain the generation and be a no-op.
     version_before_catchup = dataset.version
     dataset.optimize.cleanup_frag_reuse_index()
     assert dataset.version == version_before_catchup
     assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
-    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+    assert dataset.to_table(filter="i = 47")["i"].to_pylist() == [47]
+    message = eager_error()
+    assert "i_idx" in message and "by_value" in message
+    assert "__lance_frag_reuse" not in message
 
-    # Catch the scalar index up, then prune obsolete generations.
     dataset.create_scalar_index("i", "BTREE", replace=True)
+    dataset.optimize.cleanup_frag_reuse_index()
     assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    message = eager_error()
+    assert "by_value" in message and "i_idx" not in message
+    assert "replace=True" in message
+
+    # Rebuilding the last index leaves only the cleanup step.
+    dataset.create_scalar_index("val", "BITMAP", name="by_value", replace=True)
+    assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 1
+    message = eager_error()
+    assert "i_idx" not in message and "by_value" not in message
+    assert "replace=True" not in message
     dataset.optimize.cleanup_frag_reuse_index()
     assert dataset.stats.index_stats("__lance_frag_reuse")["num_versions"] == 0
-    assert dataset.to_table(filter="i = 2500")["i"].to_pylist() == [2500]
+    assert dataset.to_table(filter="i = 47")["i"].to_pylist() == [47]
 
     # Running cleanup again when already at zero versions is a no-op.
     version_after_prune = dataset.version
     dataset.optimize.cleanup_frag_reuse_index()
     assert dataset.version == version_after_prune
+
+    metrics = dataset.optimize.compact_files(
+        target_rows_per_fragment=100, num_threads=1
+    )
+    assert metrics.fragments_removed > 0
+    assert dataset.count_rows(filter="val = 3") == 22
 
 
 def test_cleanup_frag_reuse_index_no_fri_is_noop(tmp_path: Path):
