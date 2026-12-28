@@ -73,7 +73,8 @@ public class WriteParams {
     this.enableStableRowIds = enableStableRowIds;
     this.enableTableUUID = enableTableUUID;
     this.dataStorageVersion = dataStorageVersion;
-    this.enableV2ManifestPaths = enableV2ManifestPaths;
+    this.enableV2ManifestPaths =
+        enableV2ManifestPaths != null ? enableV2ManifestPaths : Optional.empty();
     this.storageOptions = storageOptions;
     this.baseStoreParams = baseStoreParams;
     this.initialBases = initialBases;
@@ -186,7 +187,7 @@ public class WriteParams {
     private Optional<Boolean> enableStableRowIds = Optional.empty();
     private boolean enableTableUUID;
     private Optional<String> dataStorageVersion = Optional.empty();
-    private Optional<Boolean> enableV2ManifestPaths;
+    private Optional<Boolean> enableV2ManifestPaths = Optional.empty();
     private Map<String, String> storageOptions = new HashMap<>();
     private Map<String, Map<String, String>> baseStoreParams = new HashMap<>();
     private Optional<List<BasePath>> initialBases = Optional.empty();
