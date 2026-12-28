@@ -67,9 +67,11 @@ pub use lance_table::format::ColumnAlteration;
 
 mod blob_copy;
 mod cast;
+mod checkpoint;
 pub mod optimize;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
+use checkpoint::{checkpointed_files_exist, validate_checkpoint_context};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
 
 /// Field metadata that declares the unenforced primary and clustering keys.
@@ -1015,44 +1017,6 @@ fn checkpoint_context(
     Ok(blake3::hash(&serde_json::to_vec(&context)?)
         .to_hex()
         .to_string())
-}
-
-fn validate_checkpoint_context(
-    value: Option<&String>,
-    expected: &str,
-    fragment_id: u64,
-) -> Result<Option<String>> {
-    let marker =
-        value.and_then(|value| serde_json::from_str::<(String, Option<String>)>(value).ok());
-    match marker {
-        Some((context, previous)) if context == expected => Ok(previous),
-        _ => Err(Error::invalid_input(format!(
-            "UDF checkpoint for fragment {fragment_id} is incompatible with this add_columns \
-             invocation. Resume with the original dataset snapshot, read_columns, output schema \
-             and batch_size, or use a new checkpoint store."
-        ))),
-    }
-}
-
-/// Whether the data files a checkpointed fragment adds to `fragment` still exist.
-///
-/// No version references them until add_columns commits, so
-/// [`Dataset::cleanup_old_versions`] can remove them before the call is resumed.
-async fn checkpointed_files_exist(fragment: &FileFragment, cached: &Fragment) -> Result<bool> {
-    let existing = &fragment.metadata().files;
-    for file in &cached.files {
-        if existing
-            .iter()
-            .any(|other| other.base_id == file.base_id && other.path == file.path)
-        {
-            continue;
-        }
-        let (store, path) = fragment.dataset().resolve_data_file_location(file).await?;
-        if !store.exists(&path).await? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 async fn add_columns_parallelism(
