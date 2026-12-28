@@ -1815,14 +1815,29 @@ mod tests {
             "recovered prefetch must execute a new physical page_data.lance GET, got {}",
             started2.load(Ordering::SeqCst)
         );
+        drop(recovered_reader);
         let recovery_cache = LanceCache::with_capacity(64 << 20);
-        let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
-            .await
-            .unwrap();
-        assert!(
-            crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
+        // `BTreeIndex::load` harvests the prefetch with a zero-wait
+        // `now_or_never()` when `lookup_fut` wins `select(...)`, so a single
+        // call on a warm `page_lookup.lance` can legitimately skip seeding.
+        let mut seeded = false;
+        for attempt in 0..20 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
                 .await
-                .is_some(),
+                .unwrap();
+            if crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
+                .await
+                .is_some()
+            {
+                seeded = true;
+                break;
+            }
+        }
+        assert!(
+            seeded,
             "post-recovery BTreeIndex::load must seed the prefetched page reader into index_cache"
         );
 
