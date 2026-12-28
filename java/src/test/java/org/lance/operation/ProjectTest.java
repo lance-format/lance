@@ -17,12 +17,15 @@ import org.lance.CommitBuilder;
 import org.lance.Dataset;
 import org.lance.TestUtils;
 import org.lance.Transaction;
+import org.lance.Utils;
 import org.lance.ipc.LanceScanner;
 import org.lance.schema.LanceField;
 
+import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -38,6 +41,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ProjectTest extends OperationTestBase {
@@ -199,5 +203,40 @@ public class ProjectTest extends OperationTestBase {
         .findFirst()
         .orElseThrow(
             () -> new IllegalStateException(String.format("field '%s' not found", fieldName)));
+  }
+
+  @Test
+  void testExportSchemaReExportsAfterConsumption() {
+    assertThrows(NullPointerException.class, () -> Project.builder().build());
+    assertThrows(NullPointerException.class, () -> Merge.builder().build());
+    assertThrows(NullPointerException.class, () -> Overwrite.builder().build());
+
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    Project op = Project.builder().schema(schema).build();
+    assertThrows(NullPointerException.class, () -> op.exportSchema(null));
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      try {
+        long addr1 = op.exportSchema(allocator);
+        // Unconsumed repeated calls reuse the same live export without leaking.
+        assertEquals(addr1, op.exportSchema(allocator));
+
+        // Simulate JNI/C Data consumption (which zeroes ArrowSchema.release).
+        assertEquals(schema, Utils.fromFfi(ArrowSchema.wrap(addr1), allocator));
+
+        // Re-exporting after consumption must close the emptied struct and
+        // allocate a fresh valid ArrowSchema rather than returning the released struct.
+        long addr2 = op.exportSchema(allocator);
+        assertEquals(schema, Utils.fromFfi(ArrowSchema.wrap(addr2), allocator));
+
+        // Also exercise release() when an exported schema was not consumed.
+        long addr3 = op.exportSchema(allocator);
+        assertTrue(addr3 != 0);
+      } finally {
+        op.release();
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
   }
 }
