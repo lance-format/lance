@@ -1007,4 +1007,50 @@ public class RestNamespaceTest {
       }
     }
   }
+
+  @Test
+  void testFromJsonIgnoresUnknownProperties() throws Exception {
+    DescribeTableResponse parsed =
+        RestNamespace.fromJson(
+            "{\"location\":\"memory://workspace/t\",\"version\":3,"
+                + "\"stats\":{\"num_deleted_rows\":4,\"num_fragments\":2,\"future_stat\":99},"
+                + "\"future_server_field\":\"v2\",\"future_nested\":{\"enabled\":true}}",
+            DescribeTableResponse.class);
+    assertEquals("memory://workspace/t", parsed.getLocation());
+    assertEquals(Long.valueOf(3L), parsed.getVersion());
+    assertNotNull(parsed.getStats());
+    assertEquals(Integer.valueOf(4), parsed.getStats().getNumDeletedRows());
+    assertEquals(Integer.valueOf(2), parsed.getStats().getNumFragments());
+
+    byte[] responseBody =
+        ("{\"location\":\"memory://workspace/http_t\",\"version\":2,"
+                + "\"future_http_field\":\"ignored\"}")
+            .getBytes(StandardCharsets.UTF_8);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/table/",
+        exchange -> {
+          try {
+            exchange.getRequestBody().transferTo(OutputStream.nullOutputStream());
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, responseBody.length);
+            exchange.getResponseBody().write(responseBody);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    try (RestNamespace customRest = new RestNamespace()) {
+      Map<String, String> props = new HashMap<>();
+      props.put("uri", "http://127.0.0.1:" + server.getAddress().getPort());
+      customRest.initialize(props, allocator);
+      DescribeTableResponse httpResp =
+          customRest.describeTable(
+              new DescribeTableRequest().id(Arrays.asList("workspace", "http_t")));
+      assertEquals("memory://workspace/http_t", httpResp.getLocation());
+      assertEquals(Long.valueOf(2L), httpResp.getVersion());
+    } finally {
+      server.stop(0);
+    }
+  }
 }
