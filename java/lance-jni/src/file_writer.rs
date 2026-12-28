@@ -89,9 +89,17 @@ fn inner_open<'local>(
     file_write_options: JObject,
 ) -> Result<JObject<'local>> {
     let file_uri_str: String = env.get_string(&file_uri)?.into();
-    let jmap = JMap::from_env(env, &storage_options_obj)?;
-    let data_storage_version_opt = env.get_string_opt(&data_storage_version)?;
-    let storage_options = to_rust_map(env, &jmap)?;
+    let data_storage_version_opt = if data_storage_version.is_null() {
+        None
+    } else {
+        env.get_string_opt(&data_storage_version)?
+    };
+    let storage_options = if storage_options_obj.is_null() {
+        Default::default()
+    } else {
+        let jmap = JMap::from_env(env, &storage_options_obj)?;
+        to_rust_map(env, &jmap)?
+    };
     let file_writer_options =
         extract_file_writer_options(env, &file_write_options)?.unwrap_or_default();
 

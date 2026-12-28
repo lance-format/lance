@@ -110,8 +110,12 @@ fn inner_open<'local>(
     storage_options_obj: JObject,
 ) -> Result<JObject<'local>> {
     let file_uri_str: String = env.get_string(&file_uri)?.into();
-    let jmap = JMap::from_env(env, &storage_options_obj)?;
-    let storage_options = to_rust_map(env, &jmap)?;
+    let storage_options = if storage_options_obj.is_null() {
+        Default::default()
+    } else {
+        let jmap = JMap::from_env(env, &storage_options_obj)?;
+        to_rust_map(env, &jmap)?
+    };
     let reader = block_on(async move {
         let object_params = StorageParams {
             storage_options_accessor: Some(Arc::new(
@@ -348,6 +352,11 @@ fn inner_read_all(
     filter_expression: FilterExpression,
     stream_addr: jlong,
 ) -> Result<()> {
+    if batch_size <= 0 {
+        return Err(Error::input_error(format!(
+            "batchSize must be greater than 0, got {batch_size}"
+        )));
+    }
     let arrow_stream = reader.open_stream(
         batch_size as u32,
         read_batch_params,

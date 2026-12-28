@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
@@ -497,6 +498,42 @@ public class FileReaderWriterTest {
           w -> w.addSchemaMetadata(Map.of("k", "v")),
           IOException.class,
           "FileWriter has already been closed");
+    }
+  }
+
+  @Test
+  void testOpenAndReadAllValidationAndFailureCleanup(@TempDir Path tempDir) throws Exception {
+    Path badWritePath = tempDir.resolve("should_not_exist.lance");
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      assertThrows(
+          NullPointerException.class,
+          () -> LanceFileWriter.open(badWritePath.toString(), null, null));
+      assertFalse(Files.exists(badWritePath));
+      assertThrows(NullPointerException.class, () -> LanceFileWriter.open(null, allocator, null));
+
+      String filePath = tempDir.resolve("valid_null_opts.lance").toString();
+      try (LanceFileWriter writer =
+              LanceFileWriter.open(filePath, allocator, null, (Map<String, String>) null);
+          VectorSchemaRoot batch = createBatch(allocator)) {
+        writer.write(batch);
+      }
+
+      assertThrows(NullPointerException.class, () -> LanceFileReader.open(filePath, null));
+      assertThrows(NullPointerException.class, () -> LanceFileReader.open(null, allocator));
+
+      // Failing during load_schema() (0-byte allocator limit) must close the native reader handle.
+      try (BufferAllocator zeroLimit = allocator.newChildAllocator("zero", 0, 0)) {
+        assertThrows(RuntimeException.class, () -> LanceFileReader.open(filePath, zeroLimit));
+      }
+
+      // Optional null storageOptions must be accepted, and invalid readAll args rejected.
+      try (LanceFileReader reader = LanceFileReader.open(filePath, null, allocator)) {
+        assertEquals(100, reader.numRows());
+        assertThrows(IllegalArgumentException.class, () -> reader.readAll(null, null, 0));
+        assertThrows(IllegalArgumentException.class, () -> reader.readAll(null, null, -5));
+        assertThrows(NullPointerException.class, () -> reader.readAll(null, null, 10, null));
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
     }
   }
 }
