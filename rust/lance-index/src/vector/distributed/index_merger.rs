@@ -20,6 +20,7 @@ use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
 use lance_arrow::DataTypeExt;
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result};
+use lance_select::RowAddrTreeMap;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1107,6 +1108,62 @@ pub async fn read_segment_content_digest_with_filter(
         }
     }
     Ok(digest)
+}
+
+/// The stored row identities of a segment that `is_selected` accepts.
+///
+/// This reads only the identity column, and passes every stored value to
+/// `is_selected` as it is.
+pub async fn select_segment_row_ids(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+    mut is_selected: impl FnMut(u64) -> bool,
+) -> Result<RowAddrTreeMap> {
+    let reader = open_aux_reader(storage, segment_dir).await?;
+    let file_schema = reader.schema();
+    let identity_column = crate::vector::storage::file_identity_column(file_schema);
+    let column_index = file_schema
+        .fields
+        .iter()
+        .position(|field| field.name == identity_column)
+        .ok_or_else(|| {
+            Error::index(format!(
+                "segment {segment_dir} stores no {identity_column} column, so its rows cannot be \
+                 selected"
+            ))
+        })?;
+    let projection = lance_file::reader::ReaderProjection {
+        schema: Arc::new(file_schema.project(&[identity_column])?),
+        column_indices: vec![column_index as u32],
+    };
+    let mut stream = reader
+        .read_stream_projected(
+            lance_io::ReadBatchParams::RangeFull,
+            CONTENT_READ_BATCH_SIZE,
+            4,
+            projection,
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await?;
+    let mut selected = RowAddrTreeMap::new();
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let row_ids = batch
+            .column(0)
+            .as_primitive_opt::<UInt64Type>()
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "segment {segment_dir} stores a non u64 {identity_column} column ({})",
+                    batch.column(0).data_type()
+                ))
+            })?;
+        for row_id in row_ids.values() {
+            if is_selected(*row_id) {
+                selected.insert(*row_id);
+            }
+        }
+    }
+    Ok(selected)
 }
 
 /// Initialize schema-level metadata on a writer for a given storage.

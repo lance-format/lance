@@ -29,15 +29,14 @@ use lance_index::scalar::OldIndexDataFilter;
 use lance_index::vector::distributed::index_merger::{
     SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
     read_segment_content_digest, read_segment_content_digest_with_filter,
-    read_segment_ivf_centroids,
+    read_segment_ivf_centroids, select_segment_row_ids,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
-use lance_select::RowAddrTreeMap;
 use lance_table::format::overlay::staleness::overlay_affects_index;
 use lance_table::format::{IndexFile, IndexMetadata, list_index_files_with_sizes};
-use roaring::{RoaringBitmap, RoaringTreemap};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::Dataset;
@@ -316,14 +315,21 @@ pub(super) async fn vector_merge_row_filters(
     if !dataset.manifest.uses_stable_row_ids()
         && let Some(frag_reuse_index) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
     {
-        return segments
-            .iter()
-            .map(|segment| {
-                let coverage = effective_coverage(dataset, segment)?;
-                deferred_remap_filter(&frag_reuse_index, &coverage)
-            })
-            .collect::<Result<Vec<_>>>()
-            .map(Some);
+        let source_dirs = resolve_vector_source_dirs(dataset, segments).await?;
+        let mut filters = Vec::with_capacity(segments.len());
+        for (segment, source_dir) in segments.iter().zip(&source_dirs) {
+            let coverage = effective_coverage(dataset, segment)?;
+            filters.push(
+                deferred_remap_filter(
+                    dataset.table_state.storage.as_ref(),
+                    source_dir,
+                    &frag_reuse_index,
+                    &coverage,
+                )
+                .await?,
+            );
+        }
+        return Ok(Some(filters));
     }
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
@@ -360,44 +366,31 @@ fn effective_coverage(dataset: &Dataset, segment: &IndexMetadata) -> Result<Roar
         })
 }
 
-/// Select the stored rows that a source still owns while a remap through
-/// `frag_reuse_index` is pending. `coverage` is the source's live fragments.
+/// Select the rows stored in `source_dir` that the source still owns while a
+/// remap through `frag_reuse_index` is pending. `coverage` is the source's live
+/// fragments.
 ///
 /// A source can hold rows of a fragment it no longer covers: rewriting the
 /// indexed column in place leaves the old vectors in it, and a newer segment
 /// covers the fragment. Queries mask such rows by the coverage of their segment.
 /// The merged segment has the coverage of all its sources, so the merge has to
-/// leave them out. Stored addresses are not translated yet, so this also selects
-/// the rows of retired fragments that moved into `coverage`.
-fn deferred_remap_filter(
+/// leave them out. Stored addresses are not translated yet, so each one is
+/// owned by where it lives now, and the filter names it as it is stored.
+///
+/// This looks up only the addresses that the source stores. The history can hold
+/// far more rows, of fragments that the source never covered.
+async fn deferred_remap_filter(
+    storage: &Storage,
+    source_dir: &Path,
     frag_reuse_index: &CompactFragReuseIndex,
     coverage: &RoaringBitmap,
 ) -> Result<OldIndexDataFilter> {
-    let mut owned_rows = RowAddrTreeMap::new();
-    for fragment_id in coverage.iter() {
-        owned_rows.insert_fragment(fragment_id);
-    }
-    let groups = frag_reuse_index
-        .details
-        .versions
-        .iter()
-        .flat_map(|version| &version.groups);
-    for group in groups {
-        let moved_rows = RoaringTreemap::deserialize_from(group.changed_row_addrs.as_slice())
-            .map_err(|err| {
-                Error::index(format!(
-                    "failed to deserialize changed row addresses of the fragment reuse index: {err}"
-                ))
-            })?;
-        for stored in moved_rows {
-            let is_owned = frag_reuse_index
-                .remap_row_id(stored)
-                .is_some_and(|live| coverage.contains(RowAddress::from(live).fragment_id()));
-            if is_owned {
-                owned_rows.insert(stored);
-            }
-        }
-    }
+    let owned_rows = select_segment_row_ids(storage, source_dir, |stored| {
+        frag_reuse_index
+            .remap_row_id(stored)
+            .is_some_and(|live| coverage.contains(RowAddress::from(live).fragment_id()))
+    })
+    .await?;
     Ok(OldIndexDataFilter::RowIds(owned_rows))
 }
 

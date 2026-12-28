@@ -5,8 +5,12 @@
 
 use super::*;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
-use crate::index::merge::{resolve_merge_sources, resolve_vector_source_dirs};
+use crate::index::merge::{
+    resolve_merge_sources, resolve_vector_source_dirs, vector_merge_row_filters,
+};
 use lance_core::storage::Path;
+use lance_index::scalar::OldIndexDataFilter;
+use lance_select::RowSetOps;
 
 mod row_address;
 
@@ -2025,6 +2029,19 @@ async fn test_index_merge_drops_rewritten_vectors_with_deferred_frag_reuse(
         .unwrap();
     let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(segments.len(), 2);
+
+    // The filters name every live row once, and only rows that a source stores,
+    // so their cost does not depend on the rest of the compaction history.
+    let filters = vector_merge_row_filters(&dataset, &segments).await.unwrap();
+    let selected = filters
+        .unwrap()
+        .iter()
+        .map(|filter| match filter {
+            OldIndexDataFilter::RowIds(rows) => rows.len(),
+            other => panic!("expected an allow-list of rows, got {other:?}"),
+        })
+        .sum::<Option<u64>>();
+    assert_eq!(selected, Some(32));
 
     let expected = search(&dataset, false).await;
     assert_eq!(expected.len(), 32);
