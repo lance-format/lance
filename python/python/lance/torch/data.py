@@ -435,7 +435,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
             point vectors with NaNs and rejects null rows in integer vectors.
             Integer arrays containing null elements are promoted to float64
             with NaNs only if the non-null values are exactly representable.
-            Pass None to yield Arrow batches with their original validity.
+            Pass None to yield Arrow batches with their original validity. With
+            blob columns, each batch is then a dict, which holds a list of
+            :class:`lance.BlobFile` objects (None for a null) for each blob column.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.
             With DataLoader workers, the distributed rank and worker ID together
