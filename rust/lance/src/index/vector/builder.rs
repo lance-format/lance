@@ -3473,6 +3473,12 @@ mod tests {
         }
     }
 
+    /// Window reads run in their own tasks, so give admitted ones time to start.
+    async fn settled_windows_read(windows_read: &AtomicUsize) -> usize {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        windows_read.load(Ordering::Relaxed)
+    }
+
     struct WindowedBatchReader {
         batches: Vec<RecordBatch>,
         windows_read: Arc<AtomicUsize>,
@@ -3675,7 +3681,7 @@ mod tests {
         }
         // The 4-byte budget admits two 2-byte windows while the first window is gated.
         let expected_windows = get_num_compute_intensive_cpus().min(2);
-        assert_eq!(windows_read.load(Ordering::Relaxed), expected_windows);
+        assert_eq!(settled_windows_read(&windows_read).await, expected_windows);
         first_window_gate.notify_one();
         while let Some(result) = build_stream.try_next().await.unwrap() {
             ordered_results
@@ -3740,9 +3746,9 @@ mod tests {
             // The byte budget admits every window. Only the compute-stage limit
             // prevents another read while the first window is pending.
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             first_window_gate.notify_one();
 
             let mut built_partition_ids = Vec::with_capacity(num_partitions);
@@ -6222,9 +6228,9 @@ mod tests {
             .unwrap();
 
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             first_window_gate.notify_one();
 
             let mut ordered = OrderedPartitionResults::new(num_partitions);

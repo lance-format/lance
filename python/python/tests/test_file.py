@@ -145,6 +145,18 @@ def test_aborted_write(tmp_path):
     assert not path.exists()
 
 
+def _check_rejects_use(writer, message):
+    for use in [
+        lambda: writer.write_batch(pa.table({"a": [4]})),
+        # An empty table can have no batches.
+        lambda: writer.write_batch(pa.table({"a": pa.array([], pa.int64())})),
+        lambda: writer.add_schema_metadata("key", "value"),
+        lambda: writer.add_global_buffer(b"data"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            use()
+
+
 @pytest.mark.parametrize("schema", [pa.schema([pa.field("a", pa.int64())]), None])
 def test_exception_in_context_aborts_write(tmp_path, schema):
     path = tmp_path / "foo.lance"
@@ -156,13 +168,7 @@ def test_exception_in_context_aborts_write(tmp_path, schema):
     assert list(tmp_path.iterdir()) == []
     writer.close()
     assert list(tmp_path.iterdir()) == []
-    for use in [
-        lambda: writer.write_batch(pa.table({"a": [4]})),
-        lambda: writer.add_schema_metadata("key", "value"),
-        lambda: writer.add_global_buffer(b"data"),
-    ]:
-        with pytest.raises(ValueError, match="after its write was aborted"):
-            use()
+    _check_rejects_use(writer, "after its write was aborted")
 
 
 def test_failed_write_removes_temporary_file(tmp_path):
@@ -186,16 +192,22 @@ def test_failed_close_removes_temporary_file(tmp_path):
                 assert list(tmp_path.iterdir()) == []
 
 
-def test_multiple_close(tmp_path):
+@pytest.mark.parametrize("from_session", [False, True])
+def test_use_after_close(tmp_path, from_session):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])
-    writer = LanceFileWriter(str(path), schema)
+    if from_session:
+        writer = LanceFileSession(str(tmp_path)).open_writer("foo.lance", schema=schema)
+    else:
+        writer = LanceFileWriter(str(path), schema)
     writer.write_batch(pa.table({"a": [1, 2, 3]}))
     writer.close()
     size_bytes = writer.size_bytes
     # The second close is a no-op and must not clear the recorded size
     writer.close()
     assert writer.size_bytes == size_bytes
+    _check_rejects_use(writer, "after it was closed")
+    assert path.stat().st_size == size_bytes
 
 
 @pytest.mark.parametrize("num_rows", [0, 3])
@@ -742,12 +754,11 @@ def test_compression(tmp_path):
 
 
 def test_blob(tmp_path):
-    # 100 1MiB values.  If we store as regular large_binary we end up
+    # 100 distinct 1MiB values.  If we store as regular large_binary we end up
     # with several pages of values.  If we store as a blob we get a
     # single page
-    expected = pa.table(
-        {"val": pa.array([b"0" * (1024 * 1024)] * 100, pa.large_binary())}
-    )
+    values = [bytes([i]) * (1024 * 1024) for i in range(100)]
+    expected = pa.table({"val": pa.array(values, pa.large_binary())})
     schema_no_blob = pa.schema([pa.field("val", pa.large_binary())])
     schema_blob = pa.schema(
         [pa.field("val", pa.large_binary(), metadata={"lance-encoding:blob": "true"})]
@@ -755,8 +766,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "no_blob.lance"
     with LanceFileWriter(str(path), schema_no_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))
@@ -765,8 +776,8 @@ def test_blob(tmp_path):
 
     path = tmp_path / "blob.lance"
     with LanceFileWriter(str(path), schema_blob) as writer:
-        for _ in range(100):
-            vals = pa.array([b"0" * (1024 * 1024)], pa.large_binary())
+        for val in values:
+            vals = pa.array([val], pa.large_binary())
             writer.write_batch(pa.table({"val": vals}))
 
     reader = LanceFileReader(str(path))

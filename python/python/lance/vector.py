@@ -52,7 +52,8 @@ def _normalize_vectors(vectors, ndim):
 
 
 def _validate_ndim(values, ndim):
-    if type(values) is np.ndarray and values.ndim == 2:
+    array_type = type(values)
+    if (array_type is np.ndarray or array_type is np.memmap) and values.ndim == 2:
         # All rows of a rectangular matrix have the same width.
         if ndim is None:
             return values.shape[1]

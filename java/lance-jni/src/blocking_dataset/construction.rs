@@ -4,7 +4,9 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::arrow_compat::{narrow_reader_for_lance, reject_java_narrow_decimals};
+use crate::arrow_compat::{
+    has_narrowable_decimal, narrow_reader_for_lance, reject_java_narrow_decimals,
+};
 use crate::block_on;
 use crate::error::{Error, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
@@ -14,7 +16,7 @@ use crate::utils::{
     extract_base_store_params, extract_storage_options, extract_write_params, to_rust_map,
 };
 use arrow::array::RecordBatchReader;
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::Schema;
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -563,9 +565,9 @@ type BoxedReader = Box<dyn RecordBatchReader + Send>;
 /// Resolves the stream a Java caller wants to write, before it reaches the Lance writer.
 ///
 /// Arrow Java has no 32/64-bit decimal vector, so a Java stream never carries real
-/// Decimal32/64 data. For an append, Decimal128 columns that line up with a Decimal32/64 column
-/// of the existing dataset are narrowed to it. Every other mode, and an append that creates the
-/// dataset, rejects Decimal32/64 in the stream.
+/// Decimal32/64 data. For an append, Decimal128 values, top-level or nested, that line up with
+/// Decimal32/64 values of the existing dataset are narrowed to them. Every other mode, and an
+/// append that creates the dataset, rejects Decimal32/64 in the stream.
 ///
 /// Returns the stream to write and, when the dataset exists, the handle to write into so it is
 /// not opened twice.
@@ -577,10 +579,7 @@ fn prepare_java_stream(
     let source = reader.schema();
     reject_java_narrow_decimals(&source)?;
     if !matches!(params.mode, WriteMode::Append)
-        || !source
-            .fields()
-            .iter()
-            .any(|field| matches!(field.data_type(), DataType::Decimal128(..)))
+        || !has_narrowable_decimal(&source)
         // The URI writer checks that s3+ddb and a custom commit handler
         // are mutually exclusive; the dataset-handle writer skips that check.
         || (params.commit_handler.is_some() && path.starts_with("s3+ddb"))
@@ -870,7 +869,7 @@ fn inner_open_native<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{DataType, Field};
     use lance_table::io::commit::RenameCommitHandler;
 
     #[test]

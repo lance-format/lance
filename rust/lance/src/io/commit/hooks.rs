@@ -14,7 +14,7 @@ use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
-use lance_table::transaction::Operation;
+use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 use roaring::RoaringBitmap;
@@ -28,7 +28,8 @@ use crate::index::frag_reuse_with_stable_row_ids::{
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::provenance::{
-    StagedCoverageMode, unverified_coverage_at_commit, validate_srid_fri_staged_coverage,
+    CoverageWalks, StagedCoverageMode, unverified_coverage_at_commit,
+    validate_srid_fri_staged_coverage,
 };
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
@@ -119,6 +120,10 @@ pub struct LanceCommitHook {
     initial_history_lock: Option<InitialHistoryLock>,
     local_built_indices: Vec<IndexMetadata>,
     prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
+    coverage_walks: CoverageWalks,
+    /// Each new segment's unverified coverage at the version the transaction
+    /// read, with the version and the segment it was computed for.
+    read_coverage: Mutex<HashMap<uuid::Uuid, (u64, IndexMetadata, RoaringBitmap)>>,
 }
 
 impl LanceCommitHook {
@@ -130,6 +135,8 @@ impl LanceCommitHook {
             initial_history_lock: None,
             local_built_indices: Vec::new(),
             prevalidated_vector_contracts: None,
+            coverage_walks: CoverageWalks::default(),
+            read_coverage: Mutex::default(),
         }
     }
 
@@ -161,6 +168,11 @@ impl LanceCommitHook {
         self
     }
 
+    pub(crate) fn with_coverage_walks(mut self, walks: CoverageWalks) -> Self {
+        self.coverage_walks = walks;
+        self
+    }
+
     pub(crate) fn hooks(&self) -> CommitHooks<'_> {
         CommitHooks {
             index: Some(self),
@@ -170,6 +182,69 @@ impl LanceCommitHook {
 
     pub(crate) fn dataset(&self, table: &Table) -> Dataset {
         Dataset::from_committed_table(table.clone(), self.session.clone())
+    }
+
+    /// Coverage of a new segment that cannot be published on `dataset`. A
+    /// history walk continues where an earlier call of this commit stopped.
+    pub(crate) async fn unverified_coverage(
+        &self,
+        dataset: &Dataset,
+        segment: &IndexMetadata,
+        rebased_from: Option<u64>,
+    ) -> Result<RoaringBitmap> {
+        unverified_coverage_at_commit(
+            dataset,
+            segment,
+            self.read_dataset.as_deref(),
+            rebased_from,
+            &self.local_built_indices,
+            Some(&self.coverage_walks),
+        )
+        .await
+    }
+
+    /// Coverage of a new segment that could not be published on `read`, the
+    /// version the transaction read. That cannot change during the commit,
+    /// so it is computed once, by the preparation step or the first check.
+    async fn unverified_at_read(
+        &self,
+        read: &Dataset,
+        segment: &IndexMetadata,
+    ) -> Result<RoaringBitmap> {
+        let known = self
+            .read_coverage
+            .lock()
+            .unwrap()
+            .get(&segment.uuid)
+            .filter(|(version, checked, _)| *version == read.version_id() && checked == segment)
+            .map(|(_, _, unverified)| unverified.clone());
+        if let Some(unverified) = known {
+            return Ok(unverified);
+        }
+        // Without the walks: they continue from a newer version than `read`.
+        let unverified = unverified_coverage_at_commit(
+            read,
+            segment,
+            Some(read),
+            None,
+            &self.local_built_indices,
+            None,
+        )
+        .await?;
+        self.remember_read_coverage(read, segment, &unverified);
+        Ok(unverified)
+    }
+
+    fn remember_read_coverage(
+        &self,
+        read: &Dataset,
+        segment: &IndexMetadata,
+        unverified: &RoaringBitmap,
+    ) {
+        self.read_coverage.lock().unwrap().insert(
+            segment.uuid,
+            (read.version_id(), segment.clone(), unverified.clone()),
+        );
     }
 }
 
@@ -214,6 +289,32 @@ impl CommitIndexHook for LanceCommitHook {
             .open_generic_index(&field.name, &index.uuid, &NoOpMetricsCollector)
             .await?;
         index.calculate_included_frags().await
+    }
+
+    async fn prepare_new_segments(&self, read: &Table, transaction: &Transaction) {
+        let Operation::CreateIndex { new_indices, .. } = &transaction.operation else {
+            return;
+        };
+        // Check the segments at the read version as an attempt would, so that
+        // the attempts only walk the versions committed after it. Reading the
+        // latest version here would be an ordinary read, which caches what
+        // the commit's own catch-up keeps out of the transaction cache.
+        let read = self.dataset(read);
+        // A segment built at the read version has no history to walk yet.
+        for segment in new_indices.iter().filter(|segment| {
+            !lance_table::system_index::is_system_index(segment)
+                && segment.dataset_version < read.version_id()
+        }) {
+            match self.unverified_coverage(&read, segment, None).await {
+                Ok(unverified) => self.remember_read_coverage(&read, segment, &unverified),
+                // An attempt checks the segment again and reports the error
+                // in its usual order.
+                Err(error) => log::debug!(
+                    "Preparing the coverage check of index segment {} failed: {error}",
+                    segment.uuid
+                ),
+            }
+        }
     }
 
     async fn validate_new_segments(
@@ -281,15 +382,10 @@ impl CommitIndexHook for LanceCommitHook {
                             StagedCoverageMode::Commit,
                         )
                         .await?;
-                        if unverified_coverage_at_commit(
-                            read_dataset,
-                            index,
-                            Some(read_dataset),
-                            None,
-                            &self.local_built_indices,
-                        )
-                        .await?
-                        .is_empty()
+                        if self
+                            .unverified_at_read(read_dataset, index)
+                            .await?
+                            .is_empty()
                         {
                             return Err(Error::retryable_commit_conflict_source(
                                 table.version_id(),
@@ -303,14 +399,9 @@ impl CommitIndexHook for LanceCommitHook {
                     }
                     return Err(error);
                 }
-                let unverified = unverified_coverage_at_commit(
-                    &dataset,
-                    index,
-                    self.read_dataset.as_deref(),
-                    rebased_from,
-                    &self.local_built_indices,
-                )
-                .await?;
+                let unverified = self
+                    .unverified_coverage(&dataset, index, rebased_from)
+                    .await?;
                 if !unverified.is_empty() {
                     let message = format!(
                         "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",
@@ -323,15 +414,10 @@ impl CommitIndexHook for LanceCommitHook {
                         .read_dataset
                         .as_deref()
                         .filter(|read| rebased_from == Some(read.version_id()))
-                        && unverified_coverage_at_commit(
-                            read_dataset,
-                            index,
-                            Some(read_dataset),
-                            None,
-                            &self.local_built_indices,
-                        )
-                        .await?
-                        .is_empty()
+                        && self
+                            .unverified_at_read(read_dataset, index)
+                            .await?
+                            .is_empty()
                     {
                         return Err(Error::retryable_commit_conflict_source(
                             table.version_id(),
