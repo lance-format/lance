@@ -394,6 +394,10 @@ pub struct StorageOptionsAccessor {
 
     /// Dynamic scopes use their parent's cache and freshness, never a resolved snapshot.
     scoped_provider: Option<Arc<BaseScopedStorageOptionsProvider>>,
+    #[cfg(feature = "aws")]
+    pub(crate) local_aws_bases: super::providers::aws::LocalAwsBaseBindings,
+    #[cfg(feature = "aws")]
+    pub(crate) local_aws_base_scope: Option<(url::Url, u32)>,
 }
 
 impl fmt::Debug for StorageOptionsAccessor {
@@ -499,6 +503,10 @@ impl StorageOptionsAccessor {
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
+            #[cfg(feature = "aws")]
+            local_aws_bases: Default::default(),
+            #[cfg(feature = "aws")]
+            local_aws_base_scope: None,
         }
     }
 
@@ -519,6 +527,10 @@ impl StorageOptionsAccessor {
             refresh_offset: Duration::from_millis(DEFAULT_REFRESH_OFFSET_MILLIS),
             scope_resolved: false,
             scoped_provider: None,
+            #[cfg(feature = "aws")]
+            local_aws_bases: Default::default(),
+            #[cfg(feature = "aws")]
+            local_aws_base_scope: None,
         }
     }
 
@@ -545,6 +557,10 @@ impl StorageOptionsAccessor {
             refresh_offset,
             scope_resolved: false,
             scoped_provider: None,
+            #[cfg(feature = "aws")]
+            local_aws_bases: Default::default(),
+            #[cfg(feature = "aws")]
+            local_aws_base_scope: None,
         }
     }
 
@@ -572,6 +588,33 @@ impl StorageOptionsAccessor {
     pub(crate) async fn refresh_storage_options(&self) -> Result<super::StorageOptions> {
         self.read_storage_options(StorageOptionsScope::Raw, true)
             .await
+    }
+
+    /// Read the provider's current raw response without reviving an initial
+    /// grant after the provider returns no options.
+    #[cfg(feature = "aws")]
+    pub(crate) async fn fetch_local_aws_base_options(
+        &self,
+    ) -> Result<Option<HashMap<String, String>>> {
+        self.provider
+            .as_ref()
+            .expect("renewable base bindings require a provider")
+            .force_fetch_storage_options()
+            .await
+    }
+
+    #[cfg(feature = "aws")]
+    pub(crate) fn for_local_aws_base(
+        options: HashMap<String, String>,
+        uri: url::Url,
+        id: u32,
+    ) -> Self {
+        // Credentials refresh through the typed provider. Routing is fixed for
+        // this store's lifetime, and scoped options must never be scoped again.
+        let mut accessor = Self::with_static_options(options);
+        accessor.scope_resolved = true;
+        accessor.local_aws_base_scope = Some((uri, id));
+        accessor
     }
 
     async fn read_storage_options(

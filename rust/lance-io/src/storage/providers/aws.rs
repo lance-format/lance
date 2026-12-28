@@ -54,9 +54,11 @@ use lance_core::error::{Error, Result};
 use lance_core::utils::{aimd::AimdConfig, parse::str_is_truthy};
 
 mod conditional_copy;
+mod local_base;
 mod multipart_update;
 
 use conditional_copy::ConditionalS3Store;
+pub(crate) use local_base::{LocalAwsBaseBindings, base_aws_credentials};
 pub(in crate::storage) use multipart_update::{
     ConditionalUpdate, MultipartUpdate, conditional_operator,
 };
@@ -209,7 +211,10 @@ impl AwsStoreProvider {
 
         let (aws_creds, region) = build_aws_credential_with_profile(
             params.s3_credentials_refresh_offset,
-            None,
+            params
+                .aws_credentials
+                .clone()
+                .map(redact_local_aws_credentials),
             Some(&resolved_s3_options.options),
             region,
             accessor,
@@ -411,6 +416,9 @@ impl StorageProvider for AwsStoreProvider {
         let mut storage_options =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default());
         storage_options.with_env_s3();
+        if params.aws_credentials.is_some() {
+            validate_explicit_s3_binding(&storage_options)?;
+        }
 
         let use_opendal = storage_options
             .0
@@ -654,6 +662,11 @@ pub async fn build_aws_credential_with_storage_options(
     provider_scheme: Option<AwsProviderScheme>,
     storage_options_raw: &StorageOptions,
 ) -> Result<(AwsCredentialProvider, String)> {
+    if credentials.is_some() {
+        let mut options = storage_options_raw.clone();
+        options.with_env_s3();
+        validate_explicit_s3_binding(&options)?;
+    }
     let explicit_profile = explicit_s3_profile(storage_options_raw);
     let profile = if explicit_profile.is_some() {
         select_s3_profile(explicit_profile).await
@@ -667,7 +680,7 @@ pub async fn build_aws_credential_with_storage_options(
     };
     build_aws_credential_with_profile(
         credentials_refresh_offset,
-        credentials,
+        credentials.map(redact_local_aws_credentials),
         storage_options,
         region,
         storage_options_accessor,
@@ -675,6 +688,62 @@ pub async fn build_aws_credential_with_storage_options(
         profile.credentials,
     )
     .await
+}
+
+fn validate_explicit_s3_binding(options: &StorageOptions) -> Result<()> {
+    if options.get("use_opendal").is_some_and(|v| str_is_truthy(v)) {
+        return Err(Error::not_supported(
+            "OpenDAL S3 does not support a process-local AWS credential provider",
+        ));
+    }
+    if options
+        .as_s3_options()
+        .get(&AmazonS3ConfigKey::SkipSignature)
+        .is_some_and(|v| str_is_truthy(v))
+    {
+        return Err(Error::invalid_input(
+            "S3 skip_signature cannot be combined with a process-local AWS credential provider",
+        ));
+    }
+    Ok(())
+}
+
+fn redact_local_aws_credentials(provider: AwsCredentialProvider) -> AwsCredentialProvider {
+    Arc::new(RedactedAwsCredentials(provider))
+}
+
+struct RedactedAwsCredentials(AwsCredentialProvider);
+
+impl std::fmt::Debug for RedactedAwsCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RedactedAwsCredentials(..)")
+    }
+}
+
+#[lance_derive::async_trait]
+impl CredentialProvider for RedactedAwsCredentials {
+    type Credential = ObjectStoreAwsCredential;
+
+    async fn get_credential(&self) -> ObjectStoreResult<Arc<Self::Credential>> {
+        self.0.get_credential().await.map_err(|error| {
+            // Preserve the retry classification without forwarding arbitrary
+            // diagnostics from the caller's credential provider.
+            let kind = match &error {
+                object_store::Error::PermissionDenied { .. }
+                | object_store::Error::Unauthenticated { .. } => io::ErrorKind::PermissionDenied,
+                _ => std::iter::successors(error.source(), |&cause| cause.source())
+                    .find_map(|cause| cause.downcast_ref::<io::Error>().map(io::Error::kind))
+                    .unwrap_or(io::ErrorKind::Other),
+            };
+            object_store::Error::Generic {
+                store: "AWS",
+                source: Box::new(io::Error::new(
+                    kind,
+                    "The process-local AWS credential provider failed",
+                )),
+            }
+        })
+    }
 }
 
 /// Build AWS credentials
@@ -888,12 +957,11 @@ impl AwsCredentialAdapter {
     }
 }
 
-/// Convert std::time::SystemTime from AWS SDK to our mockable SystemTime
-fn to_system_time(time: std::time::SystemTime) -> SystemTime {
-    let duration_since_epoch = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("time should be after UNIX_EPOCH");
-    UNIX_EPOCH + duration_since_epoch
+fn expired_aws_credentials() -> object_store::Error {
+    object_store::Error::Generic {
+        store: "AWS",
+        source: "AWS credential provider returned expired credentials".into(),
+    }
 }
 
 #[lance_derive::async_trait]
@@ -915,6 +983,9 @@ impl CredentialProvider for AwsCredentialAdapter {
                 }
             }
         };
+        if self.check_staleness(&credentials).0 {
+            return Err(expired_aws_credentials());
+        }
         Ok(Arc::new(Self::Credential {
             key_id: credentials.access_key_id().to_string(),
             secret_key: credentials.secret_access_key().to_string(),
@@ -929,7 +1000,10 @@ impl AwsCredentialAdapter {
         match credentials.expiry() {
             None => (false, false),
             Some(expiry) => {
-                let remaining = to_system_time(expiry).duration_since(SystemTime::now());
+                let Ok(since_epoch) = expiry.duration_since(std::time::UNIX_EPOCH) else {
+                    return (true, true);
+                };
+                let remaining = (UNIX_EPOCH + since_epoch).duration_since(SystemTime::now());
                 match remaining {
                     Ok(remaining) => (
                         remaining.is_zero(),
@@ -986,10 +1060,12 @@ impl AwsCredentialAdapter {
         let result = self.inner.provide_credentials().await;
         record_current(|| CopyOperationEvent::CredentialRefreshReturned {
             cache: self.cache_id,
-            success: result.is_ok(),
+            success: result
+                .as_ref()
+                .is_ok_and(|credentials| !self.check_staleness(credentials).0),
         });
         let credentials = Arc::new(result.map_err(|error| {
-            let message = format!("Failed to get AWS credentials: {error:?}");
+            let message = "Failed to get AWS credentials";
             // Keep the connector timeout typed so callers can use their own retry policy.
             let lance_err = if matches!(error, CredentialsError::ProviderError(_))
                 && std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
@@ -1006,6 +1082,9 @@ impl AwsCredentialAdapter {
                 source: Box::new(lance_err),
             }
         })?);
+        if self.check_staleness(&credentials).0 {
+            return Err(expired_aws_credentials());
+        }
         *self.credentials.write().await = Some(credentials.clone());
         Ok(credentials)
     }
@@ -1436,6 +1515,7 @@ mod tests {
         calls: AtomicUsize,
         fail: AtomicBool,
         advance_seconds: u64,
+        return_expired: AtomicBool,
     }
 
     impl ProvideCredentials for RefreshingAwsCredentialsProvider {
@@ -1454,17 +1534,67 @@ mod tests {
                         "STS unavailable",
                     )));
                 }
+                let now = std::time::UNIX_EPOCH + MockClock::system_time();
+                let expiry = if self.return_expired.load(Ordering::Relaxed) {
+                    now
+                } else {
+                    now + Duration::from_secs(120)
+                };
                 Ok(aws_credential_types::Credentials::new(
                     format!("key-{call}"),
                     "secret",
                     Some("token".to_string()),
-                    Some(
-                        std::time::UNIX_EPOCH + MockClock::system_time() + Duration::from_secs(120),
-                    ),
+                    Some(expiry),
                     "test",
                 ))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn rejects_expired_aws_refresh_with_still_valid_cache_fallback() {
+        MockClock::set_system_time(Duration::from_secs(100_000));
+        let inner = Arc::new(RefreshingAwsCredentialsProvider::default());
+        let adapter = AwsCredentialAdapter::new(inner.clone(), Duration::from_secs(60));
+        assert_eq!(adapter.get_credential().await.unwrap().key_id, "key-0");
+        MockClock::advance_system_time(Duration::from_secs(90));
+        inner.return_expired.store(true, Ordering::Relaxed);
+        assert_eq!(adapter.get_credential().await.unwrap().key_id, "key-0");
+        MockClock::advance_system_time(Duration::from_secs(31));
+        let failure = adapter.get_credential().await.unwrap_err();
+        assert!(failure.to_string().contains("returned expired credentials"));
+        let new_adapter = AwsCredentialAdapter::new(inner, Duration::from_secs(60));
+        assert!(new_adapter.get_credential().await.is_err());
+        assert!(new_adapter.credentials.read().await.is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::unsigned("aws_skip_signature", "skip_signature")]
+    #[case::opendal("use_opendal", "OpenDAL")]
+    #[tokio::test]
+    async fn rejects_unsupported_local_provider_before_s3_open(
+        #[case] option: &str,
+        #[case] message: &str,
+    ) {
+        let params = StorageParams {
+            aws_credentials: Some(Arc::new(StaticCredentialProvider::new(
+                ObjectStoreAwsCredential {
+                    key_id: "fixture".into(),
+                    secret_key: "fixture".into(),
+                    token: None,
+                },
+            ))),
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(option.into(), "true".into())]),
+            ))),
+            ..Default::default()
+        };
+        let error = AwsStoreProvider
+            .new_backend(Url::parse("s3://fixture").unwrap(), &params)
+            .await
+            .err()
+            .expect("unsupported binding must fail before opening S3");
+        assert!(error.to_string().contains(message));
     }
 
     #[rstest::rstest]

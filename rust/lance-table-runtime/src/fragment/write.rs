@@ -161,7 +161,17 @@ impl<'a> FragmentCreateBuilder<'a> {
             &prepared.base_path,
             &prepared.schema,
             prepared.stream,
-            prepared.params,
+            {
+                let mut params = prepared.params;
+                if prepared
+                    .schema
+                    .fields_pre_order()
+                    .any(|field| field.is_blob_v2())
+                {
+                    crate::write::bases::bind_initial_blob_bases(&mut params, self.dataset_uri)?;
+                }
+                params
+            },
             target_bases_info,
             SeedCollector::disabled(),
             None,
@@ -348,13 +358,15 @@ impl<'a> FragmentCreateBuilder<'a> {
             schema,
             storage,
             base_path,
-            params,
+            mut params,
         } = prepared;
-        let progress = params.progress.as_ref();
 
         // The dataset's writer, not a raw file writer: it carries the version's
         // write policies, such as preparing Blob v2 columns for the encoders.
         let external_base_resolver = if writes_blob_v2(version) {
+            if schema.fields_pre_order().any(|field| field.is_blob_v2()) {
+                crate::write::bases::bind_initial_blob_bases(&mut params, self.dataset_uri)?;
+            }
             crate::write::bases::blob_base_resolver(
                 existing_dataset.as_ref(),
                 &params,
@@ -365,6 +377,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         } else {
             None
         };
+        let progress = params.progress.as_ref();
         let mut writer = open_writer(
             version,
             &storage,

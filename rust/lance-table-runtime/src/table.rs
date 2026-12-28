@@ -148,6 +148,7 @@ pub struct TableState {
     pub store_params: Option<Box<StorageParams>>,
     pub base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     pub allow_external_blob_outside_bases: bool,
+    pub(crate) native_branch_root: Option<BranchLocation>,
     pub(crate) base_stores: BaseStores,
 }
 
@@ -208,6 +209,7 @@ impl TableState {
             store_params: store_params.map(Box::new),
             base_store_params,
             allow_external_blob_outside_bases: false,
+            native_branch_root: None,
             base_stores: Default::default(),
         }
     }
@@ -664,10 +666,9 @@ impl<'a> TableView<'a> {
         manifest: Arc<Manifest>,
         location: ManifestLocation,
     ) -> Result<Table> {
-        let branch = self
-            .branch_location()
-            .find_branch(manifest.branch.as_deref())?;
-        Table::checkout_manifest(
+        let held = self.branch_location();
+        let branch = held.find_branch(manifest.branch.as_deref())?;
+        Table::checkout_manifest_with_branch_root(
             self.state.storage.clone(),
             branch.path,
             branch.uri,
@@ -679,6 +680,7 @@ impl<'a> TableView<'a> {
             self.state.store_params.as_deref().cloned(),
             self.state.base_store_params.clone(),
             self.state.allow_external_blob_outside_bases,
+            Some(held.find_main()?),
         )
         .await
     }
@@ -1915,6 +1917,12 @@ impl Table {
         self.state.store_params_for_base(base)
     }
 
+    /// Resolve a binding that can be used for I/O, or reject an unauthorized base.
+    #[doc(hidden)]
+    pub fn try_store_params_for_base(&self, base: Option<&BasePath>) -> Result<StorageParams> {
+        self.state.try_store_params_for_base(base)
+    }
+
     /// Get the registered bases in the current snapshot, keyed by manifest id.
     pub fn base_paths(&self) -> &HashMap<u32, BasePath> {
         &self.manifest.base_paths
@@ -1935,6 +1943,38 @@ impl Table {
         store_params: Option<StorageParams>,
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
         allow_external_blob_outside_bases: bool,
+    ) -> Result<Self> {
+        Self::checkout_manifest_with_branch_root(
+            storage,
+            base_path,
+            uri,
+            manifest,
+            manifest_location,
+            session,
+            commit_handler,
+            file_reader_options,
+            store_params,
+            base_store_params,
+            allow_external_blob_outside_bases,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn checkout_manifest_with_branch_root(
+        storage: Arc<Storage>,
+        base_path: Path,
+        uri: String,
+        manifest: Arc<Manifest>,
+        manifest_location: ManifestLocation,
+        session: Arc<TableSession>,
+        commit_handler: Arc<dyn CommitHandler>,
+        file_reader_options: Option<FileReaderOptions>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
+        allow_external_blob_outside_bases: bool,
+        native_branch_root: Option<BranchLocation>,
     ) -> Result<Self> {
         let refs = Refs::new(
             storage.clone(),
@@ -1971,6 +2011,7 @@ impl Table {
             base_store_params,
         );
         state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
+        state.native_branch_root = native_branch_root;
         state.validate_base_paths(&manifest)?;
         Ok(Self::from_parts(state, manifest, refs))
     }

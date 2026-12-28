@@ -3789,13 +3789,45 @@ impl Dataset {
 
         let store_params = match store_params {
             Some(params) => params,
-            None => self
-                .table_state
-                .store_params
-                .as_deref()
-                .cloned()
-                .unwrap_or_default(),
+            None => {
+                let params = self
+                    .table_state
+                    .store_params
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default();
+                if params.has_local_aws_credentials() {
+                    use lance_io::storage::{is_same_registered_base_authority, uri_to_url};
+                    let primary = uri_to_url(self.uri())?;
+                    let target = uri_to_url(target_path)?;
+                    if primary.scheme() != target.scheme()
+                        || primary.query() != target.query()
+                        || !is_same_registered_base_authority(
+                            self.uri(),
+                            params.storage_options(),
+                            target_path,
+                        )?
+                    {
+                        return Err(Error::invalid_input(
+                            "A shallow clone to another S3 authority needs explicit target storage parameters",
+                        ));
+                    }
+                }
+                params
+            }
         };
+        let mut base_store_params = source
+            .manifest
+            .base_paths
+            .values()
+            .map(|base| {
+                Ok((
+                    base.path.clone(),
+                    source.table_state.try_store_params_for_base(Some(base))?,
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+        base_store_params.insert(source.uri().to_string(), source.store_params_for_base(None));
         let (target_store, _) =
             Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
                 .await?;
@@ -3837,21 +3869,7 @@ impl Dataset {
         let mut cloned = builder
             .execute_with_initial_history_lock(transaction, None, Some(&source_table))
             .await?;
-        cloned.table_state.base_store_params = Some(Arc::new(
-            cloned
-                .manifest
-                .base_paths
-                .values()
-                .map(|base| {
-                    let params = if base.path == source.uri() {
-                        source.store_params_for_base(None)
-                    } else {
-                        source.store_params_for_base(Some(base))
-                    };
-                    (base.path.clone(), params)
-                })
-                .collect(),
-        ));
+        cloned.table_state.base_store_params = Some(Arc::new(base_store_params));
         cloned.table_state.allow_external_blob_outside_bases =
             source.table_state.allow_external_blob_outside_bases;
         Ok(cloned)
@@ -3911,6 +3929,17 @@ impl Dataset {
         use futures::StreamExt;
 
         let src_ds = self.checkout_clone_source(version).await?;
+        let mut base_store_params = src_ds
+            .manifest
+            .base_paths
+            .values()
+            .map(|base| {
+                Ok((
+                    base.path.clone(),
+                    src_ds.table_state.try_store_params_for_base(Some(base))?,
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         let store_params = store_params.unwrap_or_default();
         let (target_store, target_base) =
             Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
@@ -4045,14 +4074,14 @@ impl Dataset {
             tracing::warn!(%error, "Failed to remove receipts after publishing deep clone");
         }
         if !new_ds.manifest.base_paths.is_empty() {
-            new_ds.table_state.base_store_params = Some(Arc::new(
-                new_ds
-                    .manifest
-                    .base_paths
-                    .values()
-                    .map(|base| (base.path.clone(), src_ds.store_params_for_base(Some(base))))
-                    .collect(),
-            ));
+            let retained = new_ds
+                .manifest
+                .base_paths
+                .values()
+                .map(|base| &base.path)
+                .collect::<HashSet<_>>();
+            base_store_params.retain(|path, _| retained.contains(path));
+            new_ds.table_state.base_store_params = Some(Arc::new(base_store_params));
         }
         new_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;

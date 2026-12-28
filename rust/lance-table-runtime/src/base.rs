@@ -17,6 +17,7 @@ use lance_table::format::{BasePath, DataFile, DeletionFile, IndexMetadata, Manif
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use tokio::sync::OnceCell;
 
+use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::{Table, TableState, TableView};
@@ -40,6 +41,7 @@ pub struct TableStorage {
     store_params: Option<Box<StorageParams>>,
     base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     allow_external_blob_outside_bases: bool,
+    native_branch_root: Option<BranchLocation>,
     base_stores: BaseStores,
 }
 
@@ -54,6 +56,7 @@ impl Clone for TableStorage {
             store_params: self.store_params.clone(),
             base_store_params: self.base_store_params.clone(),
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
+            native_branch_root: self.native_branch_root.clone(),
             // Copy-on-write clones always isolate resolved base stores so a
             // handle rebinding wrappers or params cannot leak across scopes.
             base_stores: Default::default(),
@@ -83,6 +86,7 @@ impl TableStorage {
             store_params: None,
             base_store_params: None,
             allow_external_blob_outside_bases: false,
+            native_branch_root: None,
             base_stores: Default::default(),
         }
     }
@@ -137,9 +141,11 @@ impl TableStorage {
             )));
         }
 
-        if let Some(params) =
-            matching_base_params(&base_path.path, self.base_store_params.as_deref())?
-        {
+        if let Some(params) = matching_base_params(
+            &base_path.path,
+            Some(base_path.id),
+            self.base_store_params.as_deref(),
+        )? {
             return Ok(BaseBinding::Open(Box::new(params)));
         }
 
@@ -149,11 +155,27 @@ impl TableStorage {
             &base_path.path,
         )? {
             let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-            let scoped = default_params.scoped_to_base(Some(base_path.id));
-            if base_path.path == self.uri && matches!(scoped, Cow::Borrowed(_)) {
+            if !default_params.has_local_aws_credentials()
+                && base_path.path == self.uri
+                && matches!(
+                    default_params.scoped_to_base(Some(base_path.id)),
+                    Cow::Borrowed(_)
+                )
+            {
                 return Ok(BaseBinding::Primary);
             }
-            return Ok(BaseBinding::Open(Box::new(scoped.into_owned())));
+            let trusted_native_branch = base_path.is_dataset_root
+                && self.native_branch_root.as_ref().is_some_and(|root| {
+                    native_branch_matches(root, &self.uri)
+                        && native_branch_matches(root, &base_path.path)
+                });
+            let scoped = default_params.for_inherited_base(
+                Some(&self.uri),
+                &base_path.path,
+                base_path.id,
+                trusted_native_branch,
+            )?;
+            return Ok(BaseBinding::Open(Box::new(scoped)));
         }
 
         if self.allow_external_blob_outside_bases {
@@ -205,7 +227,8 @@ impl TableStorage {
         // A new table can register an independent authority before the
         // caller supplies read credentials for it. Comparing locations
         // does not require opening or authorizing a read of that store.
-        let explicit = matching_base_params(&base.path, self.base_store_params.as_deref())?;
+        let explicit =
+            matching_base_params(&base.path, Some(base.id), self.base_store_params.as_deref())?;
         let scoped = if let Some(params) = &explicit {
             // The registry strips scoped directives from explicit per-URI bindings.
             Some(params.scoped_to_base(None))
@@ -270,14 +293,21 @@ impl TableStorage {
                 self.uri, uri
             )));
         }
-        let params =
-            if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
-                params
-            } else if is_same_storage_authority(&self.uri, self.initial_storage_options(), uri)? {
-                self.store_params.as_deref().cloned().unwrap_or_default()
-            } else {
-                independent_external_store_params(self.store_params.as_deref())
-            };
+        let params = if let Some(params) =
+            matching_base_params(uri, None, self.base_store_params.as_deref())?
+        {
+            params
+        } else if is_same_storage_authority(&self.uri, self.initial_storage_options(), uri)? {
+            let params = self.store_params.as_deref().cloned().unwrap_or_default();
+            if params.has_local_aws_credentials() {
+                return Err(Error::invalid_input(
+                    "An unregistered S3 blob needs an independent per-URI storage binding",
+                ));
+            }
+            params
+        } else {
+            independent_external_store_params(self.store_params.as_deref())
+        };
         let (store, path) = Storage::from_uri_and_params_for_authorized_read(
             self.store_registry.clone(),
             uri,
@@ -481,20 +511,58 @@ pub(crate) enum BaseBinding {
     Open(Box<StorageParams>),
 }
 
+fn native_branch_matches(root: &BranchLocation, uri: &str) -> bool {
+    let (Ok(root_url), Ok(candidate)) = (uri_to_url(&root.uri), uri_to_url(uri)) else {
+        return false;
+    };
+    let Ok(branch) = BranchLocation::branch_of(
+        root_url.path().trim_matches('/'),
+        candidate.path().trim_matches('/'),
+    ) else {
+        return false;
+    };
+    if branch
+        .as_deref()
+        .is_some_and(|name| crate::refs::check_valid_branch(name).is_err())
+    {
+        return false;
+    }
+    let Ok(expected) = root
+        .find_branch(branch.as_deref())
+        .and_then(|location| uri_to_url(&location.uri))
+    else {
+        return false;
+    };
+    expected.scheme() == candidate.scheme()
+        && expected.authority() == candidate.authority()
+        && expected.path().trim_end_matches('/') == candidate.path().trim_end_matches('/')
+        && expected.query() == candidate.query()
+        && expected.fragment() == candidate.fragment()
+}
+
 pub(crate) fn matching_base_params(
     uri: &str,
+    base_id: Option<u32>,
     base_store_params: Option<&HashMap<String, StorageParams>>,
 ) -> Result<Option<StorageParams>> {
     let Some(base_store_params) = base_store_params else {
         return Ok(None);
     };
     if let Some(exact) = base_store_params.get(uri) {
+        if exact.has_local_aws_credentials() {
+            exact.validate_local_aws_base(&uri_to_url(uri)?, base_id)?;
+        }
         return Ok(Some(exact.clone()));
     }
     // Aliases can normalize to the same path. Prefer the longer spelling,
     // then lexicographically greater spelling so map iteration cannot pick the grant.
     let mut best: Option<(usize, usize, &str, &StorageParams)> = None;
     for (prefix, params) in base_store_params {
+        // A process-local grant materialized for a base is exact. Do not
+        // expand it into a prefix grant during a subsequent write or clone.
+        if params.has_local_aws_credentials() {
+            continue;
+        }
         if let Some(specificity) = storage_prefix_match(prefix, uri)? {
             let candidate = (specificity, prefix.len(), prefix.as_str(), params);
             if best.is_none_or(|current| {
@@ -520,6 +588,7 @@ impl TableState {
             store_params: self.store_params.clone(),
             base_store_params: self.base_store_params.clone(),
             allow_external_blob_outside_bases: self.allow_external_blob_outside_bases,
+            native_branch_root: self.native_branch_root.clone(),
             base_stores: self.base_stores.clone(),
         }
     }
@@ -531,32 +600,40 @@ impl TableState {
     }
 
     pub fn store_params_for_base(&self, base_path: Option<&BasePath>) -> StorageParams {
-        if let Some(bp) = base_path {
-            if let Ok(Some(params)) =
-                matching_base_params(&bp.path, self.base_store_params.as_deref())
-            {
-                return params;
-            }
-            if is_same_registered_base_authority(
-                &self.uri,
-                self.initial_storage_options(),
-                &bp.path,
-            )
-            .unwrap_or(false)
-            {
-                let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-                return match default_params.scoped_to_base(Some(bp.id)) {
-                    Cow::Owned(scoped_params) => scoped_params,
-                    Cow::Borrowed(_) => default_params,
-                };
-            }
-            return independent_external_store_params(self.store_params.as_deref());
-        }
+        self.try_store_params_for_base(base_path)
+            .unwrap_or_else(|_| independent_external_store_params(self.store_params.as_deref()))
+    }
+
+    /// Resolve params for a base that will be opened or propagated as a grant.
+    #[doc(hidden)]
+    pub fn try_store_params_for_base(&self, base_path: Option<&BasePath>) -> Result<StorageParams> {
         let default_params = self.store_params.as_deref().cloned().unwrap_or_default();
-        match default_params.scoped_to_base(None) {
-            Cow::Owned(scoped_params) => scoped_params,
-            Cow::Borrowed(_) => default_params,
+        if let Some(bp) = base_path {
+            // Preserve the legacy accessor behavior for callers without a
+            // local provider. Their actual reads still validate base policy.
+            if !default_params.has_local_aws_credentials() {
+                if let Some(params) =
+                    matching_base_params(&bp.path, Some(bp.id), self.base_store_params.as_deref())?
+                {
+                    return Ok(params);
+                }
+                if is_same_registered_base_authority(
+                    &self.uri,
+                    self.initial_storage_options(),
+                    &bp.path,
+                )? {
+                    return Ok(default_params.scoped_to_base(Some(bp.id)).into_owned());
+                }
+                return Ok(independent_external_store_params(
+                    self.store_params.as_deref(),
+                ));
+            }
+            return match self.to_storage().resolve_base_binding(bp)? {
+                BaseBinding::Open(params) => Ok(*params),
+                BaseBinding::Primary => Ok(default_params),
+            };
         }
+        Ok(default_params.scoped_to_base(None).into_owned())
     }
 
     /// Returns the initial storage options without triggering any refresh.
@@ -799,6 +876,36 @@ fn append_backend_wrappers(
         .backend_wrappers
         .extend(wrappers.iter().cloned());
     store_params
+}
+
+#[cfg(test)]
+mod native_branch_tests {
+    use super::*;
+
+    #[test]
+    fn native_branch_authority_is_the_exact_held_root() {
+        let root = BranchLocation {
+            path: Path::from("orders"),
+            uri: "s3+ddb://bucket/orders/?ddbTableName=commits".into(),
+            branch: None,
+        };
+        for uri in [
+            "s3+ddb://bucket/orders?ddbTableName=commits",
+            "s3+ddb://bucket/orders/tree/blue/green?ddbTableName=commits",
+        ] {
+            assert!(native_branch_matches(&root, uri), "{uri}");
+        }
+        for uri in [
+            "s3://bucket/orders/tree/blue?ddbTableName=commits",
+            "s3+ddb://other/orders/tree/blue?ddbTableName=commits",
+            "s3+ddb://bucket/orders/tree/blue?ddbTableName=other",
+            "s3+ddb://bucket/orders-old/tree/blue?ddbTableName=commits",
+            "s3+ddb://bucket/orders/_data/tree/blue?ddbTableName=commits",
+            "s3+ddb://bucket/orders/tree/blue//child?ddbTableName=commits",
+        ] {
+            assert!(!native_branch_matches(&root, uri), "{uri}");
+        }
+    }
 }
 
 /// Log base-scoped storage options (`base_<id>.<key>`) whose id does not

@@ -29,6 +29,8 @@ use lance_core::error::LanceOptionExt;
 use lance_core::utils::parse::{parse_env_as_bool, str_is_truthy};
 use lance_derive::async_trait;
 use list_retry::ListRetryStream;
+#[cfg(feature = "aws")]
+use object_store::aws::AwsCredentialProvider;
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
 use object_store::{ClientOptions, HeaderMap, HeaderValue};
 pub mod backend;
@@ -660,8 +662,8 @@ impl BackendIdentity {
     }
 }
 
-/// Parameters to create an [Storage]
-#[derive(Debug, Clone)]
+/// Parameters to create a [Storage] binding.
+#[derive(Clone)]
 pub struct StorageParams {
     pub block_size: Option<usize>,
     /// I/O request parallelism, at least 1. `Some` overrides `LANCE_IO_THREADS`;
@@ -677,6 +679,26 @@ pub struct StorageParams {
     /// Refresh offset for AWS credentials when using the legacy AWS credentials path.
     /// For StorageOptionsAccessor, use `refresh_offset_millis` storage option instead.
     pub s3_credentials_refresh_offset: Duration,
+    /// Explicit process-local credentials for native S3 and its DynamoDB commit store.
+    /// When absent, credentials come from the storage options or AWS provider chain.
+    /// This provider is separate from exported storage options. Reuse its allocation
+    /// across opens that share an identity.
+    /// Exhaustive struct literals and patterns must include this field when AWS
+    /// support is enabled. Struct update syntax uses the default of `None`.
+    ///
+    /// ```
+    /// # #[cfg(feature = "aws")]
+    /// # fn bind(provider: object_store::aws::AwsCredentialProvider) {
+    /// use lance_io::storage::StorageParams;
+    /// let params = StorageParams {
+    ///     aws_credentials: Some(provider),
+    ///     ..Default::default()
+    /// };
+    /// assert!(params.storage_options().is_none());
+    /// # }
+    /// ```
+    #[cfg(feature = "aws")]
+    pub aws_credentials: Option<AwsCredentialProvider>,
     /// Storage backend decorators applied in order before I/O tracking.
     pub backend_wrappers: Vec<Arc<dyn BackendWrapper>>,
     /// Customizes each configured HTTP client opened by native S3, GCS, and Azure stores.
@@ -700,12 +722,40 @@ pub struct StorageParams {
     pub list_is_lexically_ordered: Option<bool>,
 }
 
+impl std::fmt::Debug for StorageParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("StorageParams");
+        debug
+            .field("block_size", &self.block_size)
+            .field("io_parallelism", &self.io_parallelism)
+            .field(
+                "s3_credentials_refresh_offset",
+                &self.s3_credentials_refresh_offset,
+            )
+            .field("backend_wrappers", &self.backend_wrappers);
+        #[cfg(feature = "aws")]
+        debug.field("has_aws_credentials", &self.aws_credentials.is_some());
+        #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+        debug.field("http_client_wrapper", &self.http_client_wrapper);
+        debug
+            .field("storage_options_accessor", &self.storage_options_accessor)
+            .field(
+                "use_constant_size_upload_parts",
+                &self.use_constant_size_upload_parts,
+            )
+            .field("list_is_lexically_ordered", &self.list_is_lexically_ordered)
+            .finish()
+    }
+}
+
 impl Default for StorageParams {
     fn default() -> Self {
         Self {
             block_size: None,
             io_parallelism: None,
             s3_credentials_refresh_offset: Duration::from_secs(60),
+            #[cfg(feature = "aws")]
+            aws_credentials: None,
             backend_wrappers: Vec::new(),
             #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
             http_client_wrapper: None,
@@ -717,6 +767,92 @@ impl Default for StorageParams {
 }
 
 impl StorageParams {
+    /// Resolve an inherited base binding without transferring the primary's
+    /// local credentials to a different authority.
+    #[doc(hidden)]
+    pub fn for_inherited_base(
+        &self,
+        primary_uri: Option<&str>,
+        base_uri: &str,
+        base_id: u32,
+        trusted_native_branch: bool,
+    ) -> LanceResult<Self> {
+        let mut scoped = self.scoped_to_base(Some(base_id)).into_owned();
+        #[cfg(feature = "aws")]
+        if self.aws_credentials.is_some() {
+            let url = uri_to_url(base_uri)?;
+            if self.local_aws_base_scope().is_some() {
+                self.validate_local_aws_base(&url, Some(base_id))?;
+                return Ok(scoped);
+            }
+            scoped.aws_credentials = providers::aws::base_aws_credentials(
+                self,
+                &scoped,
+                primary_uri,
+                base_uri,
+                base_id,
+                trusted_native_branch,
+            )?;
+            scoped.storage_options_accessor =
+                Some(Arc::new(StorageOptionsAccessor::for_local_aws_base(
+                    scoped.storage_options().cloned().unwrap_or_default(),
+                    url,
+                    base_id,
+                )));
+        }
+        #[cfg(not(feature = "aws"))]
+        let _ = (primary_uri, base_uri, trusted_native_branch, &mut scoped);
+        Ok(scoped)
+    }
+
+    #[doc(hidden)]
+    pub fn has_local_aws_credentials(&self) -> bool {
+        #[cfg(feature = "aws")]
+        return self.aws_credentials.is_some();
+        #[cfg(not(feature = "aws"))]
+        false
+    }
+
+    #[cfg(feature = "aws")]
+    fn local_aws_base_scope(&self) -> Option<&(Url, u32)> {
+        self.storage_options_accessor
+            .as_ref()?
+            .local_aws_base_scope
+            .as_ref()
+    }
+
+    /// Check that an inferred authorization still refers to its original base.
+    #[doc(hidden)]
+    pub fn validate_local_aws_base(&self, uri: &Url, id: Option<u32>) -> LanceResult<()> {
+        self.validate_local_aws_base_uri(uri)?;
+        #[cfg(feature = "aws")]
+        if let Some((_, bound_id)) = self.local_aws_base_scope()
+            && id != Some(*bound_id)
+        {
+            return Err(LanceError::invalid_input(
+                "The process-local S3 binding is restricted to its original base",
+            ));
+        }
+        #[cfg(not(feature = "aws"))]
+        let _ = id;
+        Ok(())
+    }
+
+    fn validate_local_aws_base_uri(&self, uri: &Url) -> LanceResult<()> {
+        #[cfg(feature = "aws")]
+        if self
+            .local_aws_base_scope()
+            .is_some_and(|(bound_uri, _)| bound_uri != uri)
+        {
+            return Err(LanceError::invalid_input(
+                "The process-local S3 binding is restricted to its original URI",
+            ));
+        }
+        #[cfg(not(feature = "aws"))]
+        let _ = uri;
+        Ok(())
+    }
+
     pub(crate) fn has_http_client_wrapper(&self) -> bool {
         #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
         {
@@ -839,6 +975,11 @@ impl std::hash::Hash for StorageParams {
         self.block_size.hash(state);
         self.io_parallelism.hash(state);
         self.s3_credentials_refresh_offset.hash(state);
+        #[cfg(feature = "aws")]
+        self.aws_credentials
+            .as_ref()
+            .map(allocation_ptr)
+            .hash(state);
         self.backend_wrappers.len().hash(state);
         for wrapper in &self.backend_wrappers {
             allocation_ptr(wrapper).hash(state);
@@ -859,6 +1000,12 @@ impl std::hash::Hash for StorageParams {
 impl Eq for StorageParams {}
 impl PartialEq for StorageParams {
     fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "aws")]
+        if self.aws_credentials.as_ref().map(allocation_ptr)
+            != other.aws_credentials.as_ref().map(allocation_ptr)
+        {
+            return false;
+        }
         #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
         if self.http_client_wrapper.as_ref().map(allocation_ptr)
             != other.http_client_wrapper.as_ref().map(allocation_ptr)
@@ -4400,6 +4547,35 @@ mod tests {
     use lance_derive::async_trait;
     use rstest::rstest;
     use serial_test::serial;
+
+    #[cfg(feature = "aws")]
+    #[test]
+    fn local_aws_credentials_partition_storage_params_and_stay_private() {
+        use object_store::StaticCredentialProvider;
+        use object_store::aws::AwsCredential;
+
+        let provider = || {
+            Arc::new(StaticCredentialProvider::new(AwsCredential {
+                key_id: "catalog-id".into(),
+                secret_key: "catalog-secret".into(),
+                token: Some("catalog-token".into()),
+            })) as AwsCredentialProvider
+        };
+        let params = StorageParams {
+            aws_credentials: Some(provider()),
+            ..Default::default()
+        };
+        let other = StorageParams {
+            aws_credentials: Some(provider()),
+            ..params.clone()
+        };
+        assert_ne!(params, other);
+        let registry = HashMap::from([(params.clone(), "first"), (other.clone(), "second")]);
+        assert_eq!(registry.get(&params), Some(&"first"));
+        assert_eq!(registry.get(&other), Some(&"second"));
+        assert!(params.storage_options().is_none());
+        assert!(!format!("{params:?}").contains("catalog-"));
+    }
 
     use crate::storage::{
         CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,

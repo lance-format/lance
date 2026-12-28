@@ -1042,7 +1042,7 @@ fn registered_base_location_key(
 ) -> Option<BaseLocationKey> {
     let url = uri_to_url(&base.path).ok()?;
     let path = base.extract_path(Arc::clone(registry)).ok()?;
-    let params = table.store_params_for_base(Some(base));
+    let params = table.try_store_params_for_base(Some(base)).ok()?;
     build_location_key(registry, &base.path, url.scheme(), &params, path)
 }
 
@@ -1505,6 +1505,9 @@ fn primary_base_candidates(dataset: &Table) -> Vec<(bool, bool, u32)> {
 
     let mut candidates = Vec::new();
     for base in dataset.manifest.base_paths.values() {
+        let Ok(store_params) = dataset.try_store_params_for_base(Some(base)) else {
+            continue;
+        };
         let exact_match = base.path == dataset.uri();
         let location_match = exact_match || {
             let Ok(url) = uri_to_url(&base.path) else {
@@ -1530,7 +1533,6 @@ fn primary_base_candidates(dataset: &Table) -> Vec<(bool, bool, u32)> {
             {
                 continue;
             }
-            let store_params = dataset.state.store_params_for_base(Some(base));
             store_params == primary_store_params
                 && matches!(
                     provider.calculate_storage_prefix_for_match(

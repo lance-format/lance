@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -160,6 +159,14 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
     params: &mut WriteParamsWithSession<S>,
     existing_base_paths: Option<&HashMap<u32, BasePath>>,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
+    resolve_target_bases(params, existing_base_paths, None).await
+}
+
+async fn resolve_target_bases<S: AsRef<TableSession> + Clone>(
+    params: &mut WriteParamsWithSession<S>,
+    existing_base_paths: Option<&HashMap<u32, BasePath>>,
+    primary_uri: Option<&str>,
+) -> Result<Option<Vec<TargetBaseInfo>>> {
     // Step 1: Validations
     if !matches!(params.mode, WriteMode::Create) && params.initial_bases.is_some() {
         return Err(Error::invalid_input(format!(
@@ -266,7 +273,7 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
                 )));
             }
 
-            let store_params = write_store_params_for_base(params, base_path)?;
+            let store_params = write_store_params_for_base(params, base_path, primary_uri)?;
             let (target_storage, extracted_path) = Storage::from_uri_and_params(
                 store_registry.clone(),
                 &base_path.path,
@@ -342,7 +349,7 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
         .as_ref()
         .is_some_and(|refs| refs.iter().any(|r| r == primary_uri));
     if !has_primary_ids && !has_primary_refs {
-        return validate_and_resolve_target_bases(params, existing_base_paths).await;
+        return resolve_target_bases(params, existing_base_paths, Some(primary_uri)).await;
     }
 
     // The delegate below may be skipped when only primary slots remain, so
@@ -388,7 +395,8 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
         shim.target_base_names_or_paths = if rest.is_empty() { None } else { Some(rest) };
     }
 
-    let resolved_rest = validate_and_resolve_target_bases(&mut shim, existing_base_paths).await?;
+    let resolved_rest =
+        resolve_target_bases(&mut shim, existing_base_paths, Some(primary_uri)).await?;
     // The delegate assigns ids to initial_bases in place; propagate that side
     // effect back so CREATE-mode transactions register properly assigned ids.
     params.initial_bases = shim.initial_bases;
@@ -415,32 +423,32 @@ pub async fn validate_and_resolve_target_bases_with_primary<S: AsRef<TableSessio
 fn write_store_params_for_base<S>(
     params: &WriteParamsWithSession<S>,
     base_path: &BasePath,
+    primary_uri: Option<&str>,
 ) -> Result<StorageParams> {
     // Per-URI bindings are used as-is and matched the way reads match them, so
     // a file is written to the store it is later read from. Otherwise the
     // write-level default params are resolved for the base scope:
     // `base_<id>.<key>` storage options overlay the shared defaults for that base.
-    if let Some(store_params) =
-        matching_base_params(&base_path.path, params.base_store_params.as_ref())?
-    {
+    if let Some(store_params) = matching_base_params(
+        &base_path.path,
+        Some(base_path.id),
+        params.base_store_params.as_ref(),
+    )? {
         return Ok(store_params);
     }
-    Ok(default_params_for_base(
-        params.store_params.as_ref(),
-        base_path,
-    ))
+    default_params_for_base(params.store_params.as_ref(), base_path, primary_uri)
 }
 
 /// The write-level default params scoped to `base_path`.
 fn default_params_for_base(
     store_params: Option<&StorageParams>,
     base_path: &BasePath,
-) -> StorageParams {
-    let default_params = store_params.cloned().unwrap_or_default();
-    match default_params.scoped_to_base(Some(base_path.id)) {
-        Cow::Owned(scoped_params) => scoped_params,
-        Cow::Borrowed(_) => default_params,
-    }
+    primary_uri: Option<&str>,
+) -> Result<StorageParams> {
+    store_params
+        .cloned()
+        .unwrap_or_default()
+        .for_inherited_base(primary_uri, &base_path.path, base_path.id, false)
 }
 
 /// Fill in the storage bindings a write onto an open `table` leaves out, so its
@@ -466,12 +474,32 @@ pub(super) fn inherit_table_bindings(params: &mut WriteParams, table: &Table) ->
     // becomes a prefix match for a base nested under it.
     let mut resolved = HashMap::new();
     for base in table.manifest.base_paths.values() {
-        let store_params = match matching_base_params(&base.path, Some(&effective))? {
+        let store_params = match matching_base_params(&base.path, Some(base.id), Some(&effective))?
+        {
             Some(store_params) => store_params,
-            None if params.store_params.is_some() => {
-                default_params_for_base(params.store_params.as_ref(), base)
+            None if params
+                .store_params
+                .as_ref()
+                .zip(table.state.store_params.as_deref())
+                .is_some_and(|(caller, held)| {
+                    caller.has_local_aws_credentials()
+                        && caller == held
+                        && match (
+                            &caller.storage_options_accessor,
+                            &held.storage_options_accessor,
+                        ) {
+                            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                            (None, None) => true,
+                            _ => false,
+                        }
+                }) =>
+            {
+                table.try_store_params_for_base(Some(base))?
             }
-            None => table.store_params_for_base(Some(base)),
+            None if params.store_params.is_some() => {
+                default_params_for_base(params.store_params.as_ref(), base, Some(table.uri()))?
+            }
+            None => table.try_store_params_for_base(Some(base))?,
         };
         resolved.insert(base.path.clone(), store_params);
     }
@@ -479,6 +507,38 @@ pub(super) fn inherit_table_bindings(params: &mut WriteParams, table: &Table) ->
         .base_store_params
         .get_or_insert_default()
         .extend(resolved);
+    Ok(())
+}
+
+/// Bind CREATE's blob roots while its destination URI is still available.
+/// The resulting exact bindings are passed only to the fragment writer.
+pub(crate) fn bind_initial_blob_bases(params: &mut WriteParams, primary_uri: &str) -> Result<()> {
+    if !params
+        .store_params
+        .as_ref()
+        .is_some_and(StorageParams::has_local_aws_credentials)
+    {
+        return Ok(());
+    }
+    let Some(initial) = params.initial_bases.as_mut() else {
+        return Ok(());
+    };
+    assign_initial_base_ids(initial, None)?;
+    let bindings = params
+        .initial_bases
+        .iter()
+        .flatten()
+        .map(|base| {
+            Ok((
+                base.path.clone(),
+                write_store_params_for_base(params, base, Some(primary_uri))?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    params
+        .base_store_params
+        .get_or_insert_default()
+        .extend(bindings);
     Ok(())
 }
 
@@ -509,13 +569,14 @@ pub async fn blob_base_resolver(
             .manifest
             .base_paths
             .values()
-            .map(move |base| Ok((base, table.store_params_for_base(Some(base)))))
+            .map(move |base| Ok((base, table.try_store_params_for_base(Some(base))?)))
     });
-    let initial = params
-        .initial_bases
-        .iter()
-        .flatten()
-        .map(|base| Ok((base, write_store_params_for_base(params, base)?)));
+    let initial = params.initial_bases.iter().flatten().map(|base| {
+        Ok((
+            base,
+            write_store_params_for_base(params, base, dataset.map(Table::uri))?,
+        ))
+    });
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut nested = HashMap::new();

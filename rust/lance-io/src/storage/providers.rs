@@ -985,6 +985,9 @@ impl StorageRegistry {
         params: &StorageParams,
         authorized_read: bool,
     ) -> Result<Arc<Storage>> {
+        params
+            .validate_local_aws_base_uri(&base_path)
+            .map_err(super::storage_error)?;
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
         // store for this location.
@@ -1046,6 +1049,9 @@ impl StorageRegistry {
         params: &StorageParams,
         authorized_read: bool,
     ) -> Result<Arc<Storage>> {
+        params
+            .validate_local_aws_base_uri(&base_path)
+            .map_err(super::storage_error)?;
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
         // caching a store for this location. Params already resolved for a

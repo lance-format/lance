@@ -1797,8 +1797,15 @@ async fn default_resolve_version_with_tail(
 }
 /// Adapt an object_store credentials into AWS SDK creds
 #[cfg(feature = "dynamodb")]
-#[derive(Debug)]
 struct OSObjectStoreToAwsCredAdaptor(AwsCredentialProvider);
+
+#[cfg(feature = "dynamodb")]
+impl Debug for OSObjectStoreToAwsCredAdaptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OSObjectStoreToAwsCredAdaptor")
+            .finish_non_exhaustive()
+    }
+}
 
 #[cfg(feature = "dynamodb")]
 impl ProvideCredentials for OSObjectStoreToAwsCredAdaptor {
@@ -1962,7 +1969,7 @@ async fn resolve_commit_handler(
 
             let (aws_creds, region) = build_aws_credential_with_storage_options(
                 options.s3_credentials_refresh_offset,
-                None,
+                options.aws_credentials.clone(),
                 Some(&storage_options),
                 region,
                 accessor,

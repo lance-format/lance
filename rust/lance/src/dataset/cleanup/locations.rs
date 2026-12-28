@@ -274,7 +274,10 @@ impl<'a> CleanupTask<'a> {
                     );
                 }
             } else {
-                let params = self.dataset.store_params_for_base(Some(base));
+                let params = self
+                    .dataset
+                    .table_state
+                    .try_store_params_for_base(Some(base))?;
                 let prefix = registry
                     .calculate_storage_prefix(&base.path, params.storage_options())
                     .ok();

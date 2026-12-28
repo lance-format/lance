@@ -28,7 +28,7 @@ use crate::commit::{
 };
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
-use super::bases::inherit_table_bindings;
+use super::bases::{bind_initial_blob_bases, inherit_table_bindings};
 use super::schema::{
     check_write_schema_compatible, convert_stream_to_table_representation,
     resolve_effective_write_version, schema_compare_options, validate_v1_v2_append_compatibility,
@@ -646,6 +646,11 @@ impl<'a> InsertBuilder<'a> {
         context.params.store_params = caller_params.store_params;
         context.params.base_store_params = caller_params.base_store_params;
 
+        let mut fragment_params = context.params.clone();
+        if schema.fields_pre_order().any(|field| field.is_blob_v2()) {
+            bind_initial_blob_bases(&mut fragment_params, &context.dest.uri())?;
+        }
+
         if self.preassigned_data_file_name.is_some() && target_base_info.is_some() {
             return Err(Error::invalid_input(
                 "a fixed data file name cannot be combined with target bases",
@@ -666,7 +671,7 @@ impl<'a> InsertBuilder<'a> {
                 &context.base_path,
                 schema.clone(),
                 stream,
-                context.params.clone(),
+                fragment_params.clone(),
                 FragmentWriteOptions {
                     target_bases_info: target_base_info.clone(),
                     preassigned_data_file_name: self.preassigned_data_file_name.clone(),
