@@ -207,7 +207,10 @@ impl MergeInsertJob {
             indexed_keys: indexed_keys.iter().map(|(key, _)| key.clone()).collect(),
         };
         let shape = route::classify_source(&self.params, source_schema, &facts)?;
-        let join_strategy = if route::may_join_index(&self.params, &shape, &facts) {
+        let join_strategy = if route::may_join_index(&self.params, &shape, &facts)
+            && let Ok(field) = source_schema.field_with_name(&self.params.on[0])
+            && index_join::supports_key(&self.dataset, field.data_type())
+        {
             let lookup = self
                 .key_lookup_index
                 .get_or_try_init(|| async {

@@ -5042,6 +5042,12 @@ async fn test_index_join_declines_to_legacy_path(#[case] decline: IndexJoinDecli
         "{error:?}"
     );
 
+    if matches!(
+        decline,
+        IndexJoinDecline::FloatKey | IndexJoinDecline::DictionaryKey
+    ) {
+        assert!(job.key_lookup_index.get().is_none());
+    }
     drop(reservation);
     if unindexed.is_some() {
         // 5 is indexed, 15 is not, and 2,000,000 is new.
