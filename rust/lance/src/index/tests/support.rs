@@ -927,6 +927,10 @@ impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
 }
 
 pub async fn write_btree_table(

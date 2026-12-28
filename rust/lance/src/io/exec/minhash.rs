@@ -366,8 +366,9 @@ async fn segment_row_addr_to_row_id(
     let fragment_ids = match &segment.fragment_bitmap {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
         None => dataset
-            .manifest
-            .fragments
+            .table_view()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect(),
@@ -1096,5 +1097,45 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("deleted rows"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_segment_row_addr_to_row_id_after_manifest_replacement() {
+        use crate::index::loading::DatasetIndexInternalExt;
+        use lance_core::utils::address::RowAddress;
+        use lance_index::metrics::NoOpMetricsCollector;
+
+        let mut old_ds = indexed_dataset_with(true).await;
+        let mut segment = old_ds
+            .load_indices_by_name("text_idx")
+            .await
+            .unwrap()
+            .remove(0);
+        let index = old_ds
+            .open_scalar_index("text", &segment.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(index.results_are_row_addresses());
+        segment.fragment_bitmap = None;
+
+        let mut new_ds = old_ds.clone();
+        let extra = batch(100, &[BASE, "extra doc for replaced manifest"]);
+        new_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale (0..3).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let to_row_id = super::segment_row_addr_to_row_id(&old_ds, index.as_ref(), &segment)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(to_row_id(u64::from(RowAddress::new_from_parts(3, 0))).is_some());
     }
 }

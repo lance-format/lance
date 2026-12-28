@@ -51,6 +51,10 @@ pub struct SharedMemoryStoreProvider {
 
 #[lance_derive::async_trait]
 impl StorageProvider for SharedMemoryStoreProvider {
+    fn builtin_physical_provider_token(&self) -> Option<super::BuiltinPhysicalProviderToken> {
+        Some(super::BuiltinPhysicalProviderToken::shared_memory())
+    }
+
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let mut config = self.inner.new_backend_with_in_memory(
             &base_path,
@@ -59,6 +63,10 @@ impl StorageProvider for SharedMemoryStoreProvider {
         )?;
         config.scheme = String::from("shared-memory");
         config.store_prefix = Some(self.calculate_storage_prefix(&base_path, None)?);
+        config.physical_store_id = Some(
+            crate::storage::physical_id::shared_memory_physical_store_id(base_path.authority()),
+        );
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::SharedMemory);
         Ok(config)
     }
 

@@ -476,6 +476,26 @@ def test_kmeans_transform_cpu_centroids_on_accelerator(metric):
     assert model.centroids is centroids
 
 
+@pytest.mark.parametrize("metric", ["l2", "dot"])
+def test_kmeans_fit_with_inference_centroids(metric):
+    with torch.inference_mode():
+        centroids = torch.eye(2)
+    model = KMeans(2, metric=metric, centroids=centroids, max_iters=1, device="cpu")
+    vectors = torch.tensor(
+        [[2.0, 0.0], [1.0, 0.25], [0.0, 2.0], [0.25, 1.0]], requires_grad=True
+    )
+
+    # Exercise autograd eagerly to avoid compiling kernels for four rows.
+    with torch._dynamo.config.patch(disable=True):
+        model.fit(vectors)
+
+    torch.testing.assert_close(
+        model.centroids, torch.tensor([[1.5, 0.125], [0.125, 1.5]])
+    )
+    model.centroids.sum().backward()
+    torch.testing.assert_close(vectors.grad, torch.full_like(vectors, 0.5))
+
+
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 def test_kmeans_transform_with_inference_centroids(metric):
     with torch.inference_mode():

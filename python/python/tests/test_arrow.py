@@ -190,7 +190,12 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
         BFloat16(4.0),
     ]
     assert df[df["i"] > 2]["x"].tolist() == [None, BFloat16(4.0)]
-    assert df.iloc[[3, 0]]["x"].tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    positions = np.array([3, 2, 0, 3], dtype=np.intp)
+    expected = [BFloat16(4.0), None, BFloat16(1.0), BFloat16(4.0)]
+    assert df.iloc[positions]["x"].tolist() == expected
+    assert df["x"].array.take(positions).tolist() == expected
+    assert df["x"].array.take([-1, -4]).tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    np.testing.assert_array_equal(positions, [3, 2, 0, 3])
     assert df["x"].reindex([1, 5]).tolist() == [BFloat16(2.5), None]
     assert pd.concat([df, df])["x"].tolist() == df["x"].tolist() * 2
 
@@ -245,6 +250,18 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
         with_nulls.to_numpy(dtype="float32", na_value=np.nan),
         np.array([1.0, np.nan, 4.0], dtype=np.float32),
     )
+
+
+@pytest.mark.parametrize("dtype", [bfloat16, np.float32])
+def test_bf16_pandas_to_numpy_copy(dtype):
+    array = PandasBFloat16Array.from_numpy(np.array([1.0, 2.5], dtype=bfloat16))
+    series = pd.Series(array, copy=False)
+
+    result = series.to_numpy(dtype=dtype, copy=True)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(result, [1.0, 2.5])
+    result[0] = 7
+    assert float(series.iloc[0]) == 1.0
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index_core::remapping::RowAddrTranslator;
+use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
     ops::{Bound, Range},
@@ -807,14 +807,98 @@ impl FlatIndex {
 
     /// [`Self::remap_batch`] through a [`RowAddrTranslator`]: the page's
     /// addresses are translated first, so a batch translator performs one
-    /// bounded translation per page.
+    /// bounded translation per page without building a per-page `HashMap`.
     pub async fn remap_batch_with(
         batch: RecordBatch,
         translator: &RowAddrTranslator,
     ) -> Result<RecordBatch> {
-        let row_ids = batch.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
-        let resolved = translator.resolve(row_ids.values().iter().copied()).await?;
-        Self::remap_batch(batch, &resolved)
+        match translator.as_ref() {
+            RowAddrTranslatorRef::Sync(mapping) => Self::remap_batch(batch, mapping),
+            other => {
+                let old_ids = batch
+                    .column(IDS_COL_IDX)
+                    .as_primitive::<UInt64Type>()
+                    .values();
+                let mapped = other.remap_row_addrs(old_ids).await?;
+                Self::remap_batch_from_mapped(batch, &mapped)
+            }
+        }
+    }
+
+    fn collect_remapped_mapped<I: Copy>(
+        mapped: &[Option<u64>],
+        cast: impl Fn(usize) -> I,
+    ) -> (Option<Vec<I>>, Vec<u64>) {
+        let mut new_ids = Vec::with_capacity(mapped.len());
+        let mut take_indices: Option<Vec<I>> = None;
+        for (idx, &mapped_id) in mapped.iter().enumerate() {
+            match mapped_id {
+                Some(new_id) => {
+                    if let Some(indices) = &mut take_indices {
+                        indices.push(cast(idx));
+                    }
+                    new_ids.push(new_id);
+                }
+                None => {
+                    if take_indices.is_none() {
+                        let mut indices = Vec::with_capacity(idx);
+                        indices.extend((0..idx).map(&cast));
+                        take_indices = Some(indices);
+                    }
+                }
+            }
+        }
+        (take_indices, new_ids)
+    }
+
+    fn remap_batch_from_mapped(batch: RecordBatch, mapped: &[Option<u64>]) -> Result<RecordBatch> {
+        let vals_col = batch.column(VALUES_COL_IDX);
+        let num_rows = batch.num_rows();
+        if mapped.len() != num_rows {
+            return Err(Error::internal(format!(
+                "row-address translator returned {} results for {} BTree page rows",
+                mapped.len(),
+                num_rows
+            )));
+        }
+        if num_rows == 0 {
+            return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+        }
+
+        let (new_vals, new_ids) = if u32::try_from(num_rows).is_ok() {
+            let (take_indices, new_ids) = Self::collect_remapped_mapped(mapped, |idx| idx as u32);
+            if new_ids.is_empty() {
+                return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+            }
+            let new_vals = match take_indices {
+                None => vals_col.clone(),
+                Some(indices) => {
+                    let new_val_indices = UInt32Array::from(indices);
+                    arrow_select::take::take(vals_col, &new_val_indices, None)?
+                }
+            };
+            (new_vals, new_ids)
+        } else {
+            let (take_indices, new_ids) = Self::collect_remapped_mapped(mapped, |idx| idx as u64);
+            if new_ids.is_empty() {
+                return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+            }
+            let new_vals = match take_indices {
+                None => vals_col.clone(),
+                Some(indices) => {
+                    let new_val_indices = UInt64Array::from(indices);
+                    arrow_select::take::take(vals_col, &new_val_indices, None)?
+                }
+            };
+            (new_vals, new_ids)
+        };
+
+        let new_ids_col: ArrayRef = Arc::new(UInt64Array::from(new_ids));
+
+        Ok(RecordBatch::try_new(
+            batch.schema(),
+            vec![new_vals, new_ids_col],
+        )?)
     }
 
     fn collect_remapped<I: Copy>(
@@ -1988,5 +2072,142 @@ mod tests {
         .unwrap();
         let out = assert_remap_parity(nullable_ids_batch, &RowAddrRemap::empty());
         assert_eq!(out.column(IDS_COL_IDX).null_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_remap_batch_with_sync_vs_batch_parity_and_chunking() {
+        use arrow_array::Int64Array;
+        use arrow_schema::{Field, Schema};
+        use lance_index_core::remapping::BatchRowIdRemapper;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct RecordingBatchRemapper {
+            mapping: HashMap<u64, Option<u64>>,
+            max_chunk_seen: AtomicUsize,
+            call_count: AtomicUsize,
+            corrupt_len: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl BatchRowIdRemapper for RecordingBatchRemapper {
+            async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+                self.call_count.fetch_add(1, Ordering::Relaxed);
+                self.max_chunk_seen
+                    .fetch_max(row_ids.len(), Ordering::Relaxed);
+                if self.corrupt_len {
+                    return Ok(Vec::new());
+                }
+                Ok(row_ids
+                    .iter()
+                    .map(|id| self.mapping.get(id).copied().unwrap_or(Some(*id)))
+                    .collect())
+            }
+        }
+
+        // > 65,536 rows to exercise `RowAddrTranslatorRef::remap_row_addrs` chunking.
+        const N: usize = 70_000;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(BTREE_VALUES_COLUMN, DataType::Int64, true),
+            Field::new(BTREE_IDS_COLUMN, DataType::UInt64, false),
+        ]));
+        let values = Arc::new(Int64Array::from_iter(
+            (0..N).map(|i| if i % 11 == 0 { None } else { Some(i as i64) }),
+        ));
+        let ids = Arc::new(UInt64Array::from_iter_values(
+            (0..N).map(|i| ((i as u64 % 3) << 32) | (i as u64)),
+        ));
+        let batch = RecordBatch::try_new(schema.clone(), vec![values, ids]).unwrap();
+
+        let mut map = HashMap::new();
+        for i in 0..N {
+            let old = ((i as u64 % 3) << 32) | (i as u64);
+            match i % 5 {
+                0 => {
+                    map.insert(old, None);
+                }
+                1 => {
+                    map.insert(old, Some((9u64 << 32) | (i as u64)));
+                }
+                _ => {}
+            }
+        }
+
+        let sync_t = RowAddrTranslator::sync(RowAddrRemap::direct(map.clone()));
+        let rec = Arc::new(RecordingBatchRemapper {
+            mapping: map.clone(),
+            max_chunk_seen: AtomicUsize::new(0),
+            call_count: AtomicUsize::new(0),
+            corrupt_len: false,
+        });
+        let batch_t = RowAddrTranslator::batch(rec.clone());
+
+        let expected = FlatIndex::remap_batch_with(batch.clone(), &sync_t)
+            .await
+            .unwrap();
+        let actual = FlatIndex::remap_batch_with(batch.clone(), &batch_t)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(rec.call_count.load(Ordering::Relaxed) >= 2);
+        assert!(rec.max_chunk_seen.load(Ordering::Relaxed) <= 64 * 1024);
+
+        // Zero-copy values reuse when no rows are deleted under Batch translator.
+        let move_only: HashMap<u64, Option<u64>> = (0..16u64)
+            .map(|i| (i, Some((7u64 << 32) | (i + 100))))
+            .collect();
+        let small = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..16i64)),
+                Arc::new(UInt64Array::from_iter_values(0..16u64)),
+            ],
+        )
+        .unwrap();
+        let move_batch_t = RowAddrTranslator::batch(Arc::new(RecordingBatchRemapper {
+            mapping: move_only.clone(),
+            max_chunk_seen: AtomicUsize::new(0),
+            call_count: AtomicUsize::new(0),
+            corrupt_len: false,
+        }));
+        let move_sync_t = RowAddrTranslator::sync(RowAddrRemap::direct(move_only));
+        let out_b = FlatIndex::remap_batch_with(small.clone(), &move_batch_t)
+            .await
+            .unwrap();
+        let out_s = FlatIndex::remap_batch_with(small.clone(), &move_sync_t)
+            .await
+            .unwrap();
+        assert_eq!(out_b, out_s);
+        assert!(Arc::ptr_eq(
+            out_b.column(VALUES_COL_IDX),
+            small.column(VALUES_COL_IDX)
+        ));
+
+        // All-deleted batch under Batch translator.
+        let del_all: HashMap<u64, Option<u64>> = (0..16u64).map(|i| (i, None)).collect();
+        let del_t = RowAddrTranslator::batch(Arc::new(RecordingBatchRemapper {
+            mapping: del_all,
+            max_chunk_seen: AtomicUsize::new(0),
+            call_count: AtomicUsize::new(0),
+            corrupt_len: false,
+        }));
+        let empty_out = FlatIndex::remap_batch_with(small.clone(), &del_t)
+            .await
+            .unwrap();
+        assert_eq!(empty_out.num_rows(), 0);
+        assert_eq!(empty_out.schema(), small.schema());
+
+        // Length mismatch from a buggy BatchRowIdRemapper fails cleanly.
+        let bad_t = RowAddrTranslator::batch(Arc::new(RecordingBatchRemapper {
+            mapping: HashMap::new(),
+            max_chunk_seen: AtomicUsize::new(0),
+            call_count: AtomicUsize::new(0),
+            corrupt_len: true,
+        }));
+        let err = FlatIndex::remap_batch_with(small, &bad_t)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("returned 0 results for 16 inputs"));
     }
 }

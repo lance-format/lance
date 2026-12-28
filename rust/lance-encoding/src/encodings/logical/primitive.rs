@@ -51,6 +51,7 @@ mod field;
 mod fullzip_decode;
 mod miniblock_decode;
 mod repetition_index;
+mod streaming_dict;
 mod structural_encoder;
 mod structure;
 mod wide_value_split;
