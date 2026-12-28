@@ -49,7 +49,7 @@ use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_TYPE, LANCE_FIELD_I
 use lance_core::{Error, Result};
 use lance_datafusion::logical_expr::resolve_comparisons;
 use lance_datafusion::planner::resolve_column;
-use lance_datafusion::udf::register_functions;
+use lance_datafusion::udf::{balance_filter_chains, register_functions};
 
 mod block_list;
 mod builder;
@@ -237,6 +237,7 @@ pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr
     let expr = state
         .sql_to_expr_with_alias(filter_expr, &dialect)
         .and_then(|mut sql_expr| {
+            balance_filter_chains(&mut sql_expr.expr);
             quote_column_names(&mut sql_expr.expr, df_schema.as_arrow().fields(), &state);
             state.create_logical_expr_from_sql_expr(sql_expr, &df_schema)
         })
@@ -570,7 +571,7 @@ mod tests {
     #[test]
     fn filter_accepts_long_chain() {
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Int32, true)]);
-        let filter = vec!["x = 1"; 150].join(" OR ");
+        let filter = ["x = 1"; 1000].join(" OR ");
         parse_filter_expr(&schema, &filter).unwrap();
     }
 

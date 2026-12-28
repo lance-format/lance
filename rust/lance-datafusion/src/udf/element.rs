@@ -93,7 +93,7 @@ mod transform;
 
 pub use projection::read_columns_in_expr;
 
-pub use lambda::rewrite_element_lambdas;
+pub use lambda::{balance_filter_chains, rewrite_element_lambdas};
 pub(super) use transform::transform_elements_udf;
 
 /// The name `any_element` is registered under.

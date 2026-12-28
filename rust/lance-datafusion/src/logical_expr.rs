@@ -895,6 +895,25 @@ mod tests {
         assert_eq!(narrowed, expected);
     }
 
+    /// DataFusion's planner recurses over the chain too, so a filter that it plans
+    /// is balanced first.
+    #[test]
+    fn test_plan_and_resolve_long_sql_chain() {
+        let schema = ArrowSchema::new(vec![Field::new("f", DataType::Float32, true)]);
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        let dialect = state.config_options().sql_parser.dialect;
+        let filter = ["f = 0.1"; 1000].join(" OR ");
+        let mut sql = state.sql_to_expr_with_alias(&filter, &dialect).unwrap();
+        crate::udf::balance_filter_chains(&mut sql.expr);
+        let df_schema = DFSchema::try_from(schema.clone()).unwrap();
+        let expr = state
+            .create_logical_expr_from_sql_expr(sql, &df_schema)
+            .unwrap();
+        let resolved = resolve_comparisons(&expr, &schema).unwrap();
+        assert_eq!(resolved.to_string().matches("Float32(0.1)").count(), 1000);
+    }
+
     #[test]
     fn test_resolve_comparisons_keeps_deep_arithmetic() {
         let schema = ArrowSchema::new(vec![Field::new("i", DataType::Int32, true)]);
