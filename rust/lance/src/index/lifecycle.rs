@@ -65,11 +65,12 @@ use crate::index::loading::{
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    StagedCoverageMode, in_local_optimize_scope, normalize_staged_coverage_with_built,
-    normalize_staged_publication, plain_fts_coverage_requires_verification,
-    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
-    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
-    sources_have_build_proof, validate_srid_merge_sources, with_local_optimize_coverage,
+    CoverageWalks, StagedCoverageMode, in_local_optimize_scope,
+    normalize_staged_coverage_with_built, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
+    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    restore_staged_v0_sources, sources_have_build_proof, validate_srid_merge_sources,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::merge::ScalarMergePlan;
 use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
@@ -1727,7 +1728,7 @@ pub(in crate::index) async fn decide_segment_commit(
     column: &str,
     segments: Vec<IndexSegment>,
 ) -> Result<(Transaction, bool)> {
-    decide_segment_commit_with_contracts(dataset, index_name, column, segments, None).await
+    decide_segment_commit_with_contracts(dataset, index_name, column, segments, None, None).await
 }
 
 async fn decide_segment_commit_with_contracts(
@@ -1736,6 +1737,7 @@ async fn decide_segment_commit_with_contracts(
     column: &str,
     segments: Vec<IndexSegment>,
     prevalidated_contracts: Option<&vector::ivf::PrevalidatedVectorContracts>,
+    coverage_walks: Option<&CoverageWalks>,
 ) -> Result<(Transaction, bool)> {
     if let Some(cache) = prevalidated_contracts {
         cache.clear();
@@ -1804,7 +1806,8 @@ async fn decide_segment_commit_with_contracts(
         .collect();
     let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
-    let mut recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    let mut recovered_v0 =
+        normalize_staged_publication(dataset, &mut new_indices, coverage_walks).await?;
     let mut lost_sources = 0;
     if !retired_by_segment.is_empty() {
         let reuse = match &recovered_v0 {
@@ -2574,11 +2577,14 @@ impl DatasetIndexExt for Dataset {
         let attempts = std::sync::atomic::AtomicU32::new(0);
         let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
         let prevalidated_contracts = vector::ivf::PrevalidatedVectorContracts::default();
+        // Each decision continues the coverage walks of the commits before it.
+        let coverage_walks = CoverageWalks::default();
         let committed = Box::pin(
             CommitBuilder::new(Arc::new(self.clone()))
                 .with_max_retries(commit_config.num_retries)
                 .with_experimental_composite_operations(true)
                 .with_prevalidated_vector_contracts(prevalidated_contracts.clone())
+                .with_coverage_walks(coverage_walks.clone())
                 .execute_with_decision(|dataset| {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     last_read_version.store(
@@ -2588,6 +2594,7 @@ impl DatasetIndexExt for Dataset {
                     let segments = segments.clone();
                     let transaction_properties = transaction_properties.clone();
                     let prevalidated_contracts = prevalidated_contracts.clone();
+                    let coverage_walks = coverage_walks.clone();
                     async move {
                         let (mut transaction, requires_unchanged_version) =
                             decide_segment_commit_with_contracts(
@@ -2596,6 +2603,7 @@ impl DatasetIndexExt for Dataset {
                                 column,
                                 segments,
                                 Some(&prevalidated_contracts),
+                                Some(&coverage_walks),
                             )
                             .await?;
                         transaction.transaction_properties = transaction_properties;

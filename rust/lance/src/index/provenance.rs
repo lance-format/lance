@@ -1080,8 +1080,9 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
 pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
+    walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None, None, &[], None).await
+    unverified_coverage_at_commit(dataset, segment, None, None, &[], walks).await
 }
 
 /// With `walks`, a later attempt of the same commit continues the history
@@ -1588,7 +1589,8 @@ async fn unverified_coverage(
         _ => None,
     };
     let built = if resumed.is_some() {
-        // The walked coverage already excludes what the build preserves below.
+        // A walk resumes only for coverage within what it walked, which
+        // already excludes what the build preserves below.
         None
     } else {
         match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
@@ -1632,6 +1634,7 @@ async fn unverified_coverage(
         inputs(indexed?),
         built,
         resumed,
+        walks,
     )
     .await?;
     if walk
@@ -1677,21 +1680,31 @@ impl CoverageWalks {
         self.0.lock().unwrap().walks.get(segment).cloned()
     }
 
+    /// The kept table version, if it is `manifest`'s.
+    fn kept(&self, manifest: &Manifest) -> Option<Arc<Snapshot<Dataset>>> {
+        let state = self.0.lock().unwrap();
+        state
+            .last
+            .clone()
+            .filter(|last| same_table_version(last.manifest(), manifest))
+    }
+
     fn insert(&self, segment: Uuid, mut walk: CoverageWalk) {
         let mut state = self.0.lock().unwrap();
         if let Some(last) = &walk.last {
             match &state.last {
-                Some(shared)
-                    if shared.manifest().version == last.manifest().version
-                        && shared.manifest().branch == last.manifest().branch =>
-                {
-                    walk.last = Some(shared.clone());
+                Some(kept) if same_table_version(kept.manifest(), last.manifest()) => {
+                    walk.last = Some(kept.clone());
                 }
                 _ => state.last = Some(last.clone()),
             }
         }
         state.walks.insert(segment, Arc::new(walk));
     }
+}
+
+fn same_table_version(left: &Manifest, right: &Manifest) -> bool {
+    left.version == right.version && left.branch == right.branch
 }
 
 /// What a segment's coverage walk depends on besides the coverage walked.
@@ -1721,9 +1734,9 @@ pub(crate) struct CoverageWalk {
     seen: RoaringBitmap,
 }
 
-/// Walks every version after the build, or after where `resumed` stopped,
-/// through `dataset`'s, tracking which fragments of `coverage` keep their
-/// indexed data.
+/// Walks the versions after the build, or after where `resumed` stopped, up
+/// to and including `dataset`'s version, tracking which fragments of
+/// `coverage` keep their indexed data.
 async fn walk_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1731,6 +1744,7 @@ async fn walk_coverage(
     inputs: CoverageWalkInputs,
     built: Option<Dataset>,
     resumed: Option<Arc<CoverageWalk>>,
+    walks: Option<&CoverageWalks>,
 ) -> Result<CoverageWalk> {
     let current = dataset.manifest.version;
     // A resumed walk does not list the history: a version committed since
@@ -1769,27 +1783,26 @@ async fn walk_coverage(
     // Manifest reads overlap; comparisons stay in version order.
     let mut snapshots = stream::iter(versions)
         .map(|version| async move {
-            let snapshot = if version == current {
-                Some(dataset.clone())
-            } else {
-                match dataset.checkout_version(version).await {
-                    Ok(table) => Some(table),
-                    Err(
-                        Error::DatasetNotFound { .. }
-                        | Error::NotFound { .. }
-                        | Error::VersionNotFound { .. },
-                    ) if !listed => None,
-                    Err(error) => {
-                        return Err(Error::io(format!(
-                            "cannot read dataset version {version} to check index coverage: {error}"
-                        )));
-                    }
+            if version == current {
+                let snapshot = walks
+                    .and_then(|walks| walks.kept(&dataset.manifest))
+                    .unwrap_or_else(|| Arc::new(Snapshot::new(dataset.clone())));
+                return Ok((version, Some(snapshot)));
+            }
+            let snapshot = match dataset.checkout_version(version).await {
+                Ok(table) => Some(Arc::new(Snapshot::new(table))),
+                Err(
+                    Error::DatasetNotFound { .. }
+                    | Error::NotFound { .. }
+                    | Error::VersionNotFound { .. },
+                ) if !listed => None,
+                Err(error) => {
+                    return Err(Error::io(format!(
+                        "cannot read dataset version {version} to check index coverage: {error}"
+                    )));
                 }
             };
-            Ok::<_, Error>((
-                version,
-                snapshot.map(|table| Arc::new(Snapshot::new(table))),
-            ))
+            Ok::<_, Error>((version, snapshot))
         })
         .buffered(read_ahead);
     while let Some((version, snapshot)) = snapshots.try_next().await? {
@@ -1931,6 +1944,7 @@ pub(crate) async fn normalize_staged_coverage_with_built(
 pub(super) async fn normalize_staged_publication(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
+    walks: Option<&CoverageWalks>,
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
@@ -1943,7 +1957,7 @@ pub(super) async fn normalize_staged_publication(
             validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
                 .await?;
         }
-        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
+        let mut unverified = unverified_staged_coverage(dataset, segment, walks).await?;
         if unverified.is_empty() {
             continue;
         }

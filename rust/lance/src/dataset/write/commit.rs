@@ -32,9 +32,10 @@ pub struct CommitBuilder<'a> {
     session: Option<Arc<Session>>,
     local_built_indices: Vec<IndexMetadata>,
     prevalidated_vector_contracts: Option<PrevalidatedVectorContracts>,
-    /// Shared by the commits [`Self::execute_with_decision`] makes, so a
-    /// later round continues the coverage walks of an earlier one.
-    coverage_walks: CoverageWalks,
+    /// Shared by the rounds of [`Self::execute_with_decision`], so a later
+    /// round continues the coverage walks of an earlier one. Unset, each
+    /// commit starts its own.
+    coverage_walks: Option<CoverageWalks>,
 }
 
 pub use lance_table_runtime::commit::{
@@ -51,7 +52,7 @@ impl<'a> CommitBuilder<'a> {
                 session: None,
                 local_built_indices: Vec::new(),
                 prevalidated_vector_contracts: None,
-                coverage_walks: CoverageWalks::default(),
+                coverage_walks: None,
             },
             WriteDestination::Uri(uri) => Self {
                 inner: RuntimeCommitBuilder::new(uri),
@@ -59,7 +60,7 @@ impl<'a> CommitBuilder<'a> {
                 session: None,
                 local_built_indices: Vec::new(),
                 prevalidated_vector_contracts: None,
-                coverage_walks: CoverageWalks::default(),
+                coverage_walks: None,
             },
         }
     }
@@ -552,15 +553,21 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_coverage_walks(mut self, walks: CoverageWalks) -> Self {
+        self.coverage_walks = Some(walks);
+        self
+    }
+
     /// Publish a transaction decided against the current table, re-running the
     /// callback on the advanced version when a pinned decision hits a
     /// concurrent commit within the attempt budget.
     #[doc(hidden)]
-    pub async fn execute_with_decision<F, Fut>(self, decide: F) -> Result<Dataset>
+    pub async fn execute_with_decision<F, Fut>(mut self, decide: F) -> Result<Dataset>
     where
         F: FnMut(Dataset) -> Fut,
         Fut: std::future::Future<Output = Result<CommitDecision>>,
     {
+        self.coverage_walks.get_or_insert_default();
         let Some(dataset) = self.dataset.as_ref() else {
             return Err(crate::Error::invalid_input(
                 "execute_with_decision requires a Dataset destination",
@@ -680,7 +687,7 @@ impl<'a> CommitBuilder<'a> {
                 .with_initial_history_lock(lock)
                 .with_local_built_indices(self.local_built_indices)
                 .with_prevalidated_vector_contracts(self.prevalidated_vector_contracts)
-                .with_coverage_walks(self.coverage_walks),
+                .with_coverage_walks(self.coverage_walks.unwrap_or_default()),
         );
         let inner = self
             .inner
