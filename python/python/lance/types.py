@@ -373,9 +373,16 @@ def _integer_input_validator(
                     if not _check_for_numpy(value):
                         continue
                     if isinstance(value, np.ndarray):
-                        if value.ndim != 0:
+                        # Object scalars can wrap another NumPy scalar array.
+                        # Stop at unsupported/cyclic arrays and let Arrow reject them.
+                        seen = set()
+                        while isinstance(value, np.ndarray) and value.ndim == 0:
+                            if id(value) in seen:
+                                break
+                            seen.add(id(value))
+                            value = value[()]
+                        if isinstance(value, np.ndarray):
                             continue
-                        value = value[()]
                     if not isinstance(value, Number) and not (
                         isinstance(value, np.generic)
                         and value.dtype.kind not in "mMOSU"
