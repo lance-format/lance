@@ -39,6 +39,7 @@ use lance_core::cache::{
     CacheKeySchema, CacheLoadOrigin, CacheTier, KeyBuilder, LanceCache, WeakLanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
+use lance_core::utils::parse::parse_env_int_or;
 use lance_core::utils::request_planner::{RequestPlanner, RequestPlannerConfig};
 use lance_core::utils::tokio::{
     get_global_num_compute_intensive_cpus, get_num_compute_intensive_cpus, spawn_cpu,
@@ -226,18 +227,11 @@ pub(crate) struct IvfIndexState<Q: Quantization> {
 pub(crate) const DEFAULT_STREAMING_SEARCH_BATCH_SIZE: usize = 16;
 
 pub(crate) static STREAMING_SEARCH_BATCH_SIZE: LazyLock<usize> = LazyLock::new(|| {
-    let batch_size = std::env::var("LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE")
-        .map(|value| {
-            value
-                .parse()
-                .expect("failed to parse LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE")
-        })
-        .unwrap_or(DEFAULT_STREAMING_SEARCH_BATCH_SIZE);
-    assert!(
-        batch_size > 0,
-        "LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE must be greater than 0, got {batch_size}"
-    );
-    batch_size
+    parse_env_int_or(
+        "LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE",
+        DEFAULT_STREAMING_SEARCH_BATCH_SIZE,
+        1,
+    )
 });
 
 /// Prepared partition storage (bytes) handed to a single `spawn_cpu` dispatch on the
@@ -257,18 +251,11 @@ pub(crate) static STREAMING_SEARCH_BATCH_SIZE: LazyLock<usize> = LazyLock::new(|
 pub(crate) const DEFAULT_GLOBAL_TOPK_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) static GLOBAL_TOPK_CHUNK_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    let chunk_bytes = std::env::var("LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES")
-        .map(|value| {
-            value
-                .parse()
-                .expect("failed to parse LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES")
-        })
-        .unwrap_or(DEFAULT_GLOBAL_TOPK_CHUNK_BYTES);
-    assert!(
-        chunk_bytes > 0,
-        "LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES must be greater than 0, got {chunk_bytes}"
-    );
-    chunk_bytes
+    parse_env_int_or(
+        "LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES",
+        DEFAULT_GLOBAL_TOPK_CHUNK_BYTES,
+        1,
+    )
 });
 
 /// Upper bound on partitions per global-top-k scoring chunk, so that tiny partitions
@@ -289,18 +276,11 @@ pub(crate) const GLOBAL_TOPK_CHUNK_MAX_PARTITIONS: usize = 128;
 pub(crate) const DEFAULT_SCORING_TASK_BYTES: usize = 1024 * 1024;
 
 pub(crate) static SCORING_TASK_BYTES: LazyLock<usize> = LazyLock::new(|| {
-    let task_bytes = std::env::var("LANCE_IVF_SCORING_TASK_BYTES")
-        .map(|value| {
-            value
-                .parse()
-                .expect("failed to parse LANCE_IVF_SCORING_TASK_BYTES")
-        })
-        .unwrap_or(DEFAULT_SCORING_TASK_BYTES);
-    assert!(
-        task_bytes > 0,
-        "LANCE_IVF_SCORING_TASK_BYTES must be greater than 0, got {task_bytes}"
-    );
-    task_bytes
+    parse_env_int_or(
+        "LANCE_IVF_SCORING_TASK_BYTES",
+        DEFAULT_SCORING_TASK_BYTES,
+        1,
+    )
 });
 
 /// Chunks scored by more than one task, for tests to observe the split.

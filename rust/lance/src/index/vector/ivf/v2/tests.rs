@@ -11348,3 +11348,53 @@ async fn test_shared_quantized_search_runs_in_its_holder_scope() {
         .expect("search ran outside a holder scope");
     assert!(Arc::ptr_eq(&seen, &holder));
 }
+
+#[rstest]
+#[case::padded(" 32 ", None)]
+#[case::zero("0", Some("must be at least 1, got 0"))]
+#[case::unit("64MB", Some("must be an integer, got \"64MB\""))]
+fn search_tuning_environment_is_checked(
+    #[values(
+        "LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE",
+        "LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES",
+        "LANCE_IVF_SCORING_TASK_BYTES"
+    )]
+    variable: &str,
+    #[case] value: &str,
+    #[case] expected_error: Option<&str>,
+) {
+    const CHILD: &str = "LANCE_TEST_IVF_SEARCH_TUNING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let resolved = match variable {
+            "LANCE_IVF_STREAMING_SEARCH_BATCH_SIZE" => *super::STREAMING_SEARCH_BATCH_SIZE,
+            "LANCE_IVF_GLOBAL_TOPK_CHUNK_BYTES" => *super::GLOBAL_TOPK_CHUNK_BYTES,
+            _ => *super::SCORING_TASK_BYTES,
+        };
+        assert_eq!(resolved, 32);
+        return;
+    }
+    // The settings are read once per process, so each case needs its own.
+    let name = std::thread::current().name().unwrap().to_owned();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture"])
+        .env(CHILD, "1")
+        .env(variable, value)
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    match expected_error {
+        None => assert!(
+            child.status.success() && output.contains("1 passed"),
+            "{output}"
+        ),
+        Some(error) => assert!(
+            !child.status.success()
+                && output.contains(&format!("environment variable {variable} {error}")),
+            "{output}"
+        ),
+    }
+}
