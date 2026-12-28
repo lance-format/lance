@@ -25,6 +25,7 @@ use lance_table::{
         RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
     },
 };
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
@@ -963,6 +964,56 @@ impl FragmentRowIdLookup {
 /// [`live_row_addr_to_row_id_lookup`] builds it.
 pub(crate) type RowAddrToRowId = dyn Fn(u64) -> Option<u64> + Send + Sync;
 
+/// Live row IDs for a growing set of fragments in a single snapshot.
+#[derive(Default)]
+pub(crate) struct LiveRowIdLookup {
+    fragments: HashMap<u32, FragmentRowIdLookup>,
+}
+
+impl LiveRowIdLookup {
+    /// Load only the newly requested fragments. Callers pass distinct IDs.
+    pub(crate) async fn extend(
+        &mut self,
+        dataset: &Dataset,
+        fragment_ids: impl IntoIterator<Item = u32>,
+    ) -> Result<()> {
+        let to_load = fragment_ids
+            .into_iter()
+            .filter(|id| !self.fragments.contains_key(id))
+            .collect::<Vec<_>>();
+        if to_load.is_empty() {
+            return Ok(());
+        }
+        self.fragments.reserve(to_load.len());
+        // Borrow the snapshot's metadata and share its read context across the
+        // batch instead of building a FileFragment for every candidate fragment.
+        let read_ctx = &dataset.table_view().read_context();
+        let loads = to_load.into_iter().filter_map(|id| {
+            let fragment = dataset.find_fragment(u64::from(id))?;
+            Some(async move {
+                let sequence = lance_table_runtime::rowids::load_row_id_sequence_from_context(
+                    read_ctx, fragment,
+                )
+                .await?;
+                let deletions = read_ctx.get_deletion_vector(fragment).await?;
+                Result::Ok((id, FragmentRowIdLookup::new(sequence, deletions)))
+            })
+        });
+        let mut loads = futures::stream::iter(loads)
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
+        while let Some((id, lookup)) = loads.try_next().await? {
+            self.fragments.insert(id, lookup);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, address: RowAddress) -> Option<u64> {
+        self.fragments
+            .get(&address.fragment_id())?
+            .get(address.row_offset())
+    }
+}
+
 /// Builds a synchronous lookup, for the rows of `fragment_ids`, that a caller
 /// can use one address at a time (e.g. inside a scoring loop) instead of as a
 /// batch. This function itself is still async: it awaits loading every
@@ -976,36 +1027,9 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
     dataset: &Dataset,
     fragment_ids: impl IntoIterator<Item = u32>,
 ) -> Result<impl Fn(u64) -> Option<u64> + Send + Sync + 'static> {
-    // Loaded concurrently (bounded by io_parallelism): on a dataset with many
-    // fragments, loading each one's row id sequence and deletion vector in
-    // turn serializes IO that has no reason to wait on the last one.
-    let to_load: Vec<_> = fragment_ids
-        .into_iter()
-        .filter_map(|fragment_id| {
-            dataset
-                .get_fragment(fragment_id as usize)
-                .map(|fragment| (fragment_id, fragment))
-        })
-        .collect();
-    let loaded: Vec<_> = futures::stream::iter(to_load)
-        .map(|(fragment_id, fragment)| async move {
-            let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-            let deletion_vector = fragment.get_deletion_vector().await?;
-            Result::Ok((fragment_id, sequence, deletion_vector))
-        })
-        .buffer_unordered(dataset.table_state.storage.io_parallelism())
-        .try_collect()
-        .await?;
-    let fragments: std::collections::HashMap<_, _> = loaded
-        .into_iter()
-        .map(|(id, sequence, deletions)| (id, FragmentRowIdLookup::new(sequence, deletions)))
-        .collect();
-    Ok(move |addr| {
-        let address = RowAddress::from(addr);
-        fragments
-            .get(&address.fragment_id())?
-            .get(address.row_offset())
-    })
+    let mut lookup = LiveRowIdLookup::default();
+    lookup.extend(dataset, fragment_ids).await?;
+    Ok(move |addr| lookup.get(RowAddress::from(addr)))
 }
 
 #[cfg(test)]

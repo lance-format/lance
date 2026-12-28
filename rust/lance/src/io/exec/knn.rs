@@ -81,7 +81,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::{DomainMask, RowAddrToRowId, live_row_addr_to_row_id_lookup};
+use crate::dataset::rowids::{DomainMask, LiveRowIdLookup};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -94,9 +94,7 @@ use crate::index::vector::ivf::search_memory::{
 };
 use crate::index::vector::ivf::v2::{PreparedRqQuantizedQuery, RabitIndex};
 use crate::index::vector::utils::get_vector_type;
-use crate::index::vector::{
-    vector_segments_are_address_domain, vector_segments_row_addr_to_row_id,
-};
+use crate::index::vector::vector_segments_are_address_domain;
 use crate::session::Session;
 use crate::session::index_caches::{
     QuantizedRefinementCache, QuantizedRefinementKey, QuantizedRefinementOptions,
@@ -1555,10 +1553,57 @@ async fn translate_top_k_to_row_ids(
     address_domain: bool,
     batch: RecordBatch,
 ) -> DataFusionResult<RecordBatch> {
-    if !address_domain || !dataset.manifest.uses_stable_row_ids() || batch.num_rows() == 0 {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() {
         return Ok(batch);
     }
 
+    translate_hit_batch(dataset, segments, batch, &mut LiveRowIdLookup::default()).await
+}
+
+/// Single-query IVF emits candidates as partitions finish. Keep the lookup
+/// across batches, but never share it across segments: another segment's
+/// coverage must not make a stale hit live. The direct-take path already
+/// combines all selected segments before translation.
+fn translate_hit_stream(
+    dataset: Arc<Dataset>,
+    indices: Arc<Vec<IndexMetadata>>,
+    segment: Option<usize>,
+    address_domain: bool,
+    hits: impl Stream<Item = DataFusionResult<RecordBatch>> + Send + 'static,
+) -> stream::BoxStream<'static, DataFusionResult<RecordBatch>> {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() {
+        return hits.boxed();
+    }
+    stream::try_unfold(
+        (hits.boxed(), LiveRowIdLookup::default()),
+        move |(mut hits, mut lookup)| {
+            let dataset = dataset.clone();
+            let indices = indices.clone();
+            async move {
+                let Some(batch) = hits.try_next().await? else {
+                    return Ok(None);
+                };
+                let segments = match segment {
+                    Some(i) => std::slice::from_ref(&indices[i]),
+                    None => indices.as_slice(),
+                };
+                let batch = translate_hit_batch(&dataset, segments, batch, &mut lookup).await?;
+                Ok(Some((batch, (hits, lookup))))
+            }
+        },
+    )
+    .boxed()
+}
+
+async fn translate_hit_batch(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    batch: RecordBatch,
+    lookup: &mut LiveRowIdLookup,
+) -> DataFusionResult<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch);
+    }
     let addresses = batch
         .column_by_name(ROW_ID)
         .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
@@ -1578,8 +1623,8 @@ async fn translate_top_k_to_row_ids(
                 .is_none_or(|bitmap| bitmap.contains(*id))
         })
     });
-    let lookup = live_row_addr_to_row_id_lookup(dataset, covered).await?;
-    translate_hits_to_row_ids(batch, &lookup)
+    lookup.extend(dataset, covered).await?;
+    translate_hits_to_row_ids(batch, |addr| lookup.get(RowAddress::from(addr)))
 }
 
 /// Replace a search result's stored row addresses with row ids.
@@ -1587,9 +1632,9 @@ async fn translate_top_k_to_row_ids(
 /// A row whose address no longer resolves -- deleted, or moved by a rewrite
 /// the segment has not caught up with -- is dropped rather than reported under
 /// whatever row now occupies its slot.
-pub fn translate_hits_to_row_ids(
+fn translate_hits_to_row_ids(
     batch: RecordBatch,
-    lookup: &RowAddrToRowId,
+    lookup: impl Fn(u64) -> Option<u64>,
 ) -> DataFusionResult<RecordBatch> {
     let row_addrs = batch[ROW_ID].as_primitive::<UInt64Type>();
     let mut row_ids = Vec::with_capacity(row_addrs.len());
@@ -3573,11 +3618,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             self.external_mask(),
             pre_filter.as_ref(),
         );
-        let indices_by_uuid = Arc::new(
+        let positions_by_uuid = Arc::new(
             indices
                 .iter()
-                .cloned()
-                .map(|index| (index.uuid, index))
+                .enumerate()
+                .map(|(position, index)| (index.uuid, position))
                 .collect::<HashMap<_, _>>(),
         );
 
@@ -3630,11 +3675,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
                 let mut prepared = Vec::with_capacity(raw_segments.len());
                 for (part_ids, q_c_dists, index_uuid) in raw_segments {
-                    let index_metadata = indices_by_uuid.get(&index_uuid).ok_or_else(|| {
+                    let position = positions_by_uuid.get(&index_uuid).ok_or_else(|| {
                         DataFusionError::Execution(format!(
                             "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
                         ))
                     })?;
+                    let index_metadata = &indices[*position];
                     let filter =
                         SegmentFilter::load(&ds, index_metadata, pre_filter.clone(), restriction)
                             .await?;
@@ -4137,20 +4183,13 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 DataFusionResult::Ok(fallback)
             })
             .try_flatten();
-            let direct_or_ivf = stream::once(async move {
-                let lookup = vector_segments_row_addr_to_row_id(&translate_ds, &translate_indices)
-                    .await
-                    .map_err(DataFusionError::from)?;
-                Ok::<stream::BoxStream<'static, DataFusionResult<RecordBatch>>, DataFusionError>(
-                    match lookup {
-                        Some(lookup) => direct_or_ivf
-                            .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
-                            .boxed(),
-                        None => direct_or_ivf.boxed(),
-                    },
-                )
-            })
-            .try_flatten()
+            let direct_or_ivf = translate_hit_stream(
+                translate_ds,
+                translate_indices,
+                None,
+                address_domain,
+                direct_or_ivf,
+            )
             .finally(move || {
                 metrics_clone.index_metrics.flush_io();
                 metrics_clone
@@ -4167,7 +4206,6 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         }
 
         let delta_efs = Arc::new(tokio::sync::OnceCell::<HashMap<Uuid, usize>>::new());
-        let indices_for_efs = Arc::new(indices);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             per_index_stream
@@ -4176,28 +4214,29 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let column = column.clone();
                     let metrics = metrics.clone();
                     let pre_filter = pre_filter.clone();
-                    let indices_by_uuid = indices_by_uuid.clone();
+                    let positions_by_uuid = positions_by_uuid.clone();
                     let state = state.clone();
                     let quantized_refine_factor = quantized_refine_factor;
                     let opened_indices = opened_indices.clone();
                     let memory = memory.clone();
                     let mut query = query.clone();
                     let delta_efs = delta_efs.clone();
-                    let indices_for_efs = indices_for_efs.clone();
+                    let indices = indices.clone();
                     async move {
                         let delta_efs = delta_efs
                             .get_or_try_init(|| {
-                                delta_segment_efs(ds.as_ref(), indices_for_efs.as_slice(), &query)
+                                delta_segment_efs(ds.as_ref(), indices.as_slice(), &query)
                             })
                             .await?;
                         if let Some(ef) = delta_efs.get(&index_uuid) {
                             query.ef = Some(*ef);
                         }
-                        let index_metadata = indices_by_uuid.get(&index_uuid).ok_or_else(|| {
+                        let position = *positions_by_uuid.get(&index_uuid).ok_or_else(|| {
                             DataFusionError::Execution(format!(
                                 "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
                             ))
                         })?;
+                        let index_metadata = &indices[position];
                         let filter = SegmentFilter::load(
                             &ds,
                             index_metadata,
@@ -4228,11 +4267,6 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             Arc::new(cache)
                         });
 
-                        let row_addr_to_row_id = vector_segments_row_addr_to_row_id(
-                            &ds,
-                            std::slice::from_ref(index_metadata),
-                        )
-                        .await?;
                         let filter = filter.with_query_membership(
                             &pre_filter,
                             &raw_index,
@@ -4284,13 +4318,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             memory,
                         );
                         let hits = early_search.chain(late_search);
-                        let hits = match row_addr_to_row_id {
-                            Some(lookup) => hits
-                                .map(move |batch| translate_hits_to_row_ids(batch?, lookup.as_ref()))
-                                .boxed(),
-                            None => hits.boxed(),
-                        };
-                        DataFusionResult::Ok(hits)
+                        DataFusionResult::Ok(translate_hit_stream(ds, indices, Some(position), address_domain, hits))
                     }
                 })
                 // Must use flatten_unordered to avoid deadlock.
@@ -7912,7 +7940,7 @@ mod tests {
             )
         )
         .unwrap();
-        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits)
+        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits.clone())
             .await
             .unwrap();
         assert_eq!(
@@ -7922,6 +7950,38 @@ mod tests {
         assert_eq!(
             translated[DIST_COL].as_primitive::<Float32Type>().values(),
             expected_distances
+        );
+
+        // Partition batches may come back separately, including empty ones.
+        // An unscoped stream (direct take) has the same coverage as merged top-k.
+        let dataset = Arc::new(dataset);
+        let indices = Arc::new(Vec::from(segments));
+        let batches = || {
+            stream::iter([
+                Ok(hits.slice(0, 3)),
+                Ok(hits.slice(3, 0)),
+                Ok(hits.slice(3, 4)),
+            ])
+        };
+        let direct = translate_hit_stream(dataset.clone(), indices.clone(), None, true, batches())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(concat_batches(&hits.schema(), &direct).unwrap(), translated);
+
+        // Only row 2 belongs to the first segment, even when the other
+        // segment's bitmap is unknown. Reuse the lookup across the split.
+        let mut single = translate_hit_stream(dataset.clone(), indices, Some(0), true, batches());
+        assert_eq!(single.try_next().await.unwrap().unwrap().num_rows(), 0);
+        dataset.table_state.metadata_cache.clear().await;
+        assert_eq!(single.try_next().await.unwrap().unwrap().num_rows(), 0);
+        let last = single.try_next().await.unwrap().unwrap();
+        assert_eq!(last[ROW_ID].as_primitive::<UInt64Type>().values(), &[2]);
+        assert_eq!(last[DIST_COL].as_primitive::<Float32Type>().values(), &[3.]);
+        assert!(single.try_next().await.unwrap().is_none());
+        assert_eq!(
+            dataset.session().metadata_cache_stats().await.num_entries,
+            0
         );
     }
 
