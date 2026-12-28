@@ -49,11 +49,11 @@
 //! NaNs are excluded from the extrema and counted with the same sign split as
 //! other floats, and updates must go through [`StatisticsAccumulator::update_for_field`].
 //!
-//! In addition, string view and binary view types are supported.
+//! String and binary views use the same byte order and keep their view type in the bounds.
 //!
 //! # Unsupported Types
 //!
-//! Special encodings (dictionary, run end encoded, view types) are not currently fully supported.  The min and max will
+//! Special encodings (dictionary, run end encoded, list views) are not currently fully supported.  The min and max will
 //! be set to `None` for these types.  The `nan_count` will also be `None` unless the underlying
 //! type is a floating-point type.
 //!
@@ -63,6 +63,7 @@ mod nan;
 pub use nan::{NanCounts, count_nans, count_nans_signed};
 
 use crate::bfloat16::{BFLOAT16_EXT_NAME, is_bfloat16_field};
+use crate::deepcopy::deep_copy_array_sliced;
 use crate::scalar::ArrowScalar;
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
@@ -746,14 +747,18 @@ fn find_bfloat16_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Optio
 fn find_min_max(array: &ArrayRef) -> Result<(Option<ArrowScalar>, Option<ArrowScalar>)> {
     let (min_idx, max_idx) = find_min_max_indices(array)?;
 
-    let min_scalar = min_idx
-        .map(|i| ArrowScalar::try_new(array, i))
-        .transpose()?;
-    let max_scalar = max_idx
-        .map(|i| ArrowScalar::try_new(array, i))
-        .transpose()?;
-
-    Ok((min_scalar, max_scalar))
+    let scalar_at = |i| match array.data_type() {
+        // Extracting a view with MutableArrayData retains every backing buffer
+        // in the batch. Compact just the selected value before keeping it.
+        DataType::Utf8View | DataType::BinaryView => {
+            ArrowScalar::try_from_array(deep_copy_array_sliced(array.slice(i, 1).as_ref()))
+        }
+        _ => ArrowScalar::try_new(array, i),
+    };
+    Ok((
+        min_idx.map(scalar_at).transpose()?,
+        max_idx.map(scalar_at).transpose()?,
+    ))
 }
 
 fn find_min_max_indices(array: &ArrayRef) -> Result<(Option<usize>, Option<usize>)> {
@@ -848,10 +853,12 @@ fn find_min_max_indices(array: &ArrayRef) -> Result<(Option<usize>, Option<usize
         // String types
         Utf8 => find_extrema_bytes!(array, as_string::<i32>),
         LargeUtf8 => find_extrema_bytes!(array, as_string::<i64>),
+        Utf8View => find_extrema_bytes!(array, as_string_view),
 
         // Binary types
         Binary => find_extrema_bytes!(array, as_binary::<i32>),
         LargeBinary => find_extrema_bytes!(array, as_binary::<i64>),
+        BinaryView => find_extrema_bytes!(array, as_binary_view),
         // Unsigned lexicographic byte order, matching the FixedSizeBinary arm
         // of `arrow_ord::ord::make_comparator`.
         FixedSizeBinary(_) => find_extrema_bytes!(array, as_fixed_size_binary),
@@ -1112,6 +1119,55 @@ mod tests {
         let stats = acc.finish();
         assert_eq!(format!("{}", stats.min.unwrap()), "apple");
         assert_eq!(format!("{}", stats.max.unwrap()), "cherry");
+    }
+
+    #[rstest]
+    #[case::utf8_view(Arc::new(StringViewArray::from(vec![
+        Some(""),
+        None,
+        Some("éclair-long-b"),
+        Some("éclair-long-a"),
+        None,
+        Some("z"),
+    ])))]
+    #[case::binary_view(Arc::new(BinaryViewArray::from(vec![
+        Some(b"".as_slice()),
+        None,
+        Some(b"\x80\0long-prefix\xff"),
+        Some(b"\x80\0long-prefix\x01"),
+        None,
+        Some(b"\x7f"),
+    ])))]
+    fn test_view_stats(#[case] values: ArrayRef) {
+        let mut acc = StatisticsAccumulator::new(values.data_type());
+        acc.update(&values.slice(1, 1)).unwrap();
+        let nulls = acc.statistics();
+        assert!(nulls.min.is_none() && nulls.max.is_none());
+
+        // Both values are out of line and differ only after the shared prefix.
+        acc.update(&values.slice(2, 3)).unwrap();
+        let stats = acc.statistics();
+        assert_eq!(stats.min.unwrap().as_array(), &values.slice(3, 1));
+        assert_eq!(stats.max.unwrap().as_array(), &values.slice(2, 1));
+
+        acc.update(&values.slice(5, 1)).unwrap();
+        assert_eq!(
+            acc.statistics().min.unwrap().as_array(),
+            &values.slice(5, 1)
+        );
+        acc.update(&values.slice(0, 1)).unwrap();
+        let stats = acc.finish();
+        assert_eq!(stats.null_count, 2);
+        assert_eq!(stats.min.as_ref().unwrap().as_array(), &values.slice(0, 1));
+        assert_eq!(stats.max.as_ref().unwrap().as_array(), &values.slice(2, 1));
+        // Keeping the bounds must not keep the source batch's data buffers alive.
+        let data = values.to_data();
+        drop(values);
+        assert!(
+            data.buffers()
+                .iter()
+                .all(|buffer| buffer.strong_count() == 1)
+        );
     }
 
     #[test]
