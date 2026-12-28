@@ -661,12 +661,6 @@ subsequent writes will automatically use <code>LargeVarCharVector</code>. No add
 <td>Use 64-bit offset vectors for all string/binary columns to avoid 2GB batch limit. See <a href="#large-var-types">Large Var Types</a>.</td>
 </tr>
 <tr>
-<td><code>enable_stable_row_ids</code></td>
-<td>Boolean</td>
-<td>-</td>
-<td>Enable stable row IDs. When unset, the value is inherited from the existing dataset's manifest.</td>
-</tr>
-<tr>
 <td><code>blob_pack_file_size_threshold</code></td>
 <td>Long</td>
 <td><code>1073741824</code> (1 GiB)</td>
@@ -674,6 +668,10 @@ subsequent writes will automatically use <code>LargeVarCharVector</code>. No add
 </tr>
 </tbody>
 </table>
+<div class="admonition note">
+<p class="admonition-title">Stable Row IDs</p>
+<p>Prefer setting <code>enable_stable_row_ids</code> as a table property (<code>TBLPROPERTIES ('enable_stable_row_ids' = 'true')</code>, <code>df.writeTo(...).tableProperty("enable_stable_row_ids", "true").create()</code>, or catalog default <code>spark.sql.catalog.&lt;name&gt;.enable_stable_row_ids</code>). For V1 path writes (<code>df.write.format("lance").option("enable_stable_row_ids", "true").save(path)</code>), passing <code>.option("enable_stable_row_ids", "true")</code> when creating a new table is also supported. Existing tables always inherit the setting from the Lance manifest and reject contradicting values.</p>
+</div>
 <h3 id="example-controlling-file-size">Example: Controlling File Size<a class="headerlink" href="#example-controlling-file-size" title="Permanent link">&para;</a></h3>
 <div class="tabbed-set tabbed-alternate" data-tabs="8:3"><input checked="checked" id="__tabbed_8_1" name="__tabbed_8" type="radio" /><input id="__tabbed_8_2" name="__tabbed_8" type="radio" /><input id="__tabbed_8_3" name="__tabbed_8" type="radio" /><div class="tabbed-labels"><label for="__tabbed_8_1">Python</label><label for="__tabbed_8_2">Scala</label><label for="__tabbed_8_3">Java</label></div>
 <div class="tabbed-content">

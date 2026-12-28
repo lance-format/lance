@@ -340,9 +340,12 @@ If a SET names any protected existing column, the entire statement is rejected.
 Concurrent column additions can cause a commit conflict. Retry only if the columns named by
 the schema or encoding properties still do not exist; otherwise, SET is rejected.</p>
 <p>The <code>enable_stable_row_ids</code> property also can only be set at table creation;
-both SET and UNSET through <code>ALTER TABLE</code> are rejected. Reading the <code>_row_created_at_version</code>
-and <code>_row_last_updated_at_version</code> metadata columns requires stable row IDs, so set it when
-creating a table whose row versions you will read.</p>
+both SET and UNSET through <code>ALTER TABLE</code> are rejected. <code>REPLACE TABLE</code> and
+<code>CREATE OR REPLACE TABLE</code> preserve the existing table's <code>enable_stable_row_ids</code>
+state from the Lance manifest and reject a contradicting value. Reading the
+<code>_row_created_at_version</code> and <code>_row_last_updated_at_version</code> metadata columns
+requires stable row IDs, so set it when creating a table whose row versions you
+will read.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1">-- Correct: set at creation time</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="k">CREATE</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">id</span><span class="w"> </span><span class="nb">BIGINT</span><span class="p">,</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="n">STRING</span><span class="p">)</span>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">    </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="p">(</span><span class="s1">'enable_stable_row_ids'</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'true'</span><span class="p">);</span>

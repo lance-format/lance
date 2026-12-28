@@ -309,6 +309,7 @@
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">SHOW</span><span class="w"> </span><span class="n">TBLPROPERTIES</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="s1">'team'</span><span class="p">);</span>
 </span></code></pre></div>
 <p>Returns the value of the specified property key, or an informational message if the key does not exist.</p>
+<p><code>enable_stable_row_ids</code> is always reported directly from the Lance dataset manifest (<code>true</code> or <code>false</code>), regardless of whether the table was created with <code>TBLPROPERTIES</code>, a catalog default, or outside Spark.</p>
       </article>
 
       <div class="ld-pagenav">

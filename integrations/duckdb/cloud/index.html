@@ -554,7 +554,12 @@ for supported options and write safety restrictions.</p>
 </span></code></pre></div>
 <h2 id="notes-on-secret-redaction">Notes on Secret Redaction<a class="headerlink" href="#notes-on-secret-redaction" title="Permanent link">&para;</a></h2>
 <p>When listing secrets, DuckDB may redact values depending on secret display mode. Additionally, the <code>TYPE LANCE</code> secret
-marks keys containing <code>secret</code>, <code>password</code>, or <code>token</code> as redacted by default.</p>
+marks keys containing <code>secret</code>, <code>password</code>, or <code>token</code>, keys ending in <code>key</code> or <code>key_base64</code>, and the key <code>credential</code>
+as redacted by default. This covers credential options such as <code>ACCOUNT_KEY</code>, <code>SAS_KEY</code>, <code>SERVICE_ACCOUNT_KEY</code> and the
+SSE-C aliases accepted by the object store. Identifiers such as <code>ACCESS_KEY_ID</code>, <code>AWS_SSE_KMS_KEY_ID</code> and <code>ACCOUNT_NAME</code>
+stay visible. Redaction affects display only; values are still forwarded to Lance unchanged. Persistent secrets created
+before this rule was added keep their recorded redaction until they are recreated with
+<code>CREATE OR REPLACE PERSISTENT SECRET</code>.</p>
       </article>
 
       <div class="ld-pagenav">

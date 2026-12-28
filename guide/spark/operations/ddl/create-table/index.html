@@ -379,7 +379,10 @@ Supported settings can be reused across sessions and engines:</p>
 <p>Use <code>SHOW TBLPROPERTIES</code> to inspect saved properties and <a href="../alter-table/">ALTER TABLE</a>
 to update or remove them. See <a href="../optimize/">OPTIMIZE</a> for the compaction settings above.</p>
 <p><code>REPLACE TABLE</code> and <code>CREATE OR REPLACE TABLE</code> update supplied properties and retain
-unspecified ones. Registering an existing dataset with <code>LOCATION</code> leaves its config unchanged.</p>
+unspecified ones. <code>enable_stable_row_ids</code> is stored in the Lance manifest rather than table
+config: replacing an existing table preserves its manifest state and rejects a contradicting
+<code>enable_stable_row_ids</code> property. Registering an existing dataset with <code>LOCATION</code> leaves its
+config unchanged and also rejects a contradicting <code>enable_stable_row_ids</code> property.</p>
 <p>CREATE, REPLACE, and ALTER SET do not persist <code>storage.*</code>, <code>transaction_properties</code>, or
 <code>transaction_properties.*</code>, including their <code>option.*</code> aliases.</p>
 <p>With DataFrame V2, <code>.tableProperty(...)</code> persists configuration;
