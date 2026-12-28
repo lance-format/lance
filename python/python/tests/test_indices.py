@@ -414,6 +414,20 @@ def test_ivf_centroids_fragment_ids(tmpdir):
     assert np.allclose(second_centroid, 10.0, atol=1e-4)
 
 
+def test_training_counts_distinct_fragments(tmp_path):
+    ds = make_ds(48, 16, tmp_path, np.float32)
+    builder = IndicesBuilder(ds, "vectors")
+    first, second, third = [fragment.fragment_id for fragment in ds.get_fragments()]
+    fragment_ids = [first, second, second, third]
+
+    ivf = builder.train_ivf(sample_rate=2, max_iters=2, fragment_ids=fragment_ids)
+    assert ivf.num_partitions == round(math.sqrt(ds.count_rows()))
+    with pytest.raises(ValueError, match="64 rows needed and there are 48"):
+        builder.train_pq(
+            ivf, num_subvectors=1, num_bits=4, sample_rate=4, fragment_ids=fragment_ids
+        )
+
+
 def test_ivf_centroids_multivector_fragment_ids(tmpdir):
     ds, dimension = make_multivector_dataset(tmpdir)
     builder = IndicesBuilder(ds, "embeddings")
@@ -846,8 +860,6 @@ def test_indices_builder_nested_vector_column(tmpdir):
 
     builder = IndicesBuilder(ds, "item.vectors")
     assert builder.dimension == DIMENSION
-    with pytest.raises(NotImplementedError, match="accelerator=None"):
-        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
     ivf = builder.train_ivf(
         4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
     )

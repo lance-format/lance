@@ -270,11 +270,11 @@ fn resolve_segment_target(
     };
     let lookup_column = resolved_fts_field
         .as_ref()
-        .map(|resolved| resolved.root_column.as_str())
-        .unwrap_or(column_input);
+        .map(|resolved| format_field_path(&[&resolved.root_column]))
+        .unwrap_or_else(|| column_input.to_string());
     // Use case-insensitive lookup for both simple and nested paths.
     // resolve_case_insensitive tries exact match first, then falls back to case-insensitive.
-    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
+    let Some(field_path) = schema.resolve_case_insensitive(&lookup_column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column_input}' does not exist"
         )));
@@ -1628,13 +1628,16 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
+    use crate::index::{
+        DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment, MergeIndexSegmentsOptions,
+    };
     use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
     use crate::utils::test::{
         DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
     };
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
+    use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::{
         Array, FixedSizeListArray, ListArray, RecordBatchIterator, RecordBatchReader,
@@ -1656,7 +1659,10 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
-    use lance_io::storage::BackendWrapper;
+    use lance_io::storage::{
+        BackendWrapper, CopyEvent, CopyObserver, Path,
+        copy_diagnostics::{CopyOperation, CopyOperationEvent, CopyOperationObserver},
+    };
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -2154,60 +2160,139 @@ mod tests {
     #[tokio::test]
     async fn test_index_on_nested_field_not_an_identifier(
         #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-        #[values("1st", "null", "TRUE")] name: &str,
+        #[values(
+            &["s", "1st"],
+            &["s", "null"],
+            &["s", "TRUE"],
+            &["1h", "val"],
+            &["null", "val"],
+            &["True", "val"],
+            &["interval", "val"],
+            &["payload", "user", "id"]
+        )]
+        names: &[&str],
     ) {
-        // `s.1st` and `s.null` do not parse as field paths in SQL: the
-        // training scan must quote the field name.
-        let values = Arc::new(Int32Array::from_iter_values(0..100));
-        let other = Arc::new(Int32Array::from_iter_values(100..200));
-        let struct_array = arrow_array::StructArray::from(vec![
-            (
-                Arc::new(ArrowField::new(name, DataType::Int32, false)),
-                values as arrow_array::ArrayRef,
-            ),
-            (
-                Arc::new(ArrowField::new("other", DataType::Int32, false)),
-                other as arrow_array::ArrayRef,
-            ),
-        ]);
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "s",
-            struct_array.data_type().clone(),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array)]).unwrap();
+        // Paths such as `s.1st`, `null.val` and `payload.user.id` do not parse
+        // as field paths in SQL: the training scan must quote every name.
+        let values = Arc::new(Int32Array::from_iter_values(0..100)) as arrow_array::ArrayRef;
+        let column = names[1..].iter().rev().fold(values, |child, name| {
+            let field = ArrowField::new(*name, child.data_type().clone(), true);
+            Arc::new(arrow_array::StructArray::from(vec![(
+                Arc::new(field),
+                child,
+            )]))
+        });
+        let batch = RecordBatch::try_from_iter([(names[0], column)]).unwrap();
+        let schema = batch.schema();
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema),
-            &format!("memory://nested_{name}"),
+            "memory://",
             None,
         )
         .await
         .unwrap();
 
+        let path = format!("`{}`", names.join("`.`"));
         let params = ScalarIndexParams::default();
         dataset
-            .create_index(
-                &[format!("s.`{name}`").as_str()],
-                index_type,
-                None,
-                &params,
-                false,
-            )
+            .create_index(&[path.as_str()], index_type, None, &params, false)
+            .await
+            .unwrap();
+
+        for (filter, expected) in [("= 7", 1), ("IS NULL", 0)] {
+            let mut scan = dataset.scan();
+            scan.filter(&format!("{path} {filter}")).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {filter}");
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_next_to_column_named_like_its_quoted_path(
+        #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+        #[values(("a", "`a`"), ("`a`", "a"))] (indexed, other): (&str, &str),
+    ) {
+        // `a` in backticks can mean the column `a`, or be the whole name of
+        // another column. The index must hold the values of the right one.
+        let batch = RecordBatch::try_from_iter([
+            (
+                indexed,
+                Arc::new(Int32Array::from(vec![3, 1, 4, 2])) as arrow_array::ArrayRef,
+            ),
+            (other, Arc::new(Int32Array::from(vec![101, 104, 102, 103]))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = ScalarIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], index_type, None, &params, false)
             .await
             .unwrap();
 
         let mut scan = dataset.scan();
-        scan.filter(&format!("s.`{name}` = 7")).unwrap();
-        assert!(
-            scan.explain_plan(true)
-                .await
-                .unwrap()
-                .contains("ScalarIndexQuery")
-        );
-        let batch = scan.try_into_batch().await.unwrap();
-        assert_eq!(batch.num_rows(), 1);
-        let s = batch["s"].as_struct();
-        assert_eq!(s[name].as_primitive::<Int32Type>().value(0), 7);
+        scan.filter(&format!("{path} = 2")).unwrap();
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+
+        dataset.delete(&format!("{path} >= 100")).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+    }
+
+    #[rstest]
+    #[case("tags", "`tags`")]
+    #[case("`tags`", "tags")]
+    #[case("tag`s", "tags")]
+    #[tokio::test]
+    async fn test_fts_index_on_list_next_to_similar_name(
+        #[case] indexed: &str,
+        #[case] other: &str,
+    ) {
+        let list = |word: &str| {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            builder.append_value([Some(word), Some("both")]);
+            Arc::new(builder.finish()) as arrow_array::ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([(other, list("wrong")), (indexed, list("right"))]).unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = InvertedIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+
+        for (word, expected) in [("right", 1), ("wrong", 0)] {
+            let query = FullTextSearchQuery::new(word.to_string())
+                .with_column(path.clone())
+                .unwrap();
+            let mut scan = dataset.scan();
+            scan.full_text_search(query).unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {word}");
+        }
     }
 
     #[tokio::test]
@@ -5800,37 +5885,90 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_merge_existing_index_segments_supports_fts_segments() {
-        let tmpdir = TempStrDir::default();
-        let dataset_uri = format!("file://{}", tmpdir.as_str());
+    #[derive(Debug, Default)]
+    struct MergeProgress {
+        block_after_partition: Option<tokio::sync::Notify>,
+        transferred: std::sync::Mutex<HashSet<Path>>,
+        validated: Arc<std::sync::Mutex<HashSet<Path>>>,
+    }
 
-        let batches = RecordBatchIterator::new(
-            vec![
-                Ok(create_text_batch(0, 10)),
-                Ok(create_text_batch(10, 20)),
-                Ok(create_text_batch(20, 30)),
-            ],
-            create_text_batch(0, 1).schema(),
-        );
+    impl CopyObserver for MergeProgress {
+        fn observe(&self, destination: &Path, total: u64, event: CopyEvent) {
+            if total > 0 && event == CopyEvent::Transferring(total) {
+                self.transferred.lock().unwrap().insert(destination.clone());
+            }
+        }
+
+        fn operation_observer(
+            &self,
+            _: &Path,
+            destination: &Path,
+        ) -> Option<CopyOperationObserver> {
+            let validated = self.validated.clone();
+            let destination = destination.clone();
+            Some(Arc::new(move |observation| {
+                if matches!(observation.operation, CopyOperation::DestinationMetadata)
+                    && matches!(
+                        observation.event,
+                        CopyOperationEvent::Returned { success: true }
+                    )
+                {
+                    validated.lock().unwrap().insert(destination.clone());
+                }
+            }))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexBuildProgress for MergeProgress {
+        fn copy_observer(&self) -> Option<&dyn CopyObserver> {
+            Some(self)
+        }
+
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, _: u64) -> Result<()> {
+            if stage == "merge_fts_partitions"
+                && let Some(entered) = &self.block_after_partition
+            {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn staged_fts_segments(text: &str) -> (Dataset, Vec<IndexMetadata>) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, [text, "other", "another", text])
+        )
+        .unwrap();
+        let batches = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let mut dataset = Dataset::write(
             batches,
-            &dataset_uri,
+            // In-memory storage streams copies and reports accepted bytes.
+            "memory://",
             Some(WriteParams {
-                max_rows_per_file: 10,
-                max_rows_per_group: 5,
-                mode: WriteMode::Overwrite,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
 
-        let params = InvertedIndexParams::default();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .memory_limit_mb(64);
         let mut input_segments = Vec::new();
-        let mut expected_fragments = roaring::RoaringBitmap::new();
         for fragment in dataset.get_fragments() {
-            expected_fragments.insert(fragment.id() as u32);
             let segment =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("text_idx".to_string())
@@ -5841,10 +5979,79 @@ mod tests {
             input_segments.push(segment);
         }
 
+        (dataset, input_segments)
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_cancellation() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let blocked = Arc::new(MergeProgress {
+            block_after_partition: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&blocked);
+        {
+            let options = MergeIndexSegmentsOptions::default().with_progress(blocked.clone());
+            let mut merge =
+                dataset.merge_existing_index_segments_with_options(input_segments, &options);
+            tokio::select! {
+                result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+                _ = blocked.block_after_partition.as_ref().unwrap().notified() => {}
+            }
+            assert!(futures::poll!(&mut merge).is_pending());
+        }
+        drop(blocked);
+        assert!(
+            weak.upgrade().is_none(),
+            "cancelled merge retained its callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_callback_error() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let failure =
+            MergeIndexSegmentsOptions::default().with_progress(Arc::new(FailAfterStage {
+                stage: "merge_fts_partitions",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        let error = dataset
+            .merge_existing_index_segments_with_options(input_segments, &failure)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_existing_index_segments_supports_fts_segments() {
+        // Build with a larger budget, then merge unchanged partitions above
+        // the 1 MiB rewrite threshold. Isolate the process-wide setting.
+        if crate::utils::test::rerun_in_child_process(&[("LANCE_FTS_PARTITION_SIZE", Some("1"))]) {
+            return;
+        }
+        let mut text = String::from("document");
+        for i in 0..16_384 {
+            text.push_str(&format!(" term{i}"));
+        }
+        let (mut dataset, input_segments) = staged_fts_segments(&text).await;
+        let expected_fragments = RoaringBitmap::from_iter(0..2);
+        let progress = Arc::new(MergeProgress::default());
+        let options = MergeIndexSegmentsOptions::default().with_progress(progress.clone());
         let merged = dataset
-            .merge_existing_index_segments(input_segments)
+            .merge_existing_index_segments_with_options(input_segments, &options)
             .await
             .unwrap();
+        {
+            let transferred = progress.transferred.lock().unwrap();
+            assert!(transferred.len() > 1);
+            assert_eq!(*transferred, *progress.validated.lock().unwrap());
+        }
         assert_eq!(
             merged
                 .fragment_bitmap
@@ -5876,7 +6083,9 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        assert_eq!(results.num_rows(), 20);
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4]);
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use lance_derive::async_trait;
 
 use super::StorageOptionsProvider;
 
-#[cfg(any(feature = "tos", all(feature = "aws", feature = "gcp")))]
+#[cfg(any(feature = "tos", feature = "aws", feature = "gcp"))]
 pub mod prefix {
     use crate::storage::{BackendWrapper, Path, StorageBackend};
     use std::sync::Arc;

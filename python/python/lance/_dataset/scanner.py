@@ -507,6 +507,19 @@ def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
     return t
 
 
+def _bind_dates_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``date32`` and ``date64`` in *t* with ``timestamp("us")``, also
+    inside structs."""
+    if pa.types.is_date(t):
+        return pa.timestamp("us")
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_dates_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
 def _widen_for_substrait(
     t: pa.DataType, decode_dictionaries: bool = False
 ) -> pa.DataType:
@@ -691,6 +704,26 @@ def _substrait_bindable_field(
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
 
 
+def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
+    """Return the schema that binds dictionaries as their values, and columns that
+    need a placeholder as one that a null check accepts."""
+    named = [
+        _substrait_bindable_field(field, i, named=True)
+        for i, field in enumerate(fields)
+    ]
+    return pa.schema(
+        [
+            field.with_type(
+                _widen_for_substrait(
+                    _bind_nanoseconds_as_microseconds(field.type),
+                    decode_dictionaries=True,
+                )
+            )
+            for field in named
+        ]
+    )
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -738,27 +771,27 @@ def _serialize_expression(
             except pa.ArrowException:
                 # PyArrow also casts a dictionary column to compare it. A column
                 # that needs a placeholder can still be checked for nulls.
-                named_schema = [
-                    _substrait_bindable_field(field, i, named=True)
-                    for i, field in enumerate(schema)
-                ]
-                decoded_schema = pa.schema(
-                    [
-                        field.with_type(
-                            _widen_for_substrait(
-                                _bind_nanoseconds_as_microseconds(field.type),
-                                decode_dictionaries=True,
-                            )
-                        )
-                        for field in named_schema
-                    ]
-                )
+                decoded_schema = _decoded_schema(schema)
                 try:
                     serialized = serialize_expressions(
                         [expression], ["my_filter"], decoded_schema
                     )
                 except pa.ArrowException:
-                    raise err
+                    # PyArrow casts a date column to compare it with a datetime. Try
+                    # this last: Lance cannot compare a date with a timestamp outside
+                    # the years 1678 to 2261.
+                    dates_schema = _decoded_schema(
+                        field.with_type(_bind_dates_as_microseconds(field.type))
+                        for field in schema
+                    )
+                    if dates_schema == decoded_schema:
+                        raise err
+                    try:
+                        serialized = serialize_expressions(
+                            [expression], ["my_filter"], dates_schema
+                        )
+                    except pa.ArrowException:
+                        raise err
                 # Lance and PyArrow differ on `isin` with a float list and large
                 # integers, on `if_else` with a null condition, and on NaN. Keep
                 # rejecting them here, so that a filter does not select, or
@@ -904,6 +937,21 @@ def scan_partial_state(
     )
 
 
+def _cast_list_query_values(
+    query: pa.ListArray | pa.LargeListArray, target: pa.DataType
+) -> pa.Array:
+    # A list slice still references child values before and after its visible rows.
+    offsets = query.offsets
+    start = offsets[0].as_py()
+    values = query.values.slice(start, offsets[-1].as_py() - start)
+    return type(query).from_arrays(
+        pc.subtract(offsets, offsets[0]),
+        _cast_query_array(values, target.value_type),
+        type=target,
+        mask=query.is_null() if query.null_count else None,
+    )
+
+
 def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
     try:
         return query.cast(target)
@@ -916,15 +964,7 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
                 or target.value_type != pa.float32()
             ):
                 raise
-            offsets = query.offsets
-            start = offsets[0].as_py()
-            values = query.values.slice(start, offsets[-1].as_py() - start)
-            return type(query).from_arrays(
-                pc.subtract(offsets, offsets[0]),
-                _cast_query_array(values, target.value_type),
-                type=target,
-                mask=query.is_null() if query.null_count else None,
-            )
+            return _cast_list_query_values(query, target)
         if query.type != pa.float16() or target not in (pa.float32(), pa.float64()):
             raise
 
@@ -935,6 +975,40 @@ def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
         dtype = np.float64 if target == pa.float64() else np.float32
         values = query.to_numpy(zero_copy_only=False).astype(dtype)
     return pa.array(values, mask=mask)
+
+
+def _cast_query_batch(
+    query: pa.ListArray | pa.LargeListArray | pa.FixedSizeListArray,
+    value_field: pa.Field,
+) -> tuple[pa.Array, int]:
+    if isinstance(query, pa.FixedSizeListArray):
+        dim = query.type.list_size
+        if query.type.value_type == value_field.type:
+            return query, dim
+        # The child array includes values outside the query slice.
+        values = query.values.slice(query.offset * dim, len(query) * dim)
+        values = _cast_query_array(values, value_field.type)
+        null_count = query.null_count
+        validity = query.is_valid().buffers()[1] if null_count else None
+        result = pa.Array.from_buffers(
+            pa.list_(value_field, dim),
+            len(query),
+            [validity],
+            null_count=null_count,
+            children=[values],
+        )
+        return result, dim
+    dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
+    query_type = (
+        pa.large_list(value_field)
+        if isinstance(query, pa.LargeListArray)
+        else pa.list_(value_field)
+    )
+    if pa.types.is_float64(value_field.type) and pa.types.is_integer(
+        query.type.value_type
+    ):
+        return _cast_list_query_values(query, query_type), dim
+    return _cast_query_array(query, query_type), dim
 
 
 def _coerce_query_vector(
@@ -972,30 +1046,14 @@ def _coerce_query_vector(
             value_field = value_field.with_type(
                 target_element_type if is_int8_target else pa.float32()
             )
-        if isinstance(query, pa.FixedSizeListArray):
-            dim = query.type.list_size
-            if value_type == value_field.type:
-                return query, dim
-            # The child array includes values outside the query slice.
-            values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = _cast_query_array(values, value_field.type)
-            null_count = query.null_count
-            validity = query.is_valid().buffers()[1] if null_count else None
-            result = pa.Array.from_buffers(
-                pa.list_(value_field, dim),
-                len(query),
-                [validity],
-                null_count=null_count,
-                children=[values],
-            )
-            return result, dim
-        dim = query.offsets[1].as_py() - query.offsets[0].as_py() if len(query) else 0
-        query_type = (
-            pa.large_list(value_field)
-            if isinstance(query, pa.LargeListArray)
-            else pa.list_(value_field)
-        )
-        return _cast_query_array(query, query_type), dim
+        try:
+            return _cast_query_batch(query, value_field)
+        except pa.ArrowInvalid:
+            if not (is_float64_target and pa.types.is_integer(value_type)):
+                raise
+        # Keep compact query snapshots when Float32 can represent every integer.
+        # Larger integers may still fit in the Float64 search column.
+        return _cast_query_batch(query, value_field.with_type(pa.float64()))
 
     # Convert nested Python inputs to a ListArray.
     first = None
@@ -1170,8 +1228,10 @@ def _build_vector_search_query(
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
-        accepted. Arrow inputs may be chunked. Arrow and pandas inputs keep their
-        element type when it matches the search column and use Float32 otherwise.
+        accepted. Arrow inputs may be chunked. Arrow and pandas inputs keep a
+        matching element type. Mismatched types are cast to Int8 for Int8 columns
+        and normally to Float32 for other columns. On Float64 columns, integers
+        outside Float32's exact range use a checked Float64 cast.
         A single Arrow or pandas query on a UInt8 column drops its fraction directly.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a

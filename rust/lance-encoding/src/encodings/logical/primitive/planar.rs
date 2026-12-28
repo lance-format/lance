@@ -110,8 +110,81 @@ pub(super) struct PlanarPrimitiveEncoding {
 }
 
 impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
+    fn allows_dictionary(&self) -> bool {
+        self.compression.allows_dictionary()
+    }
+
     fn validate_field(&self, field: &Field, _metadata: &HashMap<String, String>) -> Result<()> {
         self.compression.minichunk_size(field).map(|_| ())
+    }
+
+    fn try_plan_pre_encoded_page(
+        &self,
+        ctx: &PrimitivePlanContext<'_>,
+        pre_encoded: &mut Option<super::streaming_dict::PreEncodedPage>,
+        normalized: &NormalizedStructuralPlan,
+        row_number: u64,
+        num_rows: u64,
+        num_values: u64,
+    ) -> Result<Option<PrimitivePageData>> {
+        let Some(pre_encoded) = pre_encoded.take() else {
+            return Ok(None);
+        };
+        match pre_encoded {
+            super::streaming_dict::PreEncodedPage::AllNull { .. } => Ok(Some(PrimitivePageData {
+                arrays: Vec::new(),
+                pre_encoded: None,
+                structure: PrimitivePageStructure::Sparse {
+                    plan: sparse::writer::plan(normalized, num_values)?,
+                    constant: None,
+                },
+                row_number,
+                num_rows,
+            })),
+            super::streaming_dict::PreEncodedPage::Dictionary(pre) => {
+                let (repdef, budget) = normalized.serialize_with_miniblock_repdef_budget(
+                    miniblock::max_repdef_levels_per_chunk,
+                    num_rows,
+                    num_values,
+                )?;
+                let requested = ctx.encoding_metadata.get(STRUCTURAL_ENCODING_META_KEY);
+                let nontrivial =
+                    repdef.repetition_levels.is_some() || repdef.definition_levels.is_some();
+                let sparse_for_budget = requested.is_none()
+                    && matches!(
+                        budget,
+                        crate::repdef::MiniBlockRepDefBudget::RequiresPageSplit(_)
+                            | crate::repdef::MiniBlockRepDefBudget::SingleRowOverBudget(_)
+                    );
+                let sparse_wide = requested.is_none()
+                    && !requests_pcodec(ctx.encoding_metadata)
+                    && pre.valid_count < pre.num_values / 2
+                    && pre.max_value_len >= 256;
+                if nontrivial && (sparse_for_budget || sparse_wide) {
+                    Ok(Some(PrimitivePageData {
+                        arrays: Vec::new(),
+                        pre_encoded: Some(super::streaming_dict::PreEncodedPage::Dictionary(pre)),
+                        structure: PrimitivePageStructure::Sparse {
+                            plan: sparse::writer::plan(normalized, num_values)?,
+                            constant: None,
+                        },
+                        row_number,
+                        num_rows,
+                    }))
+                } else {
+                    Ok(Some(PrimitivePageData {
+                        arrays: Vec::new(),
+                        pre_encoded: Some(super::streaming_dict::PreEncodedPage::Dictionary(pre)),
+                        structure: PrimitivePageStructure::Dense {
+                            repdef,
+                            single_row_miniblock_repdef_levels: None,
+                        },
+                        row_number,
+                        num_rows,
+                    }))
+                }
+            }
+        }
     }
 
     fn try_plan_pages(
@@ -151,6 +224,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
         {
             return Ok(Some(vec![PrimitivePageData {
                 arrays: arrays.to_vec(),
+                pre_encoded: None,
                 structure: PrimitivePageStructure::Sparse {
                     plan: sparse::writer::plan(normalized, num_values)?,
                     constant: None,
@@ -196,6 +270,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
         {
             return Ok(Some(vec![PrimitivePageData {
                 arrays: arrays.to_vec(),
+                pre_encoded: None,
                 structure: PrimitivePageStructure::Sparse {
                     plan: sparse::writer::plan(normalized, num_values)?,
                     constant,
@@ -248,6 +323,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
         if matches!(page.structure, PrimitivePageStructure::Sparse { .. }) {
             let PrimitivePageData {
                 arrays,
+                pre_encoded,
                 structure: PrimitivePageStructure::Sparse { plan, constant },
                 row_number,
                 num_rows,
@@ -260,6 +336,7 @@ impl PrimitivePageEncodingBehavior for PlanarPrimitiveEncoding {
             return sparse::planar::encode(
                 ctx,
                 arrays,
+                pre_encoded,
                 plan,
                 constant,
                 row_number,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import math
+import operator
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Union
@@ -143,12 +144,6 @@ class IndicesBuilder:
             if fragment_ids is not None:
                 raise NotImplementedError(
                     "fragment_ids is not supported with accelerator IVF training"
-                )
-            if self.column[0] not in self.dataset.schema.names:
-                # The accelerated trainer reads the column as a top-level one.
-                raise NotImplementedError(
-                    f"Accelerator IVF training does not support the nested column "
-                    f"{self.column[0]}; use accelerator=None"
                 )
             self._verify_accelerator_value_type()
             # Use accelerator to train ivf centroids
@@ -538,7 +533,8 @@ class IndicesBuilder:
             return self.dataset.count_rows()
 
         num_rows = 0
-        for fragment_id in fragment_ids:
+        # Native training selects each fragment once, even if two subsets overlap.
+        for fragment_id in dict.fromkeys(map(operator.index, fragment_ids)):
             fragment = self.dataset.get_fragment(fragment_id)
             if fragment is None:
                 raise ValueError(f"Fragment id does not exist: {fragment_id}")

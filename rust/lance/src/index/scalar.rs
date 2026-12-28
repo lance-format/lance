@@ -46,16 +46,21 @@ use crate::{
     },
 };
 use arrow_schema::DataType;
+use datafusion::common::Column;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use futures::TryStreamExt;
 use itertools::Itertools;
-use lance_core::datatypes::Field;
+use lance_core::cache::LanceCache;
+use lance_core::datatypes::{Field, format_field_path};
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pb::{
     BloomFilterIndexDetails, FmIndexDetails, MinHashLshIndexDetails, RTreeIndexDetails,
@@ -72,7 +77,8 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::builder::resolve_num_workers;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsSearchMemory, InvertedIndex, METADATA_FILE, reserve_bytes,
+    DocumentGranularity, FtsSearchMemory, InvertedIndex, InvertedIndexPlugin, METADATA_FILE,
+    reserve_bytes,
 };
 use lance_index::scalar::label_list::{
     LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
@@ -302,6 +308,35 @@ fn resolve_value_sorted_training_bounds(
     }
 }
 
+/// Reads the field at `column` as the value column of an index.
+///
+/// The field is resolved in the schema and never written as SQL, where a path
+/// can mean something else: `null.val` is a field of the literal `null`, and
+/// `` `a` `` can also be the whole name of another column.
+fn value_projection(dataset: &Dataset, column: &str) -> Result<ProjectionPlan> {
+    let schema = dataset.schema();
+    let path = schema
+        .resolve_case_insensitive(column)
+        .ok_or_else(|| Error::invalid_input(format!("Column {column} not found")))?;
+    let [root, children @ ..] = path.as_slice() else {
+        return Err(Error::internal(format!("Empty field path for {column}")));
+    };
+    let field = children.last().unwrap_or(root);
+    let expr = children.iter().fold(
+        Expr::Column(Column::from_name(&root.name)),
+        |expr, child| expr.field(child.name.as_str()),
+    );
+    Ok(ProjectionPlan::from_physical_projection(
+        Arc::new(dataset.clone())
+            .empty_projection()
+            .union_schema(&schema.project_by_ids(&[field.id], true)),
+        vec![OutputColumn {
+            expr,
+            name: VALUE_COLUMN_NAME.to_string(),
+        }],
+    ))
+}
+
 /// Reads the rows a scalar index is built from: `column` projected as the
 /// index's value column, with row ids or addresses as `criteria` asks, sorted
 /// by value when the index type needs it. The scan goes through the regular
@@ -437,7 +472,7 @@ pub(crate) async fn scan_training_data(
         scan.with_row_address();
     }
 
-    scan.project_with_transform(&[(VALUE_COLUMN_NAME, column)])?;
+    scan.set_projection_plan(value_projection(dataset, column)?);
 
     match selection {
         Some(TrainingRows::Fragments(fragments)) => {
@@ -595,13 +630,14 @@ pub(crate) async fn load_fts_training_data(
     .batch_size_bytes
     .get_or_insert(scan_config.batch_size_bytes);
     let scan_column = if resolved.has_lists() {
-        resolved.root_column.as_str()
+        // The root is a plain name, and the scan takes a path.
+        format_field_path(&[&resolved.root_column])
     } else {
-        resolved.canonical_path.as_str()
+        resolved.canonical_path.clone()
     };
     let stream = load_training_data(
         &dataset,
-        scan_column,
+        &scan_column,
         criteria,
         selection,
         train,
@@ -1194,22 +1230,167 @@ pub async fn open_scalar_index(
 }
 
 struct PreparedScalarOpen {
-    index_cache: lance_core::cache::LanceCache,
+    index_cache: LanceCache,
     frag_reuse_index: Option<Arc<dyn lance_index::scalar::RowIdRemapper>>,
     batch_remapping: Option<Arc<dyn lance_index::scalar::BatchRowIdRemapper>>,
 }
 
-fn scalar_index_cache(
+pub(super) fn scalar_index_cache(
     dataset: &Dataset,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
-) -> lance_core::cache::LanceCache {
+) -> LanceCache {
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
     let index_cache =
         super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
-    match super::local_fragment_aliases::alias_cache_namespace(index) {
-        Some(namespace) => index_cache.with_key_prefix(&namespace),
-        None => index_cache,
+    if let Some(namespace) = super::local_fragment_aliases::alias_cache_namespace(index) {
+        return index_cache.with_key_prefix(&namespace);
+    }
+    if index.created_at.is_some() && partitioned_fts_payload(index) {
+        // Keep persisted entries from before staged-build isolation out.
+        // Publication can reset created_at on the same files, and retries
+        // can share a timestamp. Only the UUID fence protects staged reuse.
+        return index_cache.with_key_prefix(&format!(
+            "fts-build-v1/{}/{}",
+            index.index_version, index.minor_version
+        ));
+    }
+    index_cache
+}
+
+fn partitioned_fts_payload(index: &IndexMetadata) -> bool {
+    index.base_id.is_none()
+        && index.local_fragment_aliases.is_empty()
+        && index.index_version >= 0
+        && super::segment::segment_has_inverted_details(index)
+        && index.files.as_ref().is_some_and(|files| {
+            files
+                .iter()
+                .any(|file| file.path == METADATA_FILE && file.size_bytes > 0)
+        })
+}
+
+enum ScalarCacheScope {
+    Mapping,
+    SharedFtsPayload(LanceCache),
+    PrivateFts,
+    UnverifiedFts,
+}
+
+/// Compute the policy before looking up a live handle. A same-store hit
+/// bypasses rebind, so maintenance and queries must make the same choice.
+async fn scalar_cache_scope(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    resolved: &Option<(Uuid, ResolvedRemapping)>,
+    stored: &[IndexMetadata],
+) -> Result<ScalarCacheScope> {
+    if !super::segment::segment_has_inverted_details(index) {
+        return Ok(ScalarCacheScope::Mapping);
+    }
+    if dataset
+        .storage_for_index(index)
+        .await?
+        .physical_store_id()
+        .is_none()
+    {
+        return Ok(ScalarCacheScope::UnverifiedFts);
+    }
+    if index.base_id.is_some() {
+        return Ok(ScalarCacheScope::Mapping);
+    }
+    // A transaction's synthetic listing is not evidence of publication.
+    let base;
+    let stored = if let Some(staged) = &dataset.staged_indices {
+        base = super::loading::load_all_indices(&staged.base).await?;
+        base.as_slice()
+    } else {
+        stored
+    };
+    if let Some(committed) = stored.iter().find(|entry| entry.uuid == index.uuid) {
+        if !same_fts_build(index, committed) {
+            return Ok(ScalarCacheScope::PrivateFts);
+        }
+    } else {
+        // Whole builds can retry under a caller-supplied UUID. The staged
+        // coverage file is the fence checked by execute_segment before it
+        // accepts such a UUID. Never seed the published cache without it.
+        let receipt = dataset
+            .indices_dir()
+            .join(index.uuid.to_string())
+            .join(super::provenance::STAGED_COVERAGE_FILE);
+        match dataset.table_state.storage.exists(&receipt).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(ScalarCacheScope::PrivateFts),
+            Err(error) => {
+                log::warn!(
+                    "Cannot verify staged FTS receipt for {}: {error}. Isolating its cache.",
+                    index.uuid
+                );
+                return Ok(ScalarCacheScope::PrivateFts);
+            }
+        }
+    }
+    let translated = matches!(
+        resolved,
+        Some((
+            _,
+            ResolvedRemapping::V0 {
+                cache_id: Some(_),
+                ..
+            } | ResolvedRemapping::V1Translate { .. }
+        ))
+    );
+    if translated
+        && index.created_at.is_some()
+        && partitioned_fts_payload(index)
+        && super::segment::index_is_usable(index)
+    {
+        // Keep projections and readiness in the mapping-specific container.
+        Ok(ScalarCacheScope::SharedFtsPayload(scalar_index_cache(
+            dataset, index, &None,
+        )))
+    } else {
+        Ok(ScalarCacheScope::Mapping)
+    }
+}
+
+// A whole-segment open may come from caller-supplied staged metadata.
+// Match the physical build in the pinned listing, ignoring coverage,
+// which is allowed to change while the files stay immutable.
+fn same_fts_build(index: &IndexMetadata, stored: &IndexMetadata) -> bool {
+    stored.uuid == index.uuid
+        && stored.base_id == index.base_id
+        && stored.local_fragment_aliases == index.local_fragment_aliases
+        && stored.fields == index.fields
+        && stored.covering_fields == index.covering_fields
+        && stored.created_at.map(|t| t.timestamp_millis())
+            == index.created_at.map(|t| t.timestamp_millis())
+        && stored.index_version == index.index_version
+        && stored.minor_version == index.minor_version
+        && stored.index_details == index.index_details
+        && stored.files == index.files
+}
+
+impl ScalarCacheScope {
+    fn allows_warm_live_cache_reuse(&self) -> bool {
+        !matches!(self, Self::PrivateFts | Self::UnverifiedFts)
+    }
+
+    fn bypasses_container_cache(&self) -> bool {
+        matches!(self, Self::PrivateFts | Self::UnverifiedFts)
+    }
+
+    fn caches(self, mapped: LanceCache) -> (LanceCache, Option<LanceCache>) {
+        match self {
+            Self::Mapping => (mapped, None),
+            Self::SharedFtsPayload(payload) => (mapped, Some(payload)),
+            // The session still owns and budgets the entries. Neither another
+            // retry nor the eventual committed open can find this reader's keys.
+            Self::PrivateFts | Self::UnverifiedFts => {
+                (mapped.with_key_prefix(&Uuid::new_v4().to_string()), None)
+            }
+        }
     }
 }
 
@@ -1283,11 +1464,26 @@ pub(crate) async fn open_scalar_index_with_plan(
     purpose: super::frag_reuse::OpenPurpose,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
-        dataset, index, staged, purpose, metrics,
+    let stored = super::loading::load_all_indices(dataset).await?;
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
+        dataset, index, &stored, staged, purpose, metrics,
     )
     .await?;
-    open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
+    let scope = scalar_cache_scope(dataset, index, &resolved, &stored).await?;
+    let (opened, _) = open_and_load_scalar_index_with_cold_admit(
+        dataset,
+        column,
+        index,
+        None,
+        resolved,
+        scope,
+        metrics,
+        None,
+        || async {},
+        |_, _| {},
+    )
+    .await?;
+    Ok(opened)
 }
 
 /// These pruning plugins open one file. A known size avoids the HEAD request
@@ -1395,12 +1591,14 @@ where
         metrics,
     )
     .await?;
+    let scope = scalar_cache_scope(dataset, index, &resolved, stored).await?;
     open_and_load_scalar_index_with_cold_admit(
         dataset,
         column,
         index,
         None,
         resolved,
+        scope,
         metrics,
         shared,
         admit_cold_load,
@@ -1409,6 +1607,8 @@ where
     .await
 }
 
+// Only used to verify legacy JSON coverage without fragment reuse.
+// FTS opens need the stored listing to choose their payload and footer scopes.
 pub(super) async fn open_scalar_index_with_remapping(
     dataset: &Dataset,
     column: &str,
@@ -1422,12 +1622,101 @@ pub(super) async fn open_scalar_index_with_remapping(
         index,
         None,
         resolved,
+        ScalarCacheScope::Mapping,
         metrics,
         None,
         || async {},
         |_, _| {},
     )
     .await?;
+    Ok(opened)
+}
+
+/// Open a scalar index segment once without admitting its handle, partitions,
+/// or dictionary into `dataset.index_cache`. Used by background remap so
+/// remapping many segments does not pollute or bloat foreground query caches.
+pub(crate) async fn open_scalar_index_without_cache_admission(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+        dataset,
+        index,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    let index_store = Arc::new(store);
+
+    let mut index_details = fetch_index_details(dataset, column, index).await?;
+    if list_element::is_list_element(&index_details) {
+        index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
+    }
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
+
+    let PreparedScalarOpen {
+        frag_reuse_index,
+        batch_remapping,
+        ..
+    } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+
+    if index_details.type_url.ends_with("LabelListIndexDetails") {
+        validate_label_list_index_compatibility(dataset, index, index_store.as_ref()).await?;
+    }
+
+    let index_version = u32::try_from(index.index_version).unwrap_or(0);
+    let no_cache = lance_core::cache::LanceCache::no_cache();
+
+    let open = || {
+        let index_store = index_store.clone();
+        let batch_remapping = batch_remapping.clone();
+        let frag_reuse_index = frag_reuse_index.clone();
+        let index_details = &index_details;
+        let no_cache = &no_cache;
+        async move {
+            match batch_remapping {
+                Some(remapping) => {
+                    plugin
+                        .load_index_with_remapping(
+                            index_store,
+                            index_details,
+                            index_version,
+                            Some(remapping),
+                            no_cache,
+                        )
+                        .await
+                }
+                None => {
+                    plugin
+                        .load_index(
+                            index_store,
+                            index_details,
+                            index_version,
+                            frag_reuse_index,
+                            no_cache,
+                        )
+                        .await
+                }
+            }
+        }
+    };
+    let opened = if index_details.type_url.rsplit('.').next() == Some("InvertedIndexDetails") {
+        lance_index::scalar::inverted::open_with_fts_remap_budget(open).await?
+    } else {
+        open().await?
+    };
+
+    tracing::info!(
+        target: TRACE_IO_EVENTS,
+        index_uuid = %index.uuid,
+        r#type = IO_TYPE_OPEN_SCALAR,
+        index_type = opened.index_type().to_string()
+    );
+    metrics.record_index_load();
     Ok(opened)
 }
 
@@ -1438,6 +1727,7 @@ async fn open_and_load_scalar_index_with_cold_admit<G, F, Fut, R>(
     index: &IndexMetadata,
     preloaded_details: Option<Arc<prost_types::Any>>,
     resolved: Option<(Uuid, ResolvedRemapping)>,
+    mut scope: ScalarCacheScope,
     metrics: &dyn MetricsCollector,
     shared: Option<&IndexReadSchedulers>,
     admit_cold_load: F,
@@ -1457,26 +1747,48 @@ where
         index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
     }
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(index_details.as_ref())?;
+    if !matches!(scope, ScalarCacheScope::UnverifiedFts)
+        && plugin.name() == "Inverted"
+        && dataset
+            .storage_for_index(index)
+            .await?
+            .physical_store_id()
+            .is_none()
+    {
+        scope = ScalarCacheScope::UnverifiedFts;
+    }
 
     let PreparedScalarOpen {
         index_cache,
         frag_reuse_index,
         batch_remapping,
     } = prepare_scalar_open_state(dataset, index, &resolved, plugin)?;
+    let allows_warm_reuse = scope.allows_warm_live_cache_reuse();
+    let bypasses_container_cache = scope.bypasses_container_cache();
+    let index_store_opt_scope = matches!(
+        scope,
+        ScalarCacheScope::PrivateFts | ScalarCacheScope::UnverifiedFts
+    );
+    let (index_cache, payload) = scope.caches(index_cache);
 
     // Warm fast path: if this plugin stores its live handle under
     // `ScalarIndexCacheKey` (or batch remapping always routes through
     // `single_flight_store_bound_open_with_snapshot`), reuse an active handle
     // bound to the same storage, directory, format version, metadata cache,
     // and index cache handle before constructing a fresh `LanceIndexStore`.
-    if (batch_remapping.is_some() || plugin.supports_live_cache_reuse())
+    if allows_warm_reuse
+        && (batch_remapping.is_some() || plugin.supports_live_cache_reuse())
         && let Some(opened) = try_warm_cached_scalar_index(dataset, index, &index_cache).await?
         && !list_element::has_other_key_names(opened.as_ref(), &index_details)
     {
         return Ok((opened, None));
     }
 
-    let index_store = Arc::new(open_index_store(dataset, index, shared).await?);
+    let index_store = Arc::new(if index_store_opt_scope {
+        inverted::uncached_fts_store(dataset, index, shared).await?
+    } else {
+        open_index_store(dataset, index, shared).await?
+    });
     let index_uuid = index.uuid;
     let guard_slot: std::sync::Mutex<Option<G>> = std::sync::Mutex::new(None);
     let guard_slot_ref = &guard_slot;
@@ -1490,7 +1802,7 @@ where
         let index_store = index_store.clone();
         let batch_remapping = batch_remapping.clone();
         let frag_reuse_index = frag_reuse_index.clone();
-        let index_cache = index_cache.clone();
+        let index_cache = payload.as_ref().unwrap_or(&index_cache).clone();
         let index_details = index_details.clone();
         Box::pin(async move {
             // Release any prior guard before acquiring a fresh admission (e.g.
@@ -1541,7 +1853,19 @@ where
         })
     };
 
-    let opened = if let Some(batch_remapping) = batch_remapping.clone() {
+    let opened = if bypasses_container_cache {
+        make_load().await?
+    } else if let Some(payload) = payload.as_ref() {
+        open_cached_fts(
+            index_store.clone(),
+            &index_cache,
+            make_load(),
+            frag_reuse_index.clone(),
+            batch_remapping.clone(),
+            payload,
+        )
+        .await?
+    } else if let Some(batch_remapping) = batch_remapping.clone() {
         let rebind_store = index_store.clone();
         let rebind_cache = index_cache.clone();
         lance_index::scalar::registry::single_flight_store_bound_open_with_snapshot(
@@ -1578,6 +1902,32 @@ where
     }
     let guard = guard_slot.into_inner().unwrap();
     Ok((opened, guard))
+}
+
+async fn open_cached_fts(
+    store: Arc<dyn IndexStore>,
+    container: &LanceCache,
+    load: ScalarIndexLoad<'_>,
+    remapper: Option<Arc<dyn lance_index::scalar::RowIdRemapper>>,
+    batch: Option<Arc<dyn lance_index::scalar::BatchRowIdRemapper>>,
+    payload: &LanceCache,
+) -> Result<Arc<dyn ScalarIndex>> {
+    lance_index::scalar::registry::single_flight_store_bound_open_with_snapshot(
+        store.clone(),
+        container,
+        load,
+        move |cached| async move {
+            InvertedIndexPlugin.rebind_cached_index(
+                cached.as_ref(),
+                store,
+                remapper,
+                batch,
+                payload,
+            )
+        },
+        |cached| InvertedIndexPlugin.cache_snapshot(cached),
+    )
+    .await
 }
 
 fn partition_scope_cache_prefix(partition_ids: &[u64]) -> String {
@@ -2060,21 +2410,25 @@ pub async fn open_inverted_index_partitions(
         )));
     }
 
+    let stored = super::loading::load_all_indices(dataset).await?;
     let Some(raw_ids) = partition_ids else {
-        let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+        let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
             dataset,
             &index,
+            &stored,
             None,
             super::frag_reuse::OpenPurpose::Query,
             metrics,
         )
         .await?;
+        let scope = scalar_cache_scope(dataset, &index, &resolved, &stored).await?;
         let (opened, _) = open_and_load_scalar_index_with_cold_admit(
             dataset,
             &field.canonical_path,
             &index,
             Some(index_details),
             resolved,
+            scope,
             metrics,
             None,
             || async {},
@@ -2098,30 +2452,36 @@ pub async fn open_inverted_index_partitions(
     sorted_ids.sort_unstable();
     sorted_ids.dedup();
 
-    let resolved = super::frag_reuse::open_row_id_remapping_with_plan(
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
         dataset,
         &index,
+        &stored,
         None,
         super::frag_reuse::OpenPurpose::Query,
         metrics,
     )
     .await?;
 
+    let scope = scalar_cache_scope(dataset, &index, &resolved, &stored).await?;
+    let allows_warm_reuse = scope.allows_warm_live_cache_reuse();
+    let bypasses_container_cache = scope.bypasses_container_cache();
+    let uncached_store = matches!(
+        scope,
+        ScalarCacheScope::PrivateFts | ScalarCacheScope::UnverifiedFts
+    );
     let PreparedScalarOpen {
         index_cache: segment_cache,
         frag_reuse_index,
         batch_remapping,
-    } = prepare_scalar_open_state(
-        dataset,
-        &index,
-        &resolved,
-        &lance_index::scalar::inverted::InvertedIndexPlugin,
-    )?;
+    } = prepare_scalar_open_state(dataset, &index, &resolved, &InvertedIndexPlugin)?;
+    let (segment_cache, payload) = scope.caches(segment_cache);
     let scoped_container_cache =
         segment_cache.with_key_prefix(&partition_scope_cache_prefix(&sorted_ids));
+    let segment_cache = payload.unwrap_or(segment_cache);
 
-    if let Some(opened) =
-        try_warm_cached_scalar_index(dataset, &index, &scoped_container_cache).await?
+    if allows_warm_reuse
+        && let Some(opened) =
+            try_warm_cached_scalar_index(dataset, &index, &scoped_container_cache).await?
     {
         return lance_index::scalar::downcast_scalar_index::<InvertedIndex>(opened).map_err(|_| {
             Error::internal(format!(
@@ -2130,7 +2490,11 @@ pub async fn open_inverted_index_partitions(
         });
     }
 
-    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, &index).await?);
+    let index_store = Arc::new(if uncached_store {
+        inverted::uncached_fts_store(dataset, &index, None).await?
+    } else {
+        open_index_store(dataset, &index, None).await?
+    });
 
     let index_uuid = index.uuid;
     let index_version = u32::try_from(index.index_version).unwrap_or(0);
@@ -2141,7 +2505,7 @@ pub async fn open_inverted_index_partitions(
     let load_batch = batch_remapping.clone();
     let load_segment_cache = segment_cache.clone();
     let load: ScalarIndexLoad<'_> = Box::pin(async move {
-        let loaded = lance_index::scalar::inverted::InvertedIndexPlugin
+        let loaded = InvertedIndexPlugin
             .load_index_partitions(
                 load_store,
                 &index_details,
@@ -2162,26 +2526,19 @@ pub async fn open_inverted_index_partitions(
         Ok(loaded as Arc<dyn ScalarIndex>)
     });
 
-    let rebind_store = index_store.clone();
-    let rebind_frag_reuse = frag_reuse_index.clone();
-    let rebind_batch = batch_remapping.clone();
-    let rebind_segment_cache = segment_cache.clone();
-    let opened = lance_index::scalar::registry::single_flight_store_bound_open_with_snapshot(
-        index_store,
-        &scoped_container_cache,
-        load,
-        move |cached| async move {
-            lance_index::scalar::inverted::InvertedIndexPlugin.rebind_cached_index(
-                cached.as_ref(),
-                rebind_store,
-                rebind_frag_reuse,
-                rebind_batch,
-                &rebind_segment_cache,
-            )
-        },
-        |cached| lance_index::scalar::inverted::InvertedIndexPlugin.cache_snapshot(cached),
-    )
-    .await?;
+    let opened = if bypasses_container_cache {
+        load.await?
+    } else {
+        open_cached_fts(
+            index_store,
+            &scoped_container_cache,
+            load,
+            frag_reuse_index,
+            batch_remapping,
+            &segment_cache,
+        )
+        .await?
+    };
 
     lance_index::scalar::downcast_scalar_index::<InvertedIndex>(opened).map_err(|_| {
         Error::internal(format!(
@@ -2550,6 +2907,28 @@ mod tests {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         }
+    }
+
+    #[test]
+    fn staged_fts_payload_requires_the_committed_build() {
+        let mut segment = make_index_metadata("text_idx", 0, Some(IndexType::Inverted));
+        segment.created_at = Some(chrono::Utc::now());
+        segment.files = Some(vec![lance_table::format::IndexFile {
+            path: METADATA_FILE.into(),
+            size_bytes: 100,
+            file_metadata_size_bytes: None,
+        }]);
+        let stored = segment.clone();
+        segment.fragment_bitmap = Some([10_u32, 11].into_iter().collect());
+        assert!(same_fts_build(&segment, &stored));
+        let mut replacement = segment.clone();
+        replacement.uuid = Uuid::new_v4();
+        assert!(!same_fts_build(&replacement, &stored));
+        let mut retry = segment.clone();
+        retry.files.as_mut().unwrap()[0].size_bytes += 1;
+        assert!(!same_fts_build(&retry, &stored));
+        segment.created_at = None;
+        assert!(!same_fts_build(&segment, &stored));
     }
 
     #[test]
