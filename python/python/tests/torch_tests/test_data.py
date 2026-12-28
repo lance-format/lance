@@ -141,8 +141,14 @@ def test_partial_sampling_rejects_spawned_workers(tmp_path):
         multiprocessing_context="spawn",
         num_workers=2,
     )
-    with pytest.raises(ValueError, match="partial sampling.*multiple shards"):
-        next(iter(loader))
+    # Stopping at the first error can release the second worker's semaphores
+    # while it is still starting. Exhaust the iterator so PyTorch joins both.
+    batches = iter(loader)
+    for _ in range(loader.num_workers):
+        with pytest.raises(ValueError, match="partial sampling.*multiple shards"):
+            next(batches)
+    with pytest.raises(StopIteration):
+        next(batches)
 
 
 @pytest.mark.parametrize("samples", [None, 0, 8, 20])
