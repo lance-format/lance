@@ -484,18 +484,24 @@ impl Scanner {
             (Some(index_query), _)
                 if !is_cursor && !expr_filter.has_refine() && !index_query.needs_recheck() =>
             {
-                Some(index_query)
+                // Split only after coalescing bounds on the same key. Otherwise one
+                // bound can force an entire row-address mask before the first page.
+                Some(match index_query {
+                    ScalarIndexExpr::And(_, _) => Cow::Owned(index_query.clone().optimize()),
+                    _ => Cow::Borrowed(index_query),
+                })
             }
             (Some(index_query @ ScalarIndexExpr::Query(_)), _)
                 if is_cursor && expr_filter.is_exact_index_search() =>
             {
-                Some(index_query)
+                Some(Cow::Borrowed(index_query))
             }
             (_, Some(expr)) => return Err(residual_filter(format!("filter `{expr}`"))),
             (Some(index_query), None) => {
                 return Err(residual_filter(format!("index query `{index_query}`")));
             }
         };
+        let exact_index_query = exact_index_query.as_deref();
         let filter_covered = if let Some(index_query) = exact_index_query
             && !is_cursor
         {
@@ -2860,7 +2866,7 @@ mod tests {
         conj_fast
             .project(&["ts", "cat", "id"])
             .unwrap()
-            .filter("ts >= 10000 AND ts <= 30000 AND cat = 3")
+            .filter("cat = 3 AND ts >= 10000 AND ts <= 30000")
             .unwrap()
             .order_by(Some(vec![ord_desc.clone()]))
             .unwrap()
@@ -2869,18 +2875,38 @@ mod tests {
         let conj_plan = conj_fast.explain_plan(false).await.unwrap();
         assert!(
             conj_plan.contains("OrderedIndexScan")
-                && conj_plan.contains("query=")
-                && conj_plan.contains("filter=")
+                && conj_plan.contains("query=ts >= 10000 && ts <= 30000, filter=[cat = 3]@")
                 && !conj_plan.contains("SortExec"),
             "{conj_plan}"
         );
         let conj_fast_batch = conj_fast.try_into_batch().await.unwrap();
+        for predicate in [
+            "cat = 3 AND ts BETWEEN 10000 AND 30000",
+            "ts <= 30000 AND cat = 3 AND ts >= 10000",
+        ] {
+            let mut equivalent = dataset.scan();
+            equivalent
+                .project(&["ts", "cat", "id"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![ord_desc.clone()]))
+                .unwrap()
+                .limit(Some(10), Some(2))
+                .unwrap();
+            let plan = equivalent.explain_plan(false).await.unwrap();
+            assert!(
+                plan.contains("query=ts >= 10000 && ts <= 30000, filter=[cat = 3]@"),
+                "{predicate}: {plan}"
+            );
+            assert_eq!(equivalent.try_into_batch().await.unwrap(), conj_fast_batch);
+        }
         let mut conj_slow = dataset.scan();
         conj_slow
             .ordered_index(OrderedIndexMode::Off)
             .project(&["ts", "cat", "id"])
             .unwrap()
-            .filter("ts >= 10000 AND ts <= 30000 AND cat = 3")
+            .filter("cat = 3 AND ts >= 10000 AND ts <= 30000")
             .unwrap()
             .order_by(Some(vec![ord_desc]))
             .unwrap()
