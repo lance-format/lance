@@ -277,8 +277,10 @@ nullability, and renaming map child fields remain allowed.
 A fragment must keep at least one of the sub-columns it stores for a nested column.
 For example, after adding `people.item.location` with a schema only, older fragments
 may still store just `people.item.city`, and dropping `city` would lose their lists.
-The drop is rejected until those fragments are rewritten, for example with
-`dataset.optimize.compact_files(...)`.
+The drop is rejected until those fragments are rewritten.
+`dataset.optimize.compact_files(...)` does that for small fragments it can merge with
+others. It leaves a single fragment, or one that is already large enough, as it is;
+updating the rows, for example with `dataset.update({"id": "id"})`, rewrites those.
 
 To actually remove the data from disk, the files must be rewritten to remove the
 columns and then the old files must be deleted. This can be done using

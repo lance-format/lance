@@ -261,8 +261,8 @@ pub fn validate_stored_child_drop(manifest: &Manifest, schema: &Schema) -> Resul
             return Err(Error::invalid_input(format!(
                 "Cannot drop the only children of \"{path}\" that fragment {} stores: its nulls \
                  and list lengths are stored with them, so \"{path}\" would become null in every \
-                 row of the fragment. Rewrite the fragment first, for example with \
-                 compact_files, or drop \"{path}\" itself",
+                 row of the fragment. Rewrite the fragment first, with compact_files if it can \
+                 be merged with another one or by updating its rows, or drop \"{path}\" itself",
                 fragment.id
             )));
         }
