@@ -285,6 +285,87 @@ def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
         Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "materialize_deletions_threshold",
+        "num_threads",
+        "batch_size",
+        "data_cache_bytes",
+        "io_buffer_size",
+        "binary_copy_read_batch_bytes",
+        "max_source_fragments",
+        "max_source_rows",
+        "max_source_bytes",
+        "max_data_files_per_fragment",
+    ],
+)
+def test_compaction_rejects_bool_numeric_options(tmp_path: Path, option):
+    dataset = lance.write_dataset(
+        pa.table({"x": [1, 2]}), tmp_path / "dataset", max_rows_per_file=1
+    )
+    for value in (True, False):
+        if option != "io_buffer_size":
+            with pytest.raises(TypeError, match=option):
+                dataset.optimize.compact_files(**{option: value})
+        with pytest.raises(TypeError, match=option):
+            Compaction.execute(dataset, {option: value})
+        with pytest.raises(TypeError, match=option):
+            Compaction.plan(dataset, {option: value})
+        with pytest.raises(TypeError, match=option):
+            Compaction.plan_with_budget(dataset, {option: value})
+        with pytest.raises(TypeError, match=option):
+            Compaction.commit(dataset, [], {option: value})
+
+
+@pytest.mark.parametrize(
+    "excluded_fragment_ids",
+    [True, False, [True], [False], [0, True], (False,)],
+)
+def test_compaction_rejects_bool_excluded_fragment_ids(
+    tmp_path: Path, excluded_fragment_ids
+):
+    dataset = lance.write_dataset(
+        pa.table({"x": [1, 2]}), tmp_path / "dataset", max_rows_per_file=1
+    )
+    options = {"excluded_fragment_ids": excluded_fragment_ids}
+    with pytest.raises(TypeError, match="excluded_fragment_ids"):
+        dataset.optimize.compact_files(**options)
+    with pytest.raises(TypeError, match="excluded_fragment_ids"):
+        Compaction.execute(dataset, options)
+    with pytest.raises(TypeError, match="excluded_fragment_ids"):
+        Compaction.plan(dataset, options)
+    with pytest.raises(TypeError, match="excluded_fragment_ids"):
+        Compaction.plan_with_budget(dataset, options)
+    with pytest.raises(TypeError, match="excluded_fragment_ids"):
+        Compaction.commit(dataset, [], options)
+
+
+def test_compaction_explicit_ints_and_bool_flags_still_work(tmp_path: Path):
+    dataset = lance.write_dataset(
+        pa.table({"x": [1, 2]}), tmp_path / "dataset", max_rows_per_file=1
+    )
+    with pytest.raises(TypeError, match="max_source_bytes"):
+        dataset.optimize.compact_files(max_source_bytes=True)
+    assert len(dataset.get_fragments()) == 2
+
+    metrics = dataset.optimize.compact_files(
+        max_source_fragments=2,
+        max_source_rows=2,
+        max_source_bytes=1024 * 1024,
+        excluded_fragment_ids=[],
+        materialize_deletions=True,
+        defer_index_remap=False,
+        reclaim_dead_columns=False,
+    )
+    assert metrics.fragments_removed == 2
+    assert len(dataset.get_fragments()) == 1
+
+
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
 def test_compact_files_exact_data_storage_version(tmp_path: Path, mode):
     data = pa.table({"id": range(4)})
