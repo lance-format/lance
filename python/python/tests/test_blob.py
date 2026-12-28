@@ -1820,10 +1820,34 @@ def test_empty_external_object_without_range(tmp_path, mode):
             "greater than zero",
             id="zero-size",
         ),
+        pytest.param(
+            {"uri": "file:///source.bin", "position": -1, "size": 10},
+            "non-negative",
+            id="negative-position",
+        ),
+        pytest.param(
+            {"uri": "file:///source.bin", "position": 0, "size": -5},
+            "non-negative",
+            id="negative-size",
+        ),
     ],
 )
 def test_blob_rejects_invalid_logical_value(kwargs, message):
     with pytest.raises(ValueError, match=message):
+        Blob(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"data": "not-bytes"},
+        {"uri": 123},
+        {"uri": "file:///source.bin", "position": True, "size": 10},
+        {"uri": "file:///source.bin", "position": 0, "size": False},
+    ],
+)
+def test_blob_rejects_invalid_field_types(kwargs):
+    with pytest.raises(TypeError):
         Blob(**kwargs)
 
 

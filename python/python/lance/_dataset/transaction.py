@@ -127,12 +127,11 @@ class LanceOperation:
             raise TypeError(
                 f"fragments must be list[FragmentMetadata], got {type(fragments)}"
             )
-        if len(fragments) > 0 and not all(
-            isinstance(f, FragmentMetadata) for f in fragments
-        ):
-            raise TypeError(
-                f"fragments must be list[FragmentMetadata], got {type(fragments[0])}"
-            )
+        for frag in fragments:
+            if not isinstance(frag, FragmentMetadata):
+                raise TypeError(
+                    f"fragments must be list[FragmentMetadata], got {type(frag)}"
+                )
 
     class BaseOperation(ABC):
         """
@@ -515,6 +514,12 @@ class LanceOperation:
         old_fragments: Iterable[FragmentMetadata]
         new_fragments: Iterable[FragmentMetadata]
 
+        def __post_init__(self):
+            self.old_fragments = list(self.old_fragments)
+            self.new_fragments = list(self.new_fragments)
+            LanceOperation._validate_fragments(self.old_fragments)
+            LanceOperation._validate_fragments(self.new_fragments)
+
     @dataclass
     class RewrittenIndex:
         """
@@ -553,8 +558,18 @@ class LanceOperation:
         frag_reuse_index: Optional[Index] = None
 
         def __post_init__(self):
-            all_frags = [old for group in self.groups for old in group.old_fragments]
-            all_frags += [new for group in self.groups for new in group.new_fragments]
+            self.groups = list(self.groups)
+            self.rewritten_indices = list(self.rewritten_indices)
+            all_frags = []
+            for group in self.groups:
+                if not isinstance(group, LanceOperation.RewriteGroup):
+                    raise TypeError(
+                        f"groups must contain RewriteGroup, got {type(group)}"
+                    )
+                group.old_fragments = list(group.old_fragments)
+                group.new_fragments = list(group.new_fragments)
+                all_frags.extend(group.old_fragments)
+                all_frags.extend(group.new_fragments)
             LanceOperation._validate_fragments(all_frags)
 
     @dataclass

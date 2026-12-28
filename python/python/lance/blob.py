@@ -63,6 +63,18 @@ class Blob:
     size: Optional[int] = None
 
     def __post_init__(self) -> None:
+        if self.data is not None and not isinstance(self.data, bytes):
+            raise TypeError(f"Blob data must be bytes, got {type(self.data)}")
+        if self.uri is not None and not isinstance(self.uri, str):
+            raise TypeError(f"Blob uri must be str, got {type(self.uri)}")
+        if self.position is not None and (
+            isinstance(self.position, bool) or not isinstance(self.position, int)
+        ):
+            raise TypeError(f"Blob position must be int, got {type(self.position)}")
+        if self.size is not None and (
+            isinstance(self.size, bool) or not isinstance(self.size, int)
+        ):
+            raise TypeError(f"Blob size must be int, got {type(self.size)}")
         if self.data is not None and self.uri is not None:
             raise ValueError("Blob cannot have both data and uri")
         if self.uri == "":
@@ -79,6 +91,10 @@ class Blob:
             )
         if self.data is None and self.uri is None:
             raise ValueError("Blob must set `data` or `uri`; use None for a null blob")
+        if (self.position is not None and self.position < 0) or (
+            self.size is not None and self.size < 0
+        ):
+            raise ValueError("External blob position and size must be non-negative")
         if self.size == 0:
             raise ValueError("External blob range size must be greater than zero")
 
@@ -90,10 +106,6 @@ class Blob:
     def from_uri(
         uri: str, position: Optional[int] = None, size: Optional[int] = None
     ) -> "Blob":
-        if uri == "":
-            raise ValueError("Blob uri cannot be empty")
-        if (position is not None and position < 0) or (size is not None and size < 0):
-            raise ValueError("External blob position and size must be non-negative")
         return Blob(uri=uri, position=position, size=size)
 
     @staticmethod

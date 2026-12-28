@@ -6693,6 +6693,44 @@ def test_staged_merge_checks_mask_on_first_version_of_new_fragment(
     assert lance.dataset(tmp_path).to_table().sort_by("id") == expected
 
 
+def test_rewrite_operation_preserves_and_validates_generator_groups(tmp_path: Path):
+    from dataclasses import replace
+
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path)
+    original = ds.get_fragments()[0].metadata
+
+    # Invalid new_fragments inside a generator of RewriteGroups must not be
+    # skipped by exhausting `groups` during the `old_fragments` pass.
+    with pytest.raises(TypeError, match="FragmentMetadata.*str"):
+        lance.LanceOperation.Rewrite(
+            groups=(
+                lance.LanceOperation.RewriteGroup([original], ["not-a-fragment"])
+                for _ in range(1)
+            ),
+            rewritten_indices=(x for x in ()),
+        )
+
+    with pytest.raises(TypeError, match="FragmentMetadata.*str"):
+        lance.LanceOperation.Append([original, "not-a-fragment"])
+
+    # Valid generator inputs for groups and fragment lists must survive __post_init__
+    # and commit the rewritten fragment instead of committing an empty Rewrite.
+    op = lance.LanceOperation.Rewrite(
+        groups=(
+            lance.LanceOperation.RewriteGroup(
+                old_fragments=(f for f in [original]),
+                new_fragments=(f for f in [replace(original, id=0)]),
+            )
+            for _ in range(1)
+        ),
+        rewritten_indices=(x for x in ()),
+    )
+    assert len(list(op.groups)) == 1
+    committed = lance.LanceDataset.commit(tmp_path, op, read_version=ds.version)
+    assert committed.get_fragments()[0].metadata.id != original.id
+    assert committed.to_table().to_pydict() == {"id": [1, 2]}
+
+
 @pytest.mark.parametrize(
     "key_type, first_type, second_type, other_insert, conflicts",
     [
