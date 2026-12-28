@@ -262,16 +262,8 @@ pub fn apply_feature_change(
         for feature in before.known().filter(|f| !after.is_enabled(*f)) {
             let name = feature.name();
             if feature.disable_rule() == DisableRule::Never {
-                let hint = if Edition::ALL
-                    .iter()
-                    .any(|e| e.features().any(|f| f == feature))
-                {
-                    format!("Keep it with enable=[\"{name}\"], or copy")
-                } else {
-                    "Copy".to_string()
-                };
                 return Err(Error::invalid_input(format!(
-                    "Feature '{name}' cannot be disabled. {hint} the data into a new table \
+                    "Feature '{name}' cannot be disabled. Copy the data into a new table \
                      without it"
                 )));
             }
@@ -308,79 +300,30 @@ pub fn apply_feature_change(
     Ok(())
 }
 
-/// Give `manifest` the default data file version of `edition`, when it moves there from
-/// edition `current`. Existing data files stay as they are.
+/// Give `manifest` the default data file version of `edition`, unless it already writes
+/// a newer one. Existing data files stay as they are.
 ///
-/// Editions are a floor, so a move to a newer one keeps a newer file version. A table
-/// with legacy blob columns stays below version 2.2, which cannot store them.
-pub fn change_default_file_version(
-    manifest: &mut Manifest,
-    current: &Edition,
-    edition: &Edition,
-) -> Result<()> {
+/// A table with legacy blob columns keeps its version, since 2.2 cannot store them and
+/// writes that name no version would start to fail.
+pub fn raise_default_file_version(manifest: &mut Manifest, edition: &Edition) -> Result<()> {
     let before = manifest.data_storage_format.lance_file_format();
     let after = edition.file_version();
-    let is_older = |a: ConcreteFileVersion, b: ConcreteFileVersion| {
-        a.to_data_file_numbers() < b.to_data_file_numbers()
-    };
-    let position = |edition: &Edition| Edition::ALL.iter().position(|e| e.name() == edition.name());
-    let moves_back = position(edition) < position(current);
-    if after == before || (is_older(after, before) && !moves_back) {
-        return Ok(());
-    }
-
-    // Version 2.2 cannot store legacy blob columns, so writes that name no version would
-    // start to fail.
-    if before != ConcreteFileVersion::V1
-        && !is_older(after, ConcreteFileVersion::V2_2)
-        && manifest
-            .schema
-            .fields_pre_order()
-            .any(|field| field.metadata.contains_key(BLOB_META_KEY))
-    {
-        return Ok(());
-    }
-
-    let refuse = |reason: String| {
-        Err(Error::invalid_input(format!(
-            "Cannot move this table to edition {}, which writes file version {after}: {reason}",
+    if before == ConcreteFileVersion::V1 && !manifest.fragments.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "Cannot move this table to edition {}: its data files have the legacy version 0.1, \
+             which cannot be mixed with others. Rewrite the table first",
             edition.name()
-        )))
-    };
-    if is_older(after, before) {
-        if is_older(after, ConcreteFileVersion::V2_2)
-            && manifest.schema.fields_pre_order().any(|f| f.is_blob_v2())
-        {
-            return refuse("its blob columns need file version 2.2".to_string());
-        }
-        if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
-            return refuse("its decimal32 or decimal64 columns need file version 2.3".to_string());
-        }
+        )));
     }
-    let allows_mixed = manifest
-        .feature_set
-        .is_enabled(Feature::MixedDataFileVersions);
-    for file in manifest
-        .fragments
-        .iter()
-        .flat_map(|frag| frag.referenced_lance_files())
+    let has_legacy_blobs = manifest
+        .schema
+        .fields_pre_order()
+        .any(|field| field.metadata.contains_key(BLOB_META_KEY));
+    if before.to_data_file_numbers() < after.to_data_file_numbers()
+        && (before == ConcreteFileVersion::V1 || !has_legacy_blobs)
     {
-        let existing = file.file_version()?;
-        if existing == ConcreteFileVersion::V1 {
-            return refuse(
-                "its data files have the legacy version 0.1, which cannot be mixed with others. \
-                 Rewrite the table first"
-                    .to_string(),
-            );
-        }
-        if existing != after && !allows_mixed {
-            return refuse(format!(
-                "it has data files of version {existing}, and mixing versions needs feature \
-                 mixed_data_file_versions. Move to edition 12 or later, or rewrite the table"
-            ));
-        }
+        manifest.data_storage_format = DataStorageFormat::new(after);
     }
-    manifest.data_storage_format = DataStorageFormat::new(after);
     Ok(())
 }
 
@@ -391,9 +334,9 @@ pub fn change_default_file_version(
 /// # use lance_table::feature_flags::{FeatureChange, changes_table};
 /// # fn check(current: &lance_table::format::Manifest) -> lance_core::Result<()> {
 /// let none: &[&str] = &[];
-/// let change = FeatureChange::parse(Some("15"), none, none)?;
+/// let change = FeatureChange::parse(Some("17"), none, none)?;
 /// if changes_table(current, &change)? {
-///     println!("{} is not at edition 15 yet", current.table_features());
+///     println!("{} is not at edition 17 yet", current.feature_set());
 /// }
 /// # Ok(())
 /// # }
@@ -402,9 +345,10 @@ pub fn changes_table(current: &Manifest, change: &FeatureChange) -> Result<bool>
     let mut next = current.clone();
     next.feature_set = change.apply(current.feature_set)?;
     if let Some(edition) = change.edition() {
-        change_default_file_version(&mut next, current.table_features().edition(), edition)?;
+        raise_default_file_version(&mut next, edition)?;
     }
-    Ok(next.table_features() != current.table_features())
+    Ok(next.feature_set != current.feature_set
+        || next.data_storage_format != current.data_storage_format)
 }
 
 /// Check that a write which replaces `current` could make `change`, without making it.
@@ -573,30 +517,20 @@ mod tests {
         manifest
     }
 
-    use ConcreteFileVersion::{V1, V2_0, V2_1, V2_2, V2_3};
+    use ConcreteFileVersion::{V1, V2_0, V2_2, V2_3};
 
     #[rstest::rstest]
-    #[case::no_files(V2_0, &[], "6", Ok(V2_1))]
-    #[case::same_version(V2_0, &[V2_0], "1", Ok(V2_0))]
-    #[case::cannot_mix(V2_0, &[V2_0], "6", Err("Move to edition 12 or later, or rewrite"))]
-    #[case::mixes(V2_0, &[V2_0], "12", Ok(V2_2))]
-    #[case::newer_version_is_kept(V2_3, &[V2_3], "15", Ok(V2_3))]
-    #[case::back_with_newer_files(V2_2, &[V2_2], "1", Err("has data files of version 2.2"))]
-    #[case::back_without_files(V2_1, &[], "1", Ok(V2_0))]
-    #[case::legacy_files(V1, &[V1], "12", Err("legacy version 0.1"))]
-    fn test_moving_editions_changes_the_default_file_version(
+    #[case::raises_and_mixes(V2_0, &[V2_0], Ok(V2_2))]
+    #[case::newer_version_is_kept(V2_3, &[V2_3], Ok(V2_3))]
+    #[case::legacy_without_files(V1, &[], Ok(V2_2))]
+    #[case::legacy_files(V1, &[V1], Err("legacy version 0.1"))]
+    fn test_an_edition_raises_the_default_file_version(
         #[case] before: ConcreteFileVersion,
         #[case] files: &[ConcreteFileVersion],
-        #[case] edition: &str,
         #[case] expected: std::result::Result<ConcreteFileVersion, &str>,
     ) {
         let mut manifest = manifest_with_files(before, files);
-        let from = manifest.table_features().edition();
-        let none: &[&str] = &[];
-        let change = FeatureChange::parse(Some(edition), none, none).unwrap();
-        manifest.feature_set = change.apply(manifest.feature_set).unwrap();
-        let result =
-            change_default_file_version(&mut manifest, from, Edition::from_name(edition).unwrap());
+        let result = raise_default_file_version(&mut manifest, &Edition::ALL[0]);
         match expected {
             Ok(version) => {
                 result.unwrap();

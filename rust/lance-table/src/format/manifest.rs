@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{Feature, FeatureChange, FeatureSet, TableFeatures};
+use crate::feature_flags::{Feature, FeatureChange, FeatureSet};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -211,20 +211,6 @@ impl Manifest {
     /// ```
     pub fn feature_set(&self) -> &FeatureSet {
         &self.feature_set
-    }
-
-    /// The enabled features as users see them, relative to the nearest edition.
-    ///
-    /// ```
-    /// # fn show(manifest: &lance_table::format::Manifest) {
-    /// println!("{}", manifest.table_features()); // 15 +stable_row_ids
-    /// # }
-    /// ```
-    pub fn table_features(&self) -> TableFeatures {
-        TableFeatures::new(
-            self.feature_set,
-            self.data_storage_format.lance_file_format(),
-        )
     }
 
     /// The reader features as stored in the manifest, one bit per feature.
@@ -1228,7 +1214,7 @@ impl ManifestBuildConfig {
     /// use lance_table::feature_flags::FeatureChange;
     /// use lance_table::format::ManifestBuildConfig;
     ///
-    /// let change = FeatureChange::parse(Some("15"), &[] as &[&str], &[] as &[&str])?;
+    /// let change = FeatureChange::parse(Some("17"), &[] as &[&str], &[] as &[&str])?;
     /// let config = ManifestBuildConfig::new().with_feature_change(change);
     /// assert!(config.feature_change().is_some());
     /// # Ok::<(), lance_core::Error>(())

@@ -11,14 +11,13 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, Edition, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
-    ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
-    apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
-    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions,
-    change_default_file_version, derive_feature_flags, enable_features_already_in_use,
-    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
-    ensure_features_enabled, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_feature_state, validate_non_reusable_field_id_flags,
+    AUTO_CLEANUP_INTERVAL_KEY, Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
+    apply_config_opt_ins, apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
+    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
+    enable_features_already_in_use, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
+    ensure_can_write_manifest, ensure_features_enabled, managed_blobs_enabled,
+    raise_default_file_version, settings_with_prefix, validate_auto_cleanup_config,
+    validate_feature_state, validate_non_reusable_field_id_flags,
     validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
@@ -2277,28 +2276,7 @@ impl Transaction {
 
         if current_manifest.is_none() {
             let version = manifest.data_storage_format.lance_file_format();
-            // Later editions allow mixing file versions, which V1 files do not support.
-            let edition = match version {
-                ConcreteFileVersion::V1 => Edition::BASELINE,
-                _ => Edition::DEFAULT,
-            };
-            // The features of every table are recorded only while in use.
-            let default_features: Vec<_> = edition
-                .features()
-                .filter(|feature| !feature.is_baseline())
-                .collect();
-            if config
-                .feature_change()
-                .is_none_or(|change| change.edition().is_none())
-            {
-                manifest.feature_set = manifest.feature_set.with(&default_features)?;
-            }
-            if config
-                .feature_change()
-                .map_or(Ok(true), FeatureChange::manages_new_blobs)?
-            {
-                enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
-            }
+            enable_managed_blobs_for_new_table(&mut manifest.schema, version)?;
         }
 
         if managed_blobs_enabled(&manifest.schema)? {
@@ -2579,14 +2557,11 @@ impl Transaction {
             )?;
             // An overwrite already took the file version of the new files.
             let is_replaced = overwrite_storage_format && user_requested_version.is_some();
-            if let (Some(edition), Some(current), false) =
-                (change.edition(), current_manifest, is_replaced)
+            if let Some(edition) = change.edition()
+                && current_manifest.is_some()
+                && !is_replaced
             {
-                change_default_file_version(
-                    &mut manifest,
-                    current.table_features().edition(),
-                    edition,
-                )?;
+                raise_default_file_version(&mut manifest, edition)?;
             }
         }
 

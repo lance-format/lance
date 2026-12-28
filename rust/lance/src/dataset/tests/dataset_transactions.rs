@@ -34,7 +34,6 @@ use uuid::Uuid;
 
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use crate::index::DatasetIndexExt;
-use crate::utils::test::to_edition;
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 use arrow_array::Array;
 use arrow_array::RecordBatch;
@@ -3804,16 +3803,12 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    let params = WriteParams {
-        features: to_edition("1"),
-        ..Default::default()
-    };
-    let mut dataset = Dataset::write(reader, uri, Some(params)).await.unwrap();
+    let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
 
     assert_eq!(
         dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
-        "precondition: a dataset of edition 1 carries no covering fence"
+        "precondition: a plain dataset carries no covering fence"
     );
 
     let index = IndexMetadata {
@@ -3945,7 +3940,6 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         0,
         "dropping the last covering index must not disable the feature"
     );
-    dataset.update_features(&to_edition("1")).await.unwrap();
     let disable = FeatureChange::parse(None, &[] as &[&str], &["covered_index_metadata"]).unwrap();
     dataset.update_features(&disable).await.unwrap();
     assert_eq!(

@@ -453,8 +453,28 @@ impl Feature {
 
     /// Whether every table has the feature without asking for it. Its bits are
     /// written only while the table uses it, so older clients see no change.
-    pub(crate) fn is_baseline(self) -> bool {
-        Edition::BASELINE.adds.contains(&self)
+    pub(crate) const fn is_baseline(self) -> bool {
+        matches!(
+            self,
+            Self::DeletionFiles | Self::TableConfig | Self::BasePaths
+        )
+    }
+
+    /// Whether writers before Lance 17 clear the feature on a table that does not use
+    /// it, instead of keeping it or refusing the table.
+    ///
+    /// They keep stable row IDs once the table has them.
+    pub(super) const fn is_dropped_by_older_writers(self) -> bool {
+        matches!(
+            self,
+            Self::CoveredIndexMetadata
+                | Self::SpilledRowLineage
+                | Self::IndependentCoveringFields
+                | Self::ObjectMetadata
+                | Self::RowAddrIndices
+                | Self::InlineDeletions
+                | Self::LocalFragmentAliases
+        )
     }
 
     /// Whether the feature follows what a manifest holds instead of what the user

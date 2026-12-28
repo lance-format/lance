@@ -4,7 +4,6 @@
 //! Editions: named presets of table features.
 
 use std::fmt::{Display, Formatter};
-use std::ops::Deref;
 
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -15,91 +14,49 @@ use super::{EnableRule, FEATURES_URL, Feature, FeatureSet};
 ///
 /// An edition is the minimum a table has: features can be added on top of it, but
 /// the ones it includes cannot be left out. Tables do not record an edition, only
-/// the features it stands for.
+/// the features it stands for. A table that lacks one of them has no edition.
 ///
 /// ```
 /// use lance_table::feature_flags::{Edition, Feature};
 ///
-/// let edition = Edition::from_name("15")?;
-/// assert!(edition.features().any(|feature| feature == Feature::InlineDeletions));
-/// // Editions build on each other.
-/// assert!(edition.features().any(|feature| feature == Feature::DeletionFiles));
+/// let edition = Edition::from_name("17")?;
+/// assert!(edition.features().contains(&Feature::InlineDeletions));
 /// # Ok::<(), lance_core::Error>(())
 /// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct Edition {
     name: &'static str,
-    /// The features this edition has and the one before it does not.
-    pub(super) adds: &'static [Feature],
+    features: &'static [Feature],
     file_version: ConcreteFileVersion,
-    min_lance_major: u32,
 }
 
 impl Edition {
     /// Every edition, oldest first.
-    pub const ALL: &'static [Self] = &[
-        Self {
-            name: "1",
-            adds: &[
-                Feature::DeletionFiles,
-                Feature::TableConfig,
-                Feature::BasePaths,
-            ],
-            file_version: ConcreteFileVersion::V2_0,
-            min_lance_major: 1,
-        },
-        Self {
-            name: "6",
-            adds: &[],
-            file_version: ConcreteFileVersion::V2_1,
-            min_lance_major: 6,
-        },
-        Self {
-            name: "12",
-            adds: &[
-                Feature::CoveredIndexMetadata,
-                Feature::MixedDataFileVersions,
-            ],
-            file_version: ConcreteFileVersion::V2_2,
-            min_lance_major: 12,
-        },
-        Self {
-            name: "15",
-            adds: &[
-                Feature::InlineDeletions,
-                Feature::ObjectMetadata,
-                Feature::ManagedBlobs,
-                Feature::ZoneWriteSeeds,
-                Feature::FragmentReuseIndex,
-                Feature::SpilledRowLineage,
-                Feature::RowAddrIndices,
-                Feature::IndependentCoveringFields,
-            ],
-            file_version: ConcreteFileVersion::V2_2,
-            min_lance_major: 15,
-        },
-        Self {
-            name: "16",
-            adds: &[
-                Feature::DeletionFilePaths,
-                Feature::LocalFragmentAliases,
-                Feature::IndexMinorVersions,
-                Feature::NonReusableFieldIds,
-            ],
-            file_version: ConcreteFileVersion::V2_2,
-            min_lance_major: 16,
-        },
-    ];
-
-    /// The edition whose features every table has. It never moves, so that a new
-    /// release does not change what an existing table may use.
-    pub(crate) const BASELINE: &'static Self = &Self::ALL[0];
-
-    /// The edition of new tables that do not name one.
     ///
-    /// A stable release at least three months old must be able to read it, so
-    /// changing it is a breaking change.
-    pub const DEFAULT: &'static Self = &Self::ALL[2];
+    /// They start at the first release that keeps the features a table has enabled.
+    /// Older writers drop the ones that a version does not use, so each edition has
+    /// [`Feature::PinnedFeatures`], which makes them refuse the table instead.
+    pub const ALL: &'static [Self] = &[Self {
+        name: "17",
+        features: &[
+            Feature::CoveredIndexMetadata,
+            Feature::MixedDataFileVersions,
+            Feature::FragmentReuseIndex,
+            Feature::SpilledRowLineage,
+            Feature::IndependentCoveringFields,
+            Feature::ManagedBlobs,
+            Feature::NonReusableFieldIds,
+            Feature::ZoneWriteSeeds,
+            Feature::ObjectMetadata,
+            Feature::RowAddrIndices,
+            Feature::InlineDeletions,
+            Feature::LocalFragmentAliases,
+            Feature::DeletionFilePaths,
+            Feature::IndexMinorVersions,
+            Feature::PinnedFeatures,
+        ],
+        file_version: ConcreteFileVersion::V2_2,
+    }];
 
     /// The edition called `name`.
     pub fn from_name(name: &str) -> Result<&'static Self> {
@@ -109,7 +66,8 @@ impl Edition {
             .ok_or_else(|| {
                 let known: Vec<_> = Self::ALL.iter().map(|edition| edition.name).collect();
                 Error::invalid_input(format!(
-                    "Unknown edition '{name}'. This is Lance {}, which knows editions {}; see {FEATURES_URL}",
+                    "Unknown edition '{name}'. This is Lance {}, which knows these editions: {}; \
+                     see {FEATURES_URL}",
                     env!("CARGO_PKG_VERSION"),
                     known.join(", ")
                 ))
@@ -123,131 +81,81 @@ impl Edition {
     /// use lance_table::feature_flags::{Edition, Feature};
     ///
     /// let edition = Edition::including(&[Feature::ObjectMetadata]).unwrap();
-    /// assert_eq!(edition.name(), "15");
+    /// assert_eq!(edition.name(), "17");
     /// assert!(Edition::including(&[Feature::StableRowIds]).is_none());
     /// ```
     pub fn including(features: &[Feature]) -> Option<&'static Self> {
-        Self::ALL.iter().find(|edition| {
-            features
-                .iter()
-                .all(|feature| edition.features().any(|f| f == *feature))
-        })
+        Self::ALL
+            .iter()
+            .find(|edition| features.iter().all(|f| edition.features.contains(f)))
     }
 
-    /// The public name, such as `"15"`.
+    /// The public name, such as `"17"`.
     pub const fn name(&self) -> &'static str {
         self.name
     }
 
-    /// Every feature of the edition, including those of the editions before it.
-    pub fn features(&self) -> impl Iterator<Item = Feature> + '_ {
-        Self::ALL
-            .iter()
-            .take_while(|edition| edition.min_lance_major <= self.min_lance_major)
-            .flat_map(|edition| edition.adds.iter().copied())
+    /// The features that a table needs for this edition.
+    pub const fn features(&self) -> &'static [Feature] {
+        self.features
     }
 
     /// The data file version of new tables created with the edition.
     pub const fn file_version(&self) -> ConcreteFileVersion {
         self.file_version
     }
+}
 
-    /// The newest edition that a table with these features and this default data file
-    /// version includes.
-    ///
-    /// The file version only matters between editions with the same features: editions 1
-    /// and 6.
-    fn nearest(features: &FeatureSet, file_version: ConcreteFileVersion) -> &'static Self {
-        Self::ALL
+impl FeatureSet {
+    /// The newest edition whose features are all enabled, if any.
+    pub fn edition(&self) -> Option<&'static Edition> {
+        Edition::ALL
             .iter()
             .rev()
-            .filter(|edition| {
-                !edition.adds.is_empty()
-                    || !matches!(
-                        file_version,
-                        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
-                    )
-            })
-            .find(|edition| edition.features().all(|f| features.is_enabled(f)))
-            .unwrap_or(Self::BASELINE)
-    }
-}
-
-/// What a table has enabled, shown relative to the nearest edition, such as
-/// `15 +stable_row_ids`.
-///
-/// Holds the default data file version too, because some editions differ in nothing else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableFeatures {
-    enabled: FeatureSet,
-    file_version: ConcreteFileVersion,
-}
-
-impl TableFeatures {
-    pub(crate) fn new(enabled: FeatureSet, file_version: ConcreteFileVersion) -> Self {
-        Self {
-            enabled,
-            file_version,
-        }
-    }
-
-    /// The newest edition the table includes.
-    pub fn edition(&self) -> &'static Edition {
-        Edition::nearest(&self.enabled, self.file_version)
+            .find(|edition| edition.features.iter().all(|f| self.is_enabled(*f)))
     }
 
     /// The oldest Lance release that can read and write a table with these
-    /// features, such as `"15.0"`. `None` when this build does not know, because
+    /// features, such as `"17.0"`. `None` when this build does not know, because
     /// the set has a feature that no release supports or that this build does not
     /// know.
     ///
     /// The data file version can require a newer release.
     pub fn min_lance_version(&self) -> Option<String> {
-        if self.enabled.unknown_bits().next().is_some() {
+        if self.unknown_bits().next().is_some() {
             return None;
         }
         self.known()
-            .try_fold(self.edition().min_lance_major, |oldest, feature| {
+            .try_fold(1, |oldest, feature| {
                 Some(oldest.max(feature.min_lance_major()?))
             })
             .map(|major| format!("{major}.0"))
-    }
-}
-
-impl Deref for TableFeatures {
-    type Target = FeatureSet;
-
-    fn deref(&self) -> &FeatureSet {
-        &self.enabled
-    }
-}
-
-impl Display for TableFeatures {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let edition = self.edition();
-        f.write_str(edition.name)?;
-        for feature in self.enabled.extras(edition) {
-            write!(f, " +{}", feature.name())?;
-        }
-        for bit in self.enabled.unknown_bits() {
-            write!(f, " +unknown bit {bit}")?;
-        }
-        Ok(())
-    }
-}
-
-impl FeatureSet {
-    /// The features on top of `edition`.
-    fn extras(&self, edition: &'static Edition) -> impl Iterator<Item = Feature> + '_ {
-        self.known().filter(move |feature| {
-            *feature != Feature::UseV2FormatDeprecated
-                && !edition.features().any(|included| included == *feature)
-        })
     }
 
     fn unknown_bits(&self) -> impl Iterator<Item = u32> + '_ {
         (Feature::KNOWN.len() as u32..u64::BITS)
             .filter(|bit| (self.reader | self.writer) & (1 << bit) != 0)
+    }
+}
+
+/// The edition and the features on top of it, such as `17 +stable_row_ids`. Leaves out
+/// the features that every table has.
+impl Display for FeatureSet {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let edition = self.edition();
+        f.write_str(edition.map_or("no edition", Edition::name))?;
+        let is_implied = |feature: &Feature| {
+            feature.is_baseline()
+                || *feature == Feature::UseV2FormatDeprecated
+                || edition.is_some_and(|edition| edition.features.contains(feature))
+        };
+        for feature in self.known().filter(|feature| !is_implied(feature)) {
+            write!(f, " +{}", feature.name())?;
+        }
+        for bit in self.unknown_bits() {
+            write!(f, " +unknown bit {bit}")?;
+        }
+        Ok(())
     }
 }
 
@@ -263,7 +171,7 @@ fn parse_names(names: &[impl AsRef<str>]) -> Result<Vec<Feature>> {
 /// ```
 /// use lance_table::feature_flags::FeatureChange;
 ///
-/// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?;
+/// let change = FeatureChange::parse(Some("17"), &["stable_row_ids"], &[] as &[&str])?;
 /// assert!(!change.is_empty());
 /// # Ok::<(), lance_core::Error>(())
 /// ```
@@ -275,32 +183,16 @@ pub struct FeatureChange {
 }
 
 impl FeatureChange {
-    /// Whether a new table with these features stores Blob v2 values in managed files
-    /// unless its schema says otherwise. An edition that a user names says what the table
-    /// has; without one, new tables keep the storage they always had.
-    ///
-    /// ```
-    /// use lance_table::feature_flags::FeatureChange;
-    ///
-    /// assert!(FeatureChange::default().manages_new_blobs()?);
-    /// let named = FeatureChange::parse(Some("12"), &[] as &[&str], &[] as &[&str])?;
-    /// assert!(!named.manages_new_blobs()?);
-    /// # Ok::<(), lance_core::Error>(())
-    /// ```
-    pub fn manages_new_blobs(&self) -> Result<bool> {
-        Ok(self.edition().is_none()
-            || self
-                .apply(FeatureSet::default())?
-                .is_enabled(Feature::ManagedBlobs))
-    }
-
     /// Parse the names a user gave, refusing features that cannot be chosen.
+    ///
+    /// Also enables [`Feature::PinnedFeatures`] with a feature that older writers would
+    /// drop, unless the user disables it.
     pub fn parse(
         edition: Option<&str>,
         enable: &[impl AsRef<str>],
         disable: &[impl AsRef<str>],
     ) -> Result<Self> {
-        let enable = parse_names(enable)?;
+        let mut enable = parse_names(enable)?;
         let disable = parse_names(disable)?;
         for feature in enable.iter().chain(&disable) {
             if feature.enable_rule() == EnableRule::NotSelectable {
@@ -315,6 +207,13 @@ impl FeatureChange {
                 "Feature '{}' is both enabled and disabled",
                 feature.name()
             )));
+        }
+        let pinned = Feature::PinnedFeatures;
+        if enable.iter().any(|f| f.is_dropped_by_older_writers())
+            && !enable.contains(&pinned)
+            && !disable.contains(&pinned)
+        {
+            enable.push(pinned);
         }
         Ok(Self {
             edition: edition.map(Edition::from_name).transpose()?,
@@ -343,28 +242,19 @@ impl FeatureChange {
     /// The set this change turns `current` into. Whether the table's content
     /// allows it is checked separately, when the change is committed.
     ///
-    /// Naming an edition replaces the features of the current one and keeps the
-    /// features added on top of it, so an older edition is how a table drops the
-    /// features of a newer one.
-    ///
     /// Enabling stable row IDs also enables `row_addr_indices`, which scalar indexes on
     /// such a table need, unless the request disables it. Tables that got stable row IDs
     /// without it stay that way until asked.
     pub fn apply(&self, current: FeatureSet) -> Result<FeatureSet> {
-        // Editions with the same features need not be told apart here.
-        let mut floor = Edition::nearest(&current, ConcreteFileVersion::V2_0);
-        let mut wanted: Vec<Feature> = current.extras(floor).collect();
-        if let Some(edition) = self.edition {
-            floor = edition;
-        }
-        wanted.extend(floor.features());
-        wanted.extend(&self.enable);
-        if wanted.contains(&Feature::StableRowIds)
-            && (!current.is_enabled(Feature::StableRowIds)
-                || current.is_enabled(Feature::RowAddrIndices))
+        let mut enable = self.enable.clone();
+        enable.extend(self.edition.iter().flat_map(|edition| edition.features));
+        if enable.contains(&Feature::StableRowIds)
+            && !current.is_enabled(Feature::StableRowIds)
+            && !self.disable.contains(&Feature::RowAddrIndices)
         {
-            wanted.push(Feature::RowAddrIndices);
+            enable.push(Feature::RowAddrIndices);
         }
+        let edition = self.edition.or(current.edition());
         for feature in &self.disable {
             if feature.is_baseline() {
                 return Err(Error::invalid_input(format!(
@@ -372,15 +262,19 @@ impl FeatureChange {
                     feature.name()
                 )));
             }
-            if floor.features().any(|included| included == *feature) {
+            if let Some(edition) = edition.filter(|edition| edition.features.contains(feature)) {
                 return Err(Error::invalid_input(format!(
-                    "Feature '{}' is part of edition {}. To drop it, move the table to an older edition",
+                    "Feature '{}' is part of edition {}, so it cannot be disabled",
                     feature.name(),
-                    floor.name
+                    edition.name
                 )));
             }
-            wanted.retain(|kept| kept != feature);
-            if let Some(dependent) = wanted.iter().find(|f| f.requires().contains(feature)) {
+            let is_kept = |f: &Feature| !self.disable.contains(f);
+            if let Some(dependent) = current
+                .known()
+                .chain(enable.iter().copied())
+                .find(|f| is_kept(f) && f.requires().contains(feature))
+            {
                 return Err(Error::invalid_input(format!(
                     "Feature '{}' cannot be disabled because feature '{}' requires it",
                     feature.name(),
@@ -388,16 +282,11 @@ impl FeatureChange {
                 )));
             }
         }
-        let required: Vec<_> = wanted.iter().flat_map(|f| f.requires()).copied().collect();
-        wanted.extend(required);
+        let required: Vec<_> = enable.iter().flat_map(|f| f.requires()).copied().collect();
+        enable.extend(required);
         // The baseline is recorded only while in use.
-        wanted.retain(|feature| !feature.is_baseline());
-        let dropped: Vec<_> = current
-            .known()
-            .filter(|feature| !feature.is_derived() && !wanted.contains(feature))
-            .collect();
-        // One step, since a feature and the one it requires can be dropped together.
-        current.without(&dropped)?.with(&wanted)
+        enable.retain(|feature| !feature.is_baseline());
+        current.without(&self.disable)?.with(&enable)
     }
 }
 
@@ -407,97 +296,94 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    fn set(edition: &str, extras: &[&str]) -> FeatureSet {
-        FeatureChange::parse(Some(edition), extras, &[] as &[&str])
+    fn set(edition: Option<&str>, extras: &[&str]) -> FeatureSet {
+        FeatureChange::parse(edition, extras, &[] as &[&str])
             .unwrap()
             .apply(FeatureSet::default())
             .unwrap()
     }
 
-    fn shown(set: FeatureSet) -> TableFeatures {
-        TableFeatures::new(set, ConcreteFileVersion::V2_2)
-    }
-
     #[rstest]
-    #[case::oldest(ConcreteFileVersion::V2_0, "1", "1.0")]
-    #[case::newer_files(ConcreteFileVersion::V2_1, "6", "6.0")]
-    #[case::newest_files(ConcreteFileVersion::V2_2, "6", "6.0")]
-    fn test_file_version_tells_editions_with_the_same_features_apart(
-        #[case] file_version: ConcreteFileVersion,
-        #[case] edition: &str,
-        #[case] min_lance: &str,
-    ) {
-        let features = TableFeatures::new(FeatureSet::default(), file_version);
-        assert_eq!(features.to_string(), edition);
-        assert_eq!(features.min_lance_version().as_deref(), Some(min_lance));
-    }
-
-    #[rstest]
-    #[case::empty("12", &[], "12", Some("12.0"))]
-    #[case::newer("15", &[], "15", Some("15.0"))]
-    #[case::extra("15", &["stable_row_ids"], "15 +stable_row_ids", Some("15.0"))]
-    #[case::newer_extra("12", &["pinned_features"], "12 +pinned_features", Some("17.0"))]
+    #[case::empty(None, &[], "no edition", Some("1.0"))]
+    #[case::edition(Some("17"), &[], "17", Some("17.0"))]
+    #[case::extra(Some("17"), &["stable_row_ids"], "17 +stable_row_ids", Some("17.0"))]
     #[case::stable_row_ids(
-        "12",
+        None,
         &["stable_row_ids"],
-        "12 +stable_row_ids +row_addr_indices",
+        "no edition +stable_row_ids +row_addr_indices",
         Some("15.0")
     )]
-    #[case::partial("12", &["inline_deletions"], "12 +inline_deletions", Some("15.0"))]
-    fn test_display_is_relative_to_nearest_edition(
-        #[case] edition: &str,
+    #[case::pins(
+        None,
+        &["inline_deletions"],
+        "no edition +inline_deletions +pinned_features",
+        Some("17.0")
+    )]
+    #[case::kept_by_older_writers(
+        None,
+        &["mixed_data_file_versions"],
+        "no edition +mixed_data_file_versions",
+        Some("12.0")
+    )]
+    fn test_display_is_relative_to_the_edition(
+        #[case] edition: Option<&str>,
         #[case] extras: &[&str],
         #[case] display: &str,
         #[case] min_lance: Option<&str>,
     ) {
-        let features = shown(set(edition, extras));
+        let features = set(edition, extras);
         assert_eq!(features.to_string(), display);
         assert_eq!(features.min_lance_version().as_deref(), min_lance);
     }
 
     #[test]
     fn test_unknown_bits_are_shown_and_have_no_minimum_version() {
-        let features = shown(FeatureSet {
+        let features = FeatureSet {
             reader: 0,
             writer: 1 << 40,
-        });
-        assert_eq!(features.to_string(), "6 +unknown bit 40");
+        };
+        assert_eq!(features.to_string(), "no edition +unknown bit 40");
         assert_eq!(features.min_lance_version(), None);
     }
 
-    /// No edition may need a newer release than it says, except through a
-    /// baseline feature, which only counts once a table uses it.
+    /// Without the pin, one write from an older release could undo the edition.
     #[test]
-    fn test_editions_need_no_more_than_their_minimum_version() {
+    fn test_editions_are_pinned_and_name_their_minimum_version() {
         for edition in Edition::ALL {
-            for feature in edition.features().filter(|f| !f.is_baseline()) {
-                assert!(
-                    feature.min_lance_major().unwrap() <= edition.min_lance_major,
-                    "edition {} includes {}",
-                    edition.name,
-                    feature.name()
-                );
+            assert!(edition.features.contains(&Feature::PinnedFeatures));
+            assert_eq!(
+                set(Some(edition.name), &[]).min_lance_version(),
+                Some(format!("{}.0", edition.name))
+            );
+            for feature in edition.features {
                 assert_ne!(feature.enable_rule(), EnableRule::NotSelectable);
             }
         }
     }
 
+    /// Someone whose older clients never write can leave the pin out.
     #[test]
-    fn test_moving_editions_keeps_added_features() {
-        let to = |edition| FeatureChange::parse(Some(edition), &[] as &[&str], &[] as &[&str]);
-        let newer = to("15").unwrap().apply(set("12", &["stable_row_ids"]));
-        assert_eq!(shown(newer.unwrap()).to_string(), "15 +stable_row_ids");
-        let older = to("12").unwrap().apply(set("15", &["stable_row_ids"]));
-        assert_eq!(
-            shown(older.unwrap()).to_string(),
-            "12 +stable_row_ids +row_addr_indices"
-        );
-        // An added feature keeps what it requires.
-        let covering = set("12", &["independent_covering_fields"]);
-        let oldest = to("1").unwrap().apply(covering).unwrap();
-        assert!(oldest.is_enabled(Feature::IndependentCoveringFields));
-        assert!(oldest.is_enabled(Feature::CoveredIndexMetadata));
-        assert!(!oldest.is_enabled(Feature::MixedDataFileVersions));
+    fn test_pin_can_be_left_out_of_a_single_feature() {
+        let none: &[&str] = &[];
+        let unpinned =
+            FeatureChange::parse(None, &["inline_deletions"], &["pinned_features"]).unwrap();
+        let features = unpinned.apply(FeatureSet::default()).unwrap();
+        assert_eq!(features.to_string(), "no edition +inline_deletions");
+        // An operation that uses the feature at once does not pin either.
+        let used = FeatureChange::enabling([Feature::InlineDeletions]);
+        assert_eq!(used.apply(FeatureSet::default()).unwrap(), features);
+
+        let edition = FeatureChange::parse(Some("17"), none, &["pinned_features"]).unwrap();
+        let error = edition.apply(FeatureSet::default()).unwrap_err();
+        assert!(error.to_string().contains("part of edition 17"), "{error}");
+    }
+
+    #[test]
+    fn test_moving_to_an_edition_keeps_added_features() {
+        let none: &[&str] = &[];
+        let change = FeatureChange::parse(Some("17"), none, none).unwrap();
+        let moved = change.apply(set(None, &["stable_row_ids"])).unwrap();
+        assert_eq!(moved.to_string(), "17 +stable_row_ids");
     }
 
     /// Tables from before editions can have stable row IDs without `row_addr_indices`.
@@ -506,15 +392,14 @@ mod tests {
         let old = FeatureSet::default()
             .with(&[Feature::StableRowIds])
             .unwrap();
-        let change = FeatureChange::parse(Some("12"), &[] as &[&str], &[] as &[&str]).unwrap();
-        let moved = change.apply(old).unwrap();
-        assert!(!moved.is_enabled(Feature::RowAddrIndices));
-        assert_eq!(shown(moved).to_string(), "12 +stable_row_ids");
+        let change = FeatureChange::enabling([Feature::StableRowIds]);
+        assert_eq!(change.apply(old).unwrap(), old);
     }
 
     #[test]
     fn test_a_required_feature_cannot_be_disabled() {
-        let covering = set("1", &["independent_covering_fields"]);
+        let covering = set(None, &["independent_covering_fields"]);
+        assert!(covering.is_enabled(Feature::CoveredIndexMetadata));
         let change =
             FeatureChange::parse(None, &[] as &[&str], &["covered_index_metadata"]).unwrap();
         let error = change.apply(covering).unwrap_err();
@@ -528,10 +413,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::baseline("12", "deletion_files", "part of every table")]
-    #[case::in_edition("15", "inline_deletions", "part of edition 15")]
+    #[case::baseline(None, "deletion_files", "part of every table")]
+    #[case::in_edition(Some("17"), "inline_deletions", "part of edition 17")]
     fn test_features_of_the_edition_cannot_be_disabled(
-        #[case] edition: &str,
+        #[case] edition: Option<&str>,
         #[case] feature: &str,
         #[case] message: &str,
     ) {
@@ -561,7 +446,7 @@ mod tests {
     fn feature_reference_matches_the_registry() {
         let page = include_str!("../../../../docs/src/format/features.md");
         for feature in Feature::KNOWN {
-            let edition = Edition::ALL.iter().find(|e| e.adds.contains(feature));
+            let edition = Edition::including(&[*feature]);
             let enable = match feature.enable_rule() {
                 _ if feature.is_baseline() => "always",
                 EnableRule::Metadata => "yes",

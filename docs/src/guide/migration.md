@@ -33,9 +33,9 @@ increments the shared major version number.
     ds.update_features(enable=["mixed_data_file_versions"])
     ```
 
-    New tables get edition 12, which has `mixed_data_file_versions` and
-    `covered_index_metadata`. Versions of Lance before 12.0 cannot open them. Create
-    a table with `edition="1"` or `edition="6"` to keep older versions working.
+    New tables get no edition and only the features you ask for. If all your clients use
+    Lance 17 or later, create them with `edition="17"`, which has every feature above except
+    `decimal32_and_decimal64`.
 
     A table that has `lance.deletions.inline_max_bytes` or `lance.row_lineage.spill`
     set but has not used it yet now ignores the setting without an error. Set it again,

@@ -18,13 +18,13 @@ mod edition;
 mod feature;
 mod usage;
 
-pub use edition::{Edition, FeatureChange, TableFeatures};
+pub use edition::{Edition, FeatureChange};
 pub use feature::{
     DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags, how_to_enable,
 };
 pub(crate) use usage::{
-    apply_feature_change, change_default_file_version, enable_features_already_in_use,
-    ensure_features_enabled,
+    apply_feature_change, enable_features_already_in_use, ensure_features_enabled,
+    raise_default_file_version,
 };
 pub use usage::{changes_table, is_feature_in_use, validate_feature_change};
 #[cfg(any(test, feature = "test-util"))]

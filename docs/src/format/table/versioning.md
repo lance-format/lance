@@ -17,16 +17,16 @@ these rules:
 - Only an explicit request enables or disables a feature. All other commits, including restores,
   keep the flags of the version they replace.
 - A clone starts with the flags of its source.
-- `FLAG_DELETION_FILES`, `FLAG_TABLE_CONFIG` and `FLAG_BASE_PATHS` belong to edition 1, the
-  baseline, so they are enabled in every table. A writer sets their flags in every version that
-  uses them, and clears them in the others.
+- `FLAG_DELETION_FILES`, `FLAG_TABLE_CONFIG` and `FLAG_BASE_PATHS` are enabled in
+  every table. A writer sets their flags in every version that uses them, and clears them in the
+  others.
 - Older writers could use a feature without setting its flag. If a table already uses a feature
   whose flag is missing, the next commit sets the flag.
 - A feature may only be disabled when no data that the table keeps depends on it.
 
 Writers that predate these rules recompute the flags from the content of the table. They can
-drop a flag of a feature that is enabled but unused. A table with `FLAG_PINNED_FEATURES` refuses
-such writers.
+drop a flag of a feature that is enabled but unused. `FLAG_PINNED_FEATURES` makes them refuse the
+table instead.
 
 [Table Features](../features.md) lists the editions, and how each feature is enabled and disabled.
 

@@ -984,8 +984,8 @@ public class Dataset implements Closeable {
   private native void nativeMigrateToStableRowIds();
 
   /**
-   * The features this version of the dataset has enabled, relative to the nearest edition, such as
-   * {@code 15 +stable_row_ids}.
+   * The features this version of the dataset has enabled, relative to its edition, such as
+   * {@code 17 +stable_row_ids}.
    */
   public String getFeatures() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
@@ -997,22 +997,24 @@ public class Dataset implements Closeable {
   private native String nativeGetFeatures();
 
   /**
-   * Move the dataset to another edition, or enable and disable features.
+   * Move the dataset to an edition, or enable and disable features.
    *
    * <p>This makes at most one commit, and none if there is nothing to change. It updates this
-   * dataset handle. Existing data files do not change. Moving to an edition also changes the version
-   * of new data files, unless the dataset already writes a newer one.
+   * dataset handle. Existing data files do not change. Moving to an edition also raises the version
+   * of new data files.
    *
    * <p>Enabling a feature can stop older versions of Lance from reading or writing the dataset.
    * Upgrade every client before calling this.
    *
    * <pre>{@code
    * dataset.updateFeatures(
-   *     Optional.of("15"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+   *     Optional.of("17"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
    * }</pre>
    *
    * @param edition the edition to move to. Extra features that the dataset has enabled are kept
-   * @param enable names of features to enable. Features they depend on are enabled too
+   * @param enable names of features to enable. Features they depend on are enabled too. So
+   *     is {@code pinned_features}, if versions of Lance before 17 would drop one of them, unless
+   *     you disable it in the same call
    * @param disable names of features to disable. This fails if a feature is still in use, is part
    *     of the edition, or can never be disabled
    */
