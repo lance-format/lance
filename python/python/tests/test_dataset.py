@@ -5,6 +5,7 @@ import base64
 import contextlib
 import copy
 import importlib
+import itertools
 import json
 import os
 import pickle
@@ -17096,6 +17097,105 @@ def test_write_python_values_keeps_fractions(tmp_path, source, whole, fraction, 
     assert lance.dataset(tmp_path).to_table()["x"].combine_chunks() == expected
 
 
+def _scalar_array(value):
+    array = np.empty((), dtype=object)
+    array[()] = value
+    return array
+
+
+@pytest.mark.parametrize(
+    "value,dtype",
+    [
+        (np.array(1.5), pa.int64()),
+        (np.array(1.5, dtype=np.float32), pa.int8()),
+        (_scalar_array(Decimal("1.5")), pa.int64()),
+        (_scalar_array(np.array(1.5)), pa.int64()),
+        ([np.array(1.5)], pa.list_(pa.int64())),
+        ({"a": np.array(1.5)}, pa.struct([("a", pa.int64())])),
+        ({"k": np.array(1.5)}, pa.map_(pa.string(), pa.int64())),
+        ([("a", 1.5), ("a", 2)], pa.struct([("a", pa.int64())])),
+        ({b"a": 1.5}, pa.struct([("a", pa.int64())])),
+        ([(b"a", 1.5)], pa.struct([("a", pa.int64())])),
+    ],
+)
+@pytest.mark.parametrize("source", ["rows", "columns", "iterator", "pandas"])
+def test_write_wrapped_values_keeps_fractions(tmp_path, source, value, dtype):
+    schema = pa.schema([("x", dtype)])
+    data = {
+        "rows": [{"x": value}],
+        "columns": {"x": [value]},
+        "iterator": {"x": iter([value])},
+        "pandas": pd.DataFrame({"x": pd.Series([value], dtype=object)}),
+    }[source]
+    with pytest.raises(ValueError, match="1.5.*drop the fraction"):
+        lance.write_dataset(data, tmp_path, schema=schema)
+    assert not (tmp_path / "_versions").exists()
+
+
+def test_write_whole_wrapped_values(tmp_path):
+    schema = pa.schema([("x", pa.int64()), ("s", pa.struct([("a", pa.int64())]))])
+    # Arrow stores the first of two pairs with one name, so 1.5 is not used.
+    columns = {
+        "x": iter([np.array(2.0), _scalar_array(Decimal(3)), None]),
+        "s": (row for row in [[("a", 4.0), ("a", 1.5)], [("a", 5)], None]),
+        # A column that the schema leaves out is not read.
+        "unused": itertools.count(),
+    }
+    ds = lance.write_dataset(columns, tmp_path, schema=schema)
+    assert ds.to_table().to_pydict() == {
+        "x": [2, 3, None],
+        "s": [{"a": 4}, {"a": 5}, None],
+    }
+
+
+@pytest.mark.parametrize(
+    "names,field",
+    [
+        (["x"], "x"),
+        ([None], "__index_level_0__"),
+        (["x", "other"], "x"),
+        ([None, None], "__index_level_0__"),
+    ],
+)
+def test_write_pandas_index_keeps_fractions(tmp_path, names, field):
+    schema = pa.schema([(field, pa.int64()), ("y", pa.int64())])
+
+    def frame(value):
+        levels = [pd.Index([value], dtype=object), [7]][: len(names)]
+        index = pd.MultiIndex.from_arrays(levels) if len(names) > 1 else levels[0]
+        return pd.DataFrame({"y": [1]}, index=index.set_names(names))
+
+    ds = lance.write_dataset(frame(Decimal(2)), tmp_path, schema=schema)
+    assert ds.to_table().to_pylist() == [{field: 2, "y": 1}]
+    with pytest.raises(ValueError, match="1.5.*drop the fraction"):
+        lance.write_dataset(
+            frame(Decimal("1.5")), tmp_path, schema=schema, mode="append"
+        )
+    assert lance.dataset(tmp_path).count_rows() == 1
+
+
+def test_write_typed_columns_uses_arrow_cast(tmp_path, monkeypatch):
+    schema = pa.schema([("x", pa.int64())])
+    checked = []
+    monkeypatch.setattr(
+        "lance.types._check_whole_numbers", lambda *args: checked.append(args)
+    )
+    for dtype, wrap in [
+        ("float16", np.asarray),
+        ("float32", np.asarray),
+        ("float64", np.asarray),
+        ("float64", pd.Series),
+        ("float64", pd.Index),
+    ]:
+        whole = {"x": wrap(np.array([1, 2], dtype=dtype))}
+        ds = lance.write_dataset(whole, tmp_path, schema=schema, mode="overwrite")
+        assert ds.to_table()["x"].to_pylist() == [1, 2]
+        fraction = {"x": wrap(np.array([1.5], dtype=dtype))}
+        with pytest.raises(pa.ArrowInvalid, match="truncated"):
+            lance.write_dataset(fraction, tmp_path, schema=schema, mode="append")
+    assert checked == []
+
+
 def test_merge_insert_rows_keep_fractions(tmp_path):
     schema = pa.schema([("id", pa.int64()), ("score", pa.int32())])
     ds = lance.write_dataset(pa.table({"id": [1], "score": [7]}, schema), tmp_path)
@@ -17105,6 +17205,10 @@ def test_merge_insert_rows_keep_fractions(tmp_path):
     # The key 1.5 must not update the row with id 1.
     with pytest.raises(ValueError, match="1.5.*id.*int64"):
         merge.execute([{"id": 1.5, "score": 8}], schema=schema)
+    with pytest.raises(ValueError, match="1.5.*id.*int64"):
+        merge.execute([{"id": np.array(1.5), "score": 8}], schema=schema)
+    with pytest.raises(ValueError, match="1.5.*id.*int64"):
+        merge.execute({"id": iter([1.5]), "score": iter([8])}, schema=schema)
     assert lance.dataset(tmp_path).to_table().to_pylist() == [{"id": 1, "score": 7}]
 
 
