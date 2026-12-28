@@ -66,8 +66,9 @@ pub trait JNIEnvExt {
     /// Get `Option<f32>` from Java `Optional<Float>`.
     fn get_f32_opt(&mut self, obj: &JObject) -> Result<Option<f32>>;
 
-    /// Get `Option<&[u8]>` from Java `Optional<ByteBuffer>`.
-    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<&[u8]>>;
+    /// Get `Option<Vec<u8>>` from the remaining `[position..limit)` slice of a Java
+    /// `Optional<ByteBuffer>` (direct or heap) without mutating the buffer's position.
+    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<Vec<u8>>>;
 
     /// Get `Option<Vec<T>>` from Java `Optional<List<T>>`.
     fn get_list_opt<T, F>(&mut self, obj: &JObject, f: F) -> Result<Option<Vec<T>>>
@@ -292,13 +293,61 @@ impl JNIEnvExt for JNIEnv<'_> {
         })
     }
 
-    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<&[u8]>> {
+    fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<Vec<u8>>> {
         self.get_optional(obj, |env, java_byte_buffer_obj| {
-            let j_byte_buffer = JByteBuffer::from(java_byte_buffer_obj);
-            let raw_data = env.get_direct_buffer_address(&j_byte_buffer)?;
-            let capacity = env.get_direct_buffer_capacity(&j_byte_buffer)?;
-            let data = unsafe { slice::from_raw_parts(raw_data, capacity) };
-            Ok(data)
+            let pos = env
+                .call_method(&java_byte_buffer_obj, "position", "()I", &[])?
+                .i()?;
+            let limit = env
+                .call_method(&java_byte_buffer_obj, "limit", "()I", &[])?
+                .i()?;
+            if pos < 0 || limit < pos {
+                return Err(Error::input_error(format!(
+                    "Invalid ByteBuffer bounds: position={pos}, limit={limit}"
+                )));
+            }
+            let len = (limit - pos) as usize;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+
+            let is_direct = env
+                .call_method(&java_byte_buffer_obj, "isDirect", "()Z", &[])?
+                .z()?;
+            if is_direct {
+                let j_byte_buffer = JByteBuffer::from(java_byte_buffer_obj);
+                let raw_data = env.get_direct_buffer_address(&j_byte_buffer)?;
+                let capacity = env.get_direct_buffer_capacity(&j_byte_buffer)?;
+                let end = (pos as usize)
+                    .checked_add(len)
+                    .filter(|&end| end <= capacity)
+                    .ok_or_else(|| {
+                        Error::input_error(format!(
+                            "Direct ByteBuffer slice [{pos}..{limit}) exceeds capacity {capacity}"
+                        ))
+                    })?;
+                let data = unsafe { slice::from_raw_parts(raw_data, capacity) };
+                return Ok(data[pos as usize..end].to_vec());
+            }
+
+            // Non-direct ByteBuffer (heap or read-only heap view): duplicate before reading so
+            // the caller's buffer position and mark remain untouched.
+            let duplicate = env
+                .call_method(
+                    &java_byte_buffer_obj,
+                    "duplicate",
+                    "()Ljava/nio/ByteBuffer;",
+                    &[],
+                )?
+                .l()?;
+            let byte_array = env.new_byte_array(len as i32)?;
+            env.call_method(
+                &duplicate,
+                "get",
+                "([B)Ljava/nio/ByteBuffer;",
+                &[JValue::Object(&byte_array)],
+            )?;
+            Ok(env.convert_byte_array(byte_array)?)
         })
     }
 

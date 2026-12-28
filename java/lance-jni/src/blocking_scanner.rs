@@ -478,7 +478,7 @@ pub(crate) fn build_scanner_with_options<'a>(
 
     let substrait_opt = env.get_bytes_opt(&options.substrait_filter_obj)?;
     if let Some(substrait) = substrait_opt {
-        block_on(async { scanner.filter_substrait(substrait) })?;
+        block_on(async { scanner.filter_substrait(&substrait) })?;
     }
 
     let filter_opt = env.get_string_opt(&options.filter_obj)?;

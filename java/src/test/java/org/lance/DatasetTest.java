@@ -1023,8 +1023,65 @@ public class DatasetTest {
             // When reading from the serialized manifest, it shouldn't know about the second dataset
             ReadOptions readOptions =
                 new ReadOptions.Builder().setSerializedManifest(manifestBuffer).build();
-            Dataset dataset1Manifest = Dataset.open(allocator, datasetPath.toString(), readOptions);
-            assertEquals(1, dataset1Manifest.version());
+            try (Dataset dataset1Manifest =
+                Dataset.open(allocator, datasetPath.toString(), readOptions)) {
+              assertEquals(1, dataset1Manifest.version());
+            }
+
+            byte[] manifestBytes = new byte[manifestBuffer.remaining()];
+            manifestBuffer.duplicate().get(manifestBytes);
+
+            // 1. Direct ByteBuffer with non-zero position and trailing capacity padding
+            ByteBuffer paddedDirect = ByteBuffer.allocateDirect(manifestBytes.length + 24);
+            for (int i = 0; i < paddedDirect.capacity(); i++) {
+              paddedDirect.put(i, (byte) 0x7F);
+            }
+            paddedDirect.position(8);
+            paddedDirect.put(manifestBytes);
+            paddedDirect.position(8);
+            paddedDirect.limit(8 + manifestBytes.length);
+            ReadOptions paddedDirectOpts =
+                new ReadOptions.Builder().setSerializedManifest(paddedDirect).build();
+            try (Dataset dsDirect1 =
+                    Dataset.open(allocator, datasetPath.toString(), paddedDirectOpts);
+                Dataset dsDirect2 =
+                    Dataset.open(allocator, datasetPath.toString(), paddedDirectOpts);
+                Dataset dsDirectSlice =
+                    Dataset.open(
+                        allocator,
+                        datasetPath.toString(),
+                        new ReadOptions.Builder()
+                            .setSerializedManifest(paddedDirect.slice())
+                            .build())) {
+              assertEquals(1, dsDirect1.version());
+              assertEquals(1, dsDirect2.version());
+              assertEquals(1, dsDirectSlice.version());
+              assertEquals(8, paddedDirect.position());
+              assertEquals(8 + manifestBytes.length, paddedDirect.limit());
+            }
+
+            // 2. Heap ByteBuffer (offset slice + read-only view) without mutating position
+            byte[] paddedHeapArray = new byte[manifestBytes.length + 20];
+            Arrays.fill(paddedHeapArray, (byte) 0x7F);
+            System.arraycopy(manifestBytes, 0, paddedHeapArray, 6, manifestBytes.length);
+            ByteBuffer heapSlice = ByteBuffer.wrap(paddedHeapArray, 6, manifestBytes.length);
+            ReadOptions heapOpts =
+                new ReadOptions.Builder().setSerializedManifest(heapSlice).build();
+            try (Dataset dsHeap1 = Dataset.open(allocator, datasetPath.toString(), heapOpts);
+                Dataset dsHeap2 = Dataset.open(allocator, datasetPath.toString(), heapOpts);
+                Dataset dsReadOnly =
+                    Dataset.open(
+                        allocator,
+                        datasetPath.toString(),
+                        new ReadOptions.Builder()
+                            .setSerializedManifest(heapSlice.asReadOnlyBuffer())
+                            .build())) {
+              assertEquals(1, dsHeap1.version());
+              assertEquals(1, dsHeap2.version());
+              assertEquals(1, dsReadOnly.version());
+              assertEquals(6, heapSlice.position());
+              assertEquals(6 + manifestBytes.length, heapSlice.limit());
+            }
           }
         }
       }

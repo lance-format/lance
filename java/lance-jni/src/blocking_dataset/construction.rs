@@ -856,7 +856,7 @@ fn inner_open_native<'local>(
         metadata_cache_size_bytes,
         storage_options,
         base_store_params,
-        serialized_manifest,
+        serialized_manifest.as_deref(),
         storage_options_provider_arc,
         session,
         namespace,
