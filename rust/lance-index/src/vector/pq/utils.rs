@@ -35,19 +35,21 @@ where
 
     let sub_vector_length = dim / m;
     let capacity = num_rows * sub_vector_length;
-    let mut subarrays = vec![Vec::with_capacity(capacity); m];
+    // Cloning an empty Vec would lose the reservation on all but one output.
+    let mut subarrays: Vec<_> = (0..m).map(|_| Vec::with_capacity(capacity)).collect();
 
-    fsl.values()
-        .as_primitive::<T>()
-        .values()
-        .chunks(dim)
-        .take(num_rows)
-        .for_each(|vec| {
-            for i in 0..m {
-                subarrays[i]
-                    .extend_from_slice(&vec[i * sub_vector_length..(i + 1) * sub_vector_length]);
+    // Write several rows to one output at a time without repeatedly scanning
+    // the entire matrix. A tile of 32 rows takes 96 KiB for 768-dimensional f32 vectors.
+    const TILE_ROWS: usize = 32;
+    let values = fsl.values().as_primitive::<T>().values();
+    for tile in values[..num_rows * dim].chunks(dim.saturating_mul(TILE_ROWS)) {
+        for (i, output) in subarrays.iter_mut().enumerate() {
+            let start = i * sub_vector_length;
+            for row in tile.chunks_exact(dim) {
+                output.extend_from_slice(&row[start..start + sub_vector_length]);
             }
-        });
+        }
+    }
     Ok(subarrays.into_iter().map(Into::into).collect())
 }
 
@@ -166,11 +168,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::all_rows(10)]
-    #[case::sampled_rows(4)]
+    #[case::all_rows(70)]
+    #[case::sampled_rows(65)]
+    #[case::full_tiles(64)]
+    #[case::empty(0)]
     fn test_extract_subvector_matches_divide_to_subvectors(#[case] num_rows: usize) {
-        let values = Float32Array::from_iter((0..320).map(|v| v as f32));
-        let mat = FixedSizeListArray::try_new_from_values(values, 32).unwrap();
+        let values = Float32Array::from_iter((0..72 * 32).map(|v| v as f32));
+        let mat = FixedSizeListArray::try_new_from_values(values, 32)
+            .unwrap()
+            .slice(1, 70);
         let all = divide_to_subvectors::<Float32Type>(&mat, 4, num_rows).unwrap();
         for (sub_idx, expected) in all.iter().enumerate() {
             let single = extract_subvector::<Float32Type>(&mat, 4, sub_idx, num_rows).unwrap();
