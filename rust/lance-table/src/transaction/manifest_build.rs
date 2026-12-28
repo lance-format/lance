@@ -489,43 +489,6 @@ impl Transaction {
         Ok(version.map(DataStorageFormat::new).unwrap_or_default())
     }
 
-    /// Refuse a restore when the target or the current version has a MemWAL.
-    ///
-    /// A restore rolls back the base table and the MemWAL index but not shard
-    /// state (SSTables, WAL entries, MemTables), so the result matches no
-    /// point in time. Returns [`Error::NotSupported`].
-    async fn refuse_mem_wal_restore(
-        storage: &Storage,
-        commit_handler: &dyn CommitHandler,
-        base_path: &Path,
-        version: u64,
-        target_indices: &[IndexMetadata],
-        current_manifest: &Manifest,
-    ) -> Result<()> {
-        let has_mem_wal =
-            |indices: &[IndexMetadata]| indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME);
-        let holder = if has_mem_wal(target_indices) {
-            Some("target")
-        } else if current_manifest.index_section.is_some() {
-            let location = commit_handler
-                .resolve_version_location(base_path, current_manifest.version, storage)
-                .await?;
-            let current_indices =
-                read_manifest_indexes(storage, &location, current_manifest).await?;
-            has_mem_wal(&current_indices).then_some("current")
-        } else {
-            None
-        };
-        match holder {
-            Some(holder) => Err(Error::not_supported(format!(
-                "Cannot restore version {version}: the {holder} version (current is {}) has a \
-                 MemWAL, and restore cannot roll back MemWAL shard state",
-                current_manifest.version
-            ))),
-            None => Ok(()),
-        }
-    }
-
     pub async fn restore_old_manifest(
         storage: &Storage,
         commit_handler: &dyn CommitHandler,
@@ -561,26 +524,42 @@ impl Transaction {
         storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
-        (mut manifest, indices): (Manifest, Vec<IndexMetadata>),
+        (manifest, indices): (Manifest, Vec<IndexMetadata>),
         config: &ManifestBuildConfig,
         tx_path: &str,
         current_manifest: &Manifest,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
-        let version = manifest.version;
-        // Restore dispatches separately from the prepared build path, and it
-        // has no use for a definitions list: ignoring one silently would lose
-        // the caller's input.
+        Self::validate_restore_source(&manifest, &indices, current_manifest, config)?;
+        let current_indices = if current_manifest.index_section.is_some() {
+            let location = commit_handler
+                .resolve_version_location(base_path, current_manifest.version, storage)
+                .await?;
+            read_manifest_indexes(storage, &location, current_manifest).await?
+        } else {
+            Vec::new()
+        };
+        Self::validate_restore_parent(&manifest, current_manifest, &current_indices)?;
+        let restored = Self::prepare_restore(manifest, current_manifest, config, tx_path)?;
+        Ok((restored, indices))
+    }
+
+    // Reject the source before fetching any indices from the current version.
+    fn validate_restore_source(
+        target_manifest: &Manifest,
+        target_indices: &[IndexMetadata],
+        current_manifest: &Manifest,
+        config: &ManifestBuildConfig,
+    ) -> Result<()> {
+        let version = target_manifest.version;
         if config.clustering_definitions().is_some() {
             return Err(Error::invalid_input(
                 "a complete clustering definitions list can only be committed with UpdateConfig",
             ));
         }
-        // This read bypasses Dataset's feature gates. Refuse unsupported target
-        // manifests before apply_feature_flags can clear their unknown bits and
-        // republish the referenced files as legacy-compatible.
-        ensure_can_read_manifest(&manifest)?;
-        ensure_can_write_manifest(&manifest)?;
-        if let Some(target) = manifest.table_uuid
+        // Check the original flags before rebuilding the manifest can clear unknown bits.
+        ensure_can_read_manifest(target_manifest)?;
+        ensure_can_write_manifest(target_manifest)?;
+        if let Some(target) = target_manifest.table_uuid
             && current_manifest.table_uuid != Some(target)
         {
             return Err(Error::invalid_input(format!(
@@ -588,61 +567,76 @@ impl Transaction {
                 current_manifest.table_uuid
             )));
         }
-        manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
-        manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        validate_flags(&manifest, &indices)?;
-        Self::refuse_mem_wal_restore(
-            storage,
-            commit_handler,
-            base_path,
-            version,
-            &indices,
-            current_manifest,
-        )
-        .await?;
-        manifest.max_fragment_id = manifest
-            .max_fragment_id
-            .max(current_manifest.max_fragment_id);
-        if current_manifest.uses_non_reusable_field_ids() {
-            // Before activation, different fields could share an ID across versions.
-            // Keeping today's high-water mark cannot prevent restoring such a collision.
-            let Some(restored_max_field_id) = manifest.max_allocated_field_id else {
-                return Err(Error::invalid_input(format!(
-                    "Cannot restore version {version}: non-reusable field IDs were activated after that version"
-                )));
-            };
-            manifest.max_allocated_field_id =
-                Some(restored_max_field_id.max(current_manifest.max_field_id()));
-            manifest.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        validate_flags(target_manifest, target_indices)?;
+
+        Self::refuse_mem_wal_restore(version, current_manifest.version, target_indices, "target")
+    }
+
+    // A restore rolls back the base table and the index, but cannot roll back
+    // the MemWAL shard state (SSTables, WAL entries, MemTables).
+    fn refuse_mem_wal_restore(
+        version: u64,
+        current_version: u64,
+        indices: &[IndexMetadata],
+        holder: &str,
+    ) -> Result<()> {
+        if indices.iter().any(|index| index.name == MEM_WAL_INDEX_NAME) {
+            return Err(Error::not_supported(format!(
+                "Cannot restore version {version}: the {holder} version (current is {current_version}) has a \
+                 MemWAL, and restore cannot roll back MemWAL shard state"
+            )));
         }
-        // Row ids are a high-water mark like fragment ids: rewinding hands old ids to new rows.
-        manifest.next_row_id = manifest.next_row_id.max(current_manifest.next_row_id);
-        // So are clustering ids: rewinding would hand an old id to a new definition
-        // while objects on other versions still mean the old one by it. The
-        // definitions themselves are the target's: a restore brings back that
-        // snapshot's definitions, specs, fragments and index segments as they
-        // were. A detached restore can use a handle older than the target,
-        // so neither counter alone necessarily covers the other's history.
-        // Keep their maximum; a mark above every present definition is the
-        // normal state after a restore and is never read as a selection.
-        manifest.max_clustering_id = manifest
-            .max_clustering_id
-            .max(current_manifest.max_clustering_id);
-        // A restore republishes objects that already existed, so their labels
-        // are not new writes: an old label may outlive its definition and must
-        // not make the restore fail.
-        // Turning stable row ids off would revert `_rowid` to row addresses, whose
-        // namespace overlaps the ids this table has already handed out.
-        if current_manifest.uses_stable_row_ids() && !manifest.uses_stable_row_ids() {
+        Ok(())
+    }
+
+    fn validate_restore_parent(
+        target: &Manifest,
+        current: &Manifest,
+        current_indices: &[IndexMetadata],
+    ) -> Result<()> {
+        let version = target.version;
+        Self::refuse_mem_wal_restore(version, current.version, current_indices, "current")?;
+        // Before activation, different fields could share an ID across versions.
+        if current.uses_non_reusable_field_ids() && !target.uses_non_reusable_field_ids() {
+            return Err(Error::invalid_input(format!(
+                "Cannot restore version {version}: non-reusable field IDs were activated after that version"
+            )));
+        }
+        // Reverting to row addresses could collide with stable IDs already handed out.
+        if current.uses_stable_row_ids() && !target.uses_stable_row_ids() {
             return Err(Error::invalid_input(format!(
                 "Cannot restore version {version}: stable row ids were enabled \
                  after it, and turning them back off would let row addresses \
                  collide with ids this table has already used"
             )));
         }
-        manifest.table_uuid = current_manifest.table_uuid;
-        inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
-        Ok((manifest, indices))
+        Ok(())
+    }
+
+    /// Apply the current version's invariants to a validated snapshot. A detached
+    /// restore can select a newer snapshot, so either side can own the higher ID.
+    fn prepare_restore(
+        mut target: Manifest,
+        current: &Manifest,
+        config: &ManifestBuildConfig,
+        tx_path: &str,
+    ) -> Result<Manifest> {
+        if current.uses_non_reusable_field_ids() {
+            target.max_allocated_field_id = target
+                .max_allocated_field_id
+                .max(current.max_allocated_field_id);
+            target.writer_feature_flags |= FLAG_NON_REUSABLE_FIELD_IDS;
+        }
+        // Keep the target's definitions and labels, including labels whose
+        // definition has since been dropped. Only the counters move forward.
+        target.max_fragment_id = target.max_fragment_id.max(current.max_fragment_id);
+        target.next_row_id = target.next_row_id.max(current.next_row_id);
+        target.max_clustering_id = target.max_clustering_id.max(current.max_clustering_id);
+        target.table_uuid = current.table_uuid;
+        inherit_sticky_feature_flags(&mut target, current)?;
+        target.set_timestamp(config.timestamp_nanos().unwrap_or(0));
+        target.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
+        Ok(target)
     }
 
     /// Every non-system logical index, mapped to what determines its coverage.
