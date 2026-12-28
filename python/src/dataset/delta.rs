@@ -107,6 +107,19 @@ impl DatasetDelta {
     fn get_deleted_row_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         read_rows(py, self.inner.get_deleted_row_ids())
     }
+
+    /// Get the deleted rows as of begin_version (exclusive) as a stream reader.
+    ///
+    /// Requires stable row ids and a retained begin version.
+    #[pyo3(signature = (columns=None))]
+    fn get_deleted_rows<'py>(
+        &self,
+        py: Python<'py>,
+        columns: Option<Vec<String>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let options = delta_scan_options(columns);
+        read_rows(py, self.inner.get_deleted_rows_with_options(&options))
+    }
 }
 
 #[pyclass(

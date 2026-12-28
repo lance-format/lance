@@ -20,6 +20,7 @@ use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::joins::SortMergeJoinExec;
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion_functions::core::expr_ext::FieldAccessor;
@@ -405,7 +406,7 @@ pub struct DeltaScanOptions {
 }
 
 impl DeltaScanOptions {
-    /// Select user columns from the end snapshot in the requested order.
+    /// Select user columns from the snapshot this reader reads, in the requested order.
     /// Exact top-level names take precedence over interpreted field paths.
     /// An empty selection returns only `_rowid`, `_row_created_at_version`,
     /// and `_row_last_updated_at_version`.
@@ -578,70 +579,99 @@ impl DatasetDelta {
     /// ```
     pub async fn get_deleted_row_ids(&self) -> Result<DatasetRecordBatchStream> {
         let (begin_version, end_version) = self.resolve_range().await?;
-        let schema = Arc::new(ArrowSchema::new(vec![ROW_ID_FIELD.clone()]));
         // Version 0 is the empty snapshot: nothing is live at it, so nothing
         // is deleted relative to it.
         if begin_version == 0 {
             return Ok(DatasetRecordBatchStream::new(Box::pin(
-                RecordBatchStreamAdapter::new(schema, stream::empty()),
+                RecordBatchStreamAdapter::new(deleted_id_schema(), stream::empty()),
             )));
         }
         let begin = Arc::new(self.base_dataset.checkout_version(begin_version).await?);
         let end = Arc::new(self.base_dataset.checkout_version(end_version).await?);
-        // Both endpoints: a restore can leave later versions without them.
-        for endpoint in [&begin, &end] {
-            if !endpoint.manifest.uses_stable_row_ids() {
-                return Err(Error::invalid_input(format!(
-                    "deleted row ids require stable row ids, version {} does not use them",
-                    endpoint.manifest.version
-                )));
-            }
-        }
+        check_deleted_endpoints(&begin, &end)?;
+        Ok(DatasetRecordBatchStream::new(deleted_id_stream(
+            begin, end,
+        )?))
+    }
 
-        let begin_frags = begin.get_fragments();
-        let end_frags = end.get_fragments();
-        let delta = fragment_delta(
-            begin_frags.iter().map(|f| f.metadata()),
-            end_frags.iter().map(|f| f.metadata()),
-        );
-        let out_schema = schema.clone();
-        let candidate_end = end.clone();
-        let candidate_begin = begin.clone();
-        let batches = stream::iter(delta.candidates)
-            .map(move |(before, after)| {
-                deleted_batches_in_fragment(
-                    candidate_begin.clone(),
-                    candidate_end.clone(),
-                    before,
-                    after,
-                    schema.clone(),
-                )
-            })
-            .buffered(get_num_compute_intensive_cpus())
-            .try_flatten()
-            .map_err(DataFusionError::from)
-            .try_filter(|batch| std::future::ready(batch.num_rows() > 0));
-        let candidates: SendableRecordBatchStream =
-            Box::pin(RecordBatchStreamAdapter::new(out_schema.clone(), batches));
-        if delta.added.is_empty() && delta.changed.is_empty() {
-            return Ok(DatasetRecordBatchStream::new(candidates));
-        }
+    /// Get the rows deleted between the two versions, read as of the begin
+    /// version.
+    ///
+    /// The begin-version image of a deleted row is no longer present at the
+    /// end snapshot, so a CDC sink that keys on business columns cannot
+    /// recover it from the other delta readers. This reader returns those
+    /// columns from the begin snapshot, together with `_rowid`,
+    /// `_row_created_at_version` and `_row_last_updated_at_version` from that
+    /// same snapshot. It always reports the same row ids as
+    /// [`Self::get_deleted_row_ids`].
+    ///
+    /// Requires stable row ids at both endpoints and an ordered range, and the
+    /// begin snapshot must still be retained while the stream is read.
+    /// Runs in bounded memory: the id stream is a spilling sort-merge anti
+    /// join, and the row-stream take reads a bounded number of id batches at
+    /// a time.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use futures::TryStreamExt;
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset
+    ///     .delta()
+    ///     .compared_against_version(previous_version)
+    ///     .build()?;
+    /// let mut deleted = delta.get_deleted_rows().await?;
+    /// while let Some(batch) = deleted.try_next().await? {
+    ///     // Business columns here are the begin-version values.
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_deleted_rows(&self) -> Result<DatasetRecordBatchStream> {
+        self.get_deleted_rows_with_options(&DeltaScanOptions::default())
+            .await
+    }
 
-        // A candidate is only deleted if it is live nowhere at end: a moved
-        // row lands in a fragment the range created, a restored one where a
-        // deletion vector shrank. Subtracting those newly live ids is an
-        // anti join, run the way merge_insert runs its joins: sorted with
-        // spilling past the memory pool, so a delta of any size is bounded.
-        let live = live_id_batches(begin.clone(), end, delta.added, delta.changed, out_schema);
-        let stream = anti_join(
-            candidates,
-            live,
-            LanceExecutionOptions {
-                use_spilling: true,
-                ..Default::default()
-            },
-        )?;
-        Ok(DatasetRecordBatchStream::new(stream))
+    /// Like [`Self::get_deleted_rows`], with [`DeltaScanOptions`] applied to
+    /// the begin snapshot.
+    ///
+    /// The selected user columns come first in the requested order, followed
+    /// by the three system columns. `None` reads all user columns; an empty
+    /// selection reads only the system columns. An unknown or duplicate column
+    /// is rejected when the reader is created.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, previous_version: u64) -> Result<()> {
+    /// let delta = dataset.delta().compared_against_version(previous_version).build()?;
+    /// let options = lance::dataset::delta::DeltaScanOptions::default().with_columns(["id"]);
+    /// let rows = delta.get_deleted_rows_with_options(&options).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn get_deleted_rows_with_options(
+        &self,
+        options: &DeltaScanOptions,
+    ) -> Result<DatasetRecordBatchStream> {
+        let (begin_version, end_version) = self.resolve_range().await?;
+        // Version 0 is the empty snapshot, so its columns resolve against the
+        // end snapshot and nothing is deleted relative to it.
+        let end = Arc::new(self.base_dataset.checkout_version(end_version).await?);
+        let (dataset, ids): (Arc<Dataset>, SendableRecordBatchStream) = if begin_version == 0 {
+            let empty = Box::pin(RecordBatchStreamAdapter::new(
+                deleted_id_schema(),
+                stream::empty(),
+            ));
+            (end.clone(), empty)
+        } else {
+            let begin = Arc::new(self.base_dataset.checkout_version(begin_version).await?);
+            check_deleted_endpoints(&begin, &end)?;
+            let ids = deleted_id_stream(begin.clone(), end.clone())?;
+            (begin, ids)
+        };
+        let projection = delta_projection(&dataset, options, dataset.manifest.version)?;
+        take_snapshot_rows(dataset, ids, projection)
     }
 
     /// Get inserted rows between the two versions.
@@ -964,62 +994,7 @@ impl DatasetDelta {
         if let Some(fragments) = fragments {
             scanner.with_fragments(fragments);
         }
-        let projection = if let Some(columns) = &options.columns {
-            let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
-            let schema = dataset.schema();
-            let mut names = HashSet::with_capacity(columns.len());
-            let mut field_ids = Vec::with_capacity(columns.len());
-            let mut output = Vec::with_capacity(columns.len() + system_columns.len());
-            for column in columns {
-                let fields = schema
-                    .fields
-                    .iter()
-                    .find(|field| field.name == *column)
-                    .map(|field| vec![field])
-                    .or_else(|| schema.resolve(column));
-                let Some([root, children @ ..]) = fields.as_deref() else {
-                    return Err(Error::invalid_input(format!(
-                        "Column '{column}' not found in dataset version {end_version}"
-                    )));
-                };
-                if !names.insert(column.as_str()) {
-                    return Err(Error::invalid_input(format!(
-                        "Duplicate column name: {column}"
-                    )));
-                }
-                field_ids.push(children.last().unwrap_or(root).id);
-                let expr = children.iter().fold(
-                    Expr::Column(LogicalColumn::from_name(&root.name)),
-                    |expr, field| expr.field(field.name.as_str()),
-                );
-                output.push(OutputColumn {
-                    expr,
-                    name: column.clone(),
-                });
-            }
-            let projection = dataset
-                .empty_projection()
-                .union_schema(&schema.project_by_ids(&field_ids, true))
-                .with_row_id()
-                .with_row_created_at_version()
-                .with_row_last_updated_at_version();
-            output.extend(system_columns.map(|column| OutputColumn {
-                expr: Expr::Column(LogicalColumn::from_name(column)),
-                name: column.to_owned(),
-            }));
-            ProjectionPlan::from_physical_projection(projection, output)
-        } else {
-            // Stable snapshots can contain field names that cannot be parsed as paths.
-            ProjectionPlan::from_expressions(
-                dataset.clone(),
-                &[
-                    (WILDCARD, WILDCARD),
-                    (ROW_ID, ROW_ID),
-                    (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION),
-                    (ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION),
-                ],
-            )?
-        };
+        let projection = delta_projection(&dataset, options, end_version)?;
 
         let rows = if let Some(begin) = &comparison_begin {
             scanner.project(&[
@@ -1430,6 +1405,161 @@ fn anti_join(
     execute_plan(joined, options)
 }
 
+fn deleted_id_schema() -> Arc<ArrowSchema> {
+    Arc::new(ArrowSchema::new(vec![ROW_ID_FIELD.clone()]))
+}
+
+/// Both endpoints: a restore can leave later versions without them.
+fn check_deleted_endpoints(begin: &Arc<Dataset>, end: &Arc<Dataset>) -> Result<()> {
+    for endpoint in [begin, end] {
+        if !endpoint.manifest.uses_stable_row_ids() {
+            return Err(Error::invalid_input(format!(
+                "deleted row ids require stable row ids, version {} does not use them",
+                endpoint.manifest.version
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Stable row ids live at the begin version and absent at the end version, as
+/// a bounded stream of batches carrying a single [`ROW_ID`] column. Shared by
+/// the id reader and the begin-version image reader so both report the same
+/// rows.
+fn deleted_id_stream(begin: Arc<Dataset>, end: Arc<Dataset>) -> Result<SendableRecordBatchStream> {
+    let schema = deleted_id_schema();
+    let begin_frags = begin.get_fragments();
+    let end_frags = end.get_fragments();
+    let delta = fragment_delta(
+        begin_frags.iter().map(|f| f.metadata()),
+        end_frags.iter().map(|f| f.metadata()),
+    );
+    let candidate_end = end.clone();
+    let candidate_begin = begin.clone();
+    let batches = stream::iter(delta.candidates)
+        .map(move |(before, after)| {
+            deleted_batches_in_fragment(
+                candidate_begin.clone(),
+                candidate_end.clone(),
+                before,
+                after,
+                schema.clone(),
+            )
+        })
+        .buffered(get_num_compute_intensive_cpus())
+        .try_flatten()
+        .map_err(DataFusionError::from)
+        .try_filter(|batch| std::future::ready(batch.num_rows() > 0));
+    let candidates: SendableRecordBatchStream =
+        Box::pin(RecordBatchStreamAdapter::new(deleted_id_schema(), batches));
+    if delta.added.is_empty() && delta.changed.is_empty() {
+        return Ok(candidates);
+    }
+
+    // A candidate is only deleted if it is live nowhere at end: a moved
+    // row lands in a fragment the range created, a restored one where a
+    // deletion vector shrank. Subtracting those newly live ids is an
+    // anti join, run the way merge_insert runs its joins: sorted with
+    // spilling past the memory pool, so a delta of any size is bounded.
+    let live = live_id_batches(begin, end, delta.added, delta.changed, deleted_id_schema());
+    anti_join(
+        candidates,
+        live,
+        LanceExecutionOptions {
+            use_spilling: true,
+            ..Default::default()
+        },
+    )
+}
+
+/// User columns in the requested order plus the three system columns, read
+/// from `dataset`'s snapshot. Shared by the end-snapshot change readers and
+/// the begin-snapshot deleted reader so nested paths, literals, duplicates
+/// and unknown columns behave identically.
+fn delta_projection(
+    dataset: &Arc<Dataset>,
+    options: &DeltaScanOptions,
+    version: u64,
+) -> Result<ProjectionPlan> {
+    if let Some(columns) = &options.columns {
+        let system_columns = [ROW_ID, ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION];
+        let schema = dataset.schema();
+        let mut names = HashSet::with_capacity(columns.len());
+        let mut field_ids = Vec::with_capacity(columns.len());
+        let mut output = Vec::with_capacity(columns.len() + system_columns.len());
+        for column in columns {
+            let fields = schema
+                .fields
+                .iter()
+                .find(|field| field.name == *column)
+                .map(|field| vec![field])
+                .or_else(|| schema.resolve(column));
+            let Some([root, children @ ..]) = fields.as_deref() else {
+                return Err(Error::invalid_input(format!(
+                    "Column '{column}' not found in dataset version {version}"
+                )));
+            };
+            if !names.insert(column.as_str()) {
+                return Err(Error::invalid_input(format!(
+                    "Duplicate column name: {column}"
+                )));
+            }
+            field_ids.push(children.last().unwrap_or(root).id);
+            let expr = children.iter().fold(
+                Expr::Column(LogicalColumn::from_name(&root.name)),
+                |expr, field| expr.field(field.name.as_str()),
+            );
+            output.push(OutputColumn {
+                expr,
+                name: column.clone(),
+            });
+        }
+        let projection = dataset
+            .empty_projection()
+            .union_schema(&schema.project_by_ids(&field_ids, true))
+            .with_row_id()
+            .with_row_created_at_version()
+            .with_row_last_updated_at_version();
+        output.extend(system_columns.map(|column| OutputColumn {
+            expr: Expr::Column(LogicalColumn::from_name(column)),
+            name: column.to_owned(),
+        }));
+        Ok(ProjectionPlan::from_physical_projection(projection, output))
+    } else {
+        // Stable snapshots can contain field names that cannot be parsed as paths.
+        ProjectionPlan::from_expressions(
+            dataset.clone(),
+            &[
+                (WILDCARD, WILDCARD),
+                (ROW_ID, ROW_ID),
+                (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION),
+                (ROW_LAST_UPDATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION),
+            ],
+        )
+    }
+}
+
+/// Read the projected columns for the row ids in `ids` from `dataset`, one
+/// bounded batch at a time. The restore comparison and the begin-version
+/// image reader share this row-stream take.
+fn take_snapshot_rows(
+    dataset: Arc<Dataset>,
+    ids: SendableRecordBatchStream,
+    projection: ProjectionPlan,
+) -> Result<DatasetRecordBatchStream> {
+    let input = Arc::new(OneShotExec::new(ids));
+    let physical_projection = projection.physical_projection.clone();
+    let mut scanner = Scanner::new(dataset);
+    scanner.set_projection_plan(projection);
+    let plan = scanner.take(input, physical_projection)?;
+    let output = scanner.calculate_final_projection(plan.schema().as_ref())?;
+    let plan = Arc::new(ProjectionExec::try_new(output, plan)?);
+    Ok(DatasetRecordBatchStream::new(execute_plan(
+        plan,
+        LanceExecutionOptions::default(),
+    )?))
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1447,6 +1577,32 @@ mod tests {
         }
         ids.sort_unstable();
         ids
+    }
+
+    /// Ids and begin-version keys of the deleted-row image reader, for the
+    /// same options the other change readers accept.
+    async fn collect_deleted_image(
+        delta: &super::DatasetDelta,
+        options: &super::DeltaScanOptions,
+    ) -> (Vec<u64>, Vec<i32>) {
+        let mut stream = delta.get_deleted_rows_with_options(options).await.unwrap();
+        let mut ids = Vec::new();
+        let mut keys = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            ids.extend(
+                batch[ROW_ID]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+            if let Some(column) = batch.column_by_name("key") {
+                keys.extend(column.as_primitive::<Int32Type>().values().iter().copied());
+            }
+        }
+        ids.sort_unstable();
+        keys.sort_unstable();
+        (ids, keys)
     }
 
     use crate::dataset::transaction::Operation;
@@ -3077,6 +3233,7 @@ mod tests {
             .unwrap();
         for result in [
             delta.get_deleted_row_ids().await,
+            delta.get_deleted_rows().await,
             delta.get_inserted_rows().await,
             delta.get_updated_rows().await,
             delta.get_upserted_rows().await,
@@ -3430,6 +3587,18 @@ mod tests {
             }
         }
         assert_eq!(collect_deleted(&delta).await, deleted);
+        // The begin-version image reports exactly those ids, and reads its
+        // business columns from the same resolved begin snapshot.
+        let expected_keys: Vec<i32> = deleted.iter().map(|id| *id as i32).collect();
+        for options in [
+            DeltaScanOptions::default(),
+            DeltaScanOptions::default().with_columns(["key"]),
+            DeltaScanOptions::default().with_columns(["value", "key"]),
+        ] {
+            let (ids, keys) = collect_deleted_image(&delta, &options).await;
+            assert_eq!(ids, deleted, "begin-image ids must match the id reader");
+            assert_eq!(keys, expected_keys);
+        }
         dataset.session().file_metadata_cache().clear().await;
         dataset.table_state.storage.io_stats_incremental();
         assert_eq!(
@@ -3722,6 +3891,9 @@ mod tests {
             deleted.is_empty(),
             "nothing is deleted relative to the empty snapshot: {deleted:?}"
         );
+        let image = collect_stream(delta.get_deleted_rows().await.unwrap()).await;
+        assert_eq!(image.num_rows(), 0);
+        assert!(image.schema().field_with_name("key").is_ok());
     }
 
     /// Full-precision bounds follow the manifest timestamp, nanoseconds
@@ -3995,6 +4167,22 @@ mod tests {
                 .all(|n| *n <= super::deleted_row_id_batch_rows()),
             "a batch exceeded the bound: {sizes:?}"
         );
+
+        // The image reader consumes the same bounded id stream; its projected
+        // output must stay batched rather than materializing every deleted row.
+        let options = super::DeltaScanOptions::default().with_columns(["key"]);
+        let mut stream = delta.get_deleted_rows_with_options(&options).await.unwrap();
+        let mut image_sizes = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            image_sizes.push(batch.num_rows());
+        }
+        assert_eq!(image_sizes.iter().sum::<usize>(), rows, "{image_sizes:?}");
+        assert!(
+            image_sizes
+                .iter()
+                .all(|n| *n <= super::deleted_row_id_batch_rows()),
+            "an image batch exceeded the bound: {image_sizes:?}"
+        );
     }
 
     /// Deleted ids are recoverable even though the rows cannot be scanned,
@@ -4040,6 +4228,7 @@ mod tests {
 
         // A row deleted after its fragment was compacted away is still
         // addressable, so surviving an address lookup does not prove it lives.
+        let mut dataset = update_where(dataset, "key = 25", "changed").await;
         dataset.delete("key >= 20 AND key < 30").await.unwrap();
         let delta = dataset
             .delta()
@@ -4052,6 +4241,24 @@ mod tests {
             20,
             "deletes on both sides of the compaction must be reported: {after_delete:?}"
         );
+
+        // The begin image spans both sides of the compaction and multiple
+        // fragments. Key 25 was updated inside the range, so its begin value
+        // is the original one, not the later value.
+        let options = DeltaScanOptions::default().with_columns(["key", "value"]);
+        let image =
+            collect_stream(delta.get_deleted_rows_with_options(&options).await.unwrap()).await;
+        let mut keys = image["key"].as_primitive::<Int32Type>().values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, (10..30).collect::<Vec<i32>>());
+        for (key, value) in image["key"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .zip(image["value"].as_string::<i32>().iter())
+        {
+            assert_eq!(value, Some("value"), "begin image of key {key}");
+        }
     }
 
     #[tokio::test]
