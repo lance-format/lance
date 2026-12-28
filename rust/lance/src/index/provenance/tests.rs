@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::transaction::TransactionBuilder;
 use crate::dataset::{
     MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
     WriteMode, WriteParams,
@@ -36,7 +37,9 @@ use crate::index::frag_reuse_with_stable_row_ids::history::tests::{
 use crate::index::lifecycle::build_index_metadata_from_segments;
 use crate::index::loading::load_all_indices;
 use crate::index::vector::ivf::v2::tests::create_row_id_domain_vector_index;
+use crate::io::commit::LanceCommitHook;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, compact_into_two};
+use lance_table_runtime::commit::CommitIndexHook;
 
 /// A compaction's commit is the version after its reuse record, and only if
 /// that commit is the rewrite that produced the fragments.
@@ -3332,6 +3335,7 @@ async fn assert_rebased_merge_skips_history(read: &Dataset, merged: &IndexMetada
         Some(read),
         Some(read.manifest.version),
         &[],
+        None,
     )
     .await
     .unwrap();
@@ -3908,6 +3912,7 @@ async fn test_a_merged_rq_build_commits_without_reading_history(
         Some(&read),
         Some(read.manifest.version),
         &[],
+        None,
     )
     .await
     .unwrap();
@@ -4066,5 +4071,438 @@ async fn test_a_lone_rq_shard_merges_into_a_packed_segment(#[case] table: RqTabl
             .unwrap()
             .partition_bytes
             .is_some()
+    );
+}
+
+/// A one-fragment table and a segment over fragment 0 of `column`, built on
+/// its current version, with no coverage record.
+async fn segment_without_record(uri: &str, column: &str) -> (Dataset, IndexMetadata) {
+    let dataset = Dataset::write(id_vector_rows(), uri, None).await.unwrap();
+    let field_id = dataset.schema().field(column).unwrap().id;
+    let segment =
+        write_vector_segment_metadata(&dataset, "idx", field_id, Uuid::new_v4(), [0], b"x").await;
+    (dataset, segment)
+}
+
+/// Ten rows, one fragment, of the table [`segment_without_record`] writes.
+fn id_vector_rows() -> impl arrow_array::RecordBatchReader + Send + 'static {
+    gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("vector", array::rand_vec::<Float32Type>(8.into()))
+        .into_reader_rows(
+            lance_datagen::RowCount::from(10),
+            lance_datagen::BatchCount::from(1),
+        )
+}
+
+async fn commit_config_changes(dataset: &mut Dataset, key: &str, commits: usize) {
+    for i in 0..commits {
+        dataset
+            .update_config([(key, i.to_string().as_str())])
+            .await
+            .unwrap();
+    }
+}
+
+/// The commit hook of a CreateIndex publishing `segment` read at `read`,
+/// prepared as the commit loop prepares it before the first attempt.
+async fn prepared_hook(
+    read: &Dataset,
+    segment: &IndexMetadata,
+    walks: CoverageWalks,
+) -> LanceCommitHook {
+    let hook = LanceCommitHook::new(read.session.clone())
+        .with_read_dataset(None, Some(read.manifest.version))
+        .with_coverage_walks(walks);
+    let transaction = TransactionBuilder::new(
+        read.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![segment.clone()],
+            removed_indices: vec![],
+        },
+    )
+    .build();
+    hook.prepare_new_segments(&read.table_view().to_table(), &transaction)
+        .await;
+    hook
+}
+
+/// `future`'s output and the table versions coverage walks compared in it.
+async fn with_walked_versions<T>(future: impl std::future::Future<Output = T>) -> (T, usize) {
+    WALKED_VERSIONS
+        .scope(std::cell::Cell::new(0), async {
+            let output = future.await;
+            (output, WALKED_VERSIONS.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// A segment without a coverage record is checked against the history up to
+/// the latest version once, before the first attempt. Each attempt then
+/// reads only the versions committed since the previous one.
+#[rstest::rstest]
+#[case::built_on_the_read_snapshot(0)]
+#[case::built_before_the_read_snapshot(30)]
+#[tokio::test]
+async fn test_an_index_commit_reads_each_version_once(#[case] before_read: usize) {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", before_read).await;
+    let read = Dataset::open(&test_dir).await.unwrap();
+
+    let (hook, walked) = with_walked_versions(Box::pin(prepared_hook(
+        &read,
+        &segment,
+        CoverageWalks::default(),
+    )))
+    .await;
+    assert_eq!(walked, before_read);
+    for _attempt in 0..3 {
+        commit_config_changes(&mut writer, "concurrent", 10).await;
+        let current = Dataset::open(&test_dir).await.unwrap();
+        let (unverified, walked) = with_walked_versions(Box::pin(hook.unverified_coverage(
+            &current,
+            &segment,
+            Some(read.manifest.version),
+        )))
+        .await;
+        assert!(unverified.unwrap().is_empty());
+        assert_eq!(walked, 10);
+    }
+}
+
+/// A change to the indexed data is found whether it was committed before
+/// the first attempt or between attempts, and withholds the coverage on every
+/// later attempt.
+#[rstest::rstest]
+#[case::before_the_first_attempt(true)]
+#[case::between_attempts(false)]
+#[tokio::test]
+async fn test_a_resumed_coverage_walk_refuses_a_change(#[case] before_first_attempt: bool) {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "id").await;
+    let field_id = writer.schema().field("id").unwrap().id;
+    commit_config_changes(&mut writer, "before_read", 2).await;
+    let read = Dataset::open(&test_dir).await.unwrap();
+    if before_first_attempt {
+        writer =
+            commit_single_int32_overlay(writer, 0, 1, field_id, 999, "overlay_id_999.lance").await;
+    }
+    let hook = prepared_hook(&read, &segment, CoverageWalks::default()).await;
+    let current = Dataset::open(&test_dir).await.unwrap();
+    let first = hook
+        .unverified_coverage(&current, &segment, Some(read.manifest.version))
+        .await
+        .unwrap();
+    assert_eq!(first.is_empty(), !before_first_attempt);
+    if !before_first_attempt {
+        writer =
+            commit_single_int32_overlay(writer, 0, 1, field_id, 999, "overlay_id_999.lance").await;
+    }
+    for _attempt in 0..2 {
+        commit_config_changes(&mut writer, "concurrent", 2).await;
+        let current = Dataset::open(&test_dir).await.unwrap();
+        assert_eq!(
+            hook.unverified_coverage(&current, &segment, Some(read.manifest.version))
+                .await
+                .unwrap(),
+            RoaringBitmap::from_iter([0])
+        );
+    }
+}
+
+/// A commit that decides again on a newer version, as a pinned decision
+/// round does, continues the walk of the round before.
+#[tokio::test]
+async fn test_a_later_commit_round_continues_the_coverage_walk() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", 30).await;
+    let walks = CoverageWalks::default();
+    let first_round = Dataset::open(&test_dir).await.unwrap();
+    let (_, walked) = with_walked_versions(Box::pin(prepared_hook(
+        &first_round,
+        &segment,
+        walks.clone(),
+    )))
+    .await;
+    assert_eq!(walked, 30);
+
+    commit_config_changes(&mut writer, "concurrent", 10).await;
+    let second_round = Dataset::open(&test_dir).await.unwrap();
+    let (hook, walked) =
+        with_walked_versions(Box::pin(prepared_hook(&second_round, &segment, walks))).await;
+    assert_eq!(walked, 10);
+    assert!(
+        hook.unverified_coverage(&second_round, &segment, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The table versions the walks of `walks` keep, counted once per allocation.
+fn retained_walk_snapshots(walks: &CoverageWalks) -> usize {
+    let state = walks.0.lock().unwrap();
+    state
+        .walks
+        .values()
+        .filter_map(|walk| walk.last.as_ref().map(Arc::as_ptr))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// The walks of a commit with many segments keep one table version between
+/// attempts, not one per segment: each holds a lookup of every fragment.
+#[tokio::test]
+async fn test_coverage_walks_of_many_segments_share_the_table_version() {
+    const FRAGMENTS: u64 = 128;
+    const SEGMENTS: u32 = 16;
+    let test_dir = TempStrDir::default();
+    let (mut writer, template) = segment_without_record(&test_dir, "vector").await;
+    let built = writer.clone();
+    // Fragment metadata only: the walk compares manifests, never reads data.
+    let with_fragments = |dataset: &Dataset| {
+        let mut manifest = dataset.manifest.as_ref().clone();
+        let fragment = manifest.fragments[0].clone();
+        manifest.fragments = Arc::new(
+            (0..FRAGMENTS)
+                .map(|id| Fragment {
+                    id,
+                    ..fragment.clone()
+                })
+                .collect(),
+        );
+        dataset.with_manifest_view(Arc::new(manifest))
+    };
+    let built = with_fragments(&built);
+    let walks = CoverageWalks::default();
+    for _attempt in 0..2 {
+        commit_config_changes(&mut writer, "concurrent", 1).await;
+        let current = with_fragments(&writer);
+        for id in 0..SEGMENTS {
+            let segment = IndexMetadata {
+                uuid: Uuid::from_u128(u128::from(id)),
+                fragment_bitmap: Some(RoaringBitmap::from_iter([id])),
+                ..template.clone()
+            };
+            let unverified = unverified_coverage_at_commit(
+                &current,
+                &segment,
+                Some(&built),
+                None,
+                &[],
+                Some(&walks),
+            )
+            .await
+            .unwrap();
+            assert!(unverified.is_empty());
+        }
+        assert_eq!(retained_walk_snapshots(&walks), 1);
+    }
+}
+
+/// A version removed after the walk stopped breaks the chain a resumed walk
+/// compares, so the coverage it verified is withheld, as a walk from the
+/// build would withhold it.
+#[tokio::test]
+async fn test_a_resumed_coverage_walk_withholds_coverage_across_a_removed_version() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", 2).await;
+    let read = Dataset::open(&test_dir).await.unwrap();
+    let hook = prepared_hook(&read, &segment, CoverageWalks::default()).await;
+    commit_config_changes(&mut writer, "concurrent", 3).await;
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![read.manifest.version + 2])
+        .unwrap()
+        .build();
+    writer.cleanup_with_policy(policy).await.unwrap();
+
+    let current = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        hook.unverified_coverage(&current, &segment, Some(read.manifest.version))
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([0])
+    );
+}
+
+/// A walk continues only for coverage within what it walked. A fragment the
+/// earlier walk did not cover has history it never compared.
+#[tokio::test]
+async fn test_a_coverage_walk_starts_again_for_coverage_it_did_not_walk() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "id").await;
+    let field_id = writer.schema().field("id").unwrap().id;
+    writer.append(id_vector_rows(), None).await.unwrap();
+    let segment = IndexMetadata {
+        dataset_version: writer.manifest.version,
+        ..segment
+    };
+    writer = commit_single_int32_overlay(writer, 1, 1, field_id, 999, "overlay_id_999.lance").await;
+    let walks = CoverageWalks::default();
+    let current = Dataset::open(&test_dir).await.unwrap();
+    let unverified =
+        unverified_coverage_at_commit(&current, &segment, None, None, &[], Some(&walks))
+            .await
+            .unwrap();
+    assert!(unverified.is_empty());
+
+    // Fragment 1 joins the coverage after the walk, followed by an append.
+    writer.append(id_vector_rows(), None).await.unwrap();
+    let wider = IndexMetadata {
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1])),
+        ..segment
+    };
+    let unverified = unverified_coverage_at_commit(&writer, &wider, None, None, &[], Some(&walks))
+        .await
+        .unwrap();
+    assert_eq!(unverified, RoaringBitmap::from_iter([1]));
+}
+
+/// A walk continues only for a segment with the same inputs: one that
+/// indexes another field has to compare the history for that field.
+#[tokio::test]
+async fn test_a_coverage_walk_starts_again_for_other_indexed_fields() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    let field_id = writer.schema().field("id").unwrap().id;
+    writer = commit_single_int32_overlay(writer, 0, 1, field_id, 999, "overlay_id_999.lance").await;
+    let walks = CoverageWalks::default();
+    let unverified =
+        unverified_coverage_at_commit(&writer, &segment, None, None, &[], Some(&walks))
+            .await
+            .unwrap();
+    assert!(unverified.is_empty());
+
+    commit_config_changes(&mut writer, "concurrent", 1).await;
+    let on_id = IndexMetadata {
+        fields: vec![field_id],
+        ..segment
+    };
+    let unverified = unverified_coverage_at_commit(&writer, &on_id, None, None, &[], Some(&walks))
+        .await
+        .unwrap();
+    assert_eq!(unverified, RoaringBitmap::from_iter([0]));
+}
+
+/// A walk that went past a version cannot answer for it.
+#[tokio::test]
+async fn test_a_coverage_walk_past_a_version_does_not_answer_for_it() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before", 2).await;
+    let older = Dataset::open(&test_dir).await.unwrap();
+    commit_config_changes(&mut writer, "after", 2).await;
+    let walks = CoverageWalks::default();
+    for dataset in [&writer, &older] {
+        let unverified =
+            unverified_coverage_at_commit(dataset, &segment, None, None, &[], Some(&walks))
+                .await
+                .unwrap();
+        assert!(unverified.is_empty());
+    }
+}
+
+/// A table whose commit handler lands `commits` versions before each of the
+/// first `attempts` commit attempts, opened at `dataset`'s version.
+async fn with_concurrent_writer(dataset: &Dataset, attempts: usize, commits: usize) -> Dataset {
+    let writer = Dataset::open(dataset.uri()).await.unwrap();
+    crate::dataset::builder::DatasetBuilder::from_uri(dataset.uri())
+        .with_commit_handler(Arc::new(
+            crate::index::tests::support::ConcurrentWriter::new(writer, attempts, commits),
+        ))
+        .with_version(dataset.manifest.version)
+        .load()
+        .await
+        .unwrap()
+}
+
+/// Versions a commit of a segment built at `built` compares when it reads
+/// each version once: all of them up to its own, which it does not.
+fn each_version_once(committed: &Dataset, built: u64) -> usize {
+    (committed.manifest.version - 1 - built) as usize
+}
+
+/// A CreateIndex built before the version it read, whose first attempts lose
+/// to concurrent commits, compares each version once.
+#[tokio::test]
+async fn test_a_create_index_commit_reads_each_version_once() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", 30).await;
+    let dataset = with_concurrent_writer(&writer, 2, 10).await;
+    let transaction = TransactionBuilder::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![segment.clone()],
+            removed_indices: vec![],
+        },
+    )
+    .build();
+
+    let (committed, walked) = with_walked_versions(Box::pin(
+        crate::dataset::CommitBuilder::new(Arc::new(dataset)).execute(transaction),
+    ))
+    .await;
+    let committed = committed.unwrap();
+    assert_eq!(
+        walked,
+        each_version_once(&committed, segment.dataset_version)
+    );
+}
+
+/// Committing existing segments decides again on the newer version after a
+/// lost attempt, and still compares each version once across its decisions
+/// and attempts.
+#[tokio::test]
+async fn test_committing_existing_segments_reads_each_version_once() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", 30).await;
+    let mut dataset = with_concurrent_writer(&writer, 2, 10).await;
+
+    let (committed, walked) = with_walked_versions(Box::pin(
+        dataset.commit_existing_index_segments("idx", "vector", vec![segment.clone()]),
+    ))
+    .await;
+    committed.unwrap();
+    assert_eq!(walked, each_version_once(&dataset, segment.dataset_version));
+}
+
+/// A commit that loses coverage to a change after its read version checks
+/// whether the segment was valid at that version without walking the
+/// history again.
+#[tokio::test]
+async fn test_a_lost_coverage_proof_is_classified_without_another_walk() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "id").await;
+    let field_id = writer.schema().field("id").unwrap().id;
+    commit_config_changes(&mut writer, "before_read", 30).await;
+    let read = Dataset::open(&test_dir).await.unwrap();
+    commit_single_int32_overlay(writer, 0, 1, field_id, 999, "overlay_id_999.lance").await;
+    let transaction = TransactionBuilder::new(
+        read.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![segment.clone()],
+            removed_indices: vec![],
+        },
+    )
+    .build();
+
+    let (error, walked) = with_walked_versions(Box::pin(
+        crate::dataset::CommitBuilder::new(Arc::new(read.clone())).execute(transaction),
+    ))
+    .await;
+    let error = error.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error:?}"
+    );
+    let latest = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        walked,
+        (latest.manifest.version - segment.dataset_version) as usize
     );
 }
