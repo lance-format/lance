@@ -49,6 +49,7 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
@@ -80,7 +81,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::{DomainMask, RowAddrToRowId};
+use crate::dataset::rowids::{DomainMask, RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -1546,6 +1547,41 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
+/// Batch IVF and WARP have already merged the top-k across all segments.
+/// Only load row ID sequences and deletion vectors for fragments in those hits.
+async fn translate_top_k_to_row_ids(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    address_domain: bool,
+    batch: RecordBatch,
+) -> DataFusionResult<RecordBatch> {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() || batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+
+    let addresses = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
+        .as_primitive::<UInt64Type>();
+    let fragments: RoaringBitmap = addresses
+        .values()
+        .iter()
+        .map(|&addr| RowAddress::from(addr).fragment_id())
+        .collect();
+    // Preserve the coverage restriction of vector_segments_row_addr_to_row_id.
+    // A segment without a bitmap may cover any live fragment.
+    let covered = fragments.iter().filter(|id| {
+        segments.iter().any(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|bitmap| bitmap.contains(*id))
+        })
+    });
+    let lookup = live_row_addr_to_row_id_lookup(dataset, covered).await?;
+    translate_hits_to_row_ids(batch, &lookup)
+}
+
 /// Replace a search result's stored row addresses with row ids.
 ///
 /// A row whose address no longer resolves -- deleted, or moved by a rewrite
@@ -1620,7 +1656,7 @@ pub async fn segment_ownership_mask(
 /// uniform policy, or when the manifest cannot tell how many rows (or deleted
 /// rows) some segment covers: a segment without a fragment bitmap, or a fragment
 /// without a recorded row count.
-fn delta_segment_efs(
+async fn delta_segment_efs(
     dataset: &Dataset,
     indices: &[IndexMetadata],
     query: &Query,
@@ -1628,17 +1664,23 @@ fn delta_segment_efs(
     if indices.len() < 2 || query.segment_ef.policy == SegmentEfPolicy::Uniform {
         return Ok(HashMap::new());
     }
-    let fragments: HashMap<u64, _> = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| (fragment.id, fragment))
-        .collect();
-    let mut segments = Vec::with_capacity(indices.len());
+    let mut needed_ids = RoaringBitmap::new();
     for index in indices {
         let Some(bitmap) = index.fragment_bitmap.as_ref() else {
             return Ok(HashMap::new());
         };
+        needed_ids |= bitmap;
+    }
+    let ids: Vec<u64> = needed_ids.iter().map(u64::from).collect();
+    let loaded = dataset.table_view().load_fragments(&ids).await?;
+    let fragments: HashMap<u64, _> = ids
+        .into_iter()
+        .zip(loaded)
+        .filter_map(|(id, fragment)| fragment.map(|f| (id, f)))
+        .collect();
+    let mut segments = Vec::with_capacity(indices.len());
+    for index in indices {
+        let bitmap = index.fragment_bitmap.as_ref().unwrap();
         let mut segment = SegmentRows {
             rows: 0,
             dead_rows: 0,
@@ -1678,15 +1720,20 @@ fn delta_segment_efs(
 
 /// The rows of the fragments that `index` covers, deleted or not, or `None` when
 /// the manifest does not record them.
-fn covered_rows(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {
-    let covered = index.fragment_bitmap.as_ref()?;
-    dataset
-        .manifest
-        .fragments
-        .iter()
-        .filter(|fragment| covered.contains(fragment.id as u32))
-        .map(|fragment| fragment.physical_rows.map(|rows| rows as u64))
-        .sum()
+async fn covered_rows(dataset: &Dataset, index: &IndexMetadata) -> Result<Option<u64>> {
+    let Some(covered) = index.fragment_bitmap.as_ref() else {
+        return Ok(None);
+    };
+    let ids: Vec<u64> = covered.iter().map(u64::from).collect();
+    let loaded = dataset.table_view().load_fragments(&ids).await?;
+    let mut total = 0_u64;
+    for fragment in loaded.into_iter().flatten() {
+        let Some(rows) = fragment.physical_rows else {
+            return Ok(None);
+        };
+        total += rows as u64;
+    }
+    Ok(Some(total))
 }
 
 /// Bind both sides of a vector search to one segment. The shared prefilter
@@ -3548,7 +3595,6 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             state = state.with_multivector_rows();
         }
         let state = Arc::new(state);
-        let delta_efs = Arc::new(delta_segment_efs(ds.as_ref(), &indices, &query)?);
         let opened_indices = self.opened_indices.clone();
 
         if let Some(vector_byte_width) =
@@ -3569,6 +3615,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         DataFusionError,
                     >(stream::empty().boxed());
                 }
+                let delta_efs = delta_segment_efs(ds.as_ref(), &indices, &query).await?;
 
                 struct PreparedSegment {
                     part_ids: Arc<UInt32Array>,
@@ -4119,6 +4166,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             )));
         }
 
+        let delta_efs = Arc::new(tokio::sync::OnceCell::<HashMap<Uuid, usize>>::new());
+        let indices_for_efs = Arc::new(indices);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
             per_index_stream
@@ -4133,10 +4182,17 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let opened_indices = opened_indices.clone();
                     let memory = memory.clone();
                     let mut query = query.clone();
-                    if let Some(ef) = delta_efs.get(&index_uuid) {
-                        query.ef = Some(*ef);
-                    }
+                    let delta_efs = delta_efs.clone();
+                    let indices_for_efs = indices_for_efs.clone();
                     async move {
+                        let delta_efs = delta_efs
+                            .get_or_try_init(|| {
+                                delta_segment_efs(ds.as_ref(), indices_for_efs.as_slice(), &query)
+                            })
+                            .await?;
+                        if let Some(ef) = delta_efs.get(&index_uuid) {
+                            query.ef = Some(*ef);
+                        }
                         let index_metadata = indices_by_uuid.get(&index_uuid).ok_or_else(|| {
                             DataFusionError::Execution(format!(
                                 "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
@@ -4207,7 +4263,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         );
                         // The index of a multivector column has an entry per vector.
                         let index_rows = if state.distinct_rows.is_some() {
-                            covered_rows(&ds, index_metadata)
+                            covered_rows(&ds, index_metadata).await?
                         } else {
                             Some(raw_index.num_rows())
                         };
@@ -5801,7 +5857,7 @@ mod tests {
             .unwrap();
         let first_index = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let first_version = dataset.manifest.version;
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let field_id = dataset.schema().field("vector").unwrap().id;
 
         let second = lance_datagen::gen_batch()
@@ -5812,7 +5868,7 @@ mod tests {
             .into_reader_rows(RowCount::from(20), BatchCount::from(1));
         assert_eq!(second.schema(), first_schema);
         dataset.append(second, None).await.unwrap();
-        let appended_fragments = dataset.table_state.fragment_bitmap.as_ref() - &first_fragments;
+        let appended_fragments = dataset.fragment_bitmap().as_ref() - &first_fragments;
         let dataset = Arc::new(dataset);
         let old_segment = IndexMetadata {
             uuid: first_index[0].uuid,
@@ -6095,7 +6151,7 @@ mod tests {
         let dataset = Dataset::write(vectors(), "memory://", Some(params))
             .await
             .unwrap();
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
             fields: vec![dataset.schema().field("vector").unwrap().id],
@@ -6145,7 +6201,7 @@ mod tests {
         let mut appended = (*dataset).clone();
         appended.append(vectors(), None).await.unwrap();
         let appended = Arc::new(appended);
-        let new_fragment = (appended.table_state.fragment_bitmap.as_ref() - &first_fragments)
+        let new_fragment = (appended.fragment_bitmap().as_ref() - &first_fragments)
             .iter()
             .next()
             .unwrap();
@@ -7808,6 +7864,67 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::known_coverage(Some(RoaringBitmap::from_iter([2, 3])), &[4, 2, 4], &[0., 3., 4.])]
+    #[case::unknown_coverage(None, &[4, 1, 2, 4], &[0., 2., 3., 4.])]
+    #[tokio::test]
+    async fn top_k_translation_preserves_coverage_and_live_rows(
+        #[case] coverage: Option<RoaringBitmap>,
+        #[case] expected_ids: &[u64],
+        #[case] expected_distances: &[f32],
+    ) {
+        let reader = lance_datagen::gen_batch()
+            .col("i", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let segments = [
+            segment_over(&dataset, Some(RoaringBitmap::from_iter([1]))),
+            segment_over(&dataset, coverage),
+        ];
+        // Include a deletion, a live row outside the known coverage, a repeat,
+        // an out-of-bounds offset, and a fragment absent from the snapshot.
+        let addr = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+        let hits = arrow_array::record_batch!(
+            (DIST_COL, Float32, [0., 1., 2., 3., 4., 5., 6.]),
+            (
+                ROW_ID,
+                UInt64,
+                [
+                    addr(2, 0),
+                    addr(1, 1),
+                    addr(0, 1),
+                    addr(1, 0),
+                    addr(2, 0),
+                    addr(2, 2),
+                    addr(3, 0)
+                ]
+            )
+        )
+        .unwrap();
+        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits)
+            .await
+            .unwrap();
+        assert_eq!(
+            translated[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected_ids
+        );
+        assert_eq!(
+            translated[DIST_COL].as_primitive::<Float32Type>().values(),
+            expected_distances
+        );
+    }
+
     /// The delta segments' `ef` comes from the rows the manifest records for
     /// each segment's fragments; the base keeps the query's `ef`.
     #[tokio::test]
@@ -7834,9 +7951,11 @@ mod tests {
         let half_dead = segment_over(&dataset, Some(RoaringBitmap::from_iter([9])));
         let indices = [small.clone(), base.clone(), half_dead.clone()];
         assert_eq!(
-            indices
-                .each_ref()
-                .map(|index| covered_rows(&dataset, index)),
+            [
+                covered_rows(&dataset, &small).await.unwrap(),
+                covered_rows(&dataset, &base).await.unwrap(),
+                covered_rows(&dataset, &half_dead).await.unwrap(),
+            ],
             [Some(100), Some(800), Some(100)]
         );
 
@@ -7848,13 +7967,13 @@ mod tests {
             scale_floor_by_dead: false,
         };
         // Live shares: 100 / 950 and 50 / 950 of the rows.
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
+        let efs = delta_segment_efs(&dataset, &indices, &query).await.unwrap();
         assert_eq!(efs, HashMap::from([(small.uuid, 54), (half_dead.uuid, 27)]));
 
         // The default ef (1.5 * k, floored) is what the deltas scale from.
         query.ef = None;
         let default_ef = HnswQueryParams::from(&query).ef;
-        let efs = delta_segment_efs(&dataset, &indices, &query).unwrap();
+        let efs = delta_segment_efs(&dataset, &indices, &query).await.unwrap();
         assert!(efs.values().all(|ef| *ef < default_ef));
         assert!(!efs.contains_key(&base.uuid));
 
@@ -7862,33 +7981,81 @@ mod tests {
         query.segment_ef.policy = SegmentEfPolicy::Uniform;
         assert!(
             delta_segment_efs(&dataset, &indices, &query)
+                .await
                 .unwrap()
                 .is_empty()
         );
         query.segment_ef.policy = SegmentEfPolicy::Capped { divisor: 4 };
         assert!(
             delta_segment_efs(&dataset, std::slice::from_ref(&base), &query)
+                .await
                 .unwrap()
                 .is_empty()
         );
 
         // Without a fragment bitmap the segment's rows are unknown.
         let unknown = segment_over(&dataset, None);
-        assert_eq!(covered_rows(&dataset, &unknown), None);
+        assert_eq!(covered_rows(&dataset, &unknown).await.unwrap(), None);
         assert!(
             delta_segment_efs(&dataset, &[base, unknown], &query)
+                .await
                 .unwrap()
                 .is_empty()
         );
         let mut uncounted = dataset.clone();
         Arc::make_mut(&mut Arc::make_mut(&mut uncounted.manifest).fragments)[8].physical_rows =
             None;
-        assert_eq!(covered_rows(&uncounted, &small), None);
+        assert_eq!(covered_rows(&uncounted, &small).await.unwrap(), None);
         assert!(
             delta_segment_efs(&uncounted, &indices, &query)
+                .await
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn test_covered_rows_and_delta_segment_efs_after_manifest_replacement() {
+        let reader = lance_datagen::gen_batch()
+            .col("x", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(100), BatchCount::from(9));
+        let mut old_ds = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 100,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old_ds.fragments().len(), 9);
+
+        let mut new_ds = old_ds.clone();
+        let extra = lance_datagen::gen_batch()
+            .col("x", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(100), BatchCount::from(1));
+        new_ds.append(extra, None).await.unwrap();
+        assert_eq!(new_ds.fragments().len(), 10);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale (0..9).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let base = segment_over(&old_ds, Some(RoaringBitmap::from_iter(0..9)));
+        let appended = segment_over(&old_ds, Some(RoaringBitmap::from_iter([9])));
+        assert_eq!(covered_rows(&old_ds, &appended).await.unwrap(), Some(100));
+
+        let mut query = base_query();
+        query.ef = Some(128);
+        query.segment_ef = SegmentEfParams {
+            policy: SegmentEfPolicy::Proportional { multiplier: 4.0 },
+            floor: 20,
+            scale_floor_by_dead: false,
+        };
+        let efs = delta_segment_efs(&old_ds, &[base, appended.clone()], &query)
+            .await
+            .unwrap();
+        assert_eq!(efs.get(&appended.uuid), Some(&52));
     }
 
     struct FixedPreFilter(Arc<RowAddrMask>);

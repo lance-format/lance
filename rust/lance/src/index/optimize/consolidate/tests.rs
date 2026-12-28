@@ -2233,7 +2233,7 @@ async fn a_legacy_vector_segment_is_upgraded() {
     assert_eq!(new[0].minor_version, 1);
     assert_eq!(
         new[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     let query = Float32Array::from(vec![0.5; 8]);
     let hits = dataset

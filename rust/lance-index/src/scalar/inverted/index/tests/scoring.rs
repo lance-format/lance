@@ -819,7 +819,7 @@ async fn test_resident_modern_search_loads_partition_stats_without_global_stats(
             .all(|partition| partition.docs.cached_stats().is_none())
     );
 
-    for partition in &index.partitions {
+    for partition in index.partitions.iter() {
         partition
             .docs
             .modern()

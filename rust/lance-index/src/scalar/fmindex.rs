@@ -144,29 +144,25 @@ fn contains_query_support(pattern: &str) -> ContainsQuerySupport {
 const SA_SAMPLE_RATE: usize = 32;
 
 static LANCE_FMINDEX_NUM_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_NUM_WORKERS")
-        .unwrap_or_else(|_| get_global_num_compute_intensive_cpus().to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_NUM_WORKERS")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_NUM_WORKERS",
+        get_global_num_compute_intensive_cpus(),
+        0,
+    )
 });
 static LANCE_FMINDEX_PARTITION_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_ROWS")
-        .unwrap_or_else(|_| PARTITION_SIZE.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_ROWS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PARTITION_ROWS", PARTITION_SIZE, 0)
 });
 static LANCE_FMINDEX_PARTITION_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_BYTES")
-        .unwrap_or_else(|_| DEFAULT_PARTITION_SIZE_BYTES.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_BYTES")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_PARTITION_BYTES",
+        DEFAULT_PARTITION_SIZE_BYTES,
+        0,
+    )
 });
 static LANCE_FMINDEX_WRITE_QUEUE_SIZE: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_WRITE_QUEUE_SIZE")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_WRITE_QUEUE_SIZE")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_WRITE_QUEUE_SIZE", 1, 0)
     });
 static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| {
@@ -176,17 +172,15 @@ static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_BYTES: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
-            .unwrap_or_else(|_| DEFAULT_PREWARM_CHUNK_TARGET_BYTES.to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
+        lance_core::utils::parse::parse_env_int_or(
+            "LANCE_FMINDEX_PREWARM_CHUNK_BYTES",
+            DEFAULT_PREWARM_CHUNK_TARGET_BYTES,
+            0,
+        )
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY", 1, 0)
     });
 
 static GLOBAL_FM_BUDGET: LazyLock<Arc<FMWorkingSetBudget>> =
@@ -735,34 +729,26 @@ impl Ord for HuffNode {
     }
 }
 
-impl HuffmanWaveletTree {
-    fn build(data: &[u8]) -> Self {
-        let n = data.len();
-        if n == 0 {
-            return Self {
-                nodes: Vec::new(),
-                codes: std::array::from_fn(|_| HuffmanCode::default()),
-                children: Vec::new(),
-                len: 0,
-            };
+impl HuffNode {
+    fn depth(&self) -> u32 {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Internal { left, right } => 1 + left.depth().max(right.depth()),
         }
+    }
 
-        let mut freq = [0u64; 256];
-        for &b in data {
-            freq[b as usize] += 1;
-        }
-
-        let mut heap: BinaryHeap<(Reverse<u64>, Reverse<usize>, Box<HuffNode>)> = BinaryHeap::new();
+    fn build(freq: &[u64; 256]) -> Box<Self> {
+        let mut heap: BinaryHeap<(Reverse<u64>, Reverse<usize>, Box<Self>)> = BinaryHeap::new();
         let mut tie = 0;
         for (v, &f) in freq.iter().enumerate() {
             if f > 0 {
-                heap.push((Reverse(f), Reverse(tie), Box::new(HuffNode::Leaf(v as u8))));
+                heap.push((Reverse(f), Reverse(tie), Box::new(Self::Leaf(v as u8))));
                 tie += 1;
             }
         }
         if heap.len() == 1 {
             let (f, _, node) = heap.pop().unwrap();
-            heap.push((Reverse(0), Reverse(tie), Box::new(HuffNode::Leaf(255))));
+            heap.push((Reverse(0), Reverse(tie), Box::new(Self::Leaf(255))));
             tie += 1;
             heap.push((f, Reverse(tie), node));
             tie += 1;
@@ -773,11 +759,26 @@ impl HuffmanWaveletTree {
             heap.push((
                 Reverse(f1 + f2),
                 Reverse(tie),
-                Box::new(HuffNode::Internal { left: l, right: r }),
+                Box::new(Self::Internal { left: l, right: r }),
             ));
             tie += 1;
         }
-        let root = heap.pop().unwrap().2;
+        heap.pop().unwrap().2
+    }
+}
+
+impl HuffmanWaveletTree {
+    fn build_codes(
+        mut freq: [u64; 256],
+    ) -> ([HuffmanCode; 256], Vec<(WaveletChild, WaveletChild)>) {
+        let mut root = HuffNode::build(&freq);
+        // Both partition metadata and cached headers store each code in a u32.
+        // Rounding up preserves every symbol and converges to equal weights,
+        // which need at most eight bits for the byte alphabet.
+        while root.depth() > u32::BITS {
+            freq = freq.map(|weight| weight.div_ceil(2));
+            root = HuffNode::build(&freq);
+        }
 
         let mut codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
         let mut node_count = 0;
@@ -824,6 +825,26 @@ impl HuffmanWaveletTree {
             &mut children_map,
         );
 
+        (codes, children_map)
+    }
+
+    fn build(data: &[u8]) -> Self {
+        let n = data.len();
+        if n == 0 {
+            return Self {
+                nodes: Vec::new(),
+                codes: std::array::from_fn(|_| HuffmanCode::default()),
+                children: Vec::new(),
+                len: 0,
+            };
+        }
+
+        let mut freq = [0u64; 256];
+        for &b in data {
+            freq[b as usize] += 1;
+        }
+        let (codes, children_map) = Self::build_codes(freq);
+        let node_count = children_map.len();
         let mut node_sizes = vec![0usize; node_count];
         for &b in data {
             for &nid in &codes[b as usize].node_path {
@@ -1157,10 +1178,7 @@ impl FMPartitionHeader {
                 c_table.len()
             )));
         }
-        let huffman_codes = FMIndex::deserialize_huffman_codes(&hex_decode(
-            md.get("huffman_codes")
-                .ok_or_else(|| Error::invalid_input("missing huffman_codes"))?,
-        )?);
+        let huffman_codes = FMIndex::huffman_codes_from_metadata(md)?;
         let children = FMIndex::deserialize_tree_topology(&hex_decode(
             md.get("tree_topology")
                 .ok_or_else(|| Error::invalid_input("missing tree_topology"))?,
@@ -1265,22 +1283,7 @@ impl CacheCodecImpl for FMPartitionHeader {
             c_table.push(read_u64_le(&mut cur)? as usize);
         }
 
-        let mut huffman_codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
-        for code in &mut huffman_codes {
-            let bits = read_u32_le(&mut cur)?;
-            let length = read_u8_le(&mut cur)?;
-            let plen_bytes = read_bytes_slice(&mut cur, 2)?;
-            let plen = u16::from_le_bytes(plen_bytes.try_into().unwrap()) as usize;
-            let mut node_path = Vec::with_capacity(plen);
-            for _ in 0..plen {
-                node_path.push(read_u32_le(&mut cur)? as usize);
-            }
-            *code = HuffmanCode {
-                bits,
-                length,
-                node_path,
-            };
-        }
+        let huffman_codes = FMIndex::deserialize_huffman_codes(&mut cur)?;
 
         let child_count = read_u32_le(&mut cur)? as usize;
         let mut children = Vec::with_capacity(child_count);
@@ -1952,20 +1955,29 @@ impl FMIndex {
         buf
     }
 
-    fn deserialize_huffman_codes(data: &[u8]) -> [HuffmanCode; 256] {
-        let mut codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
-        let mut cur = 0;
-        for code in &mut codes {
-            let bits = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap());
-            cur += 4;
-            let length = data[cur];
-            cur += 1;
-            let plen = u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()) as usize;
-            cur += 2;
+    fn huffman_codes_from_metadata(md: &HashMap<String, String>) -> Result<[HuffmanCode; 256]> {
+        let bytes = hex_decode(
+            md.get("huffman_codes")
+                .ok_or_else(|| Error::invalid_input("missing huffman_codes"))?,
+        )?;
+        Self::deserialize_huffman_codes(&mut bytes.as_slice())
+    }
+
+    fn deserialize_huffman_codes(cur: &mut &[u8]) -> Result<[HuffmanCode; 256]> {
+        let mut huffman_codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
+        for code in &mut huffman_codes {
+            let bits = read_u32_le(cur)?;
+            let length = read_u8_le(cur)?;
+            let plen_bytes = read_bytes_slice(cur, 2)?;
+            let plen = u16::from_le_bytes(plen_bytes.try_into().unwrap()) as usize;
+            if u32::from(length) > u32::BITS || plen != usize::from(length) {
+                return Err(Error::invalid_input(format!(
+                    "invalid FMIndex Huffman code length {length} with path length {plen}, expected matching lengths up to 32 bits. Rebuild the index"
+                )));
+            }
             let mut node_path = Vec::with_capacity(plen);
             for _ in 0..plen {
-                node_path.push(u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize);
-                cur += 4;
+                node_path.push(read_u32_le(cur)? as usize);
             }
             *code = HuffmanCode {
                 bits,
@@ -1973,7 +1985,7 @@ impl FMIndex {
                 node_path,
             };
         }
-        codes
+        Ok(huffman_codes)
     }
 
     fn serialize_tree_topology(&self) -> Vec<u8> {
@@ -4602,11 +4614,11 @@ async fn fmindex_partition_matches(
     expected_fingerprint: &str,
 ) -> Result<bool> {
     let reader = store.open_index_file(&file.path).await?;
-    Ok(reader
-        .schema()
-        .metadata
+    let metadata = &reader.schema().metadata;
+    Ok(metadata
         .get(FMINDEX_PARTITION_FINGERPRINT_KEY)
-        .is_some_and(|fingerprint| fingerprint == expected_fingerprint))
+        .is_some_and(|fingerprint| fingerprint == expected_fingerprint)
+        && FMIndex::huffman_codes_from_metadata(metadata).is_ok())
 }
 
 fn sanitize_text_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -5219,6 +5231,66 @@ mod tests {
     }
 
     #[test]
+    fn test_fm_huffman_code_width() {
+        // One ASCII document plus the terminator and separator gives F1..F34.
+        // Use the histogram directly to avoid building a 14 MiB suffix array.
+        let mut freq = [0u64; 256];
+        freq[0] = 1;
+        freq[SENTINEL_BYTE as usize] = 1;
+        let (mut a, mut b) = (1, 1);
+        for weight in &mut freq[65..97] {
+            (a, b) = (b, a + b);
+            *weight = b;
+        }
+        assert_eq!(HuffNode::build(&freq).depth(), 33);
+
+        let (codes, children) = HuffmanWaveletTree::build_codes(freq);
+        for (byte, code) in codes.iter().enumerate() {
+            if freq[byte] == 0 {
+                continue;
+            }
+            assert!(u32::from(code.length) <= u32::BITS);
+            assert_eq!(code.node_path.len(), usize::from(code.length));
+            let mut child = &WaveletChild::Node(0);
+            for (&node, shift) in code.node_path.iter().zip((0..code.length).rev()) {
+                assert!(matches!(child, WaveletChild::Node(id) if *id == node));
+                let (left, right) = &children[node];
+                child = if (code.bits >> shift) & 1 == 0 {
+                    left
+                } else {
+                    right
+                };
+            }
+            assert!(matches!(child, WaveletChild::Leaf(b) if *b as usize == byte));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reject_truncated_huffman_code() {
+        let mut fm = FMIndex::build(&[(0, b"abc")]).unwrap();
+        let code = &mut fm.wavelet.codes[0];
+        code.length = 33;
+        code.node_path.resize(33, 0);
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            Path::from_filesystem_path(tempdir.path()).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let file = write_fmindex(&fm, &store, &fmindex_partition_path(0), Some("same-input"))
+            .await
+            .unwrap();
+        let reader = store.open_index_file(&file.path).await.unwrap();
+        let err = FMPartitionHeader::from_metadata(&reader.schema().metadata).unwrap_err();
+        assert!(err.to_string().contains("Huffman code length 33"));
+        assert!(
+            !fmindex_partition_matches(&store, &file, "same-input")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn test_serialization_roundtrip() {
         let texts: Vec<(u64, &[u8])> = vec![
             (10, b"alpha beta gamma"),
@@ -5229,7 +5301,7 @@ mod tests {
 
         // Test huffman codes roundtrip
         let hc_bytes = fm.serialize_huffman_codes();
-        let hc = FMIndex::deserialize_huffman_codes(&hc_bytes);
+        let hc = FMIndex::deserialize_huffman_codes(&mut hc_bytes.as_slice()).unwrap();
         for (i, (loaded, original)) in hc.iter().zip(fm.wavelet.codes.iter()).enumerate() {
             assert_eq!(loaded.bits, original.bits, "bits mismatch at {i}");
             assert_eq!(loaded.length, original.length, "length mismatch at {i}");

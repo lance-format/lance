@@ -217,6 +217,14 @@ struct ColumnIo {
 }
 
 impl EncodingsIo for ColumnIo {
+    fn supports_whole_page_reads(&self) -> bool {
+        self.scheduler.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        Some(self.scheduler.max_iop_size())
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn IoStatsRecorder>> {
         self.io_stats.clone()
     }
@@ -310,5 +318,33 @@ impl DeepSizeOf for BufferedIndexColumn {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.weight
             .saturating_add(self.reader.0.metadata().deep_size_of_children(context))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Storage;
+
+    #[tokio::test]
+    async fn column_io_forwards_whole_page_capabilities() {
+        for whole_page in [false, true] {
+            let store = Arc::new(
+                Storage::local()
+                    .with_whole_page_reads_for_test(whole_page)
+                    .with_max_iop_size_for_test(64 * 1024 * 1024),
+            );
+            let scheduler = ScanScheduler::new(store, SchedulerConfig::default_for_testing());
+            let io = ColumnIo {
+                ranges: Arc::new(Vec::new()),
+                io_stats: None,
+                scheduler,
+                path: Path::from("test"),
+                file_size: 0,
+            };
+            assert_eq!(io.supports_whole_page_reads(), whole_page);
+            assert_eq!(io.max_iop_size(), Some(64 * 1024 * 1024));
+        }
     }
 }

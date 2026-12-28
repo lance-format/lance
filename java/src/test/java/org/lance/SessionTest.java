@@ -36,6 +36,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -530,6 +531,33 @@ public class SessionTest {
       // User-provided session should NOT be closed
       assertFalse(userSession.isClosed());
       assertTrue(userSession.sizeBytes() >= 0);
+    }
+  }
+
+  @Test
+  void testOpenWithClosedSessionUsesFreshOwnedSession(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("dataset_closed_session").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      new TestUtils.SimpleTestDataset(allocator, datasetPath).createEmptyDataset().close();
+      Session closed = Session.builder().build();
+      closed.close();
+
+      ReadOptions options = new ReadOptions.Builder().setSession(closed).build();
+      for (OpenDatasetBuilder builder :
+          Arrays.asList(Dataset.open().session(closed), Dataset.open().readOptions(options))) {
+        Session fresh;
+        try (Dataset ds = builder.allocator(allocator).uri(datasetPath).build()) {
+          fresh = ds.session();
+          assertFalse(fresh.isClosed());
+          assertTrue(fresh.sizeBytes() >= 0);
+          try (Dataset shared =
+              Dataset.open().allocator(allocator).uri(datasetPath).session(fresh).build()) {
+            assertSame(fresh, shared.session());
+          }
+          assertFalse(fresh.isClosed());
+        }
+        assertTrue(fresh.isClosed());
+      }
     }
   }
 

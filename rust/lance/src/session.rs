@@ -585,7 +585,7 @@ impl Session {
         let metadata_cache = Self::build_cache(
             metadata_cache,
             DEFAULT_METADATA_CACHE_SIZE,
-            QuickCacheBackend::with_capacity,
+            QuickCacheBackend::with_shared_capacity,
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
@@ -1084,6 +1084,36 @@ mod tests {
                 .get_with_key(&TestKey("shared-session"))
                 .await
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_metadata_caches_use_one_shared_weight_budget() {
+        let session = Session::new(0, 8 << 30, Default::default());
+        for (index, gibibytes) in [3usize, 2, 2].into_iter().enumerate() {
+            session
+                .file_metadata_cache()
+                .insert_with_key(
+                    &WeightedKey(index as u64),
+                    Arc::new(DeclaredWeight(gibibytes << 30)),
+                )
+                .await;
+        }
+        for index in 0..3u64 {
+            assert!(
+                session
+                    .file_metadata_cache()
+                    .get_with_key(&WeightedKey(index))
+                    .await
+                    .is_some(),
+                "metadata entry {index} should remain resident under shared budget"
+            );
+        }
+
+        let default_session = Session::default();
+        assert_eq!(
+            default_session.file_metadata_cache().capacity_bytes(),
+            Some(DEFAULT_METADATA_CACHE_SIZE)
         );
     }
 

@@ -30,6 +30,7 @@ use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_encoding::encodings::logical::primitive::new_valid_placeholder;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_addrs_tree_map_async, stored_addresses_unchanged,
@@ -1971,10 +1972,11 @@ pub struct ZoneMapIndexBuilderParams {
 }
 
 static DEFAULT_ROWS_PER_ZONE: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
-        .unwrap_or_else(|_| (ROWS_PER_ZONE_DEFAULT).to_string())
-        .parse()
-        .expect("failed to parse LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE",
+        ROWS_PER_ZONE_DEFAULT,
+        0,
+    )
 });
 
 impl Default for ZoneMapIndexBuilderParams {
@@ -2231,12 +2233,10 @@ impl ZoneMapIndexBuilder {
             let bounds = new_empty_array(&self.items_type);
             (bounds.clone(), bounds)
         } else if matches!(self.items_type, DataType::Struct(_)) {
-            // Scalar index files use v2.0, which cannot encode struct validity. Nested
+            // Scalar index files can use v2.0, which cannot encode struct validity. Nested
             // bounds are never consulted, so persist a valid placeholder and restore the
             // typed-null sentinel when loading the index.
-            let placeholder = ScalarValue::new_default(&self.items_type)?;
-            let bounds =
-                ScalarValue::iter_to_array(std::iter::repeat_n(placeholder, self.maps.len()))?;
+            let bounds = new_valid_placeholder(&self.items_type, self.maps.len())?;
             (bounds.clone(), bounds)
         } else if self.version == ZoneMapIndexVersion::V0 {
             // Version 0 readers take a NaN max as the marker that the zone
@@ -2699,6 +2699,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
 
     fn name(&self) -> &str {
         "ZoneMap"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {

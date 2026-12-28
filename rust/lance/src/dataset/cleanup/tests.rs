@@ -95,6 +95,8 @@ mod distributed;
 
 mod frag_reuse_map_gc;
 
+mod handler_contract;
+
 mod indices;
 mod inventory;
 

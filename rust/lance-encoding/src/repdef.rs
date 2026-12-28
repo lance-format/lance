@@ -1725,6 +1725,64 @@ impl RepDefBuilder {
         self.repdefs.len() == 1 && matches!(self.repdefs[0], RawRepDef::Validity(_))
     }
 
+    /// Returns true if every layer is a validity layer (no lists or fixed-size lists).
+    pub(crate) fn has_only_validity(&self) -> bool {
+        self.repdefs
+            .iter()
+            .all(|r| matches!(r, RawRepDef::Validity(_)))
+    }
+
+    /// Number of rep/def layers recorded in this builder.
+    pub(crate) fn layer_count(&self) -> usize {
+        self.repdefs.len()
+    }
+
+    /// Returns true if any validity layer carries a null bitmap.
+    pub(crate) fn has_any_nulls(&self) -> bool {
+        self.repdefs.iter().any(RawRepDef::has_nulls)
+    }
+
+    /// Returns true if slot `index` is valid across all validity layers.
+    ///
+    /// Caller must ensure `self.has_only_validity()` is true and `index` is in bounds.
+    #[inline]
+    pub(crate) fn validity_slot_is_valid(&self, index: usize) -> bool {
+        for layer in &self.repdefs {
+            if let RawRepDef::Validity(ValidityDesc {
+                validity: Some(buf),
+                ..
+            }) = layer
+                && !buf.value(index)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Byte size of one `RawRepDef` layer entry for peak-memory accounting.
+    pub(crate) const fn raw_layer_size() -> usize {
+        std::mem::size_of::<RawRepDef>()
+    }
+
+    /// Conservative heap footprint of this `RepDefBuilder`, including inner layer
+    /// vector capacity and backing allocation capacities of retained validity buffers.
+    pub(crate) fn retained_heap_bytes(&self) -> u64 {
+        let vec_bytes = (self.repdefs.capacity() * std::mem::size_of::<RawRepDef>()) as u64;
+        let validity_bytes: u64 = self
+            .repdefs
+            .iter()
+            .map(|layer| match layer {
+                RawRepDef::Validity(ValidityDesc {
+                    validity: Some(buf),
+                    ..
+                }) => buf.inner().capacity().max(buf.inner().len()) as u64,
+                _ => 0,
+            })
+            .sum();
+        vec_bytes.saturating_add(validity_bytes)
+    }
+
     /// Registers a nullable validity bitmap
     pub fn add_validity_bitmap(&mut self, validity: NullBuffer) {
         self.check_validity_len(validity.len());
@@ -2968,7 +3026,7 @@ impl<I: Iterator<Item = u16>> UnaryControlWordIterator<I, u8> {
 
 impl<I: Iterator<Item = u16>> UnaryControlWordIterator<I, u16> {
     fn append_next(&mut self, buf: &mut Vec<u8>) -> Option<ControlWordDesc> {
-        let next = self.repdef.next().unwrap() & self.level_mask;
+        let next = self.repdef.next()? & self.level_mask;
         let control_word = next.to_le_bytes();
         buf.push(control_word[0]);
         buf.push(control_word[1]);
@@ -3070,7 +3128,8 @@ pub struct ControlWordDesc {
 impl ControlWordIterator<'_> {
     /// Appends the next control word to the buffer
     ///
-    /// Returns true if this is the start of a new item (i.e. the repetition level is maxed out)
+    /// Returns the appended word's descriptor, or `None` without modifying the buffer
+    /// when the iterator is exhausted.
     pub fn append_next(&mut self, buf: &mut Vec<u8>) -> Option<ControlWordDesc> {
         match self {
             Self::Binary8(iter) => iter.append_next(buf),
@@ -4573,7 +4632,7 @@ mod tests {
                 in_def,
                 max_def,
                 max_def + 1,
-                expected_values.len(),
+                num_vals,
             );
             assert_eq!(iter.bytes_per_word(), expected_bytes_per_word);
             assert_eq!(iter.bits_rep(), expected_bits_rep);
@@ -4581,7 +4640,7 @@ mod tests {
             let mut cw_vec = Vec::with_capacity(num_vals * iter.bytes_per_word());
 
             for _ in 0..num_vals {
-                iter.append_next(&mut cw_vec);
+                assert!(iter.append_next(&mut cw_vec).is_some());
             }
             assert!(iter.append_next(&mut cw_vec).is_none());
 
@@ -4648,6 +4707,11 @@ mod tests {
 
         // Just def
         check(&[], levels, expected, 1, 0, 4);
+
+        // A single level stream needs two bytes per word starting at level 256.
+        let levels = &[256, 0];
+        check(levels, &[], vec![0, 1, 0, 0], 2, 9, 0);
+        check(&[], levels, vec![0, 1, 0, 0], 2, 0, 9);
 
         // No rep, no def, no bytes
         check(&[], &[], Vec::default(), 0, 0, 0);

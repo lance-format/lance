@@ -149,6 +149,41 @@ impl Refs {
     }
 }
 
+pub(crate) enum Selector<'a> {
+    Explicit(Ref),
+    Checkout(crate::TableView<'a>),
+}
+
+impl<'a> Selector<'a> {
+    pub(crate) fn new(view: crate::TableView<'a>, reference: Option<Ref>) -> Self {
+        match reference {
+            Some(reference) => Self::Explicit(reference),
+            None => Self::Checkout(view),
+        }
+    }
+}
+
+impl crate::TableView<'_> {
+    /// Publish a tag at the checkout when the caller omits the selector.
+    pub async fn create_tag(
+        &self,
+        tag: &str,
+        reference: Option<Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
+        self.tags()
+            .create_at(tag, Selector::new(*self, reference), metadata)
+            .await
+    }
+
+    /// Move a tag to the checkout when the caller omits the selector.
+    pub async fn update_tag(&self, tag: &str, reference: Option<Ref>) -> Result<()> {
+        self.tags()
+            .update_at(tag, Selector::new(*self, reference))
+            .await
+    }
+}
+
 /// Tags operation
 #[derive(Debug, Clone)]
 pub struct Tags<'a> {
@@ -158,7 +193,7 @@ pub struct Tags<'a> {
 /// A single-use observation of one canonical tag in one dataset.
 ///
 /// The snapshot holds no lock while the caller validates a release. On supported
-/// local filesystems it retains one file descriptor until updated or dropped.
+/// local filesystems it retains one file descriptor until consumed or dropped.
 pub struct TagSnapshot {
     refs: Refs,
     name: String,
@@ -172,6 +207,36 @@ impl TagSnapshot {
         &self.contents
     }
 
+    /// Delete the tag only if it still has the observed generation.
+    ///
+    /// Only supported native Unix filesystems can delete by generation.
+    /// All writers must use Lance's inode coordination. Other stores return
+    /// [`Error::NotSupported`] without deleting the tag, even when they
+    /// support conditional updates. A changed or missing tag returns
+    /// [`Error::RefConflict`]. Inspect the tag again after an I/O error.
+    ///
+    /// ```
+    /// # async fn retire(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let release = refs.tags().observe("release").await?;
+    /// if release.contents().version == 1 {
+    ///     release.delete().await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete(self) -> Result<()> {
+        // A conditional PUT token alone cannot guard a DELETE.
+        #[cfg(unix)]
+        if let TagUpdate::Local(local) = self.update {
+            return delete_local_tag(local, &self.name).await;
+        }
+        Err(Error::not_supported(format!(
+            "configured {} store cannot delete tag {} by generation",
+            self.refs.storage.scheme(),
+            self.name
+        )))
+    }
+
     /// Publish the reference if the tag still has its observed generation.
     /// A concurrent mutation, including deletion and recreation, returns [Error::RefConflict].
     /// After an I/O failure the write may already be visible. Read the tag again
@@ -179,7 +244,12 @@ impl TagSnapshot {
     pub async fn update(self, reference: impl Into<Ref>) -> Result<()> {
         self.refs
             .tags()
-            .update_from(&self.name, reference, self.contents, self.update)
+            .update_from(
+                &self.name,
+                Selector::Explicit(reference.into()),
+                self.contents,
+                self.update,
+            )
             .await
     }
 }
@@ -200,6 +270,12 @@ pub(crate) enum BranchCreation {
 #[derive(Debug, Clone)]
 pub struct Branches<'a> {
     refs: &'a Refs,
+}
+
+enum DeleteMode<'a> {
+    Normal,
+    Force,
+    IfMatches(&'a BranchIdentifier),
 }
 
 /// References observed by [`Branches::deletion_blockers`].
@@ -363,6 +439,16 @@ impl Tags<'_> {
         reference: impl Into<Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
+        self.create_at(tag, Selector::Explicit(reference.into()), metadata)
+            .await
+    }
+
+    async fn create_at(
+        &self,
+        tag: &str,
+        reference: Selector<'_>,
+        metadata: HashMap<String, String>,
+    ) -> Result<()> {
         let tag_file = self.tag_path(tag)?;
 
         let now = Utc::now();
@@ -452,16 +538,18 @@ impl Tags<'_> {
             .await
             .map_err(|e| tag_io_error(e.into(), tag))?
         {
-            return local.publish(None).await.map_err(|e| match e.kind() {
-                ErrorKind::WouldBlock => tag_conflict(tag),
-                _ => e.into(),
-            });
+            return delete_local_tag(local, tag).await;
         }
         self.require_existing(tag, &path).await?;
         store.delete(&path).await.map_err(Into::into)
     }
 
     pub async fn update(&self, tag: &str, reference: impl Into<Ref>) -> Result<()> {
+        self.update_at(tag, Selector::Explicit(reference.into()))
+            .await
+    }
+
+    async fn update_at(&self, tag: &str, reference: Selector<'_>) -> Result<()> {
         let (current, update) = self.read_for_update(tag, TagRead::ForMutation).await?;
         self.update_from(tag, reference, current, update).await
     }
@@ -469,17 +557,16 @@ impl Tags<'_> {
     async fn update_from(
         &self,
         tag: &str,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         current: TagContents,
         update: TagUpdate,
     ) -> Result<()> {
         // A version on the opened branch can lose that branch after we read
         // the tag. A missing source tag or an unrelated branch is still a lookup error.
-        let reference = reference.into();
         let on_current_branch = match &reference {
-            VersionNumber(_) => true,
-            Version(branch, _) => *branch == self.refs.base_location.branch,
-            Tag(_) => false,
+            Selector::Checkout(_) | Selector::Explicit(VersionNumber(_)) => true,
+            Selector::Explicit(Version(branch, _)) => *branch == self.refs.base_location.branch,
+            Selector::Explicit(Tag(_)) => false,
         };
         let (contents, target) = self
             .build_tag_content_by_ref(
@@ -554,12 +641,12 @@ impl Tags<'_> {
 
     async fn build_tag_content_by_ref(
         &self,
-        reference: impl Into<Ref>,
+        reference: Selector<'_>,
         created_at: Option<DateTime<Utc>>,
         updated_at: Option<DateTime<Utc>>,
         metadata: HashMap<String, String>,
     ) -> Result<(TagContents, BranchIdentifier)> {
-        let target = self.refs.target(reference.into()).await?;
+        let target = self.refs.target(reference).await?;
         let snapshot = self.refs.resolve_target(target).await?;
         let contents = TagContents {
             branch: snapshot.branch,
@@ -696,6 +783,17 @@ fn tag_conflict(tag: &str) -> Error {
     Error::RefConflict {
         message: format!("tag {tag} changed during mutation"),
     }
+}
+
+#[cfg(unix)]
+async fn delete_local_tag(local: lance_io::storage::LocalFileMutation, tag: &str) -> Result<()> {
+    local
+        .publish(None)
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::WouldBlock => tag_conflict(tag),
+            _ => error.into(),
+        })
 }
 
 #[cfg(unix)]
@@ -838,7 +936,10 @@ impl Branches<'_> {
     ) -> Result<BranchContents> {
         self.create_with_metadata(
             branch_name,
-            Version(source_branch.map(str::to_owned), Some(version_number)),
+            Selector::Explicit(Version(
+                source_branch.map(str::to_owned),
+                Some(version_number),
+            )),
             BranchCreation::MetadataOnly,
         )
         .await
@@ -847,7 +948,7 @@ impl Branches<'_> {
     pub(crate) async fn create_with_metadata(
         &self,
         branch_name: &str,
-        reference: Ref,
+        reference: Selector<'_>,
         creation: BranchCreation,
     ) -> Result<BranchContents> {
         check_valid_branch(branch_name)?;
@@ -867,7 +968,7 @@ impl Branches<'_> {
     async fn publish_branch(
         &self,
         branch_name: &str,
-        target: target::Target,
+        target: target::Target<'_>,
         creation: BranchCreation,
         intent: &mut BranchIntent<'_>,
     ) -> Result<BranchContents> {
@@ -988,7 +1089,10 @@ impl Branches<'_> {
 
     // Flat and nested keys can decode to the same branch name. Choosing the
     // last completed read could hide a dependency on the other lineage.
-    async fn deletion_lineage(&self) -> Result<HashMap<String, BranchContents>> {
+    async fn deletion_lineage(
+        &self,
+        checked: Option<&str>,
+    ) -> Result<HashMap<String, BranchContents>> {
         let entries = self.fetch().await?;
         let mut branches = HashMap::with_capacity(entries.len());
         for (name, contents) in entries {
@@ -997,6 +1101,12 @@ impl Branches<'_> {
                     entry.insert(contents);
                 }
                 Entry::Occupied(entry) => {
+                    // Removing just the canonical key would leave the alias live.
+                    if checked == Some(entry.key().as_str()) {
+                        return Err(Error::RefConflict {
+                            message: format!("Multiple branch records for {}", entry.key()),
+                        });
+                    }
                     let other = entry.get();
                     if other.identifier != contents.identifier
                         || other.parent_branch != contents.parent_branch
@@ -1026,15 +1136,35 @@ impl Branches<'_> {
     /// # }
     /// ```
     pub async fn deletion_blockers(&self, branch: &str) -> Result<BranchDeletionBlockers> {
+        Ok(self.inspect_deletion(branch).await?.1)
+    }
+
+    /// Read the branch generation and deletion blockers in one inspection.
+    /// Like [`Self::deletion_blockers`], this is advisory and holds no lock.
+    /// Pass the identifier to [`Self::delete_if_matches`] to protect a replacement.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (generation, blockers) = refs.branches().inspect_deletion("dev").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn inspect_deletion(
+        &self,
+        branch: &str,
+    ) -> Result<(BranchIdentifier, BranchDeletionBlockers)> {
         check_valid_branch(branch)?;
-        let branches = {
-            let all = self.deletion_lineage().await?;
+        let (identifier, branches) = {
+            let all = self.deletion_lineage(None).await?;
             let target = all.get(branch).ok_or_else(|| branch_not_found(branch))?;
-            target.identifier.collect_referenced_versions(&all)
+            (
+                target.identifier.clone(),
+                target.identifier.collect_referenced_versions(&all),
+            )
         };
         let mut tags = self.referencing_tags(branch).await?;
         tags.sort_unstable();
-        Ok(BranchDeletionBlockers { branches, tags })
+        Ok((identifier, BranchDeletionBlockers { branches, tags }))
     }
 
     async fn referencing_tags(&self, branch: &str) -> Result<Vec<(String, u64)>> {
@@ -1056,23 +1186,77 @@ impl Branches<'_> {
     /// If the `BranchContents` does not exist, it will return an error directly unless `force` is true.
     /// If `force` is true, it will try to delete the branch directories no matter `BranchContents` exists or not.
     pub async fn delete(&self, branch: &str, force: bool) -> Result<()> {
+        let mode = if force {
+            DeleteMode::Force
+        } else {
+            DeleteMode::Normal
+        };
+        self.delete_with_mode(branch, mode).await
+    }
+
+    /// Delete only the generation returned by [`Self::inspect_deletion`] or
+    /// [`Self::get`]. A missing or recreated branch returns [`Error::RefConflict`].
+    /// An identifier synthesized for a legacy branch cannot distinguish a
+    /// recreation and returns [`Error::NotSupported`].
+    ///
+    /// Commits and metadata changes preserve the generation. Coordinate with
+    /// writers separately if they must also stop. Tags and descendants are
+    /// checked again. As with [`Self::delete`], cleanup can fail after the ref
+    /// has been removed. Inspect the current state before retrying.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let branches = refs.branches();
+    /// let (id, blockers) = branches.inspect_deletion("dev").await?;
+    /// if blockers.branches.is_empty() && blockers.tags.is_empty() {
+    ///     branches.delete_if_matches("dev", &id).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_if_matches(&self, branch: &str, expected: &BranchIdentifier) -> Result<()> {
+        self.delete_with_mode(branch, DeleteMode::IfMatches(expected))
+            .await
+    }
+
+    async fn delete_with_mode(&self, branch: &str, mode: DeleteMode<'_>) -> Result<()> {
         check_valid_branch(branch)?;
 
         let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Delete).await?;
-        let result = self.delete_inner(branch, force, &mut intent).await;
+        let result = self.delete_inner(branch, mode, &mut intent).await;
         intent.finish(result).await
     }
 
     async fn delete_inner(
         &self,
         branch: &str,
-        force: bool,
+        mode: DeleteMode<'_>,
         intent: &mut BranchIntent<'_>,
     ) -> Result<()> {
-        let all_branches = self.deletion_lineage().await?;
+        let force = matches!(mode, DeleteMode::Force);
+        let checked = matches!(mode, DeleteMode::IfMatches(_));
+        let all_branches = self.deletion_lineage(checked.then_some(branch)).await?;
         let branch_id = all_branches
             .get(branch)
-            .map(|contents| contents.identifier.clone());
+            .map(|contents| &contents.identifier);
+        if let DeleteMode::IfMatches(expected) = mode {
+            if branch_id != Some(expected) {
+                return Err(Error::RefConflict {
+                    message: format!("branch {branch} no longer matches the inspected generation"),
+                });
+            }
+            // Only the last hop identifies this branch. A modern child can
+            // have a legacy ancestor with a synthetic (version zero) hop.
+            if expected
+                .version_mapping
+                .last()
+                .is_none_or(|(version, _)| *version == 0)
+            {
+                return Err(Error::not_supported(format!(
+                    "branch {branch} has no stored generation for checked deletion"
+                )));
+            }
+        }
         if let Some(branch_id) = branch_id {
             let referenced_versions = branch_id.collect_referenced_versions(&all_branches);
             if !referenced_versions.is_empty() {
@@ -1103,7 +1287,11 @@ impl Branches<'_> {
 
         let root_location = self.refs.root()?;
         let branch_file = self.contents_path(&root_location.path, branch);
-        if self.storage().exists(&branch_file).await? {
+        let exists = self.storage().exists(&branch_file).await?;
+        if checked && !exists {
+            return Err(branch_conflict(branch));
+        }
+        if exists {
             if self.storage().is_local() || self.storage().scheme() == "file-object-store" {
                 let remaining = all_branches
                     .keys()
@@ -1871,6 +2059,7 @@ pub struct BranchContents {
 #[derive(Debug)]
 #[must_use = "a reserved branch keeps its name until it is completed or deleted"]
 pub struct BranchReservation {
+    pub(crate) checkout: Option<Box<crate::Table>>,
     pub(crate) branch: String,
     pub(crate) source_branch: Option<String>,
     pub(crate) source_version: u64,
@@ -2482,6 +2671,15 @@ mod tests {
             .put(&nested, &serde_json::to_vec(&parent).unwrap())
             .await
             .unwrap();
+        let error = branches
+            .delete_if_matches("a/b", &parent.identifier)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }));
+        assert!(
+            error.to_string().contains("Multiple branch records"),
+            "{error}"
+        );
         assert_eq!(
             branches.deletion_blockers("a/b").await.unwrap().branches,
             [("child".to_string(), 7)]

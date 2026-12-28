@@ -74,6 +74,19 @@ public abstract class FullTextQuery {
     public FullTextQuery getQuery() {
       return query;
     }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) return true;
+      if (!(o instanceof BooleanClause)) return false;
+      BooleanClause other = (BooleanClause) o;
+      return occur == other.occur && Objects.equals(query, other.query);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(occur, query);
+    }
   }
 
   public abstract Type getType();
@@ -570,6 +583,21 @@ public abstract class FullTextQuery {
     }
 
     @Override
+    public boolean equals(Object o) {
+      if (this == o) return true;
+      if (!(o instanceof BoostQuery)) return false;
+      BoostQuery other = (BoostQuery) o;
+      return Float.compare(negativeBoost, other.negativeBoost) == 0
+          && Objects.equals(positive, other.positive)
+          && Objects.equals(negative, other.negative);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(positive, negative, negativeBoost);
+    }
+
+    @Override
     public String toString() {
       return MoreObjects.toStringHelper(this)
           .add("type", getType())
@@ -598,6 +626,19 @@ public abstract class FullTextQuery {
 
     public List<BooleanClause> getClauses() {
       return clauses;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+      if (this == o) return true;
+      if (!(o instanceof BooleanQuery)) return false;
+      BooleanQuery other = (BooleanQuery) o;
+      return Objects.equals(clauses, other.clauses);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(clauses);
     }
 
     @Override

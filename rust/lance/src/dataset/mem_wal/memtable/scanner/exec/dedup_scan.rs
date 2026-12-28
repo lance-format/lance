@@ -316,7 +316,8 @@ impl MemTableDedupScanStream {
             let pk_hasher = PkHashBatch::new(&batch, pk_indices);
             let seen = &mut *seen;
             if let Some(emitted) = output.filter_batch(&batch, stored.row_offset, |row| {
-                Ok(seen.insert(pk_hasher.hash_row(row)))
+                // Without a primary key every row counts.
+                Ok(pk_indices.is_empty() || seen.insert(pk_hasher.hash_row(row)))
             })? {
                 return Ok(Some(emitted));
             }

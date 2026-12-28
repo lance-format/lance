@@ -426,7 +426,7 @@ async fn test_index_update_scans_invalid_version_0_seed() {
     assert_eq!(indices[0].index_version, 1);
     assert_eq!(
         indices[0].fragment_bitmap.as_ref().unwrap(),
-        reopened.table_state.fragment_bitmap.as_ref(),
+        reopened.fragment_bitmap().as_ref(),
         "the scanned fragment is covered"
     );
     for filter in ["val > 20", "val = 70", "val < 100 AND val > 30"] {
@@ -750,7 +750,7 @@ async fn test_mixed_version_seeds_build_one_complete_version_1_segment() {
     assert_eq!(segment.index_version, 1);
     assert_eq!(
         segment.fragment_bitmap.as_ref().unwrap(),
-        reopened.table_state.fragment_bitmap.as_ref()
+        reopened.fragment_bitmap().as_ref()
     );
     let store = LanceIndexStore::from_dataset_for_existing(&reopened, segment)
         .await
@@ -931,7 +931,7 @@ async fn test_index_update_scans_unsupported_seed_version() {
     assert_eq!(indices[0].index_version, 1);
     assert_eq!(
         indices[0].fragment_bitmap.as_ref().unwrap(),
-        reopened.table_state.fragment_bitmap.as_ref(),
+        reopened.fragment_bitmap().as_ref(),
         "every fragment is covered after the update"
     );
     for filter in ["val > 20", "val = 70", "val < 100 AND val > 30"] {

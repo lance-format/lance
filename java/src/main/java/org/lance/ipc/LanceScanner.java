@@ -17,6 +17,8 @@ import org.lance.Dataset;
 import org.lance.JniLoader;
 import org.lance.LanceException;
 import org.lance.LockManager;
+import org.lance.ReadOptions;
+import org.lance.Session;
 import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
@@ -32,6 +34,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -444,6 +447,102 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
 
   private native void nativeExecuteAggregateSplit(
       Optional<List<FragmentSlice>> split, long streamAddress) throws IOException;
+
+  /**
+   * Experimental: reads a split encoded by {@link Dataset#serializePartialState} without loading
+   * the full manifest. The rows are those that {@link ScanOptions.Builder#fragmentSlices} would
+   * return from a scanner with the same columns and filter on the encoded snapshot.
+   *
+   * <p>{@code readOptions} supplies the storage options, the base store parameters and an optional
+   * session. The encoded snapshot replaces any version, ref or serialized manifest on it. The block
+   * size and cache sizes are not used.
+   *
+   * <p>Known limits:
+   *
+   * <ul>
+   *   <li>Filters do not use scalar indices.
+   *   <li>Tasks that share a session cache the metadata of data files, as full opens of the table
+   *       do. Deletion files, row ID sequences and the partial manifest are not cached. Without a
+   *       session, nothing is cached.
+   *   <li>The bytes are valid only for the same Lance version. They are not a stable format.
+   *   <li>The caller is responsible for sending the bytes to the table they were created from, as
+   *       with {@link ReadOptions.Builder#setSerializedManifest}.
+   *   <li>{@code _rowoffset} counts rows in fragments outside the state, so it is rejected in
+   *       {@code columns} and {@code filter}.
+   * </ul>
+   *
+   * <pre>{@code
+   * // On the coordinator:
+   * byte[] state = dataset.serializePartialState(split);
+   *
+   * // On a worker, without opening the dataset:
+   * PartialScanOptions options = new PartialScanOptions.Builder().batchSize(1024).build();
+   * try (ArrowReader reader =
+   *     LanceScanner.scanPartialState(
+   *         allocator, uri, state, columns, Optional.of("label = 2"), readOptions, options)) {
+   *   while (reader.loadNextBatch()) {
+   *     consume(reader.getVectorSchemaRoot());
+   *   }
+   * }
+   * }</pre>
+   *
+   * @param allocator allocator for the returned reader
+   * @param uri URI of the table the state came from
+   * @param state bytes from {@link Dataset#serializePartialState}
+   * @param columns the planning scan's columns
+   * @param filter the planning scan's SQL filter
+   * @param readOptions storage options, base store parameters and session
+   * @param options worker-local read options
+   * @return a reader over the split's rows, which the caller must close
+   * @throws IllegalArgumentException if {@code state} cannot be decoded or comes from another Lance
+   *     version
+   * @throws UnsupportedOperationException if {@code columns} or {@code filter} refers to {@code
+   *     _rowoffset}
+   */
+  public static ArrowReader scanPartialState(
+      BufferAllocator allocator,
+      String uri,
+      byte[] state,
+      List<String> columns,
+      Optional<String> filter,
+      ReadOptions readOptions,
+      PartialScanOptions options) {
+    Preconditions.checkNotNull(allocator, "allocator");
+    Preconditions.checkNotNull(uri, "uri");
+    Preconditions.checkNotNull(state, "state");
+    Preconditions.checkNotNull(columns, "columns");
+    Preconditions.checkNotNull(filter, "filter");
+    Preconditions.checkNotNull(readOptions, "readOptions");
+    Preconditions.checkNotNull(options, "options");
+    try (ArrowArrayStream output = ArrowArrayStream.allocateNew(allocator)) {
+      nativeScanPartialState(
+          uri,
+          state,
+          columns,
+          filter,
+          readOptions.getStorageOptions(),
+          readOptions.getBaseStoreParams(),
+          readOptions.getSession().orElse(null),
+          options,
+          output.memoryAddress());
+      return importStream(allocator, output);
+    } catch (IOException e) {
+      throw new LanceException("Failed to scan a partial table state", e);
+    }
+  }
+
+  // The native side pins the session, which is package-private API of org.lance.
+  private static native void nativeScanPartialState(
+      String uri,
+      byte[] state,
+      List<String> columns,
+      Optional<String> filter,
+      Map<String, String> storageOptions,
+      Map<String, Map<String, String>> baseStoreParams,
+      Session session,
+      PartialScanOptions options,
+      long streamAddress)
+      throws IOException;
 
   /**
    * Serialize physical row addresses ({@code (fragment_id << 32) | row_offset}) into the compact

@@ -153,7 +153,7 @@ impl PrefilterUnionExec {
         if scope.is_empty() {
             return Ok(Arc::new(RowAddrMask::allow_nothing()));
         }
-        let missing = &scope - dataset.table_state.fragment_bitmap.as_ref();
+        let missing = &scope - dataset.fragment_bitmap().as_ref();
         if !missing.is_empty() {
             return Err(Error::internal(format!(
                 "prefilter scope contains missing fragment_ids={missing:?}, dataset_version={}",
@@ -165,25 +165,25 @@ impl PrefilterUnionExec {
             return DatasetPreFilter::do_create_deletion_mask_row_id(dataset, Some(scope)).await;
         }
         Ok(Arc::new(RowAddrMask::from_allowed(
-            Self::fragment_address_range(&dataset, &scope)?,
+            Self::fragment_address_range(&dataset, &scope).await?,
         )))
     }
 
     /// The physical row addresses of `scope`'s fragments, as a treemap —
     /// the address-domain shape of a fragment restriction, usable to trim an
     /// address-domain mask before a reverse (address -> id) conversion.
-    fn fragment_address_range(
+    async fn fragment_address_range(
         dataset: &Dataset,
         scope: &RoaringBitmap,
     ) -> lance_core::Result<RowAddrTreeMap> {
+        let ids: Vec<u64> = scope.iter().map(u64::from).collect();
+        let loaded = dataset.table_view().load_fragments(&ids).await?;
         let mut addresses = RowAddrTreeMap::new();
-        for fragment in dataset
-            .manifest()
-            .fragments
-            .iter()
-            .filter(|fragment| scope.contains(fragment.id as u32))
-        {
-            let fragment_id = fragment.id as u32;
+        for (id, fragment) in ids.into_iter().zip(loaded) {
+            let Some(fragment) = fragment else {
+                continue;
+            };
+            let fragment_id = id as u32;
             let rows = fragment.physical_rows.ok_or_else(|| {
                 Error::internal(format!(
                     "prefilter scope fragment_id={fragment_id} has no physical row count"
@@ -333,7 +333,7 @@ impl ExecutionPlan for PrefilterUnionExec {
                 // row-id-sequence load: a shared index segment can list matches
                 // outside `scope`, and converting those would do real I/O whose
                 // result the later `& selection` step discards anyway.
-                let scope_addresses = Self::fragment_address_range(&dataset, &scope)?;
+                let scope_addresses = Self::fragment_address_range(&dataset, &scope).await?;
                 let restricted = match result.upper {
                     RowAddrMask::AllowList(set) => RowAddrMask::AllowList(set & scope_addresses),
                     RowAddrMask::BlockList(set) => RowAddrMask::BlockList(set & scope_addresses),

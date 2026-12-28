@@ -75,3 +75,38 @@ def test_round_trip_without_numpy(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
+
+
+def test_add_columns_without_numpy(tmp_path):
+    uri = str(tmp_path / "ds.lance")
+    result = _run_without_numpy(
+        textwrap.dedent(
+            f"""
+            import pyarrow as pa
+            import lance
+
+            ds = lance.write_dataset(pa.table({{"a": [1, 2]}}), {uri!r})
+
+            def as_table(name):
+                def transform(batch):
+                    return pa.RecordBatch.from_arrays([batch["a"]], names=[name])
+
+                return transform
+
+            ds.add_columns({{"sql": "a + 1"}})
+            ds.add_columns(as_table("inferred"), read_columns=["a"])
+            schema = pa.schema([("declared", pa.int64())])
+            ds.add_columns(lance.batch_udf(output_schema=schema)(as_table("declared")))
+            ds.add_columns(pa.table({{"reader": [5, 6]}}).to_reader())
+            row = {{"a": 2, "sql": 3, "inferred": 2, "declared": 2, "reader": 6}}
+            assert ds.to_table().to_pylist()[1] == row
+
+            fragment = ds.get_fragments()[0]
+            _, schema = fragment.merge_columns(as_table("merged"), columns=["a"])
+            assert "merged" in schema.to_pyarrow().names
+            print("ok")
+            """
+        )
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout

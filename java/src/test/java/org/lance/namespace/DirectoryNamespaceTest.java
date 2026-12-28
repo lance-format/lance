@@ -2142,6 +2142,75 @@ public class DirectoryNamespaceTest {
   }
 
   @Test
+  void testDatasetBuildersRequestVendedCredentials() throws Exception {
+    // The spec lets a namespace return credentials only when vendCredentials is true.
+    List<Boolean> requested = new ArrayList<>();
+    CustomNamespace client =
+        new CustomNamespace(innerNamespaceClient) {
+          private Map<String, String> vend(Boolean vendCredentials) {
+            requested.add(vendCredentials);
+            return Boolean.TRUE.equals(vendCredentials)
+                ? Collections.singletonMap("test_credential", "vended")
+                : null;
+          }
+
+          @Override
+          public DeclareTableResponse declareTable(DeclareTableRequest request) {
+            DeclareTableResponse response = super.declareTable(request);
+            response.setStorageOptions(vend(request.getVendCredentials()));
+            return response;
+          }
+
+          @Override
+          public DescribeTableResponse describeTable(DescribeTableRequest request) {
+            DescribeTableResponse response = super.describeTable(request);
+            response.setStorageOptions(vend(request.getVendCredentials()));
+            return response;
+          }
+        };
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    for (boolean ignored : new boolean[] {false, true}) {
+      List<String> tableId = Collections.singletonList("vend_" + ignored);
+      for (WriteParams.WriteMode mode :
+          Arrays.asList(
+              WriteParams.WriteMode.CREATE,
+              WriteParams.WriteMode.APPEND,
+              WriteParams.WriteMode.OVERWRITE)) {
+        requested.clear();
+        try (Dataset dataset =
+            Dataset.write()
+                .schema(schema)
+                .namespaceClient(client)
+                .tableId(tableId)
+                .mode(mode)
+                .ignoreNamespaceStorageOptions(ignored)
+                .execute()) {
+          assertEquals(ignored ? null : true, requested.get(0), mode.name());
+          Map<String, String> options = dataset.getLatestStorageOptions();
+          if (ignored) {
+            assertNull(options, mode.name());
+          } else {
+            assertNotNull(options, mode.name());
+            assertEquals("vended", options.get("test_credential"), mode.name());
+          }
+        }
+      }
+
+      requested.clear();
+      try (Dataset dataset =
+          Dataset.open().allocator(allocator).namespaceClient(client).tableId(tableId).build()) {
+        assertEquals(
+            Collections.singletonMap("test_credential", "vended"),
+            dataset.getInitialStorageOptions());
+        // One request is enough: nothing had to be fetched again.
+        assertEquals(Collections.singletonList(true), requested);
+      }
+    }
+  }
+
+  @Test
   void testWriteDatasetBuilderIgnoreNamespaceStorageOptionsWithManagedVersioning(
       @TempDir Path managedVendingDir) throws Exception {
     Map<String, String> config = new HashMap<>();

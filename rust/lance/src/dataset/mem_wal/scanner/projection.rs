@@ -177,9 +177,16 @@ pub fn validate_projection_names(
         // exists. `project` is not a substitute: it errors on a missing
         // top-level column but yields an empty struct for a missing *child*,
         // so `meta.nope` would slip through.
-        if lance_schema.resolve(name.as_str()).is_none() {
+        let Some(path) = lance_schema.resolve(name.as_str()) else {
             return Err(lance_core::Error::invalid_input(format!(
                 "Column '{}' not found in schema",
+                name
+            )));
+        };
+        if path[..path.len() - 1].iter().any(|field| field.is_blob()) {
+            return Err(lance_core::Error::not_supported(format!(
+                "Projecting subfield '{}' of a blob column is not supported; \
+                 project the blob column itself",
                 name
             )));
         }
