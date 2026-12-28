@@ -5,7 +5,7 @@ use super::partition::{CursorPruningOptions, FuzzyAutomaton};
 use super::*;
 use crate::scalar::inverted::documents::CachedRowAddressOrder;
 use crate::scalar::inverted::search_memory::{
-    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap, reserve_vec,
+    FtsSearchMemory, FtsSearchResults, reserve_bytes, reserve_heap,
 };
 use crate::scalar::inverted::wand::PostingSeed;
 use crate::scalar::lance_format::index_payload_budget;
@@ -1885,7 +1885,7 @@ impl InvertedIndex {
             cursor_tie_domain_is_row_addr.then(|| Arc::new(AtomicU64::new(u64::MAX)));
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
-        let mut searched_partitions = self
+        let searched_partitions = self
             .partitions
             .iter()
             .enumerate()
@@ -1907,219 +1907,250 @@ impl InvertedIndex {
         if searched_partitions.is_empty() {
             return Ok(FtsSearchResults::unaccounted(Vec::new()));
         }
-        if let Some(cursor) = after
+        let partition_waves = if let Some(cursor) = after
             && cursor_tie_domain_is_row_addr
             && searched_partitions.len() > 1
         {
-            searched_partitions.sort_by_key(|(ordinal, part)| {
-                let hull = part
-                    .docs
-                    .modern()
-                    .and_then(|docs| docs.peek_cached_live_address_hull());
-                (cursor_hull_bucket(hull, cursor.row_addr), *ordinal)
-            });
-        }
+            // Snapshot each partition's cached hull bucket once before sorting so
+            // concurrent cache validation or eviction cannot mutate a sort key
+            // mid-sort and violate slice::sort's strict weak ordering.
+            let mut keyed: Vec<_> = searched_partitions
+                .into_iter()
+                .map(|(ordinal, part)| {
+                    let hull = part
+                        .docs
+                        .modern()
+                        .and_then(|docs| docs.peek_cached_live_address_hull());
+                    let (bucket, min_addr) = cursor_hull_bucket(hull, cursor.row_addr);
+                    ((bucket, min_addr, ordinal), (ordinal, part))
+                })
+                .collect();
+            keyed.sort_unstable_by_key(|(key, _)| *key);
+            let first_bucket = keyed[0].0.0;
+            let mut ordered: Vec<(usize, Arc<InvertedPartition>)> =
+                keyed.into_iter().map(|(_, item)| item).collect();
+            // When the leading partition straddles or immediately follows the
+            // cursor (bucket 0 or 1) and a limit is set, run it first as a
+            // single-partition wave so cursor-tier saturation publishes
+            // `cursor_tie_kth_row_addr` before any strict-prefix or higher
+            // suffix partitions perform I/O or scoring.
+            if params.limit.is_some() && first_bucket <= 1 {
+                let rest = ordered.split_off(1);
+                vec![ordered, rest]
+            } else {
+                vec![ordered]
+            }
+        } else {
+            vec![searched_partitions]
+        };
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
         let io_parallelism = self.live_store()?.io_parallelism();
-        let (chunk_size, buffered_chunks) = search_guard.scheduling(
-            searched_partitions.len(),
-            workers,
-            io_parallelism,
-            memory.as_deref(),
-        );
-        let mut parts = stream::iter(searched_partitions)
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let prepared = prepared.clone();
-                let tokens = tokens.clone();
-                let params = params.clone();
-                let mask = mask.clone();
-                let metrics = metrics.clone();
-                let impact_scorer = impact_scorer.clone();
-                let impact_shared_threshold = impact_shared_threshold.clone();
-                let cursor_tie_kth_row_addr = cursor_tie_kth_row_addr.clone();
-                let shared_norm_addends = shared_norm_addends.clone();
-                let resolve_rank_key = resolve_rank_key.clone();
-                let stable_resolver = stable_resolver.clone();
-                let memory_pool = memory_pool.clone();
-                let memory = memory.clone();
-                async move {
-                    let load_tokens = tokens.clone();
-                    let load_params = params.clone();
-                    let load_mask = mask.clone();
-                    let load_metrics = metrics.clone();
-                    let load_memory_pool = memory_pool.clone();
-                    let load_memory = memory.clone();
-                    let load_cursor_tie_kth = cursor_tie_kth_row_addr.clone();
-                    let load_stable_resolver = stable_resolver;
-                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
-                        let tokens = load_tokens.clone();
-                        let params = load_params.clone();
-                        let mask = load_mask.clone();
-                        let metrics = load_metrics.clone();
-                        let memory_pool = load_memory_pool.clone();
-                        let memory = load_memory.clone();
-                        let cursor_tie_kth = load_cursor_tie_kth.clone();
-                        let stable_resolver = load_stable_resolver.clone();
-                        let partition_term_ids =
-                            term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
-                        async move {
-                            let documents = part.docs.modern().ok_or_else(|| {
-                                Error::internal("modern index contains legacy partition documents")
-                            })?;
-                            if mask.max_len() == Some(0) {
-                                return Result::Ok(None);
-                            }
-                            if let (Some(cursor), Some(shared_kth)) =
-                                (after, cursor_tie_kth.as_ref())
-                                && cursor_hull_pruned(
-                                    documents.peek_cached_live_address_hull(),
-                                    cursor,
-                                    shared_kth,
-                                )
-                            {
-                                return Result::Ok(None);
-                            }
-                            // The admitted path uses the exact address mask
-                            // without a retained reverse-lookup permutation.
-                            let materialize_selected = !strict
-                                && operator == Operator::Or
-                                && mask.max_len().is_some_and(|selected| {
-                                    u128::from(selected).saturating_mul(100)
-                                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                                            .saturating_mul(documents.len() as u128)
-                                });
-                            // Admit or pin the reverse lookup before decoding the address column.
-                            let (pinned_reverse_lookup, lookup_bytes) =
-                                if materialize_selected && !mask.is_select_all() {
-                                    documents.pin_or_size_reverse_lookup()
-                                } else {
-                                    (None, 0)
-                                };
-                            let addr_bytes = documents
-                                .address_projection_decode_bytes()
-                                .saturating_add(lookup_bytes);
-                            let lookup_reservation = if lookup_bytes > 0
-                                && let Some(pool) = &memory_pool
-                            {
-                                let reservation =
-                                    datafusion_execution::memory_pool::MemoryConsumer::new(
-                                        "FtsSearchAfterReverseLookup",
+        let mut ranked_addresses = BinaryHeap::new();
+        let address_memory = memory
+            .as_deref()
+            .filter(|_| !stable_order)
+            .map(FtsSearchMemory::reservation);
+        let mut ranked_rows =
+            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
+        for wave in partition_waves {
+            let (chunk_size, buffered_chunks) =
+                search_guard.scheduling(wave.len(), workers, io_parallelism, memory.as_deref());
+            let mut parts = stream::iter(wave)
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let prepared = prepared.clone();
+                    let tokens = tokens.clone();
+                    let params = params.clone();
+                    let mask = mask.clone();
+                    let metrics = metrics.clone();
+                    let impact_scorer = impact_scorer.clone();
+                    let impact_shared_threshold = impact_shared_threshold.clone();
+                    let cursor_tie_kth_row_addr = cursor_tie_kth_row_addr.clone();
+                    let shared_norm_addends = shared_norm_addends.clone();
+                    let resolve_rank_key = resolve_rank_key.clone();
+                    let stable_resolver = stable_resolver.clone();
+                    let memory_pool = memory_pool.clone();
+                    let memory = memory.clone();
+                    async move {
+                        let load_tokens = tokens.clone();
+                        let load_params = params.clone();
+                        let load_mask = mask.clone();
+                        let load_metrics = metrics.clone();
+                        let load_memory_pool = memory_pool.clone();
+                        let load_memory = memory.clone();
+                        let load_cursor_tie_kth = cursor_tie_kth_row_addr.clone();
+                        let load_stable_resolver = stable_resolver;
+                        let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
+                            let tokens = load_tokens.clone();
+                            let params = load_params.clone();
+                            let mask = load_mask.clone();
+                            let metrics = load_metrics.clone();
+                            let memory_pool = load_memory_pool.clone();
+                            let memory = load_memory.clone();
+                            let cursor_tie_kth = load_cursor_tie_kth.clone();
+                            let stable_resolver = load_stable_resolver.clone();
+                            let partition_term_ids =
+                                term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
+                            async move {
+                                let documents = part.docs.modern().ok_or_else(|| {
+                                    Error::internal(
+                                        "modern index contains legacy partition documents",
                                     )
-                                    .register(pool);
-                                reserve_bytes(Some(&reservation), lookup_bytes)?;
-                                Some(Arc::new(reservation))
-                            } else {
-                                None
-                            };
-                            let (address_projection, addr_reservation) = documents
-                                .address_projection_for_search(
-                                    memory_pool.as_ref(),
-                                    metrics.io_stats().map(|stats| stats.recorder()),
-                                )
-                                .await?;
-                            if let (Some(cursor), Some(shared_kth)) =
-                                (after, cursor_tie_kth.as_ref())
-                                && address_projection.cached_row_address_order()
-                                    == CachedRowAddressOrder::Ordered
-                                && cursor_hull_pruned(
-                                    address_projection
-                                        .try_ordered_row_addresses()
-                                        .ok()
-                                        .and_then(|ordered| ordered.live_address_hull()),
-                                    cursor,
-                                    shared_kth,
-                                )
-                            {
-                                return Result::Ok(None);
-                            }
-                            let visibility = documents
-                                .visibility_with_projection(
-                                    address_projection.clone(),
-                                    mask.clone(),
-                                    materialize_selected,
-                                    lookup_reservation.clone(),
-                                    pinned_reverse_lookup,
-                                )
-                                .await?;
-                            if !visibility
-                                .may_match_with_guard(
-                                    addr_reservation.clone(),
-                                    #[cfg(test)]
-                                    documents.live_hull_pause_hook(),
-                                )
-                                .await?
-                            {
-                                return Result::Ok(None);
-                            }
-                            let coordinate_projection = async {
-                                if stable_order {
-                                    let io_stats = metrics.io_stats().map(|stats| stats.recorder());
-                                    documents
-                                        .tiebreak_coordinates(memory.as_deref(), io_stats)
-                                        .await
+                                })?;
+                                if mask.max_len() == Some(0) {
+                                    return Result::Ok(None);
+                                }
+                                if let (Some(cursor), Some(shared_kth)) =
+                                    (after, cursor_tie_kth.as_ref())
+                                    && cursor_hull_pruned(
+                                        documents.peek_cached_live_address_hull(),
+                                        cursor,
+                                        shared_kth,
+                                    )
+                                {
+                                    return Result::Ok(None);
+                                }
+                                // The admitted path uses the exact address mask
+                                // without a retained reverse-lookup permutation.
+                                let materialize_selected = !strict
+                                    && operator == Operator::Or
+                                    && mask.max_len().is_some_and(|selected| {
+                                        u128::from(selected).saturating_mul(100)
+                                            <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                                                .saturating_mul(documents.len() as u128)
+                                    });
+                                // Admit or pin the reverse lookup before decoding the address column.
+                                let (pinned_reverse_lookup, lookup_bytes) =
+                                    if materialize_selected && !mask.is_select_all() {
+                                        documents.pin_or_size_reverse_lookup()
+                                    } else {
+                                        (None, 0)
+                                    };
+                                let addr_bytes = documents
+                                    .address_projection_decode_bytes()
+                                    .saturating_add(lookup_bytes);
+                                let lookup_reservation = if lookup_bytes > 0
+                                    && let Some(pool) = &memory_pool
+                                {
+                                    let reservation =
+                                        datafusion_execution::memory_pool::MemoryConsumer::new(
+                                            "FtsSearchAfterReverseLookup",
+                                        )
+                                        .register(pool);
+                                    reserve_bytes(Some(&reservation), lookup_bytes)?;
+                                    Some(Arc::new(reservation))
                                 } else {
-                                    Ok((Vec::new(), None))
+                                    None
+                                };
+                                let (address_projection, addr_reservation) = documents
+                                    .address_projection_for_search(
+                                        memory_pool.as_ref(),
+                                        metrics.io_stats().map(|stats| stats.recorder()),
+                                    )
+                                    .await?;
+                                if let (Some(cursor), Some(shared_kth)) =
+                                    (after, cursor_tie_kth.as_ref())
+                                    && address_projection.cached_row_address_order()
+                                        == CachedRowAddressOrder::Ordered
+                                    && cursor_hull_pruned(
+                                        address_projection
+                                            .try_ordered_row_addresses()
+                                            .ok()
+                                            .and_then(|ordered| ordered.live_address_hull()),
+                                        cursor,
+                                        shared_kth,
+                                    )
+                                {
+                                    return Result::Ok(None);
                                 }
-                            };
-                            let (postings, coordinates, lengths) = tokio::try_join!(
-                                part.fetch_posting_lists(
-                                    tokens.as_ref(),
-                                    params.as_ref(),
-                                    operator,
-                                    metrics.as_ref(),
-                                    PostingLoadOptions::cache_aware_exact(),
-                                    partition_term_ids,
-                                    memory.as_deref(),
-                                ),
-                                coordinate_projection,
-                                async {
-                                    match documents.cached_lengths() {
-                                        Some(lengths) => Ok(lengths),
-                                        None => {
-                                            documents
-                                                .lengths_with_io_stats(
-                                                    metrics
-                                                        .io_stats()
-                                                        .map(|stats| stats.recorder()),
-                                                )
-                                                .await
-                                        }
+                                let visibility = documents
+                                    .visibility_with_projection(
+                                        address_projection.clone(),
+                                        mask.clone(),
+                                        materialize_selected,
+                                        lookup_reservation.clone(),
+                                        pinned_reverse_lookup,
+                                    )
+                                    .await?;
+                                if !visibility
+                                    .may_match_with_guard(
+                                        addr_reservation.clone(),
+                                        #[cfg(test)]
+                                        documents.live_hull_pause_hook(),
+                                    )
+                                    .await?
+                                {
+                                    return Result::Ok(None);
+                                }
+                                let coordinate_projection = async {
+                                    if stable_order {
+                                        let io_stats =
+                                            metrics.io_stats().map(|stats| stats.recorder());
+                                        documents
+                                            .tiebreak_coordinates(memory.as_deref(), io_stats)
+                                            .await
+                                    } else {
+                                        Ok((Vec::new(), None))
                                     }
-                                },
-                            )?;
-                            let Some(postings) = postings else {
-                                return Result::Ok(None);
-                            };
-                            let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
-                            let scoped_rank_key = match stable_resolver {
-                                Some(resolver @ FtsStableRowIdResolver::RowAddresses(_)) => {
-                                    let fragments = address_projection
-                                        .candidate_fragment_scope(&visibility)
-                                        .await?;
-                                    Some(resolver.prepare(fragments).await?)
-                                }
-                                Some(FtsStableRowIdResolver::StoredIds) | None => None,
-                            };
-                            Result::Ok(Some((
-                                part,
-                                lengths,
-                                visibility,
-                                postings,
-                                address_projection,
-                                coordinates,
-                                scoped_rank_key,
-                                addr_bytes,
-                                (addr_reservation, lookup_reservation, lengths_memory),
-                            )))
-                        }
-                    });
-                    let loads = stream::iter(loads)
-                        .buffer_unordered(io_parallelism)
-                        .try_filter_map(|loaded| async move { Ok(loaded) });
+                                };
+                                let (postings, coordinates, lengths) = tokio::try_join!(
+                                    part.fetch_posting_lists(
+                                        tokens.as_ref(),
+                                        params.as_ref(),
+                                        operator,
+                                        metrics.as_ref(),
+                                        PostingLoadOptions::cache_aware_exact(),
+                                        partition_term_ids,
+                                        memory.as_deref(),
+                                    ),
+                                    coordinate_projection,
+                                    async {
+                                        match documents.cached_lengths() {
+                                            Some(lengths) => Ok(lengths),
+                                            None => {
+                                                documents
+                                                    .lengths_with_io_stats(
+                                                        metrics
+                                                            .io_stats()
+                                                            .map(|stats| stats.recorder()),
+                                                    )
+                                                    .await
+                                            }
+                                        }
+                                    },
+                                )?;
+                                let Some(postings) = postings else {
+                                    return Result::Ok(None);
+                                };
+                                let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
+                                let scoped_rank_key = match stable_resolver {
+                                    Some(resolver @ FtsStableRowIdResolver::RowAddresses(_)) => {
+                                        let fragments = address_projection
+                                            .candidate_fragment_scope(&visibility)
+                                            .await?;
+                                        Some(resolver.prepare(fragments).await?)
+                                    }
+                                    Some(FtsStableRowIdResolver::StoredIds) | None => None,
+                                };
+                                Result::Ok(Some((
+                                    part,
+                                    lengths,
+                                    visibility,
+                                    postings,
+                                    address_projection,
+                                    coordinates,
+                                    scoped_rank_key,
+                                    addr_bytes,
+                                    (addr_reservation, lookup_reservation, lengths_memory),
+                                )))
+                            }
+                        });
+                        let loads = stream::iter(loads)
+                            .buffer_unordered(io_parallelism)
+                            .try_filter_map(|loaded| async move { Ok(loaded) });
 
-                    let results = super::scheduling::score_ready_partitions(
+                        let results = super::scheduling::score_ready_partitions(
                         memory.clone(),
                         loads,
                         chunk_size,
@@ -2139,7 +2170,7 @@ impl InvertedIndex {
                                 && cursor_tie_kth_row_addr.is_some()
                                 && loaded.len() > 1
                             {
-                                loaded.sort_by_key(
+                                loaded.sort_by_cached_key(
                                     |(_, _, _, _, address_projection, _, _, _, _)| {
                                         let hull = (address_projection.cached_row_address_order()
                                             == CachedRowAddressOrder::Ordered)
@@ -2256,11 +2287,40 @@ impl InvertedIndex {
                                     };
 
                                     if let Some(split_doc_id) = split_doc_id
-                                        && let Some(phase_b_seeds) = postings
-                                            .iter()
-                                            .map(PostingIterator::to_seed)
-                                            .collect::<Option<Vec<PostingSeed>>>()
+                                        && !postings.iter().any(|p| p.has_grouped_terms())
                                     {
+                                        // Pre-charge the parked `PostingSeed` vector and owned
+                                        // token buffers before allocating them, holding the
+                                        // reservation for the full lifetime of `phase_b_seeds`.
+                                        let seed_memory =
+                                            memory.as_deref().map(FtsSearchMemory::reservation);
+                                        let pre_seed_bytes: usize = postings
+                                            .iter()
+                                            .map(PostingIterator::seed_memory_bytes)
+                                            .sum();
+                                        reserve_bytes(seed_memory.as_ref(), pre_seed_bytes)?;
+                                        let mut phase_b_seeds =
+                                            Vec::with_capacity(postings.len());
+                                        for posting in &postings {
+                                            if let Some(seed) = posting.to_seed() {
+                                                phase_b_seeds.push(seed);
+                                            }
+                                        }
+                                        let actual_seed_bytes = phase_b_seeds
+                                            .capacity()
+                                            .saturating_mul(std::mem::size_of::<PostingSeed>())
+                                            .saturating_add(
+                                                phase_b_seeds
+                                                    .iter()
+                                                    .map(PostingSeed::token_capacity)
+                                                    .sum::<usize>(),
+                                            );
+                                        if let Some(extra) =
+                                            actual_seed_bytes.checked_sub(pre_seed_bytes)
+                                            && extra > 0
+                                        {
+                                            reserve_bytes(seed_memory.as_ref(), extra)?;
+                                        }
                                         let mut phase_a_postings = postings;
                                         for posting in &mut phase_a_postings {
                                             posting.seek_lower_bound(split_doc_id);
@@ -2338,6 +2398,7 @@ impl InvertedIndex {
                                                 phase_b_postings
                                                     .push(seed.into_iterator(memory.as_deref())?);
                                             }
+                                            drop(seed_memory);
                                             let phase_b_candidate_memory =
                                                 memory.as_deref().map(FtsSearchMemory::reservation);
                                             let (phase_b_candidates, _) = part
@@ -2381,21 +2442,78 @@ impl InvertedIndex {
                                                 )?;
                                             drop(phase_b_candidate_memory);
                                             if !phase_b_scored.is_empty() {
-                                                let (mut combined, combined_mem) =
+                                                let phase_limit =
+                                                    params.limit.unwrap_or(usize::MAX);
+                                                let (mut phase_a_rows, phase_a_mem) =
                                                     scored.into_parts();
-                                                let (phase_b_rows, _phase_b_mem) =
+                                                let (mut phase_b_rows, phase_b_mem) =
                                                     phase_b_scored.into_parts();
-                                                reserve_vec(
-                                                    &mut combined,
-                                                    phase_b_rows.len(),
-                                                    combined_mem.reservation(),
+                                                let canonical_score = |raw: f32| {
+                                                    normalize_fts_score(if boost == 1.0 {
+                                                        raw
+                                                    } else {
+                                                        raw * boost
+                                                    })
+                                                };
+                                                // Drop any NaN scores before merging so they can
+                                                // never consume a bounded top-k slot.
+                                                phase_a_rows
+                                                    .retain(|(_, s)| !canonical_score(*s).is_nan());
+                                                phase_b_rows
+                                                    .retain(|(_, s)| !canonical_score(*s).is_nan());
+                                                // Under `monotonic_local_rank_key`, `doc_id` order
+                                                // is strictly identical to `_rowaddr` order.
+                                                let cmp_row =
+                                                    |a: &(DocId, f32), b: &(DocId, f32)| {
+                                                        canonical_score(b.1)
+                                                            .total_cmp(&canonical_score(a.1))
+                                                            .then_with(|| a.0.get().cmp(&b.0.get()))
+                                                    };
+                                                phase_a_rows.sort_unstable_by(cmp_row);
+                                                phase_b_rows.sort_unstable_by(cmp_row);
+                                                let merged_len = phase_a_rows
+                                                    .len()
+                                                    .saturating_add(phase_b_rows.len())
+                                                    .min(phase_limit);
+                                                let mut merged = FtsSearchResults::with_capacity(
+                                                    merged_len,
+                                                    memory.as_deref(),
                                                 )?;
-                                                combined.extend(phase_b_rows);
-                                                scored = FtsSearchResults::from_parts(
-                                                    combined,
-                                                    combined_mem,
-                                                );
+                                                let (mut i, mut j) = (0usize, 0usize);
+                                                while merged.rows.len() < merged_len {
+                                                    match (phase_a_rows.get(i), phase_b_rows.get(j))
+                                                    {
+                                                        (Some(a), Some(b)) => {
+                                                            if cmp_row(a, b)
+                                                                != std::cmp::Ordering::Greater
+                                                            {
+                                                                merged.rows.push(*a);
+                                                                i += 1;
+                                                            } else {
+                                                                merged.rows.push(*b);
+                                                                j += 1;
+                                                            }
+                                                        }
+                                                        (Some(a), None) => {
+                                                            merged.rows.push(*a);
+                                                            i += 1;
+                                                        }
+                                                        (None, Some(b)) => {
+                                                            merged.rows.push(*b);
+                                                            j += 1;
+                                                        }
+                                                        (None, None) => break,
+                                                    }
+                                                }
+                                                drop(phase_a_rows);
+                                                drop(phase_a_mem);
+                                                drop(phase_b_rows);
+                                                drop(phase_b_mem);
+                                                scored = merged;
                                             }
+                                        } else {
+                                            drop(phase_b_seeds);
+                                            drop(seed_memory);
                                         }
                                         drop(idf_memory);
                                         scored
@@ -2553,38 +2671,33 @@ impl InvertedIndex {
                         },
                     )
                     .await?;
-                    Result::Ok(results)
-                }
-            })
-            .buffer_unordered(buffered_chunks);
-
-        let mut ranked_addresses = BinaryHeap::new();
-        let address_memory = memory
-            .as_deref()
-            .filter(|_| !stable_order)
-            .map(FtsSearchMemory::reservation);
-        let mut ranked_rows =
-            FtsRankedDocumentHeap::new(limit, memory.as_deref().filter(|_| stable_order));
-        while let Some((results, _permit)) = parts.try_next().await? {
-            let (results, _batch_memory) = results.into_parts();
-            for scored in results {
-                match scored {
-                    ExactPartitionCandidates::Addresses(scored) => {
-                        let (scored, _scored_memory) = scored.into_parts();
-                        for (row_addr, score) in scored {
-                            push_scored_key(
-                                &mut ranked_addresses,
-                                limit,
-                                row_addr,
-                                score,
-                                address_memory.as_ref(),
-                            )?;
-                        }
+                        Result::Ok(results)
                     }
-                    ExactPartitionCandidates::StableRows(scored) => {
-                        let (scored, scored_memory) = scored.into_parts();
-                        for candidate in scored {
-                            ranked_rows.push_candidate(candidate, scored_memory.reservation())?;
+                })
+                .buffer_unordered(buffered_chunks);
+
+            while let Some((results, _permit)) = parts.try_next().await? {
+                let (results, _batch_memory) = results.into_parts();
+                for scored in results {
+                    match scored {
+                        ExactPartitionCandidates::Addresses(scored) => {
+                            let (scored, _scored_memory) = scored.into_parts();
+                            for (row_addr, score) in scored {
+                                push_scored_key(
+                                    &mut ranked_addresses,
+                                    limit,
+                                    row_addr,
+                                    score,
+                                    address_memory.as_ref(),
+                                )?;
+                            }
+                        }
+                        ExactPartitionCandidates::StableRows(scored) => {
+                            let (scored, scored_memory) = scored.into_parts();
+                            for candidate in scored {
+                                ranked_rows
+                                    .push_candidate(candidate, scored_memory.reservation())?;
+                            }
                         }
                     }
                 }

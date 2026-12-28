@@ -901,6 +901,10 @@ pub(in crate::scalar::inverted) struct PostingSeed {
 }
 
 impl PostingSeed {
+    pub(in crate::scalar::inverted) fn token_capacity(&self) -> usize {
+        self.token.capacity()
+    }
+
     pub(in crate::scalar::inverted) fn into_iterator(
         self,
         memory: Option<&FtsSearchMemory>,
@@ -1255,7 +1259,7 @@ impl PostingIterator {
             return None;
         }
         Some(PostingSeed {
-            token: self.token.clone(),
+            token: String::from(self.token.as_str()),
             token_id: self.token_id,
             position: self.position,
             query_weight: self.query_weight,
@@ -1263,6 +1267,12 @@ impl PostingIterator {
             approximate_upper_bound: self.approximate_upper_bound,
             use_scorer_upper_bound: self.use_scorer_upper_bound,
         })
+    }
+
+    /// Lower-bound memory footprint in bytes for parking this iterator as a
+    /// [`PostingSeed`] (struct storage plus owned token buffer).
+    pub(in crate::scalar::inverted) fn seed_memory_bytes(&self) -> usize {
+        std::mem::size_of::<PostingSeed>().saturating_add(self.token.len())
     }
 
     /// Seek this iterator to the first document with `doc_id >= min_doc_id`

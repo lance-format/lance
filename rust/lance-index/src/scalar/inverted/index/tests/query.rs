@@ -7111,25 +7111,23 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
 
     let storage = Arc::new(Storage::memory());
     let directory = lance_io::storage::Path::from("wand_cursor_pruning_multi_part");
-    let store = Arc::new(LanceIndexStore::new(
-        storage,
-        directory,
-        Arc::new(LanceCache::no_cache()),
-    ));
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
 
     // Build 3 monotonic partitions with non-overlapping `_rowaddr` hulls and
-    // deliberate equal-score plateaus + lower-score prefix rows so Phase A
-    // saturation, Phase A -> Phase B spillover, and cross-partition skipping
-    // are all exercised on the same index.
+    // deliberate equal-score plateaus + lower-score prefix and suffix rows so
+    // Phase A saturation, Phase A -> Phase B spillover, bounded `<= limit`
+    // two-phase merge, and cross-partition skipping are all exercised.
     let mut part_ids = Vec::new();
     for p in 0..NUM_PARTS {
         let base = p * PART_SIZE;
         let rows: Vec<(&str, &str, u64)> = (0..PART_SIZE)
             .map(|offset| {
                 let addr = base + offset;
-                // First 24 rows of each partition have lower score (only "alpha");
-                // remaining rows have both "alpha" and "beta" (identical BM25 score plateau).
-                if offset < 24 {
+                // First 24 rows and last 24 rows of each partition have lower
+                // score (only "alpha"); middle rows have both "alpha" and
+                // "beta" (identical BM25 score plateau).
+                if !(24..PART_SIZE - 24).contains(&offset) {
                     ("alpha", "gamma", addr)
                 } else {
                     ("alpha", "beta", addr)
@@ -7146,9 +7144,11 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
     )
     .await;
 
-    let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(64 << 20)).await?;
+    let index = InvertedIndex::load(store, None, cache.as_ref()).await?;
 
-    // Test OR, AND, Phrase (slop=0), and boosted OR across full pagination.
+    // Test OR, AND, Phrase (slop=0), and boosted OR across full pagination
+    // with real `FtsSearchMemory` accounting (verifying reservation drainage
+    // after dropping results on every single page).
     let cases = [
         ("or_unboosted", Operator::Or, None, 1.0_f32, 17usize),
         ("and_unboosted", Operator::And, None, 1.0_f32, 19usize),
@@ -7198,8 +7198,9 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
         let mut after: Option<FtsSearchAfter> = None;
         let mut collected: Vec<(u64, f32)> = Vec::new();
         loop {
+            let search_memory = FtsSearchMemory::for_pool(&pool);
             let page = index
-                .bm25_search_prepared_after(
+                .bm25_search_prepared_after_with_memory(
                     prepared.clone(),
                     page_params.clone(),
                     operator,
@@ -7209,18 +7210,32 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
                     boost,
                     None,
                     Some(pool.clone()),
+                    search_memory,
                 )
                 .await?;
-            assert_eq!(pool.reserved(), 0, "memory pool must drain to 0 ({label})");
-            if page.is_empty() {
+            let page_rows = page.rows.clone();
+            let page_len = page_rows.len();
+            if page_len > 0 {
+                assert!(
+                    pool.reserved() > 0,
+                    "live FtsSearchResults must hold memory reservation ({label})"
+                );
+            }
+            drop(page);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "memory pool must drain to 0 after dropping results ({label})"
+            );
+            if page_rows.is_empty() {
                 break;
             }
-            assert!(page.len() <= page_size);
-            collected.extend_from_slice(&page);
-            if page.len() < page_size {
+            assert!(page_len <= page_size);
+            collected.extend_from_slice(&page_rows);
+            if page_len < page_size {
                 break;
             }
-            let &(last_addr, last_score) = page.last().unwrap();
+            let &(last_addr, last_score) = page_rows.last().unwrap();
             after = Some(FtsSearchAfter::new(
                 normalize_fts_score(last_score),
                 last_addr,
@@ -7232,8 +7247,10 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
         );
     }
 
-    // Verify >= 80% comparison drop on a deep plateau continuation cursor inside Partition 1
-    // (straddling Partition 1 with Partition 0 strictly before cursor and Partition 2 after).
+    // Verify deterministic >= 80% comparison drop on a deep plateau continuation
+    // cursor inside Partition 1 (Wave 0 scores straddling Partition 1 alone,
+    // saturates `cursor_tie_kth_row_addr`, and Wave 1 skips Partition 0 and
+    // Partition 2 before I/O or scoring).
     let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
     let deep_params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
     let prepared = Arc::new(
@@ -7264,28 +7281,84 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
     let plateau_score = first_page[0].1;
     let deep_cursor = Some(FtsSearchAfter::new(plateau_score, PART_SIZE + 250));
     let counting = Arc::new(CountingMetrics(AtomicUsize::new(0)));
+    let deep_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let deep_page = index
-        .bm25_search_prepared_after(
-            prepared,
-            deep_params,
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            deep_params.clone(),
             Operator::Or,
             Arc::new(NoFilter),
             counting.clone(),
             deep_cursor,
             1.0,
             None,
-            None,
+            Some(deep_pool.clone()),
+            FtsSearchMemory::for_pool(&deep_pool),
         )
         .await?;
-    assert_eq!(deep_page.len(), 10);
+    assert_eq!(deep_page.rows.len(), 10);
     assert_eq!(
-        deep_page.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+        deep_page.rows.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
         (PART_SIZE + 251..=PART_SIZE + 260).collect::<Vec<_>>()
     );
+    drop(deep_page);
+    assert_eq!(deep_pool.reserved(), 0);
     let comparisons = counting.0.load(Ordering::Relaxed);
     assert!(
-        comparisons <= (TOTAL_DOCS as usize) / 5,
-        "expected >= 80% comparison drop on deep plateau cursor (got {comparisons} of {TOTAL_DOCS})"
+        comparisons <= 64,
+        "expected deterministic >95% comparison drop on deep plateau cursor (got {comparisons} of {TOTAL_DOCS})"
+    );
+
+    // Explicitly verify Phase A -> Phase B spillover + bounded `<= limit` merge
+    // (cursor near end of Partition 1 plateau with limit=20 spills into Phase B
+    // lower-tier prefix rows) AND memory reservation refusal under a tiny pool.
+    let spillover_params = Arc::new(FtsSearchParams::new().with_limit(Some(20)));
+    let spillover_cursor = Some(FtsSearchAfter::new(
+        plateau_score,
+        PART_SIZE + PART_SIZE - 28,
+    ));
+    let spillover_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let spillover_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            spillover_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            spillover_cursor,
+            1.0,
+            None,
+            Some(spillover_pool.clone()),
+            FtsSearchMemory::for_pool(&spillover_pool),
+        )
+        .await?;
+    assert_eq!(spillover_page.rows.len(), 20);
+    drop(spillover_page);
+    assert_eq!(spillover_pool.reserved(), 0);
+
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+    let refused = index
+        .bm25_search_prepared_after_with_memory(
+            prepared,
+            spillover_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            spillover_cursor,
+            1.0,
+            None,
+            Some(tiny_pool.clone()),
+            FtsSearchMemory::for_pool(&tiny_pool),
+        )
+        .await;
+    assert!(
+        refused.is_err(),
+        "tiny memory pool must reject split-phase cursor search cleanly"
+    );
+    assert_eq!(
+        tiny_pool.reserved(),
+        0,
+        "memory pool must drain to 0 after reservation refusal"
     );
 
     Ok(())
@@ -7301,11 +7374,8 @@ async fn test_bm25_search_prepared_after_cursor_pruning_non_monotonic_fallback_p
 
     let storage = Arc::new(Storage::memory());
     let directory = lance_io::storage::Path::from("wand_cursor_pruning_non_monotonic");
-    let store = Arc::new(LanceIndexStore::new(
-        storage,
-        directory,
-        Arc::new(LanceCache::no_cache()),
-    ));
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
 
     // Deliberately reverse row addresses within Partition 0 so doc_id order is NOT monotonic.
     let rows0: Vec<(&str, &str, u64)> = (0..128u64)
