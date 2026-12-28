@@ -105,14 +105,22 @@ pub(super) enum EngineRoute {
     Legacy(LegacyRoute),
 }
 
+/// How the plan engine finds matching rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanJoinStrategy {
+    /// Let DataFusion choose the physical join algorithm.
+    Default,
+    /// Probe the loaded scalar index.
+    Index,
+}
+
 /// How the plan engine runs a merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlanRoute {
     /// The type of `source JOIN target`. The physical planner may still swap
     /// the sides or pick another algorithm.
     pub join_type: JoinType,
-    /// Probe the loaded scalar index instead of planning a hash join.
-    pub index_join: bool,
+    pub join_strategy: PlanJoinStrategy,
     pub write: MergeInsertWriteStrategy,
 }
 
@@ -185,7 +193,7 @@ pub(super) fn resolve_route(
     source: &Schema,
     target: &TargetFacts,
     shape: SourceShape,
-    index_join: bool,
+    can_join_index: bool,
 ) -> Result<MergeRoute> {
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
@@ -240,12 +248,16 @@ pub(super) fn resolve_route(
             .iter()
             .all(|key| target.indexed_keys.contains(key));
 
-    if (!probes_index || index_join) && shape != SourceShape::Unplannable {
+    if (!probes_index || can_join_index) && shape != SourceShape::Unplannable {
         return Ok(MergeRoute {
             shape,
             engine: EngineRoute::Plan(PlanRoute {
                 join_type: plan_join_type(params),
-                index_join,
+                join_strategy: if can_join_index {
+                    PlanJoinStrategy::Index
+                } else {
+                    PlanJoinStrategy::Default
+                },
                 write: plan_write(params, source, target.schema)?,
             }),
         });
@@ -823,7 +835,7 @@ mod tests {
         EngineRoute::Plan(PlanRoute {
             join_type,
             write,
-            index_join: false,
+            join_strategy: PlanJoinStrategy::Default,
         })
     }
 
@@ -1065,7 +1077,7 @@ mod tests {
             EngineRoute::Plan(PlanRoute {
                 join_type: JoinType::Left,
                 write: MergeInsertWriteStrategy::RewriteRows,
-                index_join: true,
+                join_strategy: PlanJoinStrategy::Index,
             })
         );
     }

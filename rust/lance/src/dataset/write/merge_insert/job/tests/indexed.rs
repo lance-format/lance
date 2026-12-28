@@ -6,6 +6,72 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Int32Array, StructArray, record_batch};
 use lance_core::utils::address::RowAddress;
 
+async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsertJob, RecordBatch) {
+    let target = record_batch!((key, Int64, [1]), (other, Int64, [10])).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    ds.create_index(
+        &[key],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec![key.into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(if insert {
+            WhenNotMatched::InsertAll
+        } else {
+            WhenNotMatched::DoNothing
+        })
+        .try_build()
+        .unwrap();
+    // Only the requested key matches.
+    let source = record_batch!((key, Int64, [1]), (other, Int64, [20])).unwrap();
+    (job, source)
+}
+
+/// Verify the physical join after optimization, independently of the route decision.
+#[rstest::rstest]
+#[case::upsert(true, JoinType::Left)]
+#[case::update_only(false, JoinType::Inner)]
+#[tokio::test]
+async fn test_index_join_route_rewrite(#[case] insert: bool, #[case] expected: JoinType) {
+    let (job, source) = indexed_merge_job("customerId", "other", insert).await;
+    let route = job.plan_route(&source.schema()).await.unwrap().unwrap();
+    assert_eq!(route.join_strategy, PlanJoinStrategy::Index);
+    assert_eq!(route.join_type, expected);
+
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+    assert_eq!(report.joins.len(), 1);
+    assert_eq!(
+        report.joins[0].strategy,
+        crate::dataset::MergeInsertJoinStrategy::Index,
+        "{}",
+        report.execution.plan
+    );
+    assert_eq!(report.joins[0].join_type, expected);
+}
+
+/// Two literal quotes in the key must not collapse to one when building the join.
+#[tokio::test]
+async fn test_merge_key_embedded_quotes() {
+    let (job, source) = indexed_merge_job(r#"customer""id"#, r#"customer"id"#, true).await;
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+    let stats = report.stats.unwrap();
+    assert_eq!(
+        (stats.num_updated_rows, stats.num_inserted_rows),
+        (1, 0),
+        "{}",
+        report.execution.plan
+    );
+}
+
 #[tokio::test]
 async fn test_stable_row_order_releases_staged_inserts() {
     let scope = Arc::new(analysis::AnalysisScope::new("memory://"));

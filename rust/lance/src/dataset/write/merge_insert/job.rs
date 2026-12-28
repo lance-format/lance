@@ -12,8 +12,8 @@ use super::exec::{
 };
 use super::merger::{Merger, MergerCondition};
 use super::route::{
-    self, EngineRoute, LegacyJoin, LegacyRoute, MergeRoute, PlanRoute, SchemaComparison,
-    SourceShape, TargetFacts,
+    self, EngineRoute, LegacyJoin, LegacyRoute, MergeRoute, PlanJoinStrategy, PlanRoute,
+    SchemaComparison, SourceShape, TargetFacts,
 };
 use super::update_fragments::PartialStruct;
 use super::{
@@ -207,7 +207,7 @@ impl MergeInsertJob {
             indexed_keys: indexed_keys.iter().map(|(key, _)| key.clone()).collect(),
         };
         let shape = route::classify_source(&self.params, source_schema, &facts)?;
-        let index_join = if route::may_join_index(&self.params, &shape, &facts) {
+        let can_join_index = if route::may_join_index(&self.params, &shape, &facts) {
             let lookup = self
                 .key_lookup_index
                 .get_or_try_init(|| async {
@@ -224,7 +224,8 @@ impl MergeInsertJob {
         } else {
             false
         };
-        let route = route::resolve_route(&self.params, source_schema, &facts, shape, index_join)?;
+        let route =
+            route::resolve_route(&self.params, source_schema, &facts, shape, can_join_index)?;
         Ok((route, indexed_keys))
     }
 
@@ -1246,7 +1247,7 @@ impl MergeInsertJob {
         );
         // A paused one-shot source can hold the only read overdraft while
         // the index join waits for an uncovered scan or a cold index read.
-        let provider = if route.index_join
+        let provider = if route.join_strategy == PlanJoinStrategy::Index
             && source_mode == SourceProviderMode::OneShot
             && self.dataset.session.read_budget().is_some()
         {
@@ -1316,7 +1317,7 @@ impl MergeInsertJob {
 
         let (budget, logical_plan, build_plan) = match build_side {
             // Index probes stream the source without building a hash table on either side.
-            _ if route.index_join => {
+            _ if route.join_strategy == PlanJoinStrategy::Index => {
                 let plan = self.merge_logical_plan(&inputs, &source_budget).await?;
                 (
                     source_budget,
@@ -1570,7 +1571,7 @@ impl MergeInsertJob {
             node: Arc::new(write_node),
         });
 
-        let session_state = if inputs.route.index_join {
+        let session_state = if inputs.route.join_strategy == PlanJoinStrategy::Index {
             let Some(Some((key, limit))) = self.key_lookup_index.get() else {
                 return Err(Error::internal("Missing lookup index for index join"));
             };
