@@ -521,6 +521,37 @@ def test_pydantic_ambiguous_nested_alias_append(tmp_path, write):
     assert reopened.to_table().to_pylist() == [{"pairs": []}]
 
 
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_passthrough_dump_aliases(tmp_path, write):
+    from pydantic import ConfigDict, Field
+
+    class Payment(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        amount: int | None = Field(serialization_alias="price")
+
+    class Row(Payment):
+        payments: list[Payment]
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(**kwargs)
+
+    row = Row(amount=42, payments=[Payment(amount=17)])
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, [row], tmp_path)
+    expected = {"amount": 42, "payments": [{"amount": 17}]}
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [expected]
+    if write is lance.write_dataset:
+        # An explicit schema here uses the model's default serialization keys.
+        schema = pa.schema([("price", pa.int64())])
+        explicit = write([row], tmp_path / "explicit", schema=schema)
+        assert explicit.to_table().to_pylist() == [{"price": 42}]
+    else:
+        write(*args, [row], tmp_path, schema=ds.schema, mode="append")
+        assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
+
+
 def test_pydantic_projected_aliases(tmp_path):
     from pydantic import ConfigDict, Field, field_serializer
 

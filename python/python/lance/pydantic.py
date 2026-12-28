@@ -683,7 +683,7 @@ def _pydantic_table(model, data, schema, *, match_model_fields=False) -> pa.Tabl
         use_names = _use_declared_names(model, schema)
     names_mode = _DumpNames.DECLARED if use_names else _DumpNames.DEFAULT
     if _PYDANTIC_V2 and model.model_dump is not pydantic.BaseModel.model_dump:
-        use_names = False
+        # Request the same keys even when an override may ignore by_alias.
         names_mode = _DumpNames.UNKNOWN
     rows = []
     for i, item in enumerate(data):
