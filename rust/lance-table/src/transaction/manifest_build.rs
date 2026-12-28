@@ -444,6 +444,26 @@ impl Transaction {
         Ok(())
     }
 
+    // Overwrite replaces every fragment. Even nonzero input IDs are placeholders,
+    // unlike an append that can use pre-reserved IDs.
+    fn prepare_overwrite(
+        fragments: &[Fragment],
+        first_id: u64,
+        next_row_id: Option<&mut u64>,
+        version: u64,
+    ) -> Result<(Vec<Fragment>, ChangedReferences)> {
+        let mut fragments = fragments.to_vec();
+        let mut references = ChangedReferences::default();
+        for (fragment, id) in fragments.iter_mut().zip(first_id..) {
+            Self::set_fragment_id(fragment, id)?;
+            references.fragment(fragment);
+        }
+        if let Some(next_row_id) = next_row_id {
+            init_fresh_fragment_row_metadata(next_row_id, &mut fragments, version)?;
+        }
+        Ok((fragments, references))
+    }
+
     fn data_storage_format_from_files(
         fragments: &[Fragment],
         user_requested: Option<ConcreteFileVersion>,
@@ -1345,23 +1365,12 @@ impl Transaction {
                 )));
             }
             Operation::Overwrite { fragments, .. } => {
-                // Every fragment in an overwrite is newly written, so all of them
-                // take fresh ids regardless of the id they arrive with. Fragments
-                // carried over from the dataset being replaced are rejected by
-                // `validate_operation`, which is what makes ignoring the incoming
-                // id safe here.
-                let mut new_fragments = fragments.clone();
-                for fragment in new_fragments.iter_mut() {
-                    Self::set_fragment_id(fragment, fragment_id)?;
-                    fragment_id += 1;
-                }
-                if let Some(next_row_id) = &mut next_row_id {
-                    init_fresh_fragment_row_metadata(next_row_id, &mut new_fragments, new_version)?;
-                }
-                for fragment in &new_fragments {
-                    changed_clustering_references.fragment(fragment);
-                }
-                final_fragments.extend(new_fragments);
+                (final_fragments, changed_clustering_references) = Self::prepare_overwrite(
+                    fragments,
+                    fragment_id,
+                    next_row_id.as_mut(),
+                    new_version,
+                )?;
                 final_indices = Vec::new();
             }
             Operation::CreateIndex {
