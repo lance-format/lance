@@ -111,15 +111,17 @@ import java.util.stream.Collectors;
  *
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
- * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
- * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
- * writes also accept these values when the target schema is supplied through {@link
- * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
- * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
- * Schema, Optional)}. So do {@link ShardWriter#put(ArrowReader, long)} and data overlays ({@link
- * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}). A value
- * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
- * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
+ * and scale. Appending to an existing dataset, merge insert, fragment column updates, {@link
+ * ShardWriter#put(ArrowReader, long)}, and data overlays ({@link
+ * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}) accept
+ * Decimal128 values for Decimal32 and Decimal64 values of the same scale, at the top level or
+ * inside structs, lists, large lists, fixed-size lists and maps. Struct children are matched by
+ * name. Fragment writes also accept these values when the target schema is supplied through {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts Decimal128
+ * values for new top-level Decimal32 and Decimal64 columns declared through {@link
+ * #addColumns(ArrowArrayStream, Schema, Optional)}. A value outside the target precision throws
+ * {@link IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws
+ * {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {

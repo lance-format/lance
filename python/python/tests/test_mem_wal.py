@@ -716,6 +716,34 @@ def test_lsm_fts_filter_on_stored_score_and_missing_label(tmp_path):
     assert hits["_score"][0].as_py() > 0
 
 
+def test_shard_writer_view_columns(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("name", pa.string_view()),
+            pa.field("data", pa.binary_view()),
+        ]
+    )
+    rows = pa.table(
+        {
+            "id": [1, 2, 3, 4],
+            "name": ["base", "short", "a longer string stored out of line", None],
+            "data": [b"base", b"", b"\xff\x00abcdefghijklmn", None],
+        },
+        schema=schema,
+    )
+    ds = lance.write_dataset(rows.slice(0, 1), tmp_path / "base")
+    ds.initialize_mem_wal()
+    expected = rows.cast(ds.schema)
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(rows.slice(1))
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        writer.flush()
+        assert LsmScanner.latest(ds).to_table().sort_by("id") == expected
+
+
 def test_lsm_scanner_json_column(tmp_path):
     """Every LsmScanner read method returns a JSON column as Arrow JSON, the
     same as Dataset.to_table, not as Lance's stored JSONB bytes. A writer

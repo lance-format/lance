@@ -9,7 +9,7 @@ import weakref
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import lance
 import numpy as np
@@ -25,6 +25,7 @@ from lance.torch.data import (  # noqa: E402
     SafeLanceDataset,
     TensorDataset,
     _bf16_to_tensor,
+    _to_tensor,
 )
 
 
@@ -1560,6 +1561,82 @@ def test_scalar_bfloat16_column(tmp_path):
     assert total_rows == num_rows
 
 
+def _torch_without_unsigned_dtypes(*rejected_by_from_numpy):
+    """PyTorch before 2.3 has no uint16, uint32 or uint64 dtype."""
+
+    def from_numpy(values):
+        unsupported = (np.uint16, np.uint32, np.uint64, *rejected_by_from_numpy)
+        if values.dtype in unsupported:
+            raise TypeError(f"can't convert np.ndarray of type numpy.{values.dtype}")
+        return torch.from_numpy(values)
+
+    old_torch = ModuleType("torch")
+    old_torch.__dict__.update(torch.__dict__)
+    for name in ("uint16", "uint32", "uint64"):
+        old_torch.__dict__.pop(name, None)
+    old_torch.from_numpy = from_numpy
+    return old_torch
+
+
+@pytest.mark.parametrize("has_frombuffer", [True, False])
+def test_default_tensors_without_torch_unsigned_dtypes(monkeypatch, has_frombuffer):
+    from lance.arrow import bfloat16_array
+
+    if has_frombuffer:
+        # bfloat16 must not fall back to int16 values from NumPy.
+        old_torch = _torch_without_unsigned_dtypes(np.int16)
+    else:
+        old_torch = _torch_without_unsigned_dtypes()
+        del old_torch.frombuffer
+    monkeypatch.setattr("lance.torch.data.torch", old_torch)
+    batch = pa.record_batch(
+        {
+            "int": pa.array([1, 2], pa.int32()),
+            "bool": pa.array([True, False]),
+            "row_id": pa.array([1, 2**63], pa.uint64()),
+            "bf16": bfloat16_array([-2.5, 1.0]),
+        }
+    )
+
+    tensors = _to_tensor(batch)
+
+    assert {name: tensor.dtype for name, tensor in tensors.items()} == {
+        "int": torch.int32,
+        "bool": torch.bool,
+        "row_id": torch.int64,
+        "bf16": torch.bfloat16,
+    }
+    assert tensors["row_id"].tolist() == [1, -(2**63)]
+    assert tensors["bf16"].tolist() == [-2.5, 1.0]
+
+
+def test_compute_pq_codes_without_torch_unsigned_dtypes(monkeypatch, tmp_path):
+    from lance.torch.kmeans import KMeans
+    from lance.vector import compute_pq_codes
+
+    monkeypatch.setattr("lance.torch.data.torch", _torch_without_unsigned_dtypes())
+    vectors = pa.array([[0.0, 0.0], [9.0, 9.0], [1.0, 1.0]], pa.list_(pa.float32(), 2))
+    rows = pa.table(
+        {
+            "row_id": pa.array([5, 6, 7], pa.uint64()),
+            "partition": pa.array([1, 0, 2**32 - 1], pa.uint32()),
+            "__residual_subvec_1": vectors,
+        }
+    )
+    ds = lance.write_dataset(rows, tmp_path / "partitions")
+    pq = KMeans(2, centroids=torch.tensor([[0.0, 0.0], [9.0, 9.0]]), device="cpu")
+
+    uri, _ = compute_pq_codes(ds, [pq], dst_dataset_uri=tmp_path / "codes")
+
+    codes = lance.dataset(uri).to_table()
+    assert codes.schema.field("__ivf_part_id").type == pa.uint32()
+    assert codes.to_pydict() == {
+        "row_id": [5, 6, 7],
+        "__ivf_part_id": [1, 0, 2**32 - 1],
+        "__pq_code": [[0], [1], [0]],
+    }
+
+
 def test_bf16_to_tensor_zero_copy_without_nulls():
     """Non-null bf16 arrays should alias the Arrow data buffer."""
     ml_dtypes = pytest.importorskip("ml_dtypes")
@@ -1740,6 +1817,19 @@ def test_nested_partial_sample(tmp_path):
     first = torch.cat([batch["meta.a"] for batch in batches])
     assert len(set(first.tolist())) == 6
     assert torch.equal(torch.cat([batch["meta.b"] for batch in batches]), -first)
+
+
+def test_nested_partial_sample_without_nulls(tmp_path):
+    rows = [None if i % 4 == 1 else {"a": None if i % 4 == 2 else i} for i in range(80)]
+    ds = lance.write_dataset(pa.table({"meta": rows}), tmp_path / "data.lance")
+    options = {"batch_size": 4, "columns": ["meta.a"], "samples": 30}
+    dataset = LanceDataset(ds, filter="`meta`.`a` IS NOT NULL", **options)
+    values = torch.cat(list(dataset)).tolist()
+    assert len(set(values)) == 30
+    assert all(value % 4 in (0, 3) for value in values)
+
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(LanceDataset(ds, filter="`meta`.`a` > 3", **options))
 
 
 @pytest.mark.parametrize("granularity", ["fragment", "batch"])

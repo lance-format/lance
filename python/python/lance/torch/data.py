@@ -78,8 +78,9 @@ def _is_bfloat16_type(t: pa.DataType) -> bool:
 def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
     """Convert a bfloat16 extension array to a torch.bfloat16 tensor.
 
-    Reinterprets the raw bytes as uint16 and views as bfloat16,
-    since they share the same 2-byte memory layout.
+    Reinterprets the raw bytes as int16 and views as bfloat16,
+    since they share the same 2-byte memory layout. PyTorch before 2.3 has
+    no uint16.
     Null values are replaced with NaN.
     """
     storage = arr.storage if isinstance(arr.type, pa.ExtensionType) else arr
@@ -96,21 +97,19 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
             )
             tensor = torch.frombuffer(
                 memoryview(buf),
-                dtype=torch.uint16,
+                dtype=torch.int16,
                 count=len(storage),
                 offset=offset,
             ).view(torch.bfloat16)
     except (AttributeError, RuntimeError, TypeError):
-        np_uint16 = np.frombuffer(
-            buf, dtype=np.uint16, count=len(storage), offset=offset
-        )
+        np_int16 = np.frombuffer(buf, dtype=np.int16, count=len(storage), offset=offset)
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
                 message="The given NumPy array is not writable",
                 category=UserWarning,
             )
-            tensor = torch.from_numpy(np_uint16).view(torch.bfloat16)
+            tensor = torch.from_numpy(np_int16).view(torch.bfloat16)
     if arr.null_count > 0:
         tensor = tensor.clone()
         null_mask = torch.from_numpy(arr.is_null().to_numpy(zero_copy_only=False))
@@ -224,10 +223,11 @@ def _to_tensor(
             or pa.types.is_floating(arr.type)
             or pa.types.is_boolean(arr.type)
         ):
-            tensor = torch.from_numpy(_numeric_to_numpy(arr))
-
-            if uint64_as_int64 and tensor.dtype == torch.uint64:
-                tensor = tensor.to(torch.int64)
+            values = _numeric_to_numpy(arr)
+            if uint64_as_int64 and values.dtype == np.uint64:
+                # Convert before PyTorch sees it: before 2.3 it has no uint64.
+                values = values.astype(np.int64)
+            tensor = torch.from_numpy(values)
         elif _is_bfloat16_type(arr.type):
             tensor = _bf16_to_tensor(arr)
         elif hf_converter is not None:

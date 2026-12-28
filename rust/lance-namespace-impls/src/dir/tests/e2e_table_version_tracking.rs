@@ -1045,6 +1045,197 @@ impl BackendWrapper for CommitStore {
     }
 }
 
+/// Maps one object's ETag to a caller-chosen token consistently across `HEAD`,
+/// conditional `GET`s (`If-Match` / `If-None-Match`), suffix/range `GET`s, and
+/// listings, modeling a key-scoped ETag collision between two distinct keys.
+#[derive(Debug)]
+struct KeyScopedEtagWrapper {
+    target_path: Path,
+    real_etag: String,
+    spoofed_etag: String,
+}
+
+impl BackendWrapper for KeyScopedEtagWrapper {
+    fn wrap(&self, _: &str, store: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(KeyScopedEtagBackend {
+            target: store,
+            target_path: self.target_path.clone(),
+            real_etag: self.real_etag.clone(),
+            spoofed_etag: self.spoofed_etag.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct KeyScopedEtagBackend {
+    target: Arc<dyn StorageBackend>,
+    target_path: Path,
+    real_etag: String,
+    spoofed_etag: String,
+}
+
+impl KeyScopedEtagBackend {
+    fn map_meta(&self, mut meta: ObjectMeta) -> ObjectMeta {
+        if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+            meta.e_tag = Some(self.spoofed_etag.clone());
+        }
+        meta
+    }
+}
+
+impl std::fmt::Display for KeyScopedEtagBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "KeyScopedEtagBackend({})", self.target)
+    }
+}
+
+#[async_trait]
+impl StorageBackend for KeyScopedEtagBackend {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
+        self.target.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
+        self.target.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        mut options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
+        if location == &self.target_path {
+            if let Some(tag) = options.if_match.as_deref() {
+                if tag == self.spoofed_etag {
+                    options.if_match = Some(self.real_etag.clone());
+                } else if tag == self.real_etag {
+                    return Err(lance_io::storage::Error::Precondition {
+                        path: location.to_string(),
+                        source: "etag mismatch".into(),
+                    });
+                }
+            }
+            if let Some(tag) = options.if_none_match.as_deref() {
+                if tag == self.spoofed_etag {
+                    options.if_none_match = Some(self.real_etag.clone());
+                } else if tag == self.real_etag {
+                    options.if_none_match = None;
+                }
+            }
+            let mut result = self.target.get_opts(location, options).await?;
+            result.meta = self.map_meta(result.meta);
+            return Ok(result);
+        }
+        self.target.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.target.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<'static, lance_io::storage::Result<Path>>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<Path>> {
+        self.target.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>> {
+        let target_path = self.target_path.clone();
+        let real_etag = self.real_etag.clone();
+        let spoofed_etag = self.spoofed_etag.clone();
+        futures::StreamExt::boxed(futures::TryStreamExt::map_ok(
+            self.target.list(prefix),
+            move |mut meta| {
+                if meta.location == target_path && meta.e_tag.as_deref() == Some(&real_etag) {
+                    meta.e_tag = Some(spoofed_etag.clone());
+                }
+                meta
+            },
+        ))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<ObjectMeta>> {
+        let target_path = self.target_path.clone();
+        let real_etag = self.real_etag.clone();
+        let spoofed_etag = self.spoofed_etag.clone();
+        futures::StreamExt::boxed(futures::TryStreamExt::map_ok(
+            self.target.list_with_offset(prefix, offset),
+            move |mut meta| {
+                if meta.location == target_path && meta.e_tag.as_deref() == Some(&real_etag) {
+                    meta.e_tag = Some(spoofed_etag.clone());
+                }
+                meta
+            },
+        ))
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
+        let mut res = self.target.list_with_delimiter(prefix).await?;
+        for meta in &mut res.objects {
+            if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+                meta.e_tag = Some(self.spoofed_etag.clone());
+            }
+        }
+        Ok(res)
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        let mut res = self.target.list_paginated(prefix, options).await?;
+        for meta in &mut res.result.objects {
+            if meta.location == self.target_path && meta.e_tag.as_deref() == Some(&self.real_etag) {
+                meta.e_tag = Some(self.spoofed_etag.clone());
+            }
+        }
+        Ok(res)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.rename_opts(from, to, opts).await
+    }
+}
+
 #[tokio::test]
 async fn managed_append_on_dictionary_writer() {
     use arrow::array::{Int8Array, Int8DictionaryArray, StringArray};
@@ -1549,19 +1740,15 @@ async fn managed_commit_uses_registered_history(
         | CommitHistory::Indexed
         | CommitHistory::RowIds
         | CommitHistory::RetryRowIds => {
-            // ETags identify generations within one key. Both v2 keys return the same token.
+            // ETags identify generations within one key. Both v2 keys return the same token
+            // consistently across HEAD, conditional GETs, suffix GETs, and listings.
             let token = store.stat(&registered).await.unwrap().e_tag.unwrap();
-            let mut policy = ProxyBackendPolicy::new();
-            policy.set_obj_meta_policy(
-                "key-scoped-etag",
-                Arc::new(move |_: &str, mut meta: ObjectMeta| {
-                    if meta.location == original {
-                        meta.e_tag = Some(token.clone());
-                    }
-                    Ok(meta)
-                }),
-            );
-            let wrapper = Arc::new(CommitStore(Arc::new(Mutex::new(policy))));
+            let real_original_etag = store.stat(&original).await.unwrap().e_tag.unwrap();
+            let wrapper = Arc::new(KeyScopedEtagWrapper {
+                target_path: original.clone(),
+                real_etag: real_original_etag,
+                spoofed_etag: token,
+            });
             let open = || {
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
@@ -3160,6 +3347,50 @@ async fn test_query_table_vector_search() {
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 2);
     assert!(batches[0].column_by_name("query_index").is_none());
+}
+
+/// `k` counts the rows to return after the offset, so consecutive pages of a vector
+/// search list every neighbor once, nearest first.
+#[rstest]
+#[case::no_offset(2, None, &[1, 2])]
+#[case::overlapping_page(2, Some(1), &[2, 3])]
+#[case::second_page(1, Some(1), &[2])]
+#[case::third_page(1, Some(2), &[3])]
+#[case::last_page_is_short(2, Some(2), &[3])]
+#[case::past_the_end(2, Some(3), &[])]
+#[case::default_k(0, Some(1), &[2, 3])]
+#[tokio::test]
+async fn test_query_table_vector_search_with_offset(
+    #[case] k: i32,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[i32],
+) {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    // The rows hold the first three unit vectors, so this query is nearest to id 1, then
+    // to 2 and 3.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![3.0, 2.0, 1.0, 0.0]),
+            multi_vector: None,
+        }),
+        offset,
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+    let ids = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 #[tokio::test]

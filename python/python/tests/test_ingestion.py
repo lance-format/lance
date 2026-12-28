@@ -275,6 +275,20 @@ def test_sql_register_arrow_sliced_nested_struct(tmp_path, kind):
     assert actual.to_pylist() == expected.to_pylist()
 
 
+@pytest.mark.parametrize("via_builder", [False, True], ids=["sql_kwarg", "builder"])
+def test_sql_parameters_sliced_nested_struct(tmp_path, via_builder):
+    base = _nested_struct_table(10).select(["id", "nested"])
+    ds = lance.write_dataset(base, tmp_path / "base")
+    row = base.slice(2, 1).to_batches()[0]
+    query = "SELECT id FROM dataset WHERE id = $id"
+    if via_builder:
+        built = ds.sql(query).parameters(row).build()
+    else:
+        built = ds.sql(query, parameters=row).build()
+    actual = pa.Table.from_batches(built.to_batch_records())
+    assert actual["id"].to_pylist() == [2]
+
+
 @pytest.mark.parametrize("as_table", [True, False], ids=["table", "batch"])
 def test_overlay_writer_sliced_nested_struct(tmp_path, monkeypatch, as_table):
     monkeypatch.setenv("LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES", "1")

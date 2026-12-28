@@ -17,7 +17,9 @@ from .dependencies import (
     torch,
 )
 from .dependencies import numpy as np
+from .lance import _parse_field_path
 from .log import LOGGER
+from .udf import _quoted
 from .util import (
     MetricType,
     _normalize_index_segment_ids,
@@ -184,6 +186,9 @@ def train_pq_codebook_on_accelerator(
         batch_size=256,
         columns=field_names,
         samples=256,
+        # Index builds are single-node, so train on a sample of the whole dataset
+        # even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
 
     init_centroids = next(iter(ds_init))
@@ -194,6 +199,7 @@ def train_pq_codebook_on_accelerator(
         columns=field_names,
         samples=sample_size,
         cache=True,
+        auto_detect_rank=False,
     )
 
     for sub_vector in range(num_sub_vectors):
@@ -255,6 +261,26 @@ def _sample_init_centroids(
     return torch.cat(sampled)[:k]
 
 
+def _vector_column(
+    dataset: LanceDataset, column: str
+) -> Tuple[pa.DataType, Optional[str]]:
+    """Return the type of a column or field path, and a filter for its null rows.
+
+    The filter is None if no row can be null. A row of a nested column is also
+    null if a struct that holds it is null.
+    """
+    schema = dataset.schema
+    names = [column] if column in schema.names else _parse_field_path(column)
+    field = schema.field(names[0])
+    nullable = field.nullable
+    for name in names[1:]:
+        field = field.type.field(name)
+        nullable = nullable or field.nullable
+    # Quote the names: they may contain spaces, hyphens or other SQL syntax.
+    path = ".".join(_quoted(name) for name in names)
+    return field.type, f"{path} is not null" if nullable else None
+
+
 def train_ivf_centroids_on_accelerator(
     dataset: LanceDataset,
     column: str,
@@ -274,7 +300,7 @@ def train_ivf_centroids_on_accelerator(
 
     dataset = _whole_dataset(dataset)
     metric_type = _normalize_metric_type(metric_type)
-    vector_value_type = dataset.schema.field(column).type.value_type
+    vector_type, not_null = _vector_column(dataset, column)
 
     if isinstance(accelerator, str) and (
         not (CUDA_REGEX.match(accelerator) or accelerator == "mps")
@@ -288,11 +314,7 @@ def train_ivf_centroids_on_accelerator(
 
     k = int(k)
 
-    if dataset.schema.field(column).nullable and filter_nan:
-        # Quote the name: it may contain spaces, hyphens or other SQL syntax.
-        filt = f"`{column}` is not null"
-    else:
-        filt = None
+    filt = not_null if filter_nan else None
 
     LOGGER.info("Randomly select %s centroids from %s (filt=%s)", k, dataset, filt)
 
@@ -302,6 +324,9 @@ def train_ivf_centroids_on_accelerator(
         columns=[column],
         samples=sample_size,
         filter=filt,
+        # Index builds are single-node, so train on a sample of the whole dataset
+        # even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
 
     init_centroids = _sample_init_centroids(ds, k, filter_nan)
@@ -314,6 +339,7 @@ def train_ivf_centroids_on_accelerator(
         samples=sample_size,
         filter=filt,
         cache=True,
+        auto_detect_rank=False,
     )
 
     LOGGER.info("Training IVF partitions using GPU(%s)", accelerator)
@@ -327,7 +353,7 @@ def train_ivf_centroids_on_accelerator(
     kmeans.fit(ds)
 
     centroids = (
-        kmeans.centroids.cpu().numpy().astype(vector_value_type.to_pandas_dtype())
+        kmeans.centroids.cpu().numpy().astype(vector_type.value_type.to_pandas_dtype())
     )
 
     return centroids, kmeans
@@ -379,7 +405,12 @@ def compute_pq_codes(
         dataset,
         batch_size=batch_size,
         with_row_id=False,
-        columns=["row_id", "partition"] + field_names,
+        columns={
+            "row_id": "row_id",
+            # PyTorch before 2.3 has no uint32.
+            "partition": "CAST(partition AS BIGINT)",
+            **{name: name for name in field_names},
+        },
         # Every row needs a code, even when torch.distributed is initialized.
         auto_detect_rank=False,
     )
@@ -505,10 +536,7 @@ def compute_partitions(
     dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
-    if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"`{column}` is not null"
-    else:
-        filt = None
+    filt = _vector_column(dataset, column)[1] if filter_nan else None
 
     torch_ds = TorchDataset(
         dataset,
@@ -643,7 +671,7 @@ def _kmeans_from_centroids(dataset, column, centroids, metric_type, accelerator)
         raise ValueError(
             f"only support 'cuda' or 'mps' as accelerator, got '{accelerator}'."
         )
-    col_type = dataset.schema.field(column).type
+    col_type, _ = _vector_column(dataset, column)
     is_fst = isinstance(col_type, pa.FixedShapeTensorType)
     dim = col_type.shape[0] if is_fst else col_type.list_size
     kmeans = KMeans(0, metric=metric_type, device=accelerator)
@@ -743,10 +771,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
-    if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"`{column}` is not null"
-    else:
-        filt = None
+    filt = _vector_column(dataset, column)[1] if filter_nan else None
 
     torch_ds = TorchDataset(
         dataset,
