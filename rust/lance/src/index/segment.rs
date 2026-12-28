@@ -20,12 +20,13 @@ use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::{INDEX_FILE_NAME, IndexType};
 use lance_table::feature_flags::tracks_index_minor_versions;
+use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
 use lance_table::format::{IndexDetailsType, IndexMetadata, Manifest};
 use lance_table::system_index::is_system_index;
 use roaring::RoaringBitmap;
 
 use crate::index::scalar::{IndexDetails, index_details_type_matches};
-use crate::{Error, Result};
+use crate::{Dataset, Error, Result};
 
 /// Validate the segments and return the union of their stored fragment bitmaps.
 pub(crate) fn validate_segment_metadata(
@@ -155,6 +156,23 @@ pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
         },
         |details| super::vector::details::is_vector_details_type(&details.type_url),
     )
+}
+
+/// The fragments of `segment`'s live coverage holding an overlay committed
+/// after it on a field it indexes: rows the segment still claims but masks.
+pub(crate) fn overlay_stale_coverage(dataset: &Dataset, segment: &IndexMetadata) -> RoaringBitmap {
+    let Some(coverage) = segment.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+    else {
+        return RoaringBitmap::new();
+    };
+    let mut fresh = coverage.clone();
+    remove_overlay_stale_frags(
+        &mut fresh,
+        &dataset.manifest.fragments,
+        segment,
+        dataset.schema(),
+    );
+    coverage - fresh
 }
 
 /// A vector search can try legacy segments without type details.

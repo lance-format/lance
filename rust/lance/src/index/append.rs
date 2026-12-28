@@ -37,7 +37,9 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::provenance::plain_fts_merge_source_coverage;
-use super::segment::{merged_minor_version, needs_deletion_cleanup, written_minor_version};
+use super::segment::{
+    merged_minor_version, needs_deletion_cleanup, overlay_stale_coverage, written_minor_version,
+};
 use super::vector::ivf::{
     IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
     index_type_for_segmented_optimize, optimize_vector_indices, select_steady_state_rebalance,
@@ -1720,6 +1722,42 @@ async fn rebuild_vector_segment(
     Ok(segment.into_metadata(name))
 }
 
+/// Whether the rows a vector merge copies from `sources` are current at the
+/// dataset's version, so the merged segment can carry that watermark.
+///
+/// Without stable row ids an overlay is the only in-place change that leaves
+/// a source's rows stale while its fragments stay covered. Once optimize has
+/// withdrawn every fragment with a newer overlay on the column, the copied
+/// rows describe the same snapshot as the rows indexed from scratch; keeping
+/// the oldest source watermark would leave those overlays masking the
+/// re-indexed fragments.
+async fn vector_sources_are_current(
+    dataset: &Dataset,
+    sources: &[&IndexMetadata],
+    tagged: bool,
+) -> Result<bool> {
+    if tagged
+        || dataset.manifest.uses_stable_row_ids()
+        || dataset
+            .manifest
+            .fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    {
+        return Ok(false);
+    }
+    let stored = crate::index::loading::load_all_indices(dataset).await?;
+    if stored
+        .iter()
+        .any(|index| index.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+    {
+        return Ok(false);
+    }
+    Ok(sources.iter().all(|source| {
+        source.fragment_bitmap.is_some() && overlay_stale_coverage(dataset, source).is_empty()
+    }))
+}
+
 /// True when a segment carries only its definition: nothing to open, nothing
 /// to append to, so training is what it is waiting for.
 ///
@@ -2410,11 +2448,21 @@ async fn merge_indices_impl<'a>(
                 .await?;
 
                 let removed_indices = old_indices[old_indices.len() - indices_merged..].to_vec();
-                let new_dataset_version = removed_indices
-                    .iter()
-                    .map(|index| index.dataset_version)
-                    .min()
-                    .unwrap_or(dataset.manifest.version);
+                let new_dataset_version = if vector_sources_are_current(
+                    dataset.as_ref(),
+                    &removed_indices,
+                    tagged_coverage.is_some(),
+                )
+                .await?
+                {
+                    dataset.manifest.version
+                } else {
+                    removed_indices
+                        .iter()
+                        .map(|index| index.dataset_version)
+                        .min()
+                        .unwrap_or(dataset.manifest.version)
+                };
                 // Metadata must come from an actual merge source. Older incompatible
                 // segments outside the selected suffix may describe a different model.
                 let (reference_metadata, reference_index) =

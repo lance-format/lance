@@ -2395,6 +2395,7 @@ impl DatasetIndexExt for Dataset {
             // their stages into it.
             let options = optimize::observing_options(&stages, options);
 
+            optimize::withdraw_overlay_stale_vector_coverage(self, &options).await?;
             let plan_stage = stages.start("plan");
             // Grouped from the complete list so a name's segments are all accounted
             // for. A segment this build cannot read is still coverage, and merging

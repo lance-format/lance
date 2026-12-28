@@ -5539,14 +5539,17 @@ async fn test_column_value_range_none_under_overlay() {
 
 /// FTS: after an overlay replaces a row's text and the index is optimized, searching for the old
 /// terms must not return the stale row, and the new terms must find it.
+/// `overlay_only` optimizes without appending rows first.
 #[rstest]
-#[case::merge_without_stable_ids(false, false)]
-#[case::merge_with_stable_ids(true, false)]
-#[case::append_with_stable_ids(true, true)]
+#[case::merge_without_stable_ids(false, None)]
+#[case::merge_with_stable_ids(true, None)]
+#[case::default_without_stable_ids(false, Some(OptimizeOptions::default()))]
+#[case::append_without_stable_ids(false, Some(OptimizeOptions::append()))]
+#[case::append_with_stable_ids(true, Some(OptimizeOptions::append()))]
 #[tokio::test]
 async fn test_optimize_preserves_fts_overlay_masking(
     #[case] stable_row_ids: bool,
-    #[case] append_only: bool,
+    #[case] overlay_only: Option<OptimizeOptions>,
 ) {
     let mut dataset = create_text_dataset(stable_row_ids).await;
     build_text_fts_index(&mut dataset).await;
@@ -5566,10 +5569,10 @@ async fn test_optimize_preserves_fts_overlay_masking(
     assert_eq!(fts_ids_matching(&dataset, "banana").await, vec![3]);
     assert_eq!(fts_ids_matching(&dataset, "apple").await, vec![0]);
 
-    let options = if append_only {
+    let options = if let Some(options) = overlay_only.clone() {
         // The overlay alone must schedule a replacement when no fragments
         // were appended.
-        OptimizeOptions::append()
+        options
     } else {
         let batch = record_batch!(
             ("id", Int32, [12, 13, 14, 15, 16, 17]),
@@ -5606,22 +5609,22 @@ async fn test_optimize_preserves_fts_overlay_masking(
     );
     assert_eq!(fts_ids_matching(&dataset, "cherry").await, vec![1, 2]);
     assert_eq!(fts_ids_matching(&dataset, "mango").await, vec![1, 6]);
-    if stable_row_ids {
-        let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
-        assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].dataset_version, read_snapshot.version_id());
-        let mut scan = dataset.scan();
-        scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
-            .unwrap()
-            .project(&["id"])
-            .unwrap()
-            .fast_search();
-        let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
-        ids.sort_unstable();
-        assert_eq!(ids, vec![1, 6]);
-    }
+    // The overlaid fragment is re-indexed, so the overlay no longer masks it.
+    assert!(dataset.version_id() > read_snapshot.version_id());
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, read_snapshot.version_id());
+    let mut scan = dataset.scan();
+    scan.full_text_search(FullTextSearchQuery::new("mango".to_owned()))
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .fast_search();
+    let mut ids = ids_from_batches(&[scan.try_into_batch().await.unwrap()]);
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 6]);
 
-    if append_only {
+    if overlay_only.is_some() {
         let mut dataset = commit_overlay(
             dataset,
             "text_opt_unrelated",
@@ -5781,14 +5784,20 @@ async fn test_fts_overlay_append_round_trips_optimize_task() {
 }
 
 /// Vector (IVF): after an overlay moves a row's vector and the index is optimized, the ANN must
-/// not resurface the stale vector, and the moved-onto-query row is found by flat re-scoring.
+/// not resurface the stale vector, and the moved-onto-query row is found. Without stable row
+/// ids optimize re-indexes the overlaid fragment, so even an index-only search finds it.
+/// `overlay_only` optimizes without appending rows first.
+#[rstest]
+#[case::merge(None)]
+#[case::default(Some(OptimizeOptions::default()))]
+#[case::append(Some(OptimizeOptions::append()))]
 #[tokio::test]
-async fn test_optimize_preserves_vector_overlay_masking() {
-    use crate::index::DatasetIndexExt;
-    use lance_index::optimize::OptimizeOptions;
-
+async fn test_optimize_preserves_vector_overlay_masking(
+    #[case] overlay_only: Option<OptimizeOptions>,
+) {
     // Overlay on fragment 1 moves id=35 away from the query and id=40 onto it.
     let mut dataset = create_vector_overlay_dataset(false).await;
+    let overlay_version = dataset.version_id();
 
     // Masking works before optimize.
     let before = vector_query_ids(&dataset, 3, false).await;
@@ -5801,55 +5810,86 @@ async fn test_optimize_preserves_vector_overlay_masking() {
         "pre-optimize id=40 should be found: {before:?}"
     );
 
-    // Append an unindexed fragment of far vectors, then merge all deltas.
-    let far_vecs: Vec<Vec<f32>> = (0..32)
-        .map(|i| {
-            let mut v = vec![0.0_f32; VEC_DIM as usize];
-            v[1] = (i + 200) as f32;
-            v
-        })
-        .collect();
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, true),
-        ArrowField::new(
-            "vec",
-            DataType::FixedSizeList(
-                Arc::new(ArrowField::new("item", DataType::Float32, true)),
-                VEC_DIM,
+    let options = if let Some(options) = overlay_only.clone() {
+        options
+    } else {
+        // Append an unindexed fragment of far vectors, then merge all deltas.
+        let far_vecs: Vec<Vec<f32>> = (0..32)
+            .map(|i| {
+                let mut v = vec![0.0_f32; VEC_DIM as usize];
+                v[1] = (i + 200) as f32;
+                v
+            })
+            .collect();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, true),
+            ArrowField::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    VEC_DIM,
+                ),
+                true,
             ),
-            true,
-        ),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from_iter_values(64..96)),
-            fsl(far_vecs, VEC_DIM),
-        ],
-    )
-    .unwrap();
-    dataset
-        .append(
-            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
-            None,
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(64..96)),
+                fsl(far_vecs, VEC_DIM),
+            ],
         )
-        .await
         .unwrap();
-    dataset
-        .optimize_indices(&OptimizeOptions::merge(10))
-        .await
-        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        OptimizeOptions::merge(10)
+    };
+    let read_version = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    assert!(dataset.version_id() > read_version);
 
-    // Still masked: id=35's stale vector stays dropped and id=40 is still found via re-scoring.
-    let after = vector_query_ids(&dataset, 3, false).await;
-    assert!(
-        !after.contains(&35),
-        "stale index vector for id=35 resurfaced after optimize: {after:?}"
-    );
-    assert!(
-        after.contains(&40),
-        "overlaid vector for id=40 dropped after optimize: {after:?}"
-    );
+    // The overlaid fragment is covered only by segments built after the overlay.
+    let segments = dataset.load_indices_by_name("vec_idx").await.unwrap();
+    assert!(segments.iter().any(|segment| {
+        segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.contains(1))
+    }));
+    for segment in &segments {
+        if segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| bitmap.contains(1))
+        {
+            assert!(segment.dataset_version >= overlay_version, "{segment:?}");
+        }
+    }
+    // IVF_FLAT with one partition is exact: id=40 now sits on the query and
+    // id=35's stale vector is gone, with and without the flat re-score.
+    assert_eq!(vector_query_ids(&dataset, 3, false).await, vec![40, 0, 1]);
+    assert_eq!(vector_query_ids(&dataset, 3, true).await, vec![40, 0, 1]);
+
+    if matches!(&overlay_only, Some(options) if options.num_indices_to_merge == Some(0)) {
+        // An overlay on a column the index does not read withdraws nothing.
+        let mut dataset = commit_overlay(
+            dataset,
+            "vec_unrelated",
+            1,
+            &[0],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+            vec![i32_array([Some(7)])],
+        )
+        .await;
+        let version = dataset.version_id();
+        dataset.optimize_indices(&options).await.unwrap();
+        assert_eq!(dataset.version_id(), version);
+    }
 }
 
 /// Ids returned by a MinHash search for `text`, or the error it raises.

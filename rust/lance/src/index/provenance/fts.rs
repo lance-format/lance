@@ -32,6 +32,17 @@ pub(in crate::index) fn is_plain_address_fts(index: &IndexMetadata) -> bool {
         && index_is_usable(index)
 }
 
+/// A plain FTS segment whose document ids are row addresses: one persisted in
+/// the address domain, or any segment of a table without stable row ids,
+/// where a row id is its address whichever domain the segment records.
+fn is_plain_fts_merge_source(index: &IndexMetadata, stable_row_ids: bool) -> bool {
+    is_plain_address_fts(index)
+        || (!stable_row_ids
+            && index.covering_fields.is_empty()
+            && segment_has_inverted_details(index)
+            && index_is_usable(index))
+}
+
 pub(in crate::index) fn plain_fts_coverage_requires_verification(index: &IndexMetadata) -> bool {
     is_plain_address_fts(index)
         && index
@@ -66,11 +77,18 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
     let Some(reference) = segments.first() else {
         return Ok(None);
     };
-    if !dataset.manifest.uses_stable_row_ids()
+    let stable_row_ids = dataset.manifest.uses_stable_row_ids();
+    let has_overlays = dataset
+        .fragments()
+        .iter()
+        .any(|fragment| !fragment.overlays.is_empty());
+    // Without stable row ids an address never moves, so no withdrawal proof
+    // applies; only an overlay newer than a source makes its coverage stale.
+    if !(stable_row_ids || has_overlays)
         || dataset.staged_indices.is_some()
-        || segments
-            .iter()
-            .any(|index| index.name != reference.name || !is_plain_address_fts(index))
+        || segments.iter().any(|index| {
+            index.name != reference.name || !is_plain_fts_merge_source(index, stable_row_ids)
+        })
     {
         return Ok(None);
     }
@@ -88,12 +106,12 @@ pub(in crate::index) async fn plain_fts_merge_source_coverage(
     {
         return Ok(None);
     }
-    let withdrawals = dataset.fts_withdrawals(&reference.name).await?;
+    let withdrawals = if stable_row_ids {
+        dataset.fts_withdrawals(&reference.name).await?
+    } else {
+        Default::default()
+    };
     let listing = dataset.derive_index_listing(stored).await?;
-    let has_overlays = dataset
-        .fragments()
-        .iter()
-        .any(|fragment| !fragment.overlays.is_empty());
     let mut copyable = HashMap::with_capacity(segments.len());
     let mut missing = dataset.fragment_bitmap().as_ref().clone();
     for &source in segments {

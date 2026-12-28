@@ -114,6 +114,7 @@ use chrono::Utc;
 use futures::FutureExt;
 use itertools::Itertools;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -150,10 +151,10 @@ use super::provenance::{
 use super::scalar;
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, needs_deletion_cleanup,
-    rebuild_changes_index_version, segment_has_bloomfilter_details, segment_has_inverted_details,
-    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
-    segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
-    unsupported_index_version, validate_segment_metadata,
+    overlay_stale_coverage, rebuild_changes_index_version, segment_has_bloomfilter_details,
+    segment_has_inverted_details, segment_has_label_list_details, segment_has_merge_primitive,
+    segment_has_minhashlsh_details, segment_has_vector_details, segment_has_zonemap_details,
+    segment_is_behind, unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
@@ -305,6 +306,13 @@ pub(crate) fn optimizable_indices<'a>(
                 && deltas
                     .iter()
                     .any(|index| plain_fts_coverage_requires_verification(index)))
+            // Without stable row ids, an FTS segment that still claims a
+            // fragment with a newer overlay on its field has rows to index.
+            && !(!dataset.manifest.uses_stable_row_ids()
+                && deltas.iter().any(|index| {
+                    segment_has_inverted_details(index)
+                        && !overlay_stale_coverage(dataset, index).is_empty()
+                }))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;
@@ -863,7 +871,6 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // are masked. Maintenance needs to schedule those fragments even if
         // no rows were appended and no segment merge was requested.
         let unindexed = if !tagged
-            && dataset.manifest.uses_stable_row_ids()
             && segment_has_inverted_details(last)
             && dataset
                 .fragments()
@@ -1897,6 +1904,96 @@ pub async fn commit_optimize_indices(
     options: &OptimizeOptions,
 ) -> Result<()> {
     commit_optimize_indices_with_config(dataset, results, options, &CommitConfig::default()).await
+}
+
+/// Release the fragments whose overlays are newer than a vector segment on its
+/// column, so the optimize that follows indexes their current values instead
+/// of leaving those rows masked.
+///
+/// Without stable row ids a vector segment stores row addresses, which an
+/// overlay keeps, and both searches and merges read only the rows of the
+/// fragments a segment's bitmap lists. Narrowing the bitmap therefore drops the
+/// stale rows without rewriting the segment's files.
+pub(crate) async fn withdraw_overlay_stale_vector_coverage(
+    dataset: &mut Dataset,
+    options: &OptimizeOptions,
+) -> Result<()> {
+    if dataset.manifest.uses_stable_row_ids()
+        || options.retrain
+        || options.max_rows_to_upgrade.is_some()
+        || options.max_rows_to_consolidate.is_some()
+        || options.segments_to_consolidate.is_some()
+        || dataset
+            .manifest
+            .fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    {
+        return Ok(());
+    }
+    let indices = load_all_indices(dataset).await?;
+    if indices
+        .iter()
+        .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+    {
+        return Ok(());
+    }
+    let mut new_indices = Vec::new();
+    let mut removed_indices = Vec::new();
+    for segment in indices.iter() {
+        if !segment_has_vector_details(segment)
+            || is_definition_only_segment(segment)
+            || !segment.local_fragment_aliases.is_empty()
+            || options
+                .index_names
+                .as_ref()
+                .is_some_and(|names| !names.contains(&segment.name))
+        {
+            continue;
+        }
+        let Some(stored) = segment.fragment_bitmap.as_ref() else {
+            continue;
+        };
+        let stale = overlay_stale_coverage(dataset, segment);
+        if stale.is_empty() {
+            continue;
+        }
+        let field_id = *segment.fields.first().ok_or_else(|| {
+            Error::index(format!("vector segment {} has no fields", segment.uuid))
+        })?;
+        let field_path = dataset.schema().field_path(field_id)?;
+        // A legacy v1 merge copies a segment's rows without its coverage
+        // filter. A segment that cannot be opened is left to the planner.
+        let Ok(index) = dataset
+            .open_vector_index(&field_path, &segment.uuid, &NoOpMetricsCollector)
+            .await
+        else {
+            continue;
+        };
+        if index.as_any().is::<LegacyIvfIndex>() {
+            continue;
+        }
+        removed_indices.push(segment.clone());
+        new_indices.push(IndexMetadata {
+            fragment_bitmap: Some(stored - &stale),
+            ..segment.clone()
+        });
+    }
+    if new_indices.is_empty() {
+        return Ok(());
+    }
+    let transaction = TransactionBuilder::new(
+        dataset.manifest.version,
+        Operation::CreateIndex {
+            new_indices,
+            removed_indices,
+        },
+    )
+    .transaction_properties(options.transaction_properties.clone())
+    .build();
+    dataset
+        .apply_commit(transaction, &Default::default(), &Default::default())
+        .await
 }
 
 async fn commit_optimize_indices_with_config(
