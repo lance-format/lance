@@ -288,7 +288,6 @@ impl ExecutionPlan for IndexJoinExec {
                 .with_read_budget(&self.spec.provider.dataset().session, &context),
             index_matches: MetricBuilder::new(&self.metrics).counter("index_matches", partition),
             matched_rows: MetricBuilder::new(&self.metrics).counter("matched_rows", partition),
-            mapped_rows: MetricBuilder::new(&self.metrics).counter(MAPPED_ROWS_METRIC, partition),
             join_time: MetricBuilder::new(&self.metrics).subset_time("join_time", partition),
             send_wait: Time::new(),
         };
@@ -344,7 +343,7 @@ struct Prepared {
     lookup_filter: LookupFilter,
     uncovered: Option<UncoveredRows>,
     // Only structured analysis needs to deduplicate hits across batches.
-    mapped: Option<DistinctRowAddrs>,
+    mapped: Option<(DistinctRowAddrs, Count)>,
 }
 
 /// Which index hits may match: deleted rows, rows outside
@@ -648,8 +647,12 @@ impl Prepared {
             LookupFilter::RowIds(Self::row_id_mask(spec).await?)
         };
         let mapped = analysis.as_ref().map(|_| {
-            DistinctRowAddrs::new(
+            let distinct = DistinctRowAddrs::new(
                 MemoryConsumer::new("IndexJoinExec mapped rows").register(memory_pool),
+            );
+            (
+                distinct,
+                MetricBuilder::new(metrics).counter(MAPPED_ROWS_METRIC, partition),
             )
         });
         let uncovered = if spec.has_uncovered_rows() {
@@ -1013,10 +1016,9 @@ struct BatchJoiner {
     /// The most matches one output batch holds.
     batch_size: usize,
     index_metrics: IndexMetrics,
-    // Match pairs count repeated probes. mapped_rows deduplicates index hits.
+    // Match pairs count repeated probes, including duplicate source keys.
     index_matches: Count,
     matched_rows: Count,
-    mapped_rows: Count,
     /// Time spent joining, as the structured merge analysis reports it.
     join_time: Time,
     /// Time spent waiting for the consumer to take output.
@@ -1177,7 +1179,7 @@ impl BatchJoiner {
         self.index_matches.add(rows.len());
         // Routing excludes stable row IDs, so IDs and addresses coincide.
         let targets = rows.into_iter().map(|row| (row, row)).collect::<Vec<_>>();
-        if let Some(mapped) = &mut prepared.mapped
+        if let Some((mapped, mapped_rows)) = &mut prepared.mapped
             && !targets.is_empty()
         {
             // DistinctRowAddrs budgets one insertion per candidate, so pass
@@ -1185,8 +1187,7 @@ impl BatchJoiner {
             let mut addresses = targets.iter().map(|&(_, addr)| addr).collect::<Vec<_>>();
             addresses.sort_unstable();
             addresses.dedup();
-            self.mapped_rows
-                .add(mapped.retain_unseen(&UInt64Array::from(addresses))?.len());
+            mapped_rows.add(mapped.retain_unseen(&UInt64Array::from(addresses))?.len());
         }
         Ok((input_rows, targets))
     }
@@ -1434,6 +1435,13 @@ mod tests {
                     .map(|((s, k), a)| (s, k, a)),
             );
         }
+        // Outside structured analysis the distinct count is unknown, even for a hit.
+        assert!(
+            join.metrics()
+                .unwrap()
+                .sum_by_name(MAPPED_ROWS_METRIC)
+                .is_none()
+        );
         // Index hits can arrive in any order.
         actual.sort_unstable();
         assert_eq!(actual, expected);

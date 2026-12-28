@@ -1219,7 +1219,8 @@ pub struct MergeInsertAnalysis {
     pub merge_write_duration: Option<Duration>,
     /// Rows emitted by join nodes before merge actions; not distinct target addresses.
     pub joined_rows: Option<usize>,
-    /// Distinct mapped target addresses emitted by the index probe (an upper bound on matches).
+    /// Distinct target addresses from the index probe, excluding uncovered rows.
+    /// Multiple source rows can match a single address.
     pub mapped_target_rows: Option<usize>,
 }
 

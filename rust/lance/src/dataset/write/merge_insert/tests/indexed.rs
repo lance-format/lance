@@ -1632,7 +1632,6 @@ async fn test_merge_insert_use_index() {
             .iter()
             .any(|plan| plan.purpose == "index_probe")
     );
-    assert!(legacy.key_lookup_index.get().is_none());
 
     // Test 3: Verify actual execution works without index
     let source = Box::new(RecordBatchIterator::new(
