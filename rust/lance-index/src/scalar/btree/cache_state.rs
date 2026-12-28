@@ -378,7 +378,6 @@ mod tests {
         ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
         PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, StorageBackend,
     };
-    use lance_io::utils::testing::{TestBackendWrapper, memory_backend};
 
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::noop_progress;
@@ -1395,6 +1394,11 @@ mod tests {
     }
 
     impl BackendWrapper for LimitControlledWrapper {
+        fn preserves_physical_store_identity(&self) -> bool {
+            // The wrapper only delays requests. Paths and bytes are unchanged.
+            true
+        }
+
         fn wrap(
             &self,
             _store_prefix: &str,
@@ -1531,17 +1535,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_btree_prefetch_limit_store_stalled_chunked_tail_and_v1() {
-        // Share the fixture bytes, but give each scenario its own one-shot I/O limit.
-        let backend = memory_backend();
-        let new_store = || {
-            let mut store = Storage::memory();
-            store.apply_wrapper(&TestBackendWrapper::new(|_| backend.clone()));
-            store
-        };
-
         // Build a > 2 MiB `page_data.lance` so `block_size = 2 MiB` triggers parallel
         // chunked `read_tail` (two 1 MiB chunks) when `file_sizes` is empty.
-        let backing_os = Arc::new(new_store());
+        let backing_os = Arc::new(Storage::memory());
         let valid_dir = Path::from("limit_store_valid");
         let build_store = LanceIndexStore::new(
             backing_os.clone(),
@@ -1642,7 +1638,7 @@ mod tests {
                 .unwrap();
         }
 
-        let make_limited_os = |io_parallelism: usize, delay_lookup_head: bool| {
+        let make_limited_os = async |dir: &Path, io_parallelism: usize, delay_lookup_head: bool| {
             let stall_page_gets = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let page_get_started = Arc::new(tokio::sync::Notify::new());
             let page_get_started_count = Arc::new(AtomicUsize::new(0));
@@ -1657,10 +1653,17 @@ mod tests {
                 lookup_head_seen,
                 max_permits: 2,
             };
-            let mut os = new_store()
+            // Each scenario needs its own I/O limit. Replacing the backend with a
+            // shared one would clear the store identity and disable metadata caching.
+            let mut os = Storage::memory()
                 .with_block_size(2 * 1024 * 1024)
                 .with_io_parallelism(io_parallelism)
                 .unwrap();
+            for name in ["page_lookup.lance", BTREE_PAGES_NAME] {
+                let path = dir.child(name);
+                let bytes = backing_os.read_one_all(&path).await.unwrap();
+                os.put_payload(&path, bytes.into()).await.unwrap();
+            }
             os.apply_wrapper(&wrapper);
             (
                 Arc::new(os),
@@ -1674,7 +1677,7 @@ mod tests {
         //     delayed lookup HEAD lets page_data.lance HEAD finish first and stall its chunked GET.
         //     Single-slot prefetch_scheduler + PermitGuardedReader keeps the 2nd LimitStore permit
         //     free so valid lookup, 4 concurrent opens, and back-to-back opens ALL return BEFORE unblock.
-        let (os2, stall2, started2, release2) = make_limited_os(2, true);
+        let (os2, stall2, started2, release2) = make_limited_os(&valid_dir, 2, true).await;
         let store2 = Arc::new(LanceIndexStore::new(
             os2.clone(),
             valid_dir.clone(),
@@ -1810,15 +1813,20 @@ mod tests {
             recovered_reader.is_some(),
             "prefetch_permits semaphore must recover and allow a new speculative prefetch after stalled GET completes"
         );
+        let recovered_gets = started2.load(Ordering::SeqCst);
         assert!(
-            started2.load(Ordering::SeqCst) > 1,
-            "recovered prefetch must execute a new physical page_data.lance GET, got {}",
-            started2.load(Ordering::SeqCst)
+            recovered_gets > 1,
+            "recovered prefetch must execute a new physical page_data.lance GET, got {recovered_gets}"
         );
         let recovery_cache = LanceCache::with_capacity(64 << 20);
         let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
             .await
             .unwrap();
+        assert_eq!(
+            started2.load(Ordering::SeqCst),
+            recovered_gets,
+            "load must reuse the recovered page metadata without another GET"
+        );
         assert!(
             crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
                 .await
@@ -1840,7 +1848,8 @@ mod tests {
 
         // (b) Invalid `batch_size = 0` lookup on `LimitStore(2)` with stalled chunked page GET
         //     must return `Err` BEFORE unblocking the stalled page GET.
-        let (os_bad, stall_bad, started_bad, release_bad) = make_limited_os(2, true);
+        let (os_bad, stall_bad, started_bad, release_bad) =
+            make_limited_os(&invalid_dir, 2, true).await;
         let store_bad: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os_bad,
             invalid_dir,
@@ -1859,7 +1868,7 @@ mod tests {
         release_bad.notify_waiters();
 
         // (c) `io_parallelism = 1` disables speculation completely (0 page_data.lance GETs).
-        let (os1, _stall1, started1, _release1) = make_limited_os(1, false);
+        let (os1, _stall1, started1, _release1) = make_limited_os(&valid_dir, 1, false).await;
         let store1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os1,
             valid_dir.clone(),
@@ -1876,7 +1885,7 @@ mod tests {
 
         // (d) Legacy V1 fixture under `LimitStore(2)`: lookup completes while page GET is stalled,
         //     V1 is never cached in `index_cache`, and after unblock lazy search succeeds.
-        let (os_v1, stall_v1, started_v1, release_v1) = make_limited_os(2, true);
+        let (os_v1, stall_v1, started_v1, release_v1) = make_limited_os(&v1_dir, 2, true).await;
         let store_v1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             os_v1,
             v1_dir,
