@@ -289,6 +289,171 @@ async fn test_recreated_branch_snapshot_does_not_list_new_incarnation_indices() 
     assert_eq!(fresh.load_indices().await.unwrap()[0].uuid, new_uuid);
 }
 
+#[rstest]
+#[case::successful_zone_read(false)]
+#[case::failed_zone_read(true)]
+#[tokio::test]
+async fn test_no_etag_stable_vector_plan_rechecks_branch_after_chosen_zone_read(
+    #[case] fail_read: bool,
+) {
+    use crate::index::lifecycle::{CHOSEN_ZONE_COVERAGE_RACE, ChosenZoneCoverageRace};
+    use std::sync::atomic::{AtomicBool, AtomicU8};
+
+    let dir = TempStrDir::default();
+    let rows = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("vector", array::rand_vec::<Float32Type>(4.into()))
+        .into_reader_rows(RowCount::from(32), BatchCount::from(1));
+    let mut main = Dataset::write(
+        rows,
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    main.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    main.create_index(
+        &["id"],
+        IndexType::BloomFilter,
+        Some("unrelated".into()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let version = main.version_id();
+    let named = main.create_branch("dev", version, None).await.unwrap();
+    let mut read = DatasetBuilder::from_uri(named.uri())
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    read.table_state.manifest_location.e_tag = None;
+    assert!(read.manifest.uses_stable_row_ids());
+    assert!(
+        read.load_indices_by_name("unrelated").await.unwrap()[0]
+            .zone_coverage_requires_verification()
+    );
+
+    let mut scanner = read.scan();
+    scanner
+        .nearest("vector", &Float32Array::from(vec![0.1; 4]), 2)
+        .unwrap()
+        .nprobes(1);
+    let race = Arc::new(ChosenZoneCoverageRace {
+        armed: AtomicBool::new(false),
+        fail_read,
+        completed: AtomicU8::new(0),
+        reached_read: tokio::sync::Notify::new(),
+        resume_read: tokio::sync::Notify::new(),
+    });
+    let replace = async {
+        race.reached_read.notified().await;
+        main.delete_branch("dev").await.unwrap();
+        main.create_branch("dev", version, None).await.unwrap();
+        race.resume_read.notify_one();
+    };
+    let (plan, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(
+            CHOSEN_ZONE_COVERAGE_RACE.scope(race.clone(), scanner.create_plan()),
+            replace
+        )
+    })
+    .await
+    .expect("the chosen-name lookup must reach the unrelated zone file read");
+    let error = plan.unwrap_err();
+    assert_eq!(
+        race.completed.load(Ordering::Relaxed),
+        if fail_read { 2 } else { 1 }
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("branch dev was deleted and recreated"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_named_no_etag_vector_planning_reuses_unscoped_coverage() {
+    let dir = TempStrDir::default();
+    let rows = || {
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_reader_rows(RowCount::from(16), BatchCount::from(1))
+    };
+    let mut main = Dataset::write(rows(), dir.as_str(), None).await.unwrap();
+    main.create_index(
+        &["vector"],
+        IndexType::Vector,
+        Some("vectors".into()),
+        &VectorIndexParams::ivf_flat(1, MetricType::L2),
+        false,
+    )
+    .await
+    .unwrap();
+    main.append(rows(), None).await.unwrap();
+    let mut named = main
+        .create_branch("dev", main.version_id(), None)
+        .await
+        .unwrap();
+    named.table_state.manifest_location.e_tag = None;
+
+    let (segments, can_reuse) = named
+        .vector_segments_for_planning("vectors", true)
+        .await
+        .unwrap();
+    assert!(
+        can_reuse,
+        "the complete named no-ETag listing must be eligible"
+    );
+    let expected = named.unindexed_fragments("vectors").await.unwrap();
+    assert_eq!(expected.len(), 1);
+    assert_eq!(
+        named
+            .unindexed_fragments_from_listing(&segments)
+            .unwrap()
+            .iter()
+            .map(|fragment| fragment.id)
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|fragment| fragment.id)
+            .collect::<Vec<_>>(),
+    );
+
+    let (scoped, can_reuse) = named
+        .vector_segments_for_planning("vectors", false)
+        .await
+        .unwrap();
+    assert!(!can_reuse);
+    assert_eq!(scoped, segments);
+
+    let mut missing_bitmap = segments;
+    missing_bitmap[0].fragment_bitmap = None;
+    let err = named
+        .unindexed_fragments_from_listing(&missing_bitmap)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Please upgrade lance to 0.8+ to use this function"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn test_resident_vector_listing_validates_named_branch_after_cache_probe() {
     let dir = TempStrDir::default();

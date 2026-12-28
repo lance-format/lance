@@ -236,6 +236,7 @@ impl Scanner {
         let mut chosen_index_metric = None;
         // Every segment of the index chosen for this query, before fragment scoping.
         let mut chosen_index_segments = Vec::new();
+        let mut reuse_chosen_coverage = false;
         let mut index_and_segments = if use_index {
             if let Some(requested_segments) = self.index_segments.as_ref() {
                 let requested_segment_set =
@@ -410,7 +411,15 @@ impl Scanner {
                                 .index_segments_by_name_from_listing(&indices, &index.name)
                                 .await?
                         } else {
-                            self.dataset.load_indices_by_name(&index.name).await?
+                            let (segments, can_reuse_coverage) = self
+                                .dataset
+                                .vector_segments_for_planning(
+                                    &index.name,
+                                    self.fragments.is_none() && !self.fast_search,
+                                )
+                                .await?;
+                            reuse_chosen_coverage = can_reuse_coverage;
+                            segments
                         };
                         let index_segments =
                             self.retain_relevant_index_segments(chosen_index_segments.clone());
@@ -530,6 +539,9 @@ impl Scanner {
             // can be shared even when the index must search each key separately.
             let fallback_fragments = if self.fast_search {
                 Vec::new()
+            } else if reuse_chosen_coverage {
+                self.dataset
+                    .unindexed_fragments_from_listing(&chosen_index_segments)?
             } else {
                 self.fragments_missing_from_index_segments(&index_name, &index_segments)
                     .await?

@@ -1043,6 +1043,24 @@ pub(crate) enum ScalarIndexPlanning<'a> {
 }
 
 impl Dataset {
+    pub(crate) fn unindexed_fragments_from_listing(
+        &self,
+        indices: &[IndexMetadata],
+    ) -> Result<Vec<Fragment>> {
+        let mut total_fragment_bitmap = RoaringBitmap::new();
+        for idx in indices {
+            total_fragment_bitmap |= idx.fragment_bitmap.as_ref().ok_or(Error::index(
+                "Please upgrade lance to 0.8+ to use this function".to_string(),
+            ))?;
+        }
+        Ok(self
+            .fragments()
+            .iter()
+            .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
+            .cloned()
+            .collect())
+    }
+
     pub(super) fn index_key_referenced(
         &self,
         index: &IndexMetadata,
@@ -3085,18 +3103,7 @@ impl DatasetIndexInternalExt for Dataset {
         let indices = self
             .load_indices_with_verified_legacy_json_coverage(name)
             .await?;
-        let mut total_fragment_bitmap = RoaringBitmap::new();
-        for idx in indices.iter() {
-            total_fragment_bitmap |= idx.fragment_bitmap.as_ref().ok_or(Error::index(
-                "Please upgrade lance to 0.8+ to use this function".to_string(),
-            ))?;
-        }
-        Ok(self
-            .fragments()
-            .iter()
-            .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
-            .cloned()
-            .collect())
+        self.unindexed_fragments_from_listing(&indices)
     }
 
     async fn indexed_fragments(&self, name: &str) -> Result<Vec<Vec<Fragment>>> {

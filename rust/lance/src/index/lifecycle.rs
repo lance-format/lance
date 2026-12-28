@@ -103,6 +103,16 @@ use crate::{Dataset, Error, Result};
 tokio::task_local! {
     pub(crate) static QUERY_LISTING_DERIVED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     pub(crate) static QUERY_LISTING_LOAD_PENDING: Arc<tokio::sync::Notify>;
+    pub(crate) static CHOSEN_ZONE_COVERAGE_RACE: Arc<ChosenZoneCoverageRace>;
+}
+
+#[cfg(test)]
+pub(crate) struct ChosenZoneCoverageRace {
+    pub(crate) armed: std::sync::atomic::AtomicBool,
+    pub(crate) fail_read: bool,
+    pub(crate) completed: std::sync::atomic::AtomicU8,
+    pub(crate) reached_read: tokio::sync::Notify,
+    pub(crate) resume_read: tokio::sync::Notify,
 }
 
 pub(super) async fn build_index_metadata_from_segments(
@@ -329,6 +339,55 @@ impl Dataset {
             .ensure_branch_exists_for_index_read()
             .await?;
         Ok(Some(listing.indices.clone()))
+    }
+
+    /// Resolve an automatic vector choice and indicate whether the unscoped
+    /// coverage calculation can use this exact guarded listing.
+    pub(crate) async fn vector_segments_for_planning(
+        &self,
+        name: &str,
+        allow_coverage_reuse: bool,
+    ) -> Result<(Vec<IndexMetadata>, bool)> {
+        if !allow_coverage_reuse
+            || self.manifest.branch.is_none()
+            || self.manifest_location().e_tag.is_some()
+            || self.manifest.uses_stable_row_ids()
+            || self.staged_indices.is_some()
+        {
+            #[cfg(test)]
+            if let Ok(race) = CHOSEN_ZONE_COVERAGE_RACE.try_with(Clone::clone) {
+                // The preceding candidate scan may already have cached this
+                // zone proof. Force a read only in the chosen-name lookup.
+                self.index_cache.clear().await;
+                race.armed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            return Ok((self.load_indices_by_name(name).await?, false));
+        }
+
+        let view = self.table_view();
+        view.ensure_branch_exists_for_index_read().await?;
+        let table = view.to_table();
+        // The raw loader validates the named branch after storage reads.
+        // Gate reuse before derivation, which can perform more asynchronous
+        // reads even when it ultimately returns a complete listing.
+        let raw = table.load_index_metadata().await?;
+        let can_reuse = raw.iter().all(|segment| {
+            segment.name != FRAG_REUSE_INDEX_NAME
+                && !needs_vector_details_inference(segment, self.schema())
+                && (segment.name != name || segment_has_vector_details(segment))
+        });
+        let indices = if can_reuse {
+            raw
+        } else {
+            let hook = crate::io::commit::LanceCommitHook::new(self.session.clone());
+            lance_table_runtime::commit::load_all_indices_from_metadata(&table, raw, Some(&hook))
+                .await?
+        };
+        let listing = self.derive_index_listing(indices).await?;
+        let segments = self
+            .index_segments_by_name_from_listing(&listing.indices, name)
+            .await?;
+        Ok((segments, can_reuse && listing.unverifiable.is_empty()))
     }
 
     pub(crate) async fn index_segments_by_name_from_listing(
@@ -1003,6 +1062,23 @@ impl Dataset {
         self.index_cache
             .get_or_insert_with_key(key, || async {
                 let store = LanceIndexStore::from_dataset_for_existing(self, index).await?;
+                #[cfg(test)]
+                if let Ok(race) = CHOSEN_ZONE_COVERAGE_RACE.try_with(Clone::clone)
+                    && race.armed.swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    race.reached_read.notify_one();
+                    race.resume_read.notified().await;
+                    let loaded = if race.fail_read {
+                        Err(Error::io("injected unrelated zone coverage read failure"))
+                    } else {
+                        read_zone_file_fragments(&store, filename, label).await
+                    };
+                    race.completed.store(
+                        if loaded.is_ok() { 1 } else { 2 },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    return loaded.map(CachedZoneStoredFragments);
+                }
                 Ok(CachedZoneStoredFragments(
                     read_zone_file_fragments(&store, filename, label).await?,
                 ))
