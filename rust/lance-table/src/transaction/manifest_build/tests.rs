@@ -1313,6 +1313,75 @@ fn prepare_indices_keeps_coverage_for_moved_values() {
     assert_eq!(prepared.prepared(), &[segment]);
 }
 
+#[rstest]
+#[case::older_target(2, 8)]
+#[case::newer_target(8, 2)]
+fn restore_keeps_the_snapshot_and_the_higher_watermarks(
+    #[case] target_id: u32,
+    #[case] current_id: u32,
+) {
+    let snapshot = |id: u32, fragments| {
+        let mut manifest = make_stable_row_id_manifest(fragments);
+        manifest.writer_feature_flags |= FLAG_STABLE_ROW_IDS | FLAG_NON_REUSABLE_FIELD_IDS;
+        manifest.version = u64::from(id);
+        manifest.max_fragment_id = Some(id);
+        manifest.next_row_id = u64::from(id) * 10;
+        manifest.max_allocated_field_id = Some(i32::try_from(id).unwrap() + 2);
+        manifest.max_clustering_id = id + 1;
+        manifest
+    };
+    let current = snapshot(current_id, vec![]);
+    let target = snapshot(target_id, vec![Fragment::new(1)]);
+    let original = target.fragments.clone();
+    let config = default_build_config().with_timestamp_nanos(123);
+    Transaction::validate_restore_source(&target, &[], &current, &config).unwrap();
+    Transaction::validate_restore_parent(&target, &current, &[]).unwrap();
+    let restored = Transaction::prepare_restore(target, &current, &config, "restore.txn").unwrap();
+    assert_eq!(restored.max_fragment_id, Some(8));
+    assert_eq!(restored.next_row_id, 80);
+    assert_eq!(restored.max_allocated_field_id, Some(10));
+    assert_eq!(restored.max_clustering_id, 9);
+    assert_ne!(
+        restored.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        0
+    );
+    assert!(Arc::ptr_eq(&restored.fragments, &original));
+    assert_eq!(restored.timestamp_nanos, 123);
+    assert_eq!(restored.transaction_file.as_deref(), Some("restore.txn"));
+}
+
+#[test]
+fn restore_checks_mem_wal_before_field_id_activation() {
+    let target = sample_manifest();
+    let mut current = target.clone();
+    current.version = 3;
+    current.activate_non_reusable_field_ids();
+    let mem_wal = [sample_index_metadata(MEM_WAL_INDEX_NAME)];
+    let config = default_build_config();
+    let source_error =
+        Transaction::validate_restore_source(&target, &mem_wal, &current, &config).unwrap_err();
+    assert!(matches!(source_error, Error::NotSupported { .. }));
+    assert!(source_error.to_string().contains("the target version"));
+
+    Transaction::validate_restore_source(&target, &[], &current, &config).unwrap();
+    let parent_error =
+        Transaction::validate_restore_parent(&target, &current, &mem_wal).unwrap_err();
+    assert!(matches!(parent_error, Error::NotSupported { .. }));
+    assert!(
+        parent_error
+            .to_string()
+            .contains("the current version (current is 3) has a MemWAL")
+    );
+
+    let error = Transaction::validate_restore_parent(&target, &current, &[]).unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("non-reusable field IDs were activated")
+    );
+}
+
 /// Operations that rewrite no column in place, `Restore` included,
 /// prepare the list unchanged.
 #[test]
