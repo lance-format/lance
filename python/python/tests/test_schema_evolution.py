@@ -987,6 +987,29 @@ def test_add_columns_udf_pandas_on_table_with_stored_index(
         pd.testing.assert_frame_equal(restored, frame.assign(double_a=[2, 4, 6]))
 
 
+@pytest.mark.parametrize("use_fragments", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+def test_add_columns_udf_reads_stored_index_of_legacy_table(
+    tmp_path, decorated, use_fragments
+):
+    # Batches of a legacy table restore the index, so the sample must do it too.
+    index = pd.Index(["x", "y", "z"], name="key")
+    frame = pd.DataFrame({"a": [1, 2, 3]}, index=index)
+    dataset = lance.write_dataset(
+        frame, tmp_path, data_storage_version="legacy", max_rows_per_file=2
+    )
+
+    def copy_index(batch):
+        keys = pa.array(batch.to_pandas().index.tolist())
+        return pa.record_batch([keys], ["copied_key"])
+
+    udf = lance.batch_udf()(copy_index) if decorated else copy_index
+    expected = pa.Table.from_pandas(frame).append_column(
+        "copied_key", pa.array(["x", "y", "z"])
+    )
+    check_add_columns(dataset, expected, use_fragments, udf)
+
+
 @pytest.mark.parametrize("read_columns", [None, ["a"], ["s.x", "_rowid"]])
 def test_add_columns_udf_infers_schema_without_schema_metadata(tmp_path, read_columns):
     table = pa.table({"a": [1, 2], "s": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]})

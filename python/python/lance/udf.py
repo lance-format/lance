@@ -412,9 +412,12 @@ def normalize_transform(
             with_row_id="_rowid" in selected,
             with_row_address="_rowaddr" in selected,
         )
-        # Batches reach a transform without the table's schema metadata. Pandas
-        # metadata would turn a stored index column into the index of the sample.
-        batch = batch.replace_schema_metadata(None)
+        # Batches reach a transform without the table's schema metadata, except on
+        # a legacy table. Pandas metadata turns a stored index column into the
+        # index of the frame, so the sample must have it exactly when they do.
+        dataset = data_source if hasattr(data_source, "read_blobs") else data_source._ds
+        if dataset.data_storage_version != "0.1":
+            batch = batch.replace_schema_metadata(None)
         if not any(path for selection in paths.values() for path in selection):
             return batch
         columns = [
@@ -422,7 +425,8 @@ def normalize_transform(
             for field, column in zip(batch.schema, batch.columns)
         ]
         fields = [f.with_type(c.type) for f, c in zip(batch.schema, columns)]
-        return pa.RecordBatch.from_arrays(columns, schema=pa.schema(fields))
+        schema = pa.schema(fields, metadata=batch.schema.metadata)
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
 
     def sample_columns(read_columns, **row_ids) -> pa.RecordBatch:
         def sample(columns, **options):
