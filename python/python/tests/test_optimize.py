@@ -285,6 +285,68 @@ def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
         Compaction.plan(dataset, {"num_threads": "invalid"})
 
 
+@pytest.mark.parametrize(
+    "option",
+    [
+        "target_rows_per_fragment",
+        "max_rows_per_group",
+        "max_bytes_per_file",
+        "min_bytes_per_file",
+        "materialize_deletions_threshold",
+        "num_threads",
+        "batch_size",
+        "data_cache_bytes",
+        "io_buffer_size",
+        "binary_copy_read_batch_bytes",
+        "max_source_fragments",
+        "max_source_rows",
+        "max_source_bytes",
+        "max_data_files_per_fragment",
+        "excluded_fragment_ids",
+    ],
+)
+@pytest.mark.parametrize("value", [False, True])
+def test_compaction_rejects_boolean_numeric_options(tmp_path: Path, option, value):
+    dataset = lance.write_dataset(
+        pa.table({"a": [1, 2]}), tmp_path / "dataset", max_rows_per_file=1
+    )
+    options = {option: [999, value] if option == "excluded_fragment_ids" else value}
+    for plan in (Compaction.plan, Compaction.plan_with_budget):
+        with pytest.raises(TypeError, match=option):
+            plan(dataset, options)
+    with pytest.raises(TypeError, match=option):
+        Compaction.execute(dataset, options)
+    with pytest.raises(TypeError, match=option):
+        Compaction.commit(dataset, [], options)
+    if option != "io_buffer_size":
+        with pytest.raises(TypeError, match=option):
+            dataset.optimize.compact_files(**options)
+    assert dataset.version == 1
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_compaction_accepts_integer_budgets_and_boolean_flags(tmp_path: Path, flag):
+    data = pa.table({"a": [1, 2]})
+    dataset = lance.write_dataset(data, tmp_path / "dataset", max_rows_per_file=1)
+    options = dict(
+        target_rows_per_fragment=2,
+        num_threads=1,
+        max_source_rows=2,
+        max_source_fragments=2,
+        max_source_bytes=1024 * 1024,
+        excluded_fragment_ids=[999],
+        materialize_deletions=flag,
+        defer_index_remap=flag,
+        reclaim_dead_columns=flag,
+    )
+    assert Compaction.plan(dataset, options).num_tasks() == 1
+    assert Compaction.plan_with_budget(dataset, options).plan.num_tasks() == 1
+    metrics = dataset.optimize.compact_files(**options)
+    assert metrics.fragments_removed == 2
+    assert metrics.fragments_added == 1
+    assert dataset.to_table() == data
+
+
 @pytest.mark.parametrize("mode", ["reencode", "try_binary_copy", "force_binary_copy"])
 def test_compact_files_exact_data_storage_version(tmp_path: Path, mode):
     data = pa.table({"id": range(4)})

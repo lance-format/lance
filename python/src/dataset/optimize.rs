@@ -30,6 +30,18 @@ use pyo3::{
 
 use super::*;
 
+fn extract_non_bool<'py, T: FromPyObjectOwned<'py>>(
+    key: &str,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<T> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{key} does not accept bool values"
+        )));
+    }
+    extract_in_range(key, value)
+}
+
 fn parse_compaction_options(
     options: &Bound<'_, PyDict>,
     config: &std::collections::HashMap<String, String>,
@@ -45,20 +57,20 @@ fn parse_compaction_options(
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                if let Some(value) = extract_in_range(&key, &value)? {
+                if let Some(value) = extract_non_bool(&key, &value)? {
                     opts.target_rows_per_fragment = value;
                 }
             }
             "max_rows_per_group" => {
-                if let Some(value) = extract_in_range(&key, &value)? {
+                if let Some(value) = extract_non_bool(&key, &value)? {
                     opts.max_rows_per_group = value;
                 }
             }
             "max_bytes_per_file" => {
-                opts.max_bytes_per_file = extract_in_range(&key, &value)?;
+                opts.max_bytes_per_file = extract_non_bool(&key, &value)?;
             }
             "min_bytes_per_file" => {
-                if let Some(bytes) = extract_in_range::<Option<usize>>(&key, &value)? {
+                if let Some(bytes) = extract_non_bool::<Option<usize>>(&key, &value)? {
                     opts.min_bytes_per_file = Some(bytes);
                 }
             }
@@ -68,7 +80,7 @@ fn parse_compaction_options(
                 }
             }
             "materialize_deletions_threshold" => {
-                if let Some(value) = extract_in_range(&key, &value)? {
+                if let Some(value) = extract_non_bool(&key, &value)? {
                     opts.materialize_deletions_threshold = value;
                 }
             }
@@ -78,16 +90,16 @@ fn parse_compaction_options(
                 }
             }
             "num_threads" => {
-                opts.num_threads = extract_in_range(&key, &value)?;
+                opts.num_threads = extract_non_bool(&key, &value)?;
             }
             "batch_size" => {
-                opts.batch_size = extract_in_range(&key, &value)?;
+                opts.batch_size = extract_non_bool(&key, &value)?;
             }
             "data_cache_bytes" => {
-                opts.data_cache_bytes = extract_in_range(&key, &value)?;
+                opts.data_cache_bytes = extract_non_bool(&key, &value)?;
             }
             "io_buffer_size" => {
-                opts.io_buffer_size = extract_in_range(&key, &value)?;
+                opts.io_buffer_size = extract_non_bool(&key, &value)?;
             }
             "compaction_mode" => {
                 let mode_str: Option<String> = extract_in_range(&key, &value)?;
@@ -99,16 +111,16 @@ fn parse_compaction_options(
                 }
             }
             "binary_copy_read_batch_bytes" => {
-                opts.binary_copy_read_batch_bytes = extract_in_range(&key, &value)?;
+                opts.binary_copy_read_batch_bytes = extract_non_bool(&key, &value)?;
             }
             "max_source_fragments" => {
-                opts.max_source_fragments = extract_in_range(&key, &value)?;
+                opts.max_source_fragments = extract_non_bool(&key, &value)?;
             }
             "max_source_rows" => {
-                opts.max_source_rows = extract_in_range(&key, &value)?;
+                opts.max_source_rows = extract_non_bool(&key, &value)?;
             }
             "max_source_bytes" => {
-                opts.max_source_bytes = extract_in_range(&key, &value)?;
+                opts.max_source_bytes = extract_non_bool(&key, &value)?;
             }
             "source_budget_mode" => {
                 let mode_str: Option<String> = extract_in_range(&key, &value)?;
@@ -118,8 +130,12 @@ fn parse_compaction_options(
                 }
             }
             "excluded_fragment_ids" => {
-                opts.excluded_fragment_ids =
-                    extract_in_range::<Option<Vec<u32>>>(&key, &value)?.unwrap_or_default();
+                let fragment_ids: Option<Vec<Bound<'_, PyAny>>> = extract_non_bool(&key, &value)?;
+                opts.excluded_fragment_ids = fragment_ids
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|id| extract_non_bool(&key, &id))
+                    .collect::<PyResult<Vec<u32>>>()?;
             }
             "data_storage_version" => {
                 let version: Option<String> = extract_in_range(&key, &value)?;
@@ -128,7 +144,7 @@ fn parse_compaction_options(
                 }
             }
             "max_data_files_per_fragment" => {
-                opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
+                opts.max_data_files_per_fragment = extract_non_bool(&key, &value)?;
             }
             "reclaim_dead_columns" => {
                 reclaim_dead_columns = extract_in_range(&key, &value)?;
