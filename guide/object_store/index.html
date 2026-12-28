@@ -594,6 +594,15 @@ during deep clones. Local copies use the destination's setting. On Unix it also
 syncs their directory entries, including newly created directories. This increases
 write latency. Pass the option again when reopening a dataset for later writes;
 it is a store setting, not a dataset property. Only <code>"true"</code> and <code>"false"</code> are accepted.</p>
+<h3 id="local-writer-thread">Local writer thread<a class="headerlink" href="#local-writer-thread" title="Permanent link">&para;</a></h3>
+<p>Set <code>local_writer_thread</code> to <code>"true"</code> to write local files from a dedicated
+thread instead of tokio's per-write blocking tasks. This is much faster for
+large sequential writes. The default is <code>"false"</code>. Only <code>"true"</code> and <code>"false"</code> are accepted.</p>
+<p>With the thread enabled, <code>flush</code> only means the data is queued, and a write
+error can surface on a later write, flush or shutdown. Files are published only
+after shutdown has waited for the thread, so writers that finish normally are
+unaffected. Each writer also holds up to a few multiples of its write size in
+queued chunks, plus the one being filled and the one being written.</p>
 <h3 id="bulk-copy-strategy">Bulk copy strategy<a class="headerlink" href="#bulk-copy-strategy" title="Permanent link">&para;</a></h3>
 <p>Lance streams bulk index-file movement and dataset deep-clone files through
 read and write APIs by default. This avoids requiring a provider-native copy
@@ -1814,6 +1823,7 @@ for renamed APIs and credential refresh.</p>
       <a class="ld-toc__h3" href="#local-tag-coordination">Local tag coordination</a>
       <a class="ld-toc__h3" href="#concurrent-local-dataset-creation">Concurrent local dataset creation</a>
       <a class="ld-toc__h3" href="#local-filesystem-durability">Local filesystem durability</a>
+      <a class="ld-toc__h3" href="#local-writer-thread">Local writer thread</a>
       <a class="ld-toc__h3" href="#bulk-copy-strategy">Bulk copy strategy</a>
       <a class="ld-toc__h2" href="#per-base-configuration">Per-Base Configuration</a>
       <a class="ld-toc__h2" href="#s3-configuration">S3 Configuration</a>
