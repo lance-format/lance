@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::vec;
 
@@ -314,10 +314,8 @@ struct SharedColumnPages {
     page_row_ends: Arc<[u64]>,
     pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
     // Records a successful speculative load for this column in this pool,
-    // independently of subsequent cache eviction. Held across I/O, so async
-    // reads initialize pages in their own task (see
-    // `ReusableStructuralScheduler::ensure_initialized`).
-    init_lock: tokio::sync::Mutex<bool>,
+    // independently of subsequent cache eviction.
+    did_prefetch: AtomicBool,
     cache: Arc<LanceCache>,
     page_source: PageSchedulerSource,
     column_index: u32,
@@ -353,7 +351,7 @@ impl SharedColumnPages {
         Ok(Self {
             page_row_ends: page_row_ends.into(),
             pages: pages.into_boxed_slice(),
-            init_lock: tokio::sync::Mutex::new(false),
+            did_prefetch: AtomicBool::new(false),
             cache,
             page_source: PageSchedulerSource {
                 column_info,
@@ -448,7 +446,8 @@ impl SharedColumnPages {
             return Ok(pinned);
         }
 
-        let mut did_prefetch = self.init_lock.lock().await;
+        // Nothing is held across the I/O below, so a paused read cannot block
+        // other reads of this column; concurrent cold reads may each build a page.
         pinned.clear();
         let mut missing_indices = Vec::new();
         for &idx in &page_indices {
@@ -501,7 +500,7 @@ impl SharedColumnPages {
         .await?;
         if self.page_source.cache_repetition_index
             && !context.io().has_payload_read_budget()
-            && !*did_prefetch
+            && !self.did_prefetch.load(Ordering::Relaxed)
             && !misses.is_empty()
             && page_indices.len() < self.pages.len()
         {
@@ -519,7 +518,7 @@ impl SharedColumnPages {
                     .prefetch(column, &self.target_data_type_tag, &self.cache, io)
                     .await
             {
-                *did_prefetch = true;
+                self.did_prefetch.store(true, Ordering::Relaxed);
                 let mut still_missing = Vec::with_capacity(misses.len());
                 for miss in misses {
                     let page = &mut built_pages[miss.page_idx];
@@ -582,8 +581,6 @@ impl SharedColumnPages {
                     )
                     .await;
             }
-            // Write the weak pointer only while holding `init_lock` and after
-            // confirming no active read already holds an Arc for this page.
             *self.pages[page_index].write().unwrap() = Arc::downgrade(&arc);
             pinned.push(arc as Arc<dyn Any + Send + Sync>);
         }
