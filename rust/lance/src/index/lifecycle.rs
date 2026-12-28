@@ -347,7 +347,9 @@ impl Dataset {
         &self,
         name: &str,
     ) -> Result<Option<Vec<IndexMetadata>>> {
-        if self.manifest.uses_stable_row_ids() {
+        if !self.table_state.is_stored_manifest(&self.manifest)
+            || self.manifest.uses_stable_row_ids()
+        {
             return Ok(None);
         }
         let Some(indices) = self.complete_resident_named_index_listing().await else {

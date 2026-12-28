@@ -495,6 +495,35 @@ async fn test_named_resident_vector_coverage_after_metric_open() {
         uncovered
     );
 
+    let supplied = DatasetBuilder::from_uri(branch.uri())
+        .with_serialized_manifest(&prost::Message::encode_to_vec(
+            &lance_table::format::pb::Manifest::from(branch.manifest.as_ref()),
+        ))
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert!(supplied.manifest_location().e_tag.is_some());
+    supplied.load_indices().await.unwrap();
+    assert!(
+        supplied
+            .resident_vector_planning_indices()
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        supplied
+            .resident_vector_segments_for_coverage("vectors")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        supplied.unindexed_fragments("vectors").await.unwrap(),
+        uncovered
+    );
+
     root.delete_branch("dev").await.unwrap();
     let fresh = root.create_branch("dev", version, None).await.unwrap();
     let err = branch
