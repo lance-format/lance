@@ -671,7 +671,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         that ran, so an insert-only merge is ``rewrite_rows`` even when the
         source omits a column.
 
-        ``elapsed_ns`` measures execution, excluding cleanup. The scalar-index
+        ``elapsed_ns`` measures execution, excluding cleanup. The legacy scalar-index
         route includes interleaved planning and replay staging. Join and inclusive
         merge-write times overlap. ``subplans`` identifies separately executed
         probes, joins and fragment sorts. Spill traffic is split into operator,
@@ -680,9 +680,14 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         remain zero. Pool peaks measure DataFusion reservations, not process RSS;
         operator peaks must not be summed into a query peak.
 
-        Current scalar-index joins are supported when every join column is indexed
-        and unmatched target rows are kept. Existing text-analysis eligibility is
-        unchanged. Failed snapshots may precede background I/O reclamation;
+        For the streaming join, inspect the IndexJoinExec entry in ``operators``.
+        ``indexed_rows`` counts live covered rows when metadata permits.
+        ``matched_rows`` counts all matching pairs, including ``index_matches``
+        from the index. When a map is built, ``uncovered_rows``,
+        ``uncovered_map_bytes`` and ``uncovered_map_build_time`` report its rows,
+        reserved bytes and build time in nanoseconds.
+
+        Failed snapshots may precede background I/O reclamation and
         cancelling the analysis can interrupt temporary-file cleanup.
 
         Examples

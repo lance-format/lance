@@ -191,6 +191,13 @@ impl DisplayAs for IndexJoinExec {
                     "IndexJoin: type={}, index={}({})",
                     self.spec.join_type, self.spec.key.index_name, self.spec.key.column
                 )?;
+                if matches!(t, DisplayFormatType::Verbose) {
+                    write!(
+                        f,
+                        ", segments={}, estimated_uncovered_rows={}",
+                        self.spec.key.segments, self.spec.uncovered_rows
+                    )?;
+                }
                 if !self.spec.uncovered_fragments.is_empty() {
                     write!(
                         f,
@@ -279,6 +286,8 @@ impl ExecutionPlan for IndexJoinExec {
             batch_size,
             index_metrics: IndexMetrics::new(&self.metrics, partition)
                 .with_read_budget(&self.spec.provider.dataset().session, &context),
+            index_matches: MetricBuilder::new(&self.metrics).counter("index_matches", partition),
+            matched_rows: MetricBuilder::new(&self.metrics).counter("matched_rows", partition),
             mapped_rows: MetricBuilder::new(&self.metrics).counter(MAPPED_ROWS_METRIC, partition),
             join_time: MetricBuilder::new(&self.metrics).subset_time("join_time", partition),
             send_wait: Time::new(),
@@ -287,7 +296,7 @@ impl ExecutionPlan for IndexJoinExec {
             .gauge(INDEX_SEGMENTS_METRIC, partition)
             .set(self.spec.key.segments);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
-        let spec = self.spec.clone();
+        let metrics = self.metrics.clone();
         // The joiner runs in its own task because each lookup stream borrows
         // the index and metrics the task owns.
         let mut builder = RecordBatchReceiverStream::builder(self.schema.clone(), 2);
@@ -295,7 +304,8 @@ impl ExecutionPlan for IndexJoinExec {
         builder.spawn(async move {
             // Finish the uncovered scan before starting a source scan that
             // may compete for the same session's read budget.
-            let mut prepared = Prepared::load(spec, &memory_pool, analysis).await?;
+            let mut prepared =
+                Prepared::load(&joiner.spec, &memory_pool, analysis, &metrics, partition).await?;
             let mut input = input.execute(0, context)?;
             while let Some(batch) = input.try_next().await? {
                 joiner.join(batch, &mut prepared, &output).await?;
@@ -625,15 +635,17 @@ fn fixed_bytes(rows: usize) -> usize {
 
 impl Prepared {
     async fn load(
-        spec: Arc<IndexJoinSpec>,
+        spec: &IndexJoinSpec,
         memory_pool: &Arc<dyn MemoryPool>,
         analysis: Option<Arc<AnalysisScope>>,
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
     ) -> DFResult<Self> {
         let fragments = FragmentStates::new(spec.provider.dataset());
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
         } else {
-            LookupFilter::RowIds(Self::row_id_mask(&spec).await?)
+            LookupFilter::RowIds(Self::row_id_mask(spec).await?)
         };
         let mapped = analysis.as_ref().map(|_| {
             DistinctRowAddrs::new(
@@ -641,10 +653,38 @@ impl Prepared {
             )
         });
         let uncovered = if spec.has_uncovered_rows() {
-            Some(UncoveredRows::load(&spec, memory_pool, analysis).await?)
+            let time =
+                MetricBuilder::new(metrics).subset_time("uncovered_map_build_time", partition);
+            let _timer = time.timer();
+            let map = UncoveredRows::load(spec, memory_pool, analysis).await?;
+            MetricBuilder::new(metrics)
+                .gauge("uncovered_map_bytes", partition)
+                .set(map.reservation.size());
+            MetricBuilder::new(metrics)
+                .gauge("uncovered_rows", partition)
+                .set(map.row_ids.len());
+            Some(map)
         } else {
             None
         };
+        // Only analysis needs a second pass over the manifest. The scan already
+        // removed deleted rows, including any deleted overlay-stale offsets.
+        if mapped.is_some()
+            && let Some(indexed_rows) = spec
+                .key
+                .dataset()
+                .fragments()
+                .iter()
+                .map(Fragment::num_rows)
+                .sum::<Option<usize>>()
+                .and_then(|live| {
+                    live.checked_sub(uncovered.as_ref().map_or(0, |map| map.row_ids.len()))
+                })
+        {
+            MetricBuilder::new(metrics)
+                .gauge("indexed_rows", partition)
+                .set(indexed_rows);
+        }
         Ok(Self {
             fragments,
             lookup_filter,
@@ -973,6 +1013,9 @@ struct BatchJoiner {
     /// The most matches one output batch holds.
     batch_size: usize,
     index_metrics: IndexMetrics,
+    // Match pairs count repeated probes. mapped_rows deduplicates index hits.
+    index_matches: Count,
+    matched_rows: Count,
     mapped_rows: Count,
     /// Time spent joining, as the structured merge analysis reports it.
     join_time: Time,
@@ -1131,8 +1174,8 @@ impl BatchJoiner {
             }
         };
 
-        // TODO: When integrating this join with merge insert, resolve stable row IDs
-        // separately from physical addresses, since they can differ.
+        self.index_matches.add(rows.len());
+        // Routing excludes stable row IDs, so IDs and addresses coincide.
         let targets = rows.into_iter().map(|row| (row, row)).collect::<Vec<_>>();
         if let Some(mapped) = &mut prepared.mapped
             && !targets.is_empty()
@@ -1177,6 +1220,7 @@ impl BatchJoiner {
     ) -> Result<()> {
         let batch = &probe.input;
         let keys = batch.column(self.input_key);
+        self.matched_rows.add(input_rows.len());
         for &row in &input_rows {
             matched[row as usize] = true;
         }
@@ -1515,14 +1559,15 @@ mod tests {
             1028
         );
         assert_eq!(scope.target_reads(), (Some(10), Some(1)));
-        assert_eq!(
-            join.metrics()
-                .unwrap()
-                .sum_by_name(MAPPED_ROWS_METRIC)
-                .unwrap()
-                .as_usize(),
-            2
-        );
+        let metrics = join.metrics().unwrap();
+        let value = |name| metrics.sum_by_name(name).unwrap().as_usize();
+        assert_eq!(value(MAPPED_ROWS_METRIC), 2);
+        assert_eq!(value("indexed_rows"), 10);
+        assert_eq!(value("index_matches"), 1026);
+        assert_eq!(value("matched_rows"), 1028);
+        assert_eq!(value("uncovered_rows"), 10);
+        assert!(value("uncovered_map_bytes") > 0);
+        assert!(metrics.sum_by_name("uncovered_map_build_time").is_some());
         assert_eq!(ctx.memory_pool().reserved(), 0);
     }
 

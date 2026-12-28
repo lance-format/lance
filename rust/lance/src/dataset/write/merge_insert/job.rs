@@ -238,6 +238,15 @@ impl MergeInsertJob {
         };
         let route =
             route::resolve_route(&self.params, source_schema, &facts, shape, join_strategy)?;
+        if !indexed_keys.is_empty() {
+            log::debug!(
+                "Indexed merge: keys={:?}, use_index_join={}, stable_row_ids={}, route={:?}",
+                self.params.on,
+                self.params.use_index_join,
+                self.dataset.manifest.uses_stable_row_ids(),
+                route.engine
+            );
+        }
         Ok((route, indexed_keys))
     }
 
@@ -881,8 +890,8 @@ impl MergeInsertJob {
     ///
     /// This is the canonical entry point: [`Self::execute`] and
     /// [`Self::execute_batches`] are thin wrappers that build a provider and call
-    /// this method. Retries re-read the provider directly. Within each indexed
-    /// attempt, one scan is captured in a bounded replay so the index probe and
+    /// this method. Retries re-read the provider directly. Within each legacy
+    /// indexed attempt, one scan is captured in a bounded replay so the index probe and
     /// final join cannot observe different source snapshots. The provider's
     /// reported statistics (e.g. from a [`MemTable`] or file source) also let
     /// DataFusion optimize non-indexed merge joins.
@@ -2380,7 +2389,7 @@ impl MergeInsertJob {
 
         let (route, _) = self.resolve_route(&schema).await?;
         let EngineRoute::Plan(route) = route.engine else {
-            return Err(Error::not_supported_source("This merge insert configuration does not support explain_plan: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
+            return Err(Error::not_supported_source("This merge insert configuration does not support explain_plan: either the source schema is not one the plan path accepts, or the join takes the legacy scalar-index execution path.".into()));
         };
 
         // Stand in for the source with an empty batch of its schema.
@@ -2910,7 +2919,7 @@ impl MergeInsertJob {
         let (provider, source_mode) = job.prepare_analysis_source(source).await?;
         let (route, _) = job.resolve_route(provider.schema().as_ref()).await?;
         let EngineRoute::Plan(route) = route.engine else {
-            return Err(Error::not_supported_source("This merge insert configuration does not support plan reporting: either the source schema is not one the plan path accepts, or the join takes the scalar-index execution path.".into()));
+            return Err(Error::not_supported_source("This merge insert configuration does not support plan reporting: either the source schema is not one the plan path accepts, or the join takes the legacy scalar-index execution path.".into()));
         };
 
         if matches!(
