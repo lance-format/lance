@@ -999,7 +999,6 @@ impl OrderedRowAddressProjection {
     ///
     /// Strict ordering makes this an O(1) lookup apart from sparse-bitmap
     /// selection. Deleted DocId slots never contribute to the hull.
-    #[cfg(test)]
     pub(super) fn live_address_hull(&self) -> Option<(u64, u64)> {
         let first_doc_id = self.doc_id_at(0)?;
         let last_position = self.live_len().checked_sub(1)?;
@@ -3383,6 +3382,32 @@ impl PartitionDocuments {
             && CachedRowAddressOrder::from_raw(
                 self.ordered_validation.load(AtomicOrdering::Acquire),
             ) == CachedRowAddressOrder::Ordered
+    }
+
+    /// Return the inclusive `(min_row_addr, max_row_addr)` hull of live
+    /// documents if the address projection is already resident in memory and
+    /// its cached validation is `Ordered` (or its `live_address_hull` cell is
+    /// already populated). Never performs I/O, never starts validation, never
+    /// traverses all documents, and never acquires a pool reservation.
+    pub(super) fn peek_cached_live_address_hull(&self) -> Option<(u64, u64)> {
+        let projection = self.current_projection()?;
+        if let Some(cached) = projection.live_address_hull.get() {
+            return *cached;
+        }
+        if CachedRowAddressOrder::from_raw(self.ordered_validation.load(AtomicOrdering::Acquire))
+            != CachedRowAddressOrder::Ordered
+        {
+            return None;
+        }
+        let resident = match &projection.addresses {
+            AddressValues::Owned(_) => projection.resident_with_reservation(None, None, None)?,
+            AddressValues::Shared { .. } => {
+                let values = self.shared_addresses.load().upgrade()?;
+                projection.resident_with_reservation(Some(values), None, None)?
+            }
+        };
+        let ordered = resident.try_ordered_row_addresses().ok()?;
+        ordered.live_address_hull()
     }
 
     /// Atomically pin a resident address projection and acquire (or reuse) a

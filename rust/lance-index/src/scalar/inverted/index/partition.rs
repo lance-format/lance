@@ -13,6 +13,7 @@ use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 
@@ -762,6 +763,15 @@ pub struct InvertedPartition {
     /// `Wand::seek` calls that find a group split.
     #[cfg(test)]
     pub(super) member_split_probe: Option<Arc<AtomicUsize>>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct CursorPruningOptions {
+    pub(super) min_doc_id: u64,
+    pub(super) max_doc_id_exclusive: Option<u64>,
+    pub(super) cursor_tie_kth_row_addr: Option<Arc<AtomicU64>>,
+    pub(super) strict_prefix_of_cursor: bool,
+    pub(super) partition_min_row_addr: Option<u64>,
 }
 
 impl InvertedPartition {
@@ -1809,9 +1819,48 @@ impl InvertedPartition {
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
+        self.bm25_search_modern_with_search_after_pruned(
+            lengths,
+            visibility,
+            params,
+            operator,
+            postings,
+            impact_scorer,
+            shared_norm_addends,
+            metrics,
+            shared_threshold,
+            search_after,
+            monotonic_local_rank_key,
+            CursorPruningOptions::default(),
+            tiebreak_coordinates,
+            memory,
+            candidates,
+        )
+        .map(|(hits, _)| hits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bm25_search_modern_with_search_after_pruned(
+        &self,
+        lengths: &DocLengths,
+        visibility: &DocVisibility,
+        params: &FtsSearchParams,
+        operator: Operator,
+        postings: Vec<PostingIterator>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        shared_norm_addends: SharedNormAddends,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
+        cursor_pruning: CursorPruningOptions,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
+    ) -> Result<(Vec<DocCandidate<DocId>>, bool)> {
         if visibility.is_all() {
             let documents = ModernWandDocuments::all(lengths);
-            self.bm25_search_with_documents(
+            self.bm25_search_with_documents_pruned(
                 &documents,
                 params,
                 operator,
@@ -1822,13 +1871,14 @@ impl InvertedPartition {
                 shared_threshold,
                 search_after,
                 monotonic_local_rank_key,
+                cursor_pruning,
                 tiebreak_coordinates,
                 memory,
                 candidates,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility);
-            self.bm25_search_with_documents(
+            self.bm25_search_with_documents_pruned(
                 &documents,
                 params,
                 operator,
@@ -1839,6 +1889,7 @@ impl InvertedPartition {
                 shared_threshold,
                 search_after,
                 monotonic_local_rank_key,
+                cursor_pruning,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1864,34 +1915,98 @@ impl InvertedPartition {
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        self.bm25_search_with_documents_pruned(
+            documents,
+            params,
+            operator,
+            postings,
+            impact_scorer,
+            shared_norm_addends,
+            metrics,
+            shared_threshold,
+            search_after,
+            monotonic_local_rank_key,
+            CursorPruningOptions::default(),
+            tiebreak_coordinates,
+            memory,
+            candidates,
+        )
+        .map(|(hits, _)| hits)
+    }
+
+    #[instrument(level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
+    fn bm25_search_with_documents_pruned<D: WandDocuments>(
+        &self,
+        documents: &D,
+        params: &FtsSearchParams,
+        operator: Operator,
+        postings: Vec<PostingIterator>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        shared_norm_addends: Option<SharedNormAddends>,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
+        cursor_pruning: CursorPruningOptions,
+        tiebreak_coordinates: &[arrow_array::UInt32Array],
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
+    ) -> Result<(Vec<DocCandidate<D::Candidate>>, bool)> {
         if postings.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
 
-        let hits = if let Some(scorer) = impact_scorer {
+        let (hits, saturated) = if let Some(scorer) = impact_scorer {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
-                .with_shared_threshold(shared_threshold);
+                .with_shared_threshold(shared_threshold)
+                .with_doc_id_range(
+                    cursor_pruning.min_doc_id,
+                    cursor_pruning.max_doc_id_exclusive,
+                );
             if let Some(shared_norm_addends) = shared_norm_addends {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
-            wand.with_tiebreak_coordinates(tiebreak_coordinates)
-                .with_memory(memory, candidates)?
-                .search(params, metrics)?
+            if let Some(shared_kth) = cursor_pruning.cursor_tie_kth_row_addr {
+                wand = wand.with_cursor_tie_pruning(
+                    shared_kth,
+                    cursor_pruning.strict_prefix_of_cursor,
+                    cursor_pruning.partition_min_row_addr,
+                );
+            }
+            let mut wand = wand
+                .with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?;
+            let hits = wand.search(params, metrics)?;
+            (hits, wand.local_cursor_tier_saturated())
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
-                .with_shared_threshold(shared_threshold);
+                .with_shared_threshold(shared_threshold)
+                .with_doc_id_range(
+                    cursor_pruning.min_doc_id,
+                    cursor_pruning.max_doc_id_exclusive,
+                );
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
-            wand.with_tiebreak_coordinates(tiebreak_coordinates)
-                .with_memory(memory, candidates)?
-                .search(params, metrics)?
+            if let Some(shared_kth) = cursor_pruning.cursor_tie_kth_row_addr {
+                wand = wand.with_cursor_tie_pruning(
+                    shared_kth,
+                    cursor_pruning.strict_prefix_of_cursor,
+                    cursor_pruning.partition_min_row_addr,
+                );
+            }
+            let mut wand = wand
+                .with_tiebreak_coordinates(tiebreak_coordinates)
+                .with_memory(memory, candidates)?;
+            let hits = wand.search(params, metrics)?;
+            (hits, wand.local_cursor_tier_saturated())
         };
-        Ok(hits)
+        Ok((hits, saturated))
     }
 
     pub(in crate::scalar::inverted) fn remap_format(

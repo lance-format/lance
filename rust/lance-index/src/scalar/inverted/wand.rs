@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::cell::OnceCell;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -58,7 +58,7 @@ pub(super) use doc_source::{
 pub(super) use posting::MemberSplit;
 pub use posting::PostingIterator;
 pub(super) use posting::{
-    GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
+    GroupedTermScorer, ModernPostingValidator, PostingSeed, validate_modern_posting_doc_ids,
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
@@ -485,6 +485,12 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
     tiebreak_coordinates: &'a [arrow_array::UInt32Array],
+    min_doc_id: u64,
+    max_doc_id_exclusive: Option<u64>,
+    cursor_tie_kth_row_addr: Option<Arc<AtomicU64>>,
+    strict_prefix_of_cursor: bool,
+    partition_min_row_addr: Option<u64>,
+    local_cursor_tier_saturated: bool,
     memory: Option<&'a FtsSearchMemory>,
     candidate_memory: Option<&'a MemoryReservation>,
     scratch: Option<MemoryReservation>,
@@ -634,6 +640,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             shared_norm_addends: None,
             search_after: None,
             tiebreak_coordinates: &[],
+            min_doc_id: 0,
+            max_doc_id_exclusive: None,
+            cursor_tie_kth_row_addr: None,
+            strict_prefix_of_cursor: false,
+            partition_min_row_addr: None,
+            local_cursor_tier_saturated: false,
             memory: None,
             candidate_memory: None,
             scratch: None,
@@ -805,6 +817,103 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Restrict this search to local document IDs in `[min_doc_id, max_doc_id_exclusive)`.
+    ///
+    /// Callers setting `min_doc_id > 0` must have already sought all postings to
+    /// `min_doc_id` before constructing `Wand`. `max_doc_id_exclusive` is enforced
+    /// directly by every search kernel (`Wand::search`, `flat_search`,
+    /// `maxscore_search`, `and_bulk_search`, and `and_group_window_search`).
+    pub(crate) fn with_doc_id_range(
+        mut self,
+        min_doc_id: u64,
+        max_doc_id_exclusive: Option<u64>,
+    ) -> Self {
+        self.min_doc_id = min_doc_id;
+        self.max_doc_id_exclusive = max_doc_id_exclusive;
+        self
+    }
+
+    /// Attach cross-partition cursor-tie saturation pruning for monotonic
+    /// `_rowaddr`-domain search-after queries.
+    pub(crate) fn with_cursor_tie_pruning(
+        mut self,
+        shared_kth_row_addr: Arc<AtomicU64>,
+        strict_prefix_of_cursor: bool,
+        partition_min_row_addr: Option<u64>,
+    ) -> Self {
+        self.cursor_tie_kth_row_addr = Some(shared_kth_row_addr);
+        self.strict_prefix_of_cursor = strict_prefix_of_cursor;
+        self.partition_min_row_addr = partition_min_row_addr;
+        self
+    }
+
+    /// Whether this search filled its bounded top-k heap at the exact exclusive
+    /// cursor score tier under a strictly monotonic local `_rowaddr` order,
+    /// proving no later document in this partition (and no prefix document with
+    /// `_rowaddr <= cursor.row_addr`) can displace any collected candidate.
+    pub(crate) fn local_cursor_tier_saturated(&self) -> bool {
+        self.local_cursor_tier_saturated
+    }
+
+    /// Return `true` if a sibling partition has already saturated the bounded
+    /// top-k heap at the exact cursor score tier with `_rowaddr`s strictly
+    /// dominating every remaining document in this search.
+    #[inline]
+    pub(super) fn cursor_tie_prunes_remaining(&self) -> bool {
+        let Some(shared) = self.cursor_tie_kth_row_addr.as_ref() else {
+            return false;
+        };
+        let shared_kth = shared.load(Ordering::Acquire);
+        if shared_kth == u64::MAX {
+            return false;
+        }
+        self.strict_prefix_of_cursor
+            || self
+                .partition_min_row_addr
+                .is_some_and(|min_addr| min_addr > shared_kth)
+    }
+
+    /// Centralized post-insert threshold & cursor-tie saturation update shared
+    /// across all five search kernels.
+    ///
+    /// Returns `true` when the local search has provably saturated its bounded
+    /// top-k heap at the exact cursor score tier under a strictly monotonic
+    /// local rank-key order and should break out immediately.
+    #[inline]
+    fn on_candidate_inserted(&mut self, candidates: &TopKCollector<'_>, wand_factor: f32) -> bool {
+        if let Some(kth) = candidates.kth_score_if_full() {
+            self.update_threshold(kth, wand_factor);
+        }
+        if self.requested_floor_mode == CompetitiveFloorMode::Exclusive
+            && let Some(kth_row_addr) = candidates.kth_cursor_tie_row_addr()
+        {
+            if let Some(shared) = self.cursor_tie_kth_row_addr.as_ref() {
+                shared.fetch_min(kth_row_addr, Ordering::AcqRel);
+            }
+            self.local_cursor_tier_saturated = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a conjunction window upper bound is below the active floor.
+    ///
+    /// Ordinary queries preserve the historical `max_score < self.threshold`
+    /// check so wide-window and frequency-prune entry on exact equality stay
+    /// unchanged. Under `search_after`, respect `self.floor_mode` so monotonic
+    /// exclusive pruning rejects equal-score windows once `threshold` is set.
+    #[inline]
+    pub(super) fn and_window_upper_bound_rejected(&self, max_score: f32) -> bool {
+        if self.search_after.is_some() {
+            self.threshold > 0.0
+                && self
+                    .floor_mode
+                    .rejects_upper_bound(f64::from(max_score), self.threshold)
+        } else {
+            max_score < self.threshold
+        }
+    }
+
     /// Per-search norm→BM25-denominator cache (Lucene's norm cache): the doc
     /// byte-norm slab plus the 256 possible denominator addends. Available
     /// when the DocSet scores quantized (256-document-block partitions) and the scorer
@@ -883,7 +992,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
             return Ok(vec![]);
         }
 
@@ -985,9 +1095,18 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             let Some((doc, and_score)) = self.next()? else {
                 break;
             };
+            if self
+                .max_doc_id_exclusive
+                .is_some_and(|max| doc.doc_id() >= max)
+            {
+                break;
+            }
             num_comparisons += 1;
 
             let posting_doc_id = doc.doc_id();
@@ -1064,9 +1183,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 posting_doc_id,
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
             {
-                self.update_threshold(kth, params.wand_factor);
+                break;
             }
             if self.operator == Operator::Or {
                 self.push_back_leads(doc.doc_id() + 1);
@@ -1084,24 +1203,36 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
             return Ok(vec![]);
         }
 
         // Posting iterators are forward-only, so selected DocIds are sorted
         // before driving the sparse executor.
         self.prepare_disjunction()?;
+        let min_doc_id = self.min_doc_id;
+        let max_doc_id_exclusive = self.max_doc_id_exclusive;
+        let in_range = |doc_id: u64| {
+            doc_id >= min_doc_id && max_doc_id_exclusive.is_none_or(|max| doc_id < max)
+        };
         let selected_memory = self.memory.map(FtsSearchMemory::reservation);
         let documents = if selected_memory.is_some() {
             let mut selected = Vec::new();
             for document in documents {
+                if !in_range(document.0) {
+                    continue;
+                }
                 reserve_vec(&mut selected, 1, selected_memory.as_ref())?;
                 selected.push(document);
             }
             selected.sort_unstable();
             selected
         } else {
-            documents.sorted_unstable().collect::<Vec<_>>()
+            documents
+                .filter(|(doc_id, _)| in_range(*doc_id))
+                .sorted_unstable()
+                .collect::<Vec<_>>()
         };
         let is_compressed = self
             .head
@@ -1124,6 +1255,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.candidate_memory,
         );
         for (doc_id, document_key) in documents {
+            self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);
             self.move_head_doc_to_lead(doc_id);
@@ -1180,9 +1315,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 doc_id,
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
             {
-                self.update_threshold(kth, params.wand_factor);
+                break;
             }
 
             self.advance_lead_to_head(doc_id + 1);

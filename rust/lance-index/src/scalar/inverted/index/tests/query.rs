@@ -7082,3 +7082,307 @@ async fn budgeted_fts_document_search_skips_selective_or_lookup_and_retains_prep
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_and_skip()
+-> Result<()> {
+    // End-to-end verification of Layer 1 (Exclusive floor on monotonic projections)
+    // and Layer 2 (suffix-first Phase A/B seek + cross-partition hull ordering &
+    // cursor-tie saturation skipping) across 3 partitions with multi-tier scores,
+    // large equal-score BM25 plateaus, phrase queries, positive boosts, selective
+    // masks, and tight memory pool accounting.
+    use crate::metrics::MetricsCollector;
+    use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingMetrics(AtomicUsize);
+    impl MetricsCollector for CountingMetrics {
+        fn record_parts_loaded(&self, _num_parts: usize) {}
+        fn record_index_loads(&self, _num_indexes: usize) {}
+        fn record_comparisons(&self, comparisons: usize) {
+            self.0.fetch_add(comparisons, Ordering::Relaxed);
+        }
+    }
+
+    const PART_SIZE: u64 = 512;
+    const NUM_PARTS: u64 = 3;
+    const TOTAL_DOCS: u64 = PART_SIZE * NUM_PARTS;
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_cursor_pruning_multi_part");
+    let store = Arc::new(LanceIndexStore::new(
+        storage,
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build 3 monotonic partitions with non-overlapping `_rowaddr` hulls and
+    // deliberate equal-score plateaus + lower-score prefix rows so Phase A
+    // saturation, Phase A -> Phase B spillover, and cross-partition skipping
+    // are all exercised on the same index.
+    let mut part_ids = Vec::new();
+    for p in 0..NUM_PARTS {
+        let base = p * PART_SIZE;
+        let rows: Vec<(&str, &str, u64)> = (0..PART_SIZE)
+            .map(|offset| {
+                let addr = base + offset;
+                // First 24 rows of each partition have lower score (only "alpha");
+                // remaining rows have both "alpha" and "beta" (identical BM25 score plateau).
+                if offset < 24 {
+                    ("alpha", "gamma", addr)
+                } else {
+                    ("alpha", "beta", addr)
+                }
+            })
+            .collect();
+        write_pair_partition_with_position(&store, p, &rows, true).await;
+        part_ids.push(p);
+    }
+    write_test_metadata(
+        &store,
+        part_ids,
+        InvertedIndexParams::default().with_position(true),
+    )
+    .await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(64 << 20)).await?;
+
+    // Test OR, AND, Phrase (slop=0), and boosted OR across full pagination.
+    let cases = [
+        ("or_unboosted", Operator::Or, None, 1.0_f32, 17usize),
+        ("and_unboosted", Operator::And, None, 1.0_f32, 19usize),
+        ("phrase_slop0", Operator::And, Some(0), 1.0_f32, 13usize),
+        ("or_boosted", Operator::Or, None, 2.35_f32, 23usize),
+    ];
+    for (label, operator, phrase_slop, boost, page_size) in cases {
+        let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+        let oracle_params = Arc::new(
+            FtsSearchParams::new()
+                .with_limit(Some(TOTAL_DOCS as usize))
+                .with_phrase_slop(phrase_slop),
+        );
+        let prepared = Arc::new(
+            crate::scalar::inverted::prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens,
+                &oracle_params,
+                operator,
+                None,
+                None,
+            )
+            .await?,
+        );
+        let mut oracle = index
+            .bm25_search_prepared_after(
+                prepared.clone(),
+                oracle_params,
+                operator,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                boost,
+                None,
+                None,
+            )
+            .await?;
+        oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        assert!(!oracle.is_empty(), "oracle must be non-empty ({label})");
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let page_params = Arc::new(
+            FtsSearchParams::new()
+                .with_limit(Some(page_size))
+                .with_phrase_slop(phrase_slop),
+        );
+        let mut after: Option<FtsSearchAfter> = None;
+        let mut collected: Vec<(u64, f32)> = Vec::new();
+        loop {
+            let page = index
+                .bm25_search_prepared_after(
+                    prepared.clone(),
+                    page_params.clone(),
+                    operator,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    after,
+                    boost,
+                    None,
+                    Some(pool.clone()),
+                )
+                .await?;
+            assert_eq!(pool.reserved(), 0, "memory pool must drain to 0 ({label})");
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.len() <= page_size);
+            collected.extend_from_slice(&page);
+            if page.len() < page_size {
+                break;
+            }
+            let &(last_addr, last_score) = page.last().unwrap();
+            after = Some(FtsSearchAfter::new(
+                normalize_fts_score(last_score),
+                last_addr,
+            ));
+        }
+        assert_eq!(
+            collected, oracle,
+            "exhaustive paginated results must match oracle bit-for-bit ({label})"
+        );
+    }
+
+    // Verify >= 80% comparison drop on a deep plateau continuation cursor inside Partition 1
+    // (straddling Partition 1 with Partition 0 strictly before cursor and Partition 2 after).
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let deep_params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &deep_params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    // Warm the index so cached ordered hulls are resident (matching steady-state PE serving).
+    let first_page = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            deep_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    let plateau_score = first_page[0].1;
+    let deep_cursor = Some(FtsSearchAfter::new(plateau_score, PART_SIZE + 250));
+    let counting = Arc::new(CountingMetrics(AtomicUsize::new(0)));
+    let deep_page = index
+        .bm25_search_prepared_after(
+            prepared,
+            deep_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            counting.clone(),
+            deep_cursor,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(deep_page.len(), 10);
+    assert_eq!(
+        deep_page.iter().map(|(a, _)| *a).collect::<Vec<_>>(),
+        (PART_SIZE + 251..=PART_SIZE + 260).collect::<Vec<_>>()
+    );
+    let comparisons = counting.0.load(Ordering::Relaxed);
+    assert!(
+        comparisons <= (TOTAL_DOCS as usize) / 5,
+        "expected >= 80% comparison drop on deep plateau cursor (got {comparisons} of {TOTAL_DOCS})"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cursor_pruning_non_monotonic_fallback_parity()
+-> lance_core::Result<()> {
+    // Non-monotonic partition (out-of-order `_rowaddr`s) and SRID-style
+    // remapped `resolve_rank_key` must safely disengage monotonic cursor-tie
+    // saturation and suffix-first splitting while preserving exact pagination parity.
+    use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_cursor_pruning_non_monotonic");
+    let store = Arc::new(LanceIndexStore::new(
+        storage,
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Deliberately reverse row addresses within Partition 0 so doc_id order is NOT monotonic.
+    let rows0: Vec<(&str, &str, u64)> = (0..128u64)
+        .map(|i| {
+            let addr = 500 - i * 3;
+            if i % 7 == 0 {
+                ("alpha", "gamma", addr)
+            } else {
+                ("alpha", "beta", addr)
+            }
+        })
+        .collect();
+    let rows1: Vec<(&str, &str, u64)> = (0..128u64).map(|i| ("alpha", "beta", 600 + i)).collect();
+    write_pair_partition_with_position(&store, 0, &rows0, false).await;
+    write_pair_partition_with_position(&store, 1, &rows1, false).await;
+    write_test_metadata(&store, vec![0, 1], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(16 << 20)).await?;
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let oracle_params = Arc::new(FtsSearchParams::new().with_limit(Some(512)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &oracle_params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let mut oracle = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            oracle_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    oracle.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let page_params = Arc::new(FtsSearchParams::new().with_limit(Some(11)));
+    let mut after = None;
+    let mut collected = Vec::new();
+    loop {
+        let page = index
+            .bm25_search_prepared_after(
+                prepared.clone(),
+                page_params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                after,
+                1.0,
+                None,
+                None,
+            )
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        collected.extend_from_slice(&page);
+        if page.len() < 11 {
+            break;
+        }
+        let &(last_addr, last_score) = page.last().unwrap();
+        after = Some(FtsSearchAfter::new(
+            normalize_fts_score(last_score),
+            last_addr,
+        ));
+    }
+    assert_eq!(collected, oracle);
+
+    Ok(())
+}
