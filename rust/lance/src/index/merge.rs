@@ -37,7 +37,8 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::Dataset;
-use crate::dataset::transaction::{Operation, TransactionBuilder};
+use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder};
+use crate::dataset::write::CommitArtifacts;
 use crate::index::api::DatasetIndexExt;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::segment::{
@@ -54,12 +55,6 @@ struct ValidatedOutput {
     source_dir: Path,
     files: Vec<IndexFile>,
     hashes: Vec<[u8; 32]>,
-}
-
-/// A coordinator-owned copy that is safe to publish.
-struct PublishedOutput {
-    uuid: Uuid,
-    files: Vec<IndexFile>,
 }
 
 /// Bytes read per hash pass. Large enough to keep syscall overhead low and
@@ -84,17 +79,13 @@ async fn hash_object(storage: &Storage, path: &Path, size: u64) -> Result<[u8; 3
 
 /// Copy a validated output into a coordinator-owned directory.
 ///
-/// The destination UUID is minted here and never disclosed to a worker, so the
-/// published path cannot be targeted. Each copy is re-hashed against the bytes
-/// admission checked, which closes the validate-to-publish overwrite window.
+/// Re-hash each copy against the bytes checked during admission so a worker
+/// cannot change the published file by overwriting its output after validation.
 async fn publish_validated_output(
-    dataset: &Dataset,
+    storage: &Storage,
     validated: &ValidatedOutput,
-) -> Result<PublishedOutput> {
-    let storage = dataset.storage(None).await?;
-    let uuid = Uuid::new_v4();
-    let dest_dir = dataset.indices_dir().join(uuid.to_string());
-
+    dest_dir: &Path,
+) -> Result<Vec<IndexFile>> {
     for (file, expected_hash) in validated.files.iter().zip(&validated.hashes) {
         let source = validated.source_dir.clone().join(file.path.as_str());
         let destination = dest_dir.clone().join(file.path.as_str());
@@ -104,7 +95,7 @@ async fn publish_validated_output(
                 file.path
             ))
         })?;
-        let copied_hash = hash_object(&storage, &destination, file.size_bytes).await?;
+        let copied_hash = hash_object(storage, &destination, file.size_bytes).await?;
         if &copied_hash != expected_hash {
             return Err(Error::invalid_input(format!(
                 "index merge output changed between validation and publication: \
@@ -113,7 +104,7 @@ async fn publish_validated_output(
         }
     }
 
-    let mut published = list_index_files_with_sizes(storage.as_ref(), &dest_dir)
+    let mut published = list_index_files_with_sizes(storage, dest_dir)
         .await
         .map_err(|err| {
             Error::invalid_input(format!(
@@ -138,10 +129,7 @@ async fn publish_validated_output(
         )));
     }
 
-    Ok(PublishedOutput {
-        uuid,
-        files: published,
-    })
+    Ok(published)
 }
 
 /// Directory holding one segment's files, resolved through its base path.
@@ -957,6 +945,25 @@ pub(super) async fn commit_index_merge_results(
     plan: &IndexMergePlan,
     results: Vec<IndexMergeResult>,
 ) -> Result<()> {
+    let mut artifacts = CommitArtifacts::new();
+    let transaction = prepare_merge_transaction(dataset, plan, results, &mut artifacts).await;
+    if transaction.is_err() {
+        artifacts
+            .reclaim(&dataset.table_state.storage, &dataset.table_state.base)
+            .await;
+    }
+    // Once publication starts an error can mean the manifest was written.
+    dataset
+        .apply_commit(transaction?, &Default::default(), &Default::default())
+        .await
+}
+
+async fn prepare_merge_transaction(
+    dataset: &mut Dataset,
+    plan: &IndexMergePlan,
+    results: Vec<IndexMergeResult>,
+    artifacts: &mut CommitArtifacts,
+) -> Result<Transaction> {
     IndexMergePlan::check_contract_version(plan.contract_version, "index merge plan")?;
     for task in &plan.tasks {
         IndexMergePlan::check_contract_version(task.contract_version, "index merge task")?;
@@ -1067,36 +1074,31 @@ pub(super) async fn commit_index_merge_results(
         );
     }
 
-    // Publish only from a coordinator-owned copy whose identity the worker never
-    // learned, so a swap of the validated bytes before publication cannot reach
-    // the manifest. This copies the merged index files once per winning round.
-    let mut published = Vec::with_capacity(validated_outputs.len());
-    for validated in &validated_outputs {
-        published.push(publish_validated_output(dataset, validated).await?);
-    }
-    let mut published_ids = HashSet::with_capacity(published.len());
-    for output in &published {
-        if !published_ids.insert(output.uuid) {
+    // Only fresh coordinator-owned paths are safe to reclaim on failure.
+    // Workers own every reported output, including those of losing attempts.
+    let mut reserved_ids = live_segment_ids;
+    reserved_ids.extend(
+        results
+            .iter()
+            .chain(&orphaned)
+            .map(|result| result.output.uuid),
+    );
+    let storage = dataset.storage(None).await?;
+    let mut new_indices = Vec::with_capacity(results.len());
+    for (result, validated) in results.iter().zip(&validated_outputs) {
+        let uuid = Uuid::new_v4();
+        if !reserved_ids.insert(uuid) {
             return Err(Error::invalid_input(format!(
-                "commit_index_merge_results minted duplicate publication identity {}; \
-                 re-plan the merge",
-                output.uuid
+                "commit_index_merge_results minted duplicate publication identity {uuid}; \
+                 re-plan the merge"
             )));
         }
-        if live_segment_ids.contains(&output.uuid) {
-            return Err(Error::invalid_input(format!(
-                "commit_index_merge_results publication identity {} already belongs to a \
-                 committed segment; a concurrent commit reused it. Re-plan the merge.",
-                output.uuid
-            )));
-        }
-    }
 
-    let new_indices = results
-        .iter()
-        .zip(published)
-        .map(|(result, output)| result.output_metadata(&plan.index_name, output.uuid, output.files))
-        .collect::<Vec<_>>();
+        let dest_dir = dataset.indices_dir().join(uuid.to_string());
+        artifacts.push_minted_index_dir(dest_dir.clone());
+        let files = publish_validated_output(&storage, validated, &dest_dir).await?;
+        new_indices.push(result.output_metadata(&plan.index_name, uuid, files));
+    }
     validate_segment_metadata(&plan.index_name, &new_indices)?;
     validate_segment_index_details(&plan.index_name, &new_indices)?;
     for segment in &new_indices {
@@ -1139,7 +1141,7 @@ pub(super) async fn commit_index_merge_results(
     // the refreshed coordinator version must not stand in for it. Same-name
     // commits in the replayed window are not conflicts for this commit: the
     // exact-source property waives that rule and re-proves safety instead.
-    let transaction = TransactionBuilder::new(
+    Ok(TransactionBuilder::new(
         plan.read_version,
         Operation::CreateIndex {
             new_indices,
@@ -1150,16 +1152,7 @@ pub(super) async fn commit_index_merge_results(
         EXACT_SOURCE_CAS_PROPERTY.to_owned(),
         "true".to_owned(),
     )]))))
-    .build();
-    dataset
-        .apply_commit(transaction, &Default::default(), &Default::default())
-        .await?;
-
-    // Losing attempts' files stay in place. Their ids are worker input, so
-    // deleting by id could destroy a directory this commit never owned.
-    // Unreachable from any manifest, they are reclaimed by
-    // `cleanup_old_versions` like any other uncommitted index directory.
-    Ok(())
+    .build())
 }
 
 #[cfg(test)]
