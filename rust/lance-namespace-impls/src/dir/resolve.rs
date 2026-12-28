@@ -11,7 +11,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use lance::dataset::refs::check_valid_branch;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
-use lance_core::{Error, Result};
+use lance_core::{Error, Result, box_error};
 use lance_io::storage::Error as StorageError;
 use lance_io::storage::Path;
 use lance_io::storage::throttle::is_throttle_error;
@@ -668,16 +668,51 @@ impl DirectoryNamespace {
         }
     }
 
-    /// Refuse a non-main branch for an operation that only runs on main, rather
-    /// than running it on main.
-    pub(super) fn ensure_main_branch(branch: Option<&str>, operation: &str) -> Result<()> {
-        match Self::normalized_branch(branch)? {
-            Some(branch) => Err(NamespaceError::Unsupported {
-                message: format!("{} does not support branch '{}'", operation, branch),
-            }
-            .into()),
-            None => Ok(()),
+    /// The dataset a schema change commits to, and the table URI for error
+    /// context. `branch` is normalized; a main change on a table the manifest
+    /// resolves goes through [`Self::manifest_ns_for_schema_change`] instead.
+    ///
+    /// The manifest namespace only opens main, so a named branch is opened here
+    /// at the location reads resolve, as the other branch writes do. The change
+    /// commits under the branch tree, and fails if the branch was replaced
+    /// after the open.
+    pub(super) async fn dataset_for_schema_change(
+        &self,
+        id: &Option<Vec<String>>,
+        branch: Option<&str>,
+    ) -> Result<(Dataset, String)> {
+        if let Some(branch) = branch {
+            let table_uri = self.resolve_table_location(id).await?;
+            let dataset = self.open_validated_branch(&table_uri, branch).await?;
+            return Ok((dataset, table_uri));
         }
+
+        let table_name = Self::table_name_from_id(id)?;
+        let table_uri = self.table_open_uri(&table_name);
+        let status = self.check_table_status(&table_name).await?;
+        if !status.exists {
+            return Err(NamespaceError::TableNotFound {
+                message: table_name,
+            }
+            .into());
+        }
+        if status.is_deregistered {
+            return Err(NamespaceError::TableNotFound {
+                message: format!("Table is deregistered: {}", table_name),
+            }
+            .into());
+        }
+        let dataset = self
+            .configured_builder(&table_uri)
+            .load()
+            .await
+            .map_err(|e| {
+                Error::io_source(box_error(std::io::Error::other(format!(
+                    "Failed to open dataset: {}",
+                    e
+                ))))
+            })?;
+        Ok((dataset, table_uri))
     }
 
     pub(super) async fn open_validated_branch(
