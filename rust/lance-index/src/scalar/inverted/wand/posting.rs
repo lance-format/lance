@@ -938,6 +938,13 @@ impl PostingSeed {
         posting.refresh_current_doc();
         Ok(posting)
     }
+
+    pub(in crate::scalar::inverted) fn to_iterator(
+        &self,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<PostingIterator> {
+        self.clone().into_iterator(memory)
+    }
 }
 
 impl PostingIterator {

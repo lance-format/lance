@@ -65,6 +65,7 @@ use bounds::{ScoreContribution, score_contributions_in_query_order};
 use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
+pub(super) use collector::unboosted_floor;
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
 
@@ -482,6 +483,7 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // k-th score (`atomic_store_max_f32`) and prunes against the running value
     // -- a lower bound on the global k-th, so it never drops a real top-k doc.
     shared_threshold: Option<Arc<AtomicU32>>,
+    initial_floor: Option<(f32, CompetitiveFloorMode)>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
     tiebreak_coordinates: &'a [arrow_array::UInt32Array],
@@ -637,6 +639,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             documents,
             scorer,
             shared_threshold: None,
+            initial_floor: None,
             shared_norm_addends: None,
             search_after: None,
             tiebreak_coordinates: &[],
@@ -809,6 +812,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Seed an initial competitive floor `(floor, mode)` from previously
+    /// scanned monotonic runs in the same partition.
+    ///
+    /// Must be called after `with_search_after_monotonic` so `self.floor_mode`
+    /// starts at `mode`. Non-positive, subnormal, or non-finite floors are
+    /// ignored conservatively.
+    pub(crate) fn with_initial_floor(mut self, floor: f32, mode: CompetitiveFloorMode) -> Self {
+        if floor.is_finite() && floor > 0.0 && !floor.is_subnormal() {
+            self.initial_floor = Some((floor, mode));
+            self.threshold = floor;
+            self.floor_mode = mode;
+        }
+        self
+    }
+
     /// Share one norm addend table across a query's partitions. The caller
     /// must pass the same table only to searches whose scorers agree on
     /// [`Scorer::doc_norm`].
@@ -947,6 +965,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn update_threshold(&mut self, local_kth: f32, wand_factor: f32) {
         let mut t = local_kth * wand_factor;
         self.floor_mode = self.requested_floor_mode;
+        if let Some((init_t, init_mode)) = self.initial_floor {
+            if init_t > t {
+                t = init_t;
+                self.floor_mode = init_mode;
+            } else if init_t == t && init_mode == CompetitiveFloorMode::Exclusive {
+                self.floor_mode = CompetitiveFloorMode::Exclusive;
+            }
+        }
         if let Some(shared) = self.shared_threshold.as_ref() {
             atomic_store_max_f32(shared, local_kth);
             let g = f32::from_bits(shared.load(Ordering::Relaxed)) * wand_factor;

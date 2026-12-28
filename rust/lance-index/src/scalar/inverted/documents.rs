@@ -566,6 +566,10 @@ pub(super) struct VersionAddressProjection {
     doc_ids_by_address: OnceCell<Arc<AddressDocIdLookup>>,
     /// Inclusive live bounds in this version's row-ID domain, computed lazily.
     live_address_hull: OnceCell<Option<(u64, u64)>>,
+    /// Lazily cached piecewise-monotonic decomposition of live row addresses
+    /// into strictly increasing runs (`K <= MAX_MONOTONIC_ADDRESS_RUNS`), used
+    /// by cursor-guided search-after pruning on parallel-built inverted indices.
+    monotonic_runs: std::sync::OnceLock<Option<Arc<MonotonicRowAddressRuns>>>,
     ordered_validation: Arc<AtomicU8>,
     /// Upper-bound candidate work materialized while order is still unknown.
     /// Once this exceeds the normal one-query flat-search budget, the next
@@ -801,6 +805,290 @@ pub(super) enum RowAddressProjectionOrderError {
         doc_id: DocId,
         address: RowAddress,
     },
+}
+
+/// Maximum number of strictly increasing row-address runs cached per partition
+/// for piecewise-monotonic cursor pruning (`64 * 32 = 2,048` bytes = 2 KiB).
+pub(super) const MAX_MONOTONIC_ADDRESS_RUNS: usize = 64;
+
+/// A single half-open `[start_doc_id, end_doc_id)` span of partition-local
+/// `DocId`s whose live row addresses are strictly increasing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MonotonicAddressRun {
+    /// Inclusive first live `doc_id` in this run.
+    pub(super) start_doc_id: u32,
+    /// Exclusive upper `doc_id` bound (`last_live_doc_id + 1`) for this run.
+    pub(super) end_doc_id: u32,
+    /// Inclusive live-ordinal start in `live_docs` (equals `start_doc_id` when dense).
+    live_start: u32,
+    /// Exclusive live-ordinal end in `live_docs` (equals `end_doc_id` when dense).
+    live_end: u32,
+    /// Minimum live row address in this run (address of `start_doc_id`).
+    pub(super) min_addr: u64,
+    /// Maximum live row address in this run (address of `last_live_doc_id`).
+    pub(super) max_addr: u64,
+}
+
+impl MonotonicAddressRun {
+    /// Return the first live local `doc_id` in this run whose row address is at
+    /// least `global_row_address`, or `None` if all live documents in this run
+    /// have smaller row addresses.
+    pub(super) fn lower_bound(
+        &self,
+        projection: &ResidentAddressProjection,
+        global_row_address: u64,
+    ) -> Option<u64> {
+        if global_row_address <= self.min_addr {
+            return Some(u64::from(self.start_doc_id));
+        }
+        if global_row_address > self.max_addr {
+            return None;
+        }
+        let sparse_live = projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len());
+        let mut left = self.live_start as usize;
+        let mut right = self.live_end as usize;
+        while left < right {
+            let middle = left + (right - left) / 2;
+            let doc_id = match sparse_live {
+                Some(live) => live.select(u32::try_from(middle).ok()?)?,
+                None => u32::try_from(middle).ok()?,
+            };
+            if projection.stored_address(doc_id as usize) < global_row_address {
+                left = middle + 1;
+            } else {
+                right = middle;
+            }
+        }
+        if left >= self.live_end as usize {
+            return None;
+        }
+        let doc_id = match sparse_live {
+            Some(live) => live.select(u32::try_from(left).ok()?)?,
+            None => u32::try_from(left).ok()?,
+        };
+        Some(u64::from(doc_id))
+    }
+}
+
+/// Compact piecewise-monotonic decomposition of a partition's live row
+/// addresses into strictly increasing runs (`K = 1` for globally ordered
+/// partitions; `K = num_builder_workers` for parallel-built inverted indices).
+#[derive(Debug, Clone)]
+pub(super) struct MonotonicRowAddressRuns {
+    runs: Box<[MonotonicAddressRun]>,
+}
+
+impl MonotonicRowAddressRuns {
+    pub(super) fn runs(&self) -> &[MonotonicAddressRun] {
+        &self.runs
+    }
+
+    pub(super) fn live_address_hull(&self) -> Option<(u64, u64)> {
+        let first = self.runs.first()?;
+        let mut min_addr = first.min_addr;
+        let mut max_addr = first.max_addr;
+        for run in &self.runs[1..] {
+            min_addr = min_addr.min(run.min_addr);
+            max_addr = max_addr.max(run.max_addr);
+        }
+        Some((min_addr, max_addr))
+    }
+
+    fn build(projection: &ResidentAddressProjection) -> Option<Self> {
+        let live_len = projection.live_len();
+        if live_len == 0 {
+            return Some(Self {
+                runs: Box::default(),
+            });
+        }
+        let sparse_live = projection
+            .projection
+            .live_docs
+            .as_ref()
+            .filter(|live| live.len() as usize != projection.len());
+        if projection.cached_row_address_order() == CachedRowAddressOrder::Ordered {
+            let (first_doc_id, last_doc_id) = match sparse_live {
+                Some(live) => (
+                    live.select(0)?,
+                    live.select(u32::try_from(live_len - 1).ok()?)?,
+                ),
+                None => (0u32, u32::try_from(live_len - 1).ok()?),
+            };
+            let end_doc_id = last_doc_id.checked_add(1)?;
+            let live_end = u32::try_from(live_len).ok()?;
+            return Some(Self {
+                runs: vec![MonotonicAddressRun {
+                    start_doc_id: first_doc_id,
+                    end_doc_id,
+                    live_start: 0,
+                    live_end,
+                    min_addr: projection.stored_address(first_doc_id as usize),
+                    max_addr: projection.stored_address(last_doc_id as usize),
+                }]
+                .into_boxed_slice(),
+            });
+        }
+        if projection.cached_row_address_order() == CachedRowAddressOrder::Duplicate {
+            return None;
+        }
+
+        let mut runs = Vec::new();
+        let mut run_start_doc_id = 0u32;
+        let mut run_live_start = 0u32;
+        let mut run_min_addr = 0u64;
+        let mut prev: Option<(u32, u64)> = None;
+        let mut duplicate: Option<(DocId, DocId, u64)> = None;
+        let mut first_out_of_order: Option<(DocId, u64, DocId, u64)> = None;
+        let mut exceeded_max_runs = false;
+
+        let mut visit = |live_pos: usize, doc_id: u32| -> bool {
+            let Ok(live_pos_u32) = u32::try_from(live_pos) else {
+                exceeded_max_runs = true;
+                return false;
+            };
+            let addr = projection.stored_address(doc_id as usize);
+            match prev {
+                None => {
+                    run_start_doc_id = doc_id;
+                    run_live_start = live_pos_u32;
+                    run_min_addr = addr;
+                    prev = Some((doc_id, addr));
+                    true
+                }
+                Some((prev_doc_id, prev_addr)) => {
+                    if addr > prev_addr {
+                        prev = Some((doc_id, addr));
+                        true
+                    } else if addr == prev_addr {
+                        duplicate = Some((DocId::new(prev_doc_id), DocId::new(doc_id), addr));
+                        false
+                    } else {
+                        if first_out_of_order.is_none() {
+                            first_out_of_order = Some((
+                                DocId::new(prev_doc_id),
+                                prev_addr,
+                                DocId::new(doc_id),
+                                addr,
+                            ));
+                        }
+                        let Some(end_doc_id) = prev_doc_id.checked_add(1) else {
+                            exceeded_max_runs = true;
+                            return false;
+                        };
+                        runs.push(MonotonicAddressRun {
+                            start_doc_id: run_start_doc_id,
+                            end_doc_id,
+                            live_start: run_live_start,
+                            live_end: live_pos_u32,
+                            min_addr: run_min_addr,
+                            max_addr: prev_addr,
+                        });
+                        if runs.len() >= MAX_MONOTONIC_ADDRESS_RUNS {
+                            exceeded_max_runs = true;
+                            return false;
+                        }
+                        run_start_doc_id = doc_id;
+                        run_live_start = live_pos_u32;
+                        run_min_addr = addr;
+                        prev = Some((doc_id, addr));
+                        true
+                    }
+                }
+            }
+        };
+
+        match sparse_live {
+            Some(live) => {
+                for (live_pos, doc_id) in live.iter().enumerate() {
+                    if !visit(live_pos, doc_id) {
+                        break;
+                    }
+                }
+            }
+            None => {
+                for doc_id in 0..projection.len() {
+                    if !visit(doc_id, doc_id as u32) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some((first_doc_id, duplicate_doc_id, addr)) = duplicate {
+            // Only publish `Duplicate` when no earlier out-of-order transition
+            // preceded it, matching `OrderedRowAddressProjection::validate`'s
+            // exact first-error category.
+            if first_out_of_order.is_none() {
+                projection.publish_ordered_validation(&Err(
+                    RowAddressProjectionOrderError::Duplicate {
+                        first_doc_id,
+                        duplicate_doc_id,
+                        address: RowAddress::new_from_u64(addr),
+                    },
+                ));
+            } else if let Some((prev_doc_id, prev_addr, doc_id, ooo_addr)) = first_out_of_order {
+                projection.publish_ordered_validation(&Err(
+                    RowAddressProjectionOrderError::OutOfOrder {
+                        previous_doc_id: prev_doc_id,
+                        previous_address: RowAddress::new_from_u64(prev_addr),
+                        doc_id,
+                        address: RowAddress::new_from_u64(ooo_addr),
+                    },
+                ));
+            }
+            return None;
+        }
+        if exceeded_max_runs {
+            if let Some((prev_doc_id, prev_addr, doc_id, ooo_addr)) = first_out_of_order {
+                projection.publish_ordered_validation(&Err(
+                    RowAddressProjectionOrderError::OutOfOrder {
+                        previous_doc_id: prev_doc_id,
+                        previous_address: RowAddress::new_from_u64(prev_addr),
+                        doc_id,
+                        address: RowAddress::new_from_u64(ooo_addr),
+                    },
+                ));
+            }
+            return None;
+        }
+        if let Some((last_doc_id, last_addr)) = prev {
+            let end_doc_id = last_doc_id.checked_add(1)?;
+            let live_end = u32::try_from(live_len).ok()?;
+            runs.push(MonotonicAddressRun {
+                start_doc_id: run_start_doc_id,
+                end_doc_id,
+                live_start: run_live_start,
+                live_end,
+                min_addr: run_min_addr,
+                max_addr: last_addr,
+            });
+        }
+        if runs.len() <= 1 {
+            projection.publish_ordered_validation(&Ok(()));
+        } else if let Some((prev_doc_id, prev_addr, doc_id, ooo_addr)) = first_out_of_order {
+            projection.publish_ordered_validation(&Err(
+                RowAddressProjectionOrderError::OutOfOrder {
+                    previous_doc_id: prev_doc_id,
+                    previous_address: RowAddress::new_from_u64(prev_addr),
+                    doc_id,
+                    address: RowAddress::new_from_u64(ooo_addr),
+                },
+            ));
+        }
+        Some(Self {
+            runs: runs.into_boxed_slice(),
+        })
+    }
+}
+
+impl DeepSizeOf for MonotonicRowAddressRuns {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        self.runs.len() * std::mem::size_of::<MonotonicAddressRun>()
+    }
 }
 
 /// Non-triggering view of the immutable ordered-validation cache.
@@ -1069,6 +1357,7 @@ pub(super) fn resident_row_address_projection_for_test(
         live_docs: None,
         doc_ids_by_address: OnceCell::new(),
         live_address_hull: OnceCell::new(),
+        monotonic_runs: std::sync::OnceLock::new(),
         ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
         materialized_candidate_cost: AtomicUsize::new(0),
         ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -1099,6 +1388,15 @@ impl DeepSizeOf for VersionAddressProjection {
                 .doc_ids_by_address
                 .get()
                 .map(|lookup| lookup.deep_size_of_children(context))
+                .unwrap_or(0)
+            + self
+                .monotonic_runs
+                .get()
+                .and_then(|runs| runs.as_ref())
+                .map(|runs| {
+                    std::mem::size_of::<MonotonicRowAddressRuns>()
+                        + runs.deep_size_of_children(context)
+                })
                 .unwrap_or(0)
     }
 }
@@ -1169,6 +1467,7 @@ impl VersionAddressProjection {
                 live_docs: None,
                 doc_ids_by_address: OnceCell::new(),
                 live_address_hull: OnceCell::new(),
+                monotonic_runs: std::sync::OnceLock::new(),
                 ordered_validation,
                 materialized_candidate_cost: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -1220,6 +1519,7 @@ impl VersionAddressProjection {
             live_docs: Some(Arc::new(live_docs)),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation,
             materialized_candidate_cost: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1443,6 +1743,7 @@ impl ResidentAddressProjection {
     ///
     /// Both positive (`Ordered`) and negative (`Duplicate` / `OutOfOrder`) cache
     /// verdicts return in O(1) without rescanning.
+    #[cfg(test)]
     pub(super) fn is_strictly_ordered_row_addresses(&self) -> bool {
         match self.cached_row_address_order() {
             CachedRowAddressOrder::Ordered => true,
@@ -1453,6 +1754,38 @@ impl ResidentAddressProjection {
                 validation.is_ok()
             }
         }
+    }
+
+    /// Return the lazily cached piecewise-monotonic decomposition of live row
+    /// addresses into strictly increasing runs (`K <= MAX_MONOTONIC_ADDRESS_RUNS`).
+    ///
+    /// Callers must only invoke this on eligible cursor queries (`after.is_some()`
+    /// with no external row-ID resolver) so cold non-cursor and SRID queries
+    /// never pay an O(N) scan.
+    pub(super) fn monotonic_row_address_runs(&self) -> Option<Arc<MonotonicRowAddressRuns>> {
+        self.projection
+            .monotonic_runs
+            .get_or_init(|| MonotonicRowAddressRuns::build(self).map(Arc::new))
+            .clone()
+    }
+
+    /// Non-triggering peek of a previously cached piecewise-monotonic hull.
+    pub(super) fn peek_cached_monotonic_hull(&self) -> Option<(u64, u64)> {
+        if let Some(runs) = self
+            .projection
+            .monotonic_runs
+            .get()
+            .and_then(Option::as_ref)
+        {
+            return runs.live_address_hull();
+        }
+        if self.cached_row_address_order() == CachedRowAddressOrder::Ordered {
+            return self
+                .try_ordered_row_addresses()
+                .ok()
+                .and_then(|ordered| ordered.live_address_hull());
+        }
+        None
     }
 
     fn stored_address(&self, index: usize) -> u64 {
@@ -5001,6 +5334,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5024,6 +5358,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::new())),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5102,6 +5437,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5213,6 +5549,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2, 4]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5315,6 +5652,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5463,6 +5801,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5514,6 +5853,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 1, 3]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
@@ -5535,6 +5875,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
+            monotonic_runs: std::sync::OnceLock::new(),
             ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),

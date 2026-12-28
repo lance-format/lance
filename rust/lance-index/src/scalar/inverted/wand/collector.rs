@@ -58,7 +58,7 @@ fn apply_search_after_boost(raw_score: f32, boost: f32) -> f32 {
 /// WAND's inclusive threshold pruning never drops any candidate whose boosted
 /// score is `>= kth_boosted`.
 #[inline]
-fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
+pub(in crate::scalar::inverted) fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
     if !kth_boosted.is_finite() || kth_boosted <= 0.0 || kth_boosted.is_subnormal() {
         return 0.0;
     }

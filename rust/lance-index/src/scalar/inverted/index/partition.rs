@@ -772,6 +772,7 @@ pub(super) struct CursorPruningOptions {
     pub(super) cursor_tie_kth_row_addr: Option<Arc<AtomicU64>>,
     pub(super) strict_prefix_of_cursor: bool,
     pub(super) partition_min_row_addr: Option<u64>,
+    pub(super) initial_floor: Option<(f32, super::super::wand::CompetitiveFloorMode)>,
 }
 
 impl InvertedPartition {
@@ -1970,6 +1971,9 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
+            if let Some((floor, mode)) = cursor_pruning.initial_floor {
+                wand = wand.with_initial_floor(floor, mode);
+            }
             if let Some(shared_kth) = cursor_pruning.cursor_tie_kth_row_addr {
                 wand = wand.with_cursor_tie_pruning(
                     shared_kth,
@@ -1992,6 +1996,9 @@ impl InvertedPartition {
                 );
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
+            }
+            if let Some((floor, mode)) = cursor_pruning.initial_floor {
+                wand = wand.with_initial_floor(floor, mode);
             }
             if let Some(shared_kth) = cursor_pruning.cursor_tie_kth_row_addr {
                 wand = wand.with_cursor_tie_pruning(
