@@ -3424,9 +3424,10 @@ async fn test_indexed_merge_insert_overlaid_keys(
     .await
     .unwrap();
 
+    // Key 2 was overlaid with 101. Probing its stale index entry must insert.
     let source = record_batch!(
-        ("key", Int32, [100, 101, 3, 200, 999]),
-        ("other_key", Int32, [20, 30, 40, 50, 99]),
+        ("key", Int32, [100, 101, 3, 200, 2]),
+        ("other_key", Int32, [20, 30, 40, 50, 30]),
         (
             "tag",
             Utf8,
@@ -3434,13 +3435,19 @@ async fn test_indexed_merge_insert_overlaid_keys(
         )
     )
     .unwrap();
-    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), on)
+    let index_join = use_index && !stable_row_ids && on.len() == 1;
+    let job = MergeInsertBuilder::try_new(Arc::new(dataset), on)
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
         .use_index(use_index)
         .try_build()
-        .unwrap()
+        .unwrap();
+    if index_join {
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert!(plan.contains("overlay_stale_rows=3"), "{plan}");
+    }
+    let (dataset, stats) = job
         .execute_reader(Box::new(RecordBatchIterator::new(
             [Ok(source.slice(0, 2)), Ok(source.slice(2, 3))],
             schema,
@@ -3457,7 +3464,7 @@ async fn test_indexed_merge_insert_overlaid_keys(
         (3, 40, "merged"),
         (200, 50, "merged"),
         (5, 60, "base5"),
-        (999, 99, "inserted"),
+        (2, 30, "inserted"),
     ] {
         assert_eq!(
             dataset
@@ -4392,10 +4399,9 @@ async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
 /// A target for index-join tests: an indexed, nullable `id` and an
 /// unindexed `bucket = id % 4`, over three fragments with a deletion in the
 /// middle one, plus a fourth fragment appended after the index was built.
-async fn index_join_target(index_type: IndexType, stable_row_ids: bool) -> Dataset {
+async fn index_join_target(index_type: IndexType) -> Dataset {
     let write_params = WriteParams {
         max_rows_per_file: 10,
-        enable_stable_row_ids: stable_row_ids,
         ..Default::default()
     };
     let batch = |ids: std::ops::Range<i64>| {
@@ -4464,17 +4470,17 @@ async fn sorted_rows(ds: &Dataset, columns: &[&str]) -> RecordBatch {
 /// the same table as the hash join: deleted rows and null keys never
 /// match, and rows in the unindexed fragment are still found.
 #[rstest::rstest]
+#[case::upsert(WhenMatched::UpdateAll, true)]
+#[case::update(WhenMatched::UpdateAll, false)]
+#[case::insert(WhenMatched::DoNothing, true)]
+#[case::delete(WhenMatched::Delete, false)]
+#[case::delete_and_insert(WhenMatched::Delete, true)]
 #[tokio::test]
 async fn test_index_join_matches_hash_join(
     #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-    #[values(false)] stable_row_ids: bool,
-    #[values(WhenMatched::UpdateAll, WhenMatched::DoNothing, WhenMatched::Delete)]
-    when_matched: WhenMatched,
-    #[values(false, true)] insert: bool,
+    #[case] when_matched: WhenMatched,
+    #[case] insert: bool,
 ) {
-    if when_matched == WhenMatched::DoNothing && !insert {
-        return;
-    }
     // 13 is deleted, 35 is unindexed, and 50 and null are new.
     let source = RecordBatch::try_new(
         index_join_schema(),
@@ -4506,7 +4512,7 @@ async fn test_index_join_matches_hash_join(
 
     let mut results = Vec::new();
     for use_index in [true, false] {
-        let ds = Arc::new(index_join_target(index_type, stable_row_ids).await);
+        let ds = Arc::new(index_join_target(index_type).await);
         let job = MergeInsertBuilder::try_new(ds, vec!["id".to_string()])
             .unwrap()
             .when_matched(when_matched.clone())
@@ -4783,144 +4789,6 @@ async fn test_index_join_with_paused_source_sharing_read_budget() {
     .expect("join blocked behind its own source")
     .unwrap();
     assert_eq!(result.stats.num_updated_rows as usize, 4097 - consumed);
-}
-
-/// A data overlay committed after the index changes a row's key. The index
-/// still holds the old key, so the index join must match the row by its
-/// current key instead (#9861).
-#[rstest::rstest]
-#[tokio::test]
-async fn test_index_join_sees_overlaid_keys(#[values(false)] stable_row_ids: bool) {
-    use crate::dataset::WriteDestination;
-    use crate::dataset::transaction::DataOverlayGroup;
-    use lance_file::writer::FileWriterOptions;
-    use lance_io::utils::CachedFileSize;
-    use lance_table::format::DataFile;
-    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::UInt32, false),
-        Field::new("tag", DataType::Utf8, true),
-    ]));
-    let initial = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![0, 1])),
-            Arc::new(StringArray::from(vec!["base0", "base1"])),
-        ],
-    )
-    .unwrap();
-    let mut ds = Dataset::write(
-        RecordBatchIterator::new([Ok(initial)], schema.clone()),
-        "memory://",
-        Some(WriteParams {
-            data_storage_version: Some(LanceFileVersion::V2_1),
-            enable_stable_row_ids: stable_row_ids,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    ds.create_index(
-        &["key"],
-        IndexType::BTree,
-        None,
-        &ScalarIndexParams::default(),
-        false,
-    )
-    .await
-    .unwrap();
-
-    // Overlay `key = 100` onto physical row 1.
-    let key_field_id = ds.schema().field("key").unwrap().id;
-    let overlay_schema = ds.schema().project_by_ids(&[key_field_id], true);
-    let path = ds
-        .table_state
-        .base
-        .clone()
-        .join("data")
-        .join("overlay.lance");
-    let mut writer = lance_file::versions::v2_1::create_writer(
-        ds.table_state.storage.create(&path).await.unwrap(),
-        overlay_schema,
-        FileWriterOptions::default(),
-    )
-    .unwrap();
-    writer
-        .write_column(
-            0,
-            Arc::new(UInt32Array::from(vec![100])) as arrow_array::ArrayRef,
-        )
-        .await
-        .unwrap();
-    let summary = writer.finish().await.unwrap();
-    let mut data_file = DataFile::new_unstarted(
-        "overlay.lance".to_string(),
-        lance_file::version::ConcreteFileVersion::V2_1,
-    );
-    data_file.fields = vec![key_field_id].into();
-    data_file.column_indices = vec![0].into();
-    data_file.file_size_bytes = CachedFileSize::new(summary.size_bytes);
-    let ds = Dataset::commit(
-        WriteDestination::Dataset(Arc::new(ds.clone())),
-        Operation::DataOverlay {
-            groups: vec![DataOverlayGroup {
-                fragment_id: ds.get_fragments()[0].id() as u64,
-                overlays: vec![DataOverlayFile {
-                    data_file,
-                    coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1u32])),
-                    committed_version: 0,
-                }],
-            }],
-        },
-        Some(ds.version().version),
-        None,
-        None,
-        Arc::new(Default::default()),
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(ds.count_rows(Some("key = 100".into())).await.unwrap(), 1);
-
-    let source = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![100, 1])),
-            Arc::new(StringArray::from(vec!["merged", "inserted"])),
-        ],
-    )
-    .unwrap();
-    let job = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".to_string()])
-        .unwrap()
-        .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
-        .try_build()
-        .unwrap();
-    let plan = job.explain_plan(None, false).await.unwrap();
-    assert!(plan.contains("overlay_stale_rows=1"), "{plan}");
-    let (merged, stats) = job
-        .execute_reader(Box::new(RecordBatchIterator::new(
-            [Ok(source.clone())],
-            source.schema(),
-        )))
-        .await
-        .unwrap();
-
-    // Key 1 now lives only in the index, so it is new.
-    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 1));
-    let rows = sorted_rows(&merged, &["key"]).await;
-    assert_eq!(
-        rows,
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(UInt32Array::from(vec![0, 1, 100])),
-                Arc::new(StringArray::from(vec!["base0", "inserted", "merged"])),
-            ],
-        )
-        .unwrap()
-    );
 }
 
 /// Why the index join cannot serve a merge.

@@ -6,7 +6,17 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Int32Array, StructArray, record_batch};
 use lance_core::utils::address::RowAddress;
 
-async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsertJob, RecordBatch) {
+/// Check the physical rewrite and both lookup paths with competing key names.
+#[rstest::rstest]
+#[case::upsert(r#"customer""id"#, r#"customer"id"#, true, JoinType::Left)]
+#[case::update_only("`a-b`", "a-b", false, JoinType::Inner)]
+#[tokio::test]
+async fn test_index_join_route_rewrite(
+    #[case] key: &str,
+    #[case] other: &str,
+    #[case] insert: bool,
+    #[case] expected: JoinType,
+) {
     let target = record_batch!((key, Int64, [1]), (other, Int64, [10])).unwrap();
     let mut ds = InsertBuilder::new("memory://")
         .execute(vec![target])
@@ -42,16 +52,6 @@ async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsert
         .unwrap();
     // Only the requested key matches.
     let source = record_batch!((key, Int64, [1, 2]), (other, Int64, [20, 21])).unwrap();
-    (job, source)
-}
-
-/// Verify the physical join after optimization, independently of the route decision.
-#[rstest::rstest]
-#[case::upsert(true, JoinType::Left)]
-#[case::update_only(false, JoinType::Inner)]
-#[tokio::test]
-async fn test_index_join_route_rewrite(#[case] insert: bool, #[case] expected: JoinType) {
-    let (job, source) = indexed_merge_job("customerId", "other", insert).await;
     let route = job.plan_route(&source.schema()).await.unwrap().unwrap();
     assert!(matches!(
         route.join_strategy,
@@ -68,27 +68,8 @@ async fn test_index_join_route_rewrite(#[case] insert: bool, #[case] expected: J
         report.execution.plan
     );
     assert_eq!(report.joins[0].join_type, expected);
-}
-
-/// Both the index and the uncovered scan must use the literal column name.
-#[rstest::rstest]
-#[case::quotes(r#"customer""id"#, r#"customer"id"#)]
-#[case::path("`a-b`", "a-b")]
-#[tokio::test]
-async fn test_index_join_literal_key(#[case] key: &str, #[case] other: &str) {
-    let (job, source) = indexed_merge_job(key, other, true).await;
-    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
-    assert_eq!(
-        report.joins[0].strategy,
-        crate::dataset::MergeInsertJoinStrategy::Index
-    );
     let stats = report.stats.unwrap();
-    assert_eq!(
-        (stats.num_updated_rows, stats.num_inserted_rows),
-        (2, 0),
-        "{}",
-        report.execution.plan
-    );
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 0));
 }
 
 #[tokio::test]
