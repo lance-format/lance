@@ -28,6 +28,11 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
+  merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
+  an `Index` arm. Python callers that validate the `strategy` field in
+  `analyze_plan_report()` should accept `"index"` with `partition_mode` set to `None`.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
