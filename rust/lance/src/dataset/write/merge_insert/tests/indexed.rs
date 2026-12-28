@@ -376,7 +376,8 @@ async fn test_indexed_merge_insert() {
 
 /// Every fragment and every source batch has a dictionary of its own, which together
 /// hold more tags than an `Int8` key addresses. The sorts and the join of an indexed
-/// merge gather rows of all of them.
+/// merge gather rows of all of them. There are more batches than the partitions that
+/// sort them (at most 8), so that a partition gets several.
 #[rstest::rstest]
 #[case::whole_rows(&[0, 1, 2], 1, None)]
 #[case::tag_only(&[0, 1], 1, None)]
@@ -390,7 +391,7 @@ async fn test_indexed_merge_insert_gathers_different_dictionaries(
     #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
     #[values(false, true)] enable_stable_row_ids: bool,
 ) {
-    const FRAGMENTS: i64 = 8;
+    const FRAGMENTS: i64 = 20;
     let tag_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),

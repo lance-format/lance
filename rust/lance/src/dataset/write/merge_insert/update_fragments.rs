@@ -19,7 +19,7 @@ use crate::{
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array};
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
@@ -47,7 +47,7 @@ use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
     dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys},
-    exec::{LanceExecutionOptions, provider_to_stream},
+    exec::{LanceExecutionOptions, OneShotExec, provider_to_stream},
     utils::{from_datafusion_stream, reader_to_stream},
 };
 use lance_file::version::ConcreteFileVersion;
@@ -385,24 +385,25 @@ impl MergeInsertJob {
         // or competing consumers; indivisible oversized rows pass through with
         // a warning.
         let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
+        // Splitting the rows over partitions, the sorts and the merge of the partitions
+        // can gather more dictionary values into a batch than the keys of a column
+        // address, so the plan starts from wider keys.
+        let widened = widen_dictionary_keys(Arc::new(OneShotExec::new(source)))
+            .execute(0, session_ctx.task_ctx())?;
         let sorted = session_ctx
-            .read_one_shot(source)?
+            .read_one_shot(widened)?
             .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and bound the input batches of every sort node:
         // small ones are joined, and oversized ones are cut (deep-copying slices).
-        // The sorts, and the merge of their partitions, can also gather more dictionary
-        // values into a batch than the keys of a column address, so they run with wider
-        // keys.
-        let sorted_schema = sorted_plan.schema();
         let capped_plan = sorted_plan
             .transform_down(|node| {
                 if node.downcast_ref::<SortExec>().is_some() {
                     let children = node.children();
                     let new_children: Vec<Arc<dyn ExecutionPlan>> = children
                         .into_iter()
-                        .map(|c| bound_sort_input(widen_dictionary_keys(c.clone()), batch_bytes))
+                        .map(|c| bound_sort_input(c.clone(), batch_bytes))
                         .collect();
                     let new_node = replace_children_if_necessary(node, new_children)?;
                     Ok(Transformed::yes(new_node))
@@ -411,7 +412,19 @@ impl MergeInsertJob {
                 }
             })?
             .data;
-        let capped_plan = narrow_dictionary_keys(capped_plan, &sorted_schema)?;
+        // Restore the dictionary keys of the source, which has no fragment column.
+        let restored_schema = Schema::new(
+            capped_plan
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| {
+                    let original = source_schema.field_with_name(field.name());
+                    original.cloned().unwrap_or_else(|_| field.as_ref().clone())
+                })
+                .collect::<Vec<_>>(),
+        );
+        let capped_plan = narrow_dictionary_keys(capped_plan, &restored_schema)?;
         let capped_stream = if analysis::scope(&session_ctx).is_some() {
             // The fragment session has its own budget-derived batch size. Preserve it.
             let mut options = spill_execution_options.clone();
