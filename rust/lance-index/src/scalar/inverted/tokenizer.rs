@@ -948,6 +948,8 @@ impl InvertedIndexParams {
         self.with_position
     }
 
+    /// Sets the exclusive UTF-8 byte limit for tokens. New indices require a
+    /// positive limit or `None` to disable filtering by length.
     pub fn max_token_length(mut self, max_token_length: Option<usize>) -> Self {
         self.max_token_length = max_token_length;
         self
@@ -1249,6 +1251,11 @@ impl InvertedIndexParams {
     /// assert!(error.to_string().contains("set with_position=false"));
     /// ```
     pub fn validate_for_creation(&self) -> Result<()> {
+        if self.max_token_length == Some(0) {
+            return Err(Error::invalid_input(
+                "max_token_length must be positive, got 0. Use null to disable the token length limit",
+            ));
+        }
         if !self.covering_columns.is_empty() && self.document_granularity.is_list_element() {
             return Err(Error::invalid_input(
                 "covering_columns requires row document granularity",
@@ -1932,6 +1939,26 @@ mod tests {
             err.to_string()
                 .contains("code_config requires base_tokenizer='code'")
         );
+    }
+
+    #[rstest]
+    #[case::text(InvertedIndexParams::default())]
+    #[case::code(InvertedIndexParams::code())]
+    fn test_creation_rejects_zero_token_length(#[case] params: InvertedIndexParams) {
+        let params = params.max_token_length(Some(0));
+        let err = params.validate_for_creation().unwrap_err();
+        assert!(matches!(&err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains("max_token_length must be positive")
+        );
+
+        // Existing indices can still reconstruct their tokenizer.
+        params.build().unwrap();
+        params
+            .max_token_length(None)
+            .validate_for_creation()
+            .unwrap();
     }
 
     #[test]

@@ -28,6 +28,13 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Creating a full-text index now rejects `max_token_length=0`. Previously,
+  zero filtered out every token. Use a positive UTF-8 byte limit or disable
+  the limit with `max_token_length=None` in Python, `maxTokenLength(null)` in
+  the Java builder, or `"max_token_length": null` in JSON. The Java builder
+  already rejects zero. Existing indices still load. Rebuild any index
+  created with zero to make its contents searchable.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
