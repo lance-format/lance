@@ -2588,18 +2588,54 @@ impl PrimitiveStructuralEncoder {
         Self::explicit_dictionary_min_values().unwrap_or(100)
     }
 
-    fn resolve_streaming_dict_config(&self) -> Option<StreamingDictConfig> {
+    /// Largest encoded-to-raw size ratio at which a dictionary is kept.
+    ///
+    /// Field metadata wins over the environment, and unparsable text in either falls through.
+    fn dictionary_size_ratio(field: &Field) -> Result<f64> {
+        let ratio = field
+            .metadata
+            .get(DICT_SIZE_RATIO_META_KEY)
+            .and_then(|val| val.parse::<f64>().ok())
+            .or_else(|| {
+                env::var("LANCE_ENCODING_DICT_SIZE_RATIO")
+                    .ok()
+                    .and_then(|val| val.parse().ok())
+            })
+            .unwrap_or(DEFAULT_DICT_SIZE_RATIO);
+        if ratio <= 0.0 || ratio > 1.0 {
+            return Err(Error::invalid_input(format!(
+                "Field '{}' has a dictionary size ratio of {ratio}; expected a value in (0, 1] \
+                 from {DICT_SIZE_RATIO_META_KEY} or LANCE_ENCODING_DICT_SIZE_RATIO",
+                field.name
+            )));
+        }
+        Ok(ratio)
+    }
+
+    fn max_dictionary_bytes(field: &Field) -> Result<usize> {
+        let Some(raw) = field.metadata.get(DICT_MAX_SIZE_META_KEY) else {
+            return Ok(DEFAULT_DICT_MAX_SIZE_BYTES);
+        };
+        raw.parse().map_err(|error| {
+            Error::invalid_input(format!(
+                "Field '{}' has {DICT_MAX_SIZE_META_KEY}='{raw}'; expected a byte count: {error}",
+                field.name
+            ))
+        })
+    }
+
+    fn resolve_streaming_dict_config(&self) -> Result<Option<StreamingDictConfig>> {
         if !self.allows_dictionary {
-            return None;
+            return Ok(None);
         }
         if self.accumulation_queue.cache_bytes() < MIN_STREAMING_DICT_CACHE_BYTES {
-            return None;
+            return Ok(None);
         }
         let data_type = self.field.data_type();
         let bits_per_offset = match data_type {
             DataType::Utf8 | DataType::Binary => 32,
             DataType::LargeUtf8 | DataType::LargeBinary => 64,
-            _ => return None,
+            _ => return Ok(None),
         };
         if self
             .field
@@ -2607,14 +2643,14 @@ impl PrimitiveStructuralEncoder {
             .get(COMPRESSION_META_KEY)
             .is_some_and(|scheme| scheme == PCODEC_COMPRESSION)
         {
-            return None;
+            return Ok(None);
         }
         if self
             .encoding_metadata
             .get(STRUCTURAL_ENCODING_META_KEY)
             .is_some_and(|requested| requested.eq_ignore_ascii_case(STRUCTURAL_ENCODING_SPARSE))
         {
-            return None;
+            return Ok(None);
         }
         let divisor: u64 = self
             .field
@@ -2631,32 +2667,11 @@ impl PrimitiveStructuralEncoder {
             .ok()
             .and_then(|val| val.parse().ok())
             .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
-        let threshold_ratio = self
-            .field
-            .metadata
-            .get(DICT_SIZE_RATIO_META_KEY)
-            .and_then(|val| val.parse::<f64>().ok())
-            .or_else(|| {
-                env::var("LANCE_ENCODING_DICT_SIZE_RATIO")
-                    .ok()
-                    .and_then(|val| val.parse().ok())
-            })
-            .unwrap_or(DEFAULT_DICT_SIZE_RATIO);
-        if threshold_ratio <= 0.0 || threshold_ratio > 1.0 {
-            panic!(
-                "Invalid parameter: dict-size-ratio is {} which is not in the range (0, 1].",
-                threshold_ratio
-            );
-        }
-        let max_dict_bytes: usize = match self.field.metadata.get(DICT_MAX_SIZE_META_KEY) {
-            Some(val) => val.parse().unwrap_or_else(|_| {
-                panic!("Invalid parameter: dict-max-size is {val} which is not a byte count")
-            }),
-            None => DEFAULT_DICT_MAX_SIZE_BYTES,
-        };
+        let threshold_ratio = Self::dictionary_size_ratio(&self.field)?;
+        let max_dict_bytes = Self::max_dictionary_bytes(&self.field)?;
         let explicit_min_values = Self::explicit_dictionary_min_values();
         let min_values = explicit_min_values.unwrap_or(100);
-        Some(StreamingDictConfig {
+        Ok(Some(StreamingDictConfig {
             data_type,
             bits_per_offset,
             divisor,
@@ -2666,7 +2681,7 @@ impl PrimitiveStructuralEncoder {
             cache_bytes_per_column: self.accumulation_queue.cache_bytes(),
             explicit_min_values,
             min_values,
-        })
+        }))
     }
 
     pub(super) fn try_dictionary_encode(
@@ -2711,7 +2726,7 @@ impl PrimitiveStructuralEncoder {
                 ));
             };
             let block = DataBlock::FixedWidth(values.clone());
-            let Some(mut budget) = Self::should_dictionary_encode(&block, field, policy) else {
+            let Some(mut budget) = Self::should_dictionary_encode(&block, field, policy)? else {
                 return Ok(None);
             };
             // Sparse zipped pages store only materialized rows. Dictionary indices
@@ -2740,7 +2755,7 @@ impl PrimitiveStructuralEncoder {
             return Ok(Some((indices, items)));
         }
         Ok(
-            Self::should_dictionary_encode(data, field, policy).and_then(|budget| {
+            Self::should_dictionary_encode(data, field, policy)?.and_then(|budget| {
                 let encoded = dict::dictionary_encode(
                     data,
                     budget.max_dict_entries,
@@ -2757,7 +2772,7 @@ impl PrimitiveStructuralEncoder {
         data_block: &DataBlock,
         field: &Field,
         dictionary_policy: DictionaryEncodingPolicy,
-    ) -> Option<DictEncodingBudget> {
+    ) -> Result<Option<DictEncodingBudget>> {
         const DEFAULT_SAMPLE_SIZE: usize = 4096;
         const DEFAULT_SAMPLE_UNIQUE_RATIO: f64 = 0.98;
 
@@ -2768,73 +2783,55 @@ impl PrimitiveStructuralEncoder {
                 if matches!(fixed.bits_per_value, 32 | 64)
                     && dictionary_policy == DictionaryEncodingPolicy::LegacyU16
                 {
-                    return None;
+                    return Ok(None);
                 }
                 let vector = dictionary_policy == DictionaryEncodingPolicy::Planar
                     && matches!(field.data_type(), DataType::FixedSizeList(_, _));
                 if !vector && !matches!(fixed.bits_per_value, 32 | 64 | 128) {
-                    return None;
+                    return Ok(None);
                 }
                 if fixed.bits_per_value % 8 != 0 {
-                    return None;
+                    return Ok(None);
                 }
             }
             DataBlock::VariableWidth(var) => {
                 if var.bits_per_offset != 32 && var.bits_per_offset != 64 {
-                    return None;
+                    return Ok(None);
                 }
             }
-            _ => return None,
+            _ => return Ok(None),
         }
 
         // Don't dictionary encode tiny arrays.
         let too_small = Self::dictionary_min_values();
         if data_block.num_values() < too_small {
-            return None;
+            return Ok(None);
         }
 
         let num_values = data_block.num_values();
 
         let threshold_cardinality = Self::dictionary_entry_limit(num_values, field);
         if threshold_cardinality == 0 {
-            return None;
+            return Ok(None);
         }
 
-        // Get size ratio from metadata or env var.
-        let threshold_ratio = field
-            .metadata
-            .get(DICT_SIZE_RATIO_META_KEY)
-            .and_then(|val| val.parse::<f64>().ok())
-            .or_else(|| {
-                env::var("LANCE_ENCODING_DICT_SIZE_RATIO")
-                    .ok()
-                    .and_then(|val| val.parse().ok())
-            })
-            .unwrap_or(DEFAULT_DICT_SIZE_RATIO);
-
-        if threshold_ratio <= 0.0 || threshold_ratio > 1.0 {
-            panic!(
-                "Invalid parameter: dict-size-ratio is {} which is not in the range (0, 1].",
-                threshold_ratio
-            );
-        }
+        let threshold_ratio = Self::dictionary_size_ratio(field)?;
 
         let data_size = data_block.data_size();
         if data_size == 0 {
-            return None;
+            return Ok(None);
         }
 
         let max_encoded_size = (data_size as f64 * threshold_ratio) as u64;
-        let max_encoded_size = usize::try_from(max_encoded_size).ok()?;
-
-        let max_dict_bytes: usize = match field.metadata.get(DICT_MAX_SIZE_META_KEY) {
-            Some(val) => val.parse().unwrap_or_else(|_| {
-                panic!("Invalid parameter: dict-max-size is {val} which is not a byte count")
-            }),
-            None => DEFAULT_DICT_MAX_SIZE_BYTES,
+        let Ok(max_encoded_size) = usize::try_from(max_encoded_size) else {
+            return Ok(None);
         };
 
-        let max_dict_entries = u32::try_from(threshold_cardinality.min(i32::MAX as u64)).ok()?;
+        let max_dict_bytes = Self::max_dictionary_bytes(field)?;
+
+        let Ok(max_dict_entries) = u32::try_from(threshold_cardinality.min(i32::MAX as u64)) else {
+            return Ok(None);
+        };
         let budget = DictEncodingBudget {
             max_dict_entries,
             max_encoded_size,
@@ -2845,26 +2842,28 @@ impl PrimitiveStructuralEncoder {
         // A repeated sample can come from either a small dictionary or a high-cardinality
         // page with short runs. Its unique ratio cannot be extrapolated to the whole page.
         // Planar leaves that decision to bounded dictionary construction.
-        if let Some(sample_unique_ratio) =
-            Self::sample_unique_ratio(data_block, DEFAULT_SAMPLE_SIZE)?
-        {
+        let Some(sample_unique_ratio) = Self::sample_unique_ratio(data_block, DEFAULT_SAMPLE_SIZE)
+        else {
+            return Ok(None);
+        };
+        if let Some(sample_unique_ratio) = sample_unique_ratio {
             if sample_unique_ratio >= DEFAULT_SAMPLE_UNIQUE_RATIO {
-                return None;
+                return Ok(None);
             }
 
             // Preserve the existing candidate selection for legacy writers.
             if dictionary_policy != DictionaryEncodingPolicy::Planar {
                 let projected_cardinality = (sample_unique_ratio * num_values as f64).ceil() as u64;
                 if projected_cardinality > threshold_cardinality {
-                    return match dictionary_policy {
+                    return Ok(match dictionary_policy {
                         DictionaryEncodingPolicy::BoundedU32 => budget.bounded_probe(data_block),
                         _ => None,
-                    };
+                    });
                 }
             }
         }
 
-        Some(budget)
+        Ok(Some(budget))
     }
 
     /// Samples whether a page looks near-unique before attempting dictionary encoding.
@@ -4446,7 +4445,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         if self.allows_dictionary
             && repdef.has_only_validity()
             && (would_flush || half_cache_trigger)
-            && let Some(config) = self.resolve_streaming_dict_config()
+            && let Some(config) = self.resolve_streaming_dict_config()?
         {
             let start_row_number = if self.accumulation_queue.buffered_arrays().is_empty() {
                 row_number
