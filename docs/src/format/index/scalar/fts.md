@@ -62,7 +62,8 @@ root (node 0, parent 0). Every element must have a document entry.
 Readers must not assume that IDs are consecutive or ordered.
 The flattened doc ID locates an entry in [`docs.lance`](#document-file-schema)
 with the source row address, token count, node ID and parent ID.
-A root with no tokens can be implicit.
+Writers must omit the root from `docs.lance` if it emits no tokens and
+store it otherwise. An omitted root still has node ID 0.
 
 Writers must keep all sub-documents of a source row in the same partition,
 including during merges and compaction. This lets a reader follow every
@@ -152,11 +153,15 @@ ID of `a`. Find `(row address, a node ID)` in the same partition's
 `docs.lance` to recover its parent `z`, then intersect with the `e` hits on
 `(row address, z node ID)`. Combine the resulting rows across partitions.
 
-**Scoring.** BM25 uses indexed sub-documents for the corpus size, document
-frequency and average document length. Within a `MatchQuery`, sum matching
-clause scores at their shared node. For each array step, propagate only
-the highest matching child score to each parent. Rank distinct rows by
-their root scores before applying the result limit.
+**Scoring.** The BM25 document count `N` equals the number of `docs.lance`
+entries. A tokenless root therefore affects neither `N` nor the average
+document length (`total_tokens / N`). Document frequency counts the
+sub-documents containing the term.
+
+Within a `MatchQuery`, sum matching clause scores at their shared node.
+For each array step, propagate only the highest matching child score to
+each parent. Rank distinct rows by their root scores before applying the
+result limit.
 
 #### Path and query escaping
 
