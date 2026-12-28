@@ -2205,7 +2205,14 @@ impl InvertedIndex {
                                     && boost.is_finite()
                                     && params.wand_factor == 1.0
                                     && coordinates.is_empty()
-                                    && address_projection.is_strictly_ordered_row_addresses())
+                                    && if after.is_some() {
+                                        address_projection.is_strictly_ordered_row_addresses()
+                                    } else {
+                                        // Avoid triggering an O(N) ordered-address scan on cold
+                                        // first-page queries (e.g. `folded_match` cutoff-tie reruns).
+                                        address_projection.cached_row_address_order()
+                                            == CachedRowAddressOrder::Ordered
+                                    })
                                 .then(|| address_projection.try_ordered_row_addresses().ok())
                                 .flatten();
                                 let hull = ordered_projection
