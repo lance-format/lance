@@ -72,7 +72,7 @@ use datafusion::{
         sorts::sort::SortExec, stream::RecordBatchStreamAdapter, streaming::PartitionStream,
         union::UnionExec,
     },
-    physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner},
+    physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner},
     prelude::DataFrame,
 };
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
@@ -1402,14 +1402,16 @@ impl MergeInsertJob {
             }
         };
 
-        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![
-            Arc::new(MergeInsertPlanner {
+        let mut planners: Vec<Arc<dyn ExtensionPlanner + Send + Sync>> =
+            vec![Arc::new(MergeInsertPlanner {
                 write_params: self.write_params.clone(),
                 staged_context: self.staged_context.clone(),
                 pending_data_uploads: self.pending_data_uploads.clone(),
-            }),
-            Arc::new(IndexJoinPlanner),
-        ]);
+            })];
+        if use_index_join {
+            planners.push(Arc::new(IndexJoinPlanner));
+        }
+        let planner = DefaultPhysicalPlanner::with_extension_planners(planners);
         // This method already does the optimization for us.
         let plan = planner
             .create_physical_plan(&logical_plan, &budget.session_ctx.state())
