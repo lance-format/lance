@@ -221,7 +221,11 @@ lance_core::dispatch! {
                 NORM_L2_F32_SCALAR,
             ]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            &[neon::NORM_L2_F32_NEON, NORM_L2_F32_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[NORM_L2_F32_SCALAR]
         }
@@ -236,6 +240,49 @@ lance_core::target_kernel! {
     #[inline]
     fn norm_l2_f32_scalar(vector: &[f32]) -> f32 {
         norm_l2_impl::<f32, f32, 16>(vector)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{NormKernel, norm_l2_f32_scalar};
+    use std::arch::aarch64::{vld1q_f32, vmulq_f32, vst1q_f32};
+
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn norm_l2_f32_fixed<const N: usize>(vector: &[f32; N]) -> f32 {
+        let mut squares = [0.0; N];
+        for (src, dst) in vector
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(squares.as_chunks_mut::<4>().0)
+        {
+            // SAFETY: Each chunk has four elements. NEON loads and stores
+            // here require no alignment beyond that of f32.
+            unsafe {
+                let values = vld1q_f32(src.as_ptr());
+                vst1q_f32(dst.as_mut_ptr(), vmulq_f32(values, values));
+            }
+        }
+        // At length 8 the generic kernel only sums its tail. At length 16
+        // each lane contains one square. Both add the squares in index order.
+        squares.iter().copied().sum::<f32>().sqrt()
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) NORM_L2_F32_NEON: NormKernel<f32>)]
+        #[inline]
+        fn norm_l2_f32_neon(vector: &[f32]) -> f32 {
+            if let Ok(vector) = <&[f32; 8]>::try_from(vector) {
+                norm_l2_f32_fixed(vector)
+            } else if let Ok(vector) = <&[f32; 16]>::try_from(vector) {
+                norm_l2_f32_fixed(vector)
+            } else {
+                norm_l2_f32_scalar(vector)
+            }
+        }
     }
 }
 
@@ -751,6 +798,8 @@ mod tests {
     use arrow_array::{Float16Array, Float64Array, UInt8Array};
     use arrow_schema::{ArrowError, DataType};
     use lance_arrow::FixedSizeListArrayExt;
+    #[cfg(target_arch = "aarch64")]
+    use lance_core::utils::cpu::CpuFeatures;
     use lance_core::utils::cpu::Dispatch;
     use num_traits::ToPrimitive;
     use proptest::prelude::*;
@@ -818,6 +867,79 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn test_norm_l2_f32_neon_matches_generic() {
+        assert_eq!(NORM_L2_F32.selected().name(), "norm_l2_f32_neon");
+        assert_eq!(NORM_L2_F32.selected().features(), CpuFeatures::NEON);
+
+        let check = |vector: &[f32]| {
+            let expected = NORM_L2_F32.fallback().call(vector);
+            let actual = norm_l2(vector);
+            let matches = if expected.is_nan() {
+                actual.is_nan()
+            } else {
+                actual.to_bits() == expected.to_bits()
+            };
+            assert!(
+                matches,
+                "dimension {}: {actual:?} != {expected:?}",
+                vector.len(),
+            );
+        };
+
+        for len in [0, 7, 8, 9, 15, 16, 17, 31, 32, 33, 768, 1024] {
+            let data: Vec<_> = (0..len + 3).map(|i| (i as f32 + 0.1).recip()).collect();
+            for offset in 0..4 {
+                check(&data[offset..][..len]);
+            }
+        }
+
+        for len in [7, 8, 9, 15, 16, 17] {
+            let mut data = vec![-0.0; len];
+            for i in 0..len {
+                for value in [
+                    -0.0,
+                    1e-45,
+                    1e-30,
+                    1e-19,
+                    1e20,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::from_bits(0x7fc0_0123),
+                    f32::from_bits(0xff80_0042),
+                ] {
+                    data[i] = value;
+                    check(&data);
+                }
+                data[i] = -0.0;
+            }
+        }
+
+        for len in [8, 16] {
+            let mut data = vec![0.0; len];
+            data[..2].copy_from_slice(&[1.0, 1.9]);
+            check(&data);
+            data.fill(1.0);
+            data[0] = 4096.0;
+            check(&data);
+            data.reverse();
+            check(&data);
+
+            data[0] = f32::from_bits(0x7fc0_0123);
+            data[1] = f32::from_bits(0xff80_0042);
+            check(&data);
+            data.swap(0, 1);
+            check(&data);
+        }
+
+        let mut data = [2.0f32.powi(51); 16];
+        data[0] = f32::from_bits(0x5f7f_ffff);
+        check(&data);
+        data.reverse();
+        check(&data);
     }
 
     /// Every host-supported f64 kernel must agree with an f64 reference.
