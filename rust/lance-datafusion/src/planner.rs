@@ -1714,17 +1714,6 @@ impl Planner {
             })?
             .data;
 
-        let expr = expr
-            .transform_up(|expr| match expr {
-                Expr::ScalarFunction(function)
-                    if function.name() == GetFieldFunc::default().name() =>
-                {
-                    Self::coerce_map_keys(function, &df_schema)
-                }
-                expr => Ok(Transformed::no(expr)),
-            })?
-            .data;
-
         // DataFusion needs the coerce and simplify passes to be applied before
         // expressions can be handled by the physical planner.
         let simplifier = CastPreservingSimplifier::new(simplify_context);
@@ -1740,6 +1729,19 @@ impl Planner {
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
+
+        // After coercion, which gives the branches of a `CASE` over maps one type,
+        // and before `simplify`, which folds a lookup in a constant map.
+        let expr = expr
+            .transform_up(|expr| match expr {
+                Expr::ScalarFunction(function)
+                    if function.name() == GetFieldFunc::default().name() =>
+                {
+                    Self::coerce_map_keys(function, &df_schema)
+                }
+                expr => Ok(Transformed::no(expr)),
+            })?
+            .data;
 
         // After coercion, which casts the default in `coalesce(price, 8.05)`, and
         // before `simplify`, which folds the cast.
@@ -3444,6 +3446,64 @@ mod tests {
             let missing = evaluate(&lookup.replace("KEY", absent));
             assert_eq!(missing.as_ref(), &Int32Array::new_null(3), "{lookup}");
         }
+    }
+
+    /// The branches of a `CASE` can be maps with different key types. The key is
+    /// looked up in the type they are all cast to, not in that of the first.
+    #[rstest]
+    #[case::beyond_the_first_type("300", [None, Some(20)])]
+    #[case::in_both("1", [Some(10), Some(30)])]
+    #[case::absent("7", [None, None])]
+    fn test_map_lookup_in_case_of_key_types(
+        #[case] key: &str,
+        #[case] expected: [Option<i32>; 2],
+        #[values(true, false)] is_narrow_first: bool,
+    ) {
+        // `narrow` is {1: 10} and `wide` is {300: 20, 1: 30} in both rows.
+        let map = |key_type: DataType, keys: Vec<i64>, values: Vec<i32>| -> ArrayRef {
+            let size = keys.len() as i32 / 2;
+            let keys = arrow::compute::cast(&Int64Array::from(keys), &key_type).unwrap();
+            let entries = StructArray::from(vec![
+                (Arc::new(Field::new("key", key_type, false)), keys),
+                (
+                    Arc::new(Field::new("value", DataType::Int32, true)),
+                    Arc::new(Int32Array::from(values)) as ArrayRef,
+                ),
+            ]);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::new(vec![0, size, 2 * size].into()),
+                entries,
+                None,
+                false,
+            ))
+        };
+        let narrow = map(DataType::Int8, vec![1, 1], vec![10, 10]);
+        let wide = map(DataType::Int64, vec![300, 1, 300, 1], vec![20, 30, 20, 30]);
+        let pick_narrow: ArrayRef = Arc::new(BooleanArray::from(vec![true, false]));
+        let batch = RecordBatch::try_from_iter([
+            ("narrow", narrow),
+            ("wide", wide),
+            ("pick_narrow", pick_narrow),
+        ])
+        .unwrap();
+        let source = if is_narrow_first {
+            "CASE WHEN pick_narrow THEN narrow ELSE wide END"
+        } else {
+            "CASE WHEN NOT pick_narrow THEN wide ELSE narrow END"
+        };
+        let planner = Planner::new(batch.schema());
+        let expr = planner
+            .parse_expr(&format!("get_field({source}, {key})"))
+            .unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let physical = planner.create_physical_expr(&expr).unwrap();
+        let actual = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
+        assert_eq!(
+            actual.as_ref(),
+            &Int32Array::from(expected.to_vec()),
+            "{expr:?}"
+        );
     }
 
     /// One `get_field` call can name every step to a nested field.
