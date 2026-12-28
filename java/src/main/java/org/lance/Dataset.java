@@ -3896,6 +3896,10 @@ public class Dataset implements Closeable {
    * {@code _rowaddr}, and {@code _rowoffset}, allowing rows to be targeted by stable row id (e.g.
    * {@code "_rowid IN (1, 2, 3)"}).
    *
+   * <p>In a dataset with legacy (0.1) files, a dictionary column takes only values that its
+   * dictionary already holds, and the update fails on any other. To store others, write the data to
+   * a new dataset with data storage version 2.0 or later.
+   *
    * <p>This call does not mutate the current {@code Dataset} instance: it still references the
    * pre-update version. Callers should close this {@code Dataset} and switch to {@link
    * UpdateResult#getDataset()}, which holds the newly committed version.

@@ -4167,6 +4167,9 @@ class LanceDataset(pa.dataset.Dataset):
             struct with ``x`` set and its other fields null. A JSON column takes
             null, JSON text, or bytes that hold JSONB or JSON text. The update
             fails on any other value. Cast a number to a string to store it.
+            In a dataset with legacy (0.1) files, a dictionary column takes only
+            values that its dictionary already holds. To store others, write the
+            data to a new dataset with ``data_storage_version`` "2.0" or later.
         where : str or pa.compute.Expression, optional
             A SQL predicate or pyarrow Expression indicating which rows should
             be updated.

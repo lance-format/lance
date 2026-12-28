@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::cast::{AsArray, as_dictionary_array, as_primitive_array};
+use arrow_array::cast::{as_dictionary_array, as_primitive_array};
 use arrow_array::types::{
     ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
     UInt32Type, UInt64Type,
@@ -48,7 +48,8 @@ impl<'a> DictionaryEncoder<'a> {
     ///
     /// An array whose own dictionary differs, such as a later batch of the
     /// write or a value computed by an update, has its keys rewritten to the
-    /// positions of the same values in `dictionary`.
+    /// positions of the same values in `dictionary`. Its nulls become the
+    /// position of a null there, and are an error when there is none.
     pub fn with_dictionary(mut self, dictionary: &'a ArrayRef) -> Self {
         self.dictionary = Some(dictionary);
         self
@@ -65,7 +66,14 @@ impl<'a> DictionaryEncoder<'a> {
             self.dictionary
                 .is_some_and(|dictionary| as_dictionary_array::<T>(*array).values() != dictionary)
         };
-        let positions = if arrs.iter().any(differs) {
+        let null_position = self
+            .dictionary
+            .and_then(|values| (0..values.len()).find(|&position| values.is_null(position)));
+        // A null key is stored as the position of a null, if the dictionary has one.
+        let needs_rekey = |array: &&dyn Array| {
+            differs(array) || (null_position.is_some() && array.null_count() > 0)
+        };
+        let positions = if arrs.iter().any(needs_rekey) {
             self.dictionary.map(value_positions).transpose()?
         } else {
             None
@@ -75,7 +83,7 @@ impl<'a> DictionaryEncoder<'a> {
             .map(|a| {
                 let dict_arr = as_dictionary_array::<T>(*a);
                 match &positions {
-                    Some(positions) if differs(a) => rekey(dict_arr, positions),
+                    Some(positions) if needs_rekey(a) => rekey(dict_arr, positions, null_position),
                     _ => Ok(dict_arr.keys().clone()),
                 }
             })
@@ -121,50 +129,63 @@ fn value_positions(dictionary: &ArrayRef) -> Result<HashMap<ArrowScalar, usize>>
     Ok(positions)
 }
 
-/// The keys of `array` as positions in the dictionary described by
-/// `positions`, keeping null keys and keys of null values null.
+/// The keys of `array` as positions in the dictionary described by `positions`.
+///
+/// A v1 file does not store the validity of the keys, so a null row, whether its
+/// key or the value it points to is null, becomes `null_position`, the position
+/// of a null in the dictionary.
 fn rekey<T: ArrowDictionaryKeyType>(
     array: &DictionaryArray<T>,
     positions: &HashMap<ArrowScalar, usize>,
+    null_position: Option<usize>,
 ) -> Result<PrimitiveArray<T>> {
+    let to_key = |position: usize| {
+        T::Native::from_usize(position).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Dictionary position {position} does not fit the key type {}",
+                T::DATA_TYPE
+            ))
+        })
+    };
+    let null_key = null_position.map(to_key).transpose()?;
     let values = array.values();
-    let mut new_keys = Vec::with_capacity(values.len());
-    let mut is_missing = vec![false; values.len()];
-    for (index, missing) in is_missing.iter_mut().enumerate() {
-        let value = ArrowScalar::try_new(values, index)?;
-        let key = match positions.get(&value) {
-            Some(&position) => Some(T::Native::from_usize(position).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Dictionary position {position} does not fit the key type {}",
-                    T::DATA_TYPE
-                ))
-            })?),
-            None => {
-                *missing = !value.is_null();
-                None
+    let new_keys = (0..values.len())
+        .map(|index| {
+            if values.is_null(index) {
+                return Ok(null_key);
             }
-        };
-        new_keys.push(key);
-    }
+            let value = ArrowScalar::try_new(values, index)?;
+            positions.get(&value).copied().map(to_key).transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     // Only a value that a key points to has to be in the dictionary.
-    if let Some(index) = array
+    let rekeyed = array
         .keys()
         .iter()
-        .flatten()
-        .map(|key| key.as_usize())
-        .find(|&index| is_missing[index])
-    {
-        let value = ArrowScalar::try_new(values, index)?;
-        return Err(Error::invalid_input(format!(
-            "Cannot write the dictionary value {value} to a legacy (0.1) data file: the \
-             file's dictionary for this column does not contain it. Legacy files store one \
-             dictionary per column; use data storage version 2.0 or later to write values \
-             outside it"
-        )));
+        .map(|key| {
+            let index = key.map(|key| key.as_usize());
+            index.map_or(null_key, |index| new_keys[index]).ok_or(index)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>();
+    match rekeyed {
+        Ok(keys) => Ok(PrimitiveArray::from_iter_values(keys)),
+        Err(index) => {
+            let value = match index.filter(|&index| values.is_valid(index)) {
+                Some(index) => format!(
+                    "the dictionary value {}",
+                    ArrowScalar::try_new(values, index)?
+                ),
+                None => "a null dictionary value".to_string(),
+            };
+            Err(Error::invalid_input(format!(
+                "Cannot write {value} to a legacy (0.1) data file: the \
+                 file's dictionary for this column does not contain it. Legacy files store one \
+                 dictionary per column; other values need a dataset written with data storage \
+                 version 2.0 or later"
+            )))
+        }
     }
-    let new_keys = new_keys.into_iter().collect::<PrimitiveArray<T>>();
-    let rekeyed = arrow_select::take::take(&new_keys, array.keys(), None)?;
-    Ok(rekeyed.as_primitive::<T>().clone())
 }
 
 /// Decoder for Dictionary encoding.

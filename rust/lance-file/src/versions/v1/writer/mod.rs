@@ -1025,6 +1025,77 @@ mod tests {
         assert!(err.to_string().contains("dictionary value z"), "{err}");
     }
 
+    /// A v1 file keeps no validity for dictionary keys, so a null row is stored
+    /// as the key of a null in the field's dictionary, or not at all.
+    #[rstest::rstest]
+    #[case::null_key_reordered(
+        vec![None, Some("a"), Some("b")], vec![Some("b"), Some("a")], vec![None, Some(1)], true)]
+    #[case::null_value_reordered(
+        vec![Some("a"), None], vec![None, Some("a")], vec![Some(0), Some(1), None], true)]
+    #[case::null_key_same_dictionary(
+        vec![Some("a"), None], vec![Some("a"), None], vec![None, Some(0), Some(1)], true)]
+    #[case::null_key_without_null_entry(
+        vec![Some("a"), Some("b")], vec![Some("b")], vec![Some(0), None], false)]
+    #[case::null_value_without_null_entry(
+        vec![Some("a")], vec![None, Some("a")], vec![Some(0), Some(1)], false)]
+    #[case::unused_null_value(
+        vec![Some("a")], vec![None, Some("a")], vec![Some(1)], true)]
+    #[tokio::test]
+    async fn test_write_nulls_with_other_dictionary(
+        #[case] field_values: Vec<Option<&str>>,
+        #[case] values: Vec<Option<&str>>,
+        #[case] keys: Vec<Option<u32>>,
+        #[case] is_representable: bool,
+    ) {
+        let dictionary = |keys: Vec<Option<u32>>, values: Vec<Option<&str>>| -> ArrayRef {
+            Arc::new(DictionaryArray::new(
+                UInt32Array::from(keys),
+                Arc::new(StringArray::from(values)),
+            ))
+        };
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "d",
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            true,
+        )]));
+        let batch = |column: ArrayRef| RecordBatch::try_new(arrow_schema.clone(), vec![column]);
+        let mut schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        schema
+            .set_dictionary(&batch(dictionary(vec![Some(0)], field_values)).unwrap())
+            .unwrap();
+        let expected = keys
+            .iter()
+            .map(|key| key.and_then(|key| values[key as usize]))
+            .collect::<StringArray>();
+
+        let store = Storage::memory();
+        let path = Path::from("/foo");
+        let mut file_writer = FileWriter::<NotSelfDescribing>::try_new(
+            &store,
+            &path,
+            schema.clone(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let written = file_writer
+            .write(&[batch(dictionary(keys, values)).unwrap()])
+            .await;
+        if !is_representable {
+            let err = written.unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+            assert!(err.to_string().contains("a null dictionary value"), "{err}");
+            return;
+        }
+        written.unwrap();
+        file_writer.finish().await.unwrap();
+
+        let reader = FileReader::try_new(&store, &path, schema).await.unwrap();
+        let actual = reader.read_batch(0, .., reader.schema()).await.unwrap();
+        let actual = arrow_cast::cast(&actual["d"], &DataType::Utf8).unwrap();
+        assert_eq!(actual.as_string::<i32>(), &expected);
+    }
+
     #[tokio::test]
     async fn test_write_temporal_types() {
         let arrow_schema = Arc::new(ArrowSchema::new(vec![

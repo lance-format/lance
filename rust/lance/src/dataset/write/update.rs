@@ -92,6 +92,9 @@ fn collect_subtree_field_ids(field: &lance_core::datatypes::Field, out: &mut Vec
 /// # }
 /// ```
 ///
+/// In a dataset with legacy (0.1) files, a dictionary column takes only values
+/// that its dictionary already holds, and the update fails on any other. To store
+/// others, write the data to a new dataset with data storage version 2.0 or later.
 #[derive(Debug, Clone)]
 pub struct UpdateBuilder {
     /// The dataset snapshot to update.
@@ -2516,22 +2519,26 @@ mod tests {
             .new_dataset;
         assert_eq!(names_by_id(&updated).await, expected(["c", "b", "a", "b"]));
 
-        // A value outside the column's dictionary cannot be stored in a legacy file.
-        let err = UpdateBuilder::new(updated.clone())
-            .update_where("id = 1")
-            .unwrap()
-            .set("name", "'z'")
-            .unwrap()
-            .build()
-            .unwrap()
-            .execute()
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("the file's dictionary for this column does not contain it"),
-            "{err}"
-        );
+        // A value outside the column's dictionary, or a null when it has none,
+        // cannot be stored in a legacy file.
+        for (value, named) in [("'z'", "dictionary value z"), ("NULL", "a null")] {
+            let err = UpdateBuilder::new(updated.clone())
+                .update_where("id = 1")
+                .unwrap()
+                .set("name", value)
+                .unwrap()
+                .build()
+                .unwrap()
+                .execute()
+                .await
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(named)
+                    && message.contains("dictionary for this column does not contain it"),
+                "{err}"
+            );
+        }
         assert_eq!(names_by_id(&updated).await, expected(["c", "b", "a", "b"]));
     }
 
