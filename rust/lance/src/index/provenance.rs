@@ -1587,17 +1587,17 @@ async fn unverified_coverage(
         }
         _ => None,
     };
-    let built = match &resumed {
-        Some(walk) => walk.built.clone(),
-        None => {
-            match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
-                Some(read) => Some(read.clone()),
-                None => match dataset.checkout_version(segment.dataset_version).await {
-                    Ok(built) => Some(built),
-                    Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
-                    Err(error) => return Err(error),
-                },
-            }
+    let built = if resumed.is_some() {
+        // The walked coverage already excludes what the build preserves below.
+        None
+    } else {
+        match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
+            Some(read) => Some(read.clone()),
+            None => match dataset.checkout_version(segment.dataset_version).await {
+                Ok(built) => Some(built),
+                Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+                Err(error) => return Err(error),
+            },
         }
     };
     if preserve_opaque && let Some(built) = &built {
@@ -1655,7 +1655,16 @@ async fn unverified_coverage(
 /// reads only the versions committed since the walk last stopped. Clones
 /// share the walks.
 #[derive(Clone, Default)]
-pub(crate) struct CoverageWalks(Arc<std::sync::Mutex<HashMap<Uuid, Arc<CoverageWalk>>>>);
+pub(crate) struct CoverageWalks(Arc<std::sync::Mutex<CoverageWalksState>>);
+
+#[derive(Default)]
+struct CoverageWalksState {
+    walks: HashMap<Uuid, Arc<CoverageWalk>>,
+    /// The table version the latest walk stopped at. Walks that stop at the
+    /// same version share it, so a commit with many segments keeps one
+    /// fragment lookup per version rather than one per segment.
+    last: Option<Arc<Snapshot<Dataset>>>,
+}
 
 impl std::fmt::Debug for CoverageWalks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1665,11 +1674,23 @@ impl std::fmt::Debug for CoverageWalks {
 
 impl CoverageWalks {
     fn get(&self, segment: &Uuid) -> Option<Arc<CoverageWalk>> {
-        self.0.lock().unwrap().get(segment).cloned()
+        self.0.lock().unwrap().walks.get(segment).cloned()
     }
 
-    fn insert(&self, segment: Uuid, walk: CoverageWalk) {
-        self.0.lock().unwrap().insert(segment, Arc::new(walk));
+    fn insert(&self, segment: Uuid, mut walk: CoverageWalk) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(last) = &walk.last {
+            match &state.last {
+                Some(shared)
+                    if shared.manifest().version == last.manifest().version
+                        && shared.manifest().branch == last.manifest().branch =>
+                {
+                    walk.last = Some(shared.clone());
+                }
+                _ => state.last = Some(last.clone()),
+            }
+        }
+        state.walks.insert(segment, Arc::new(walk));
     }
 }
 
@@ -1688,7 +1709,6 @@ struct CoverageWalkInputs {
 /// not change, so a later walk can continue from where this one stopped.
 pub(crate) struct CoverageWalk {
     inputs: CoverageWalkInputs,
-    built: Option<Dataset>,
     /// The coverage walked.
     domain: RoaringBitmap,
     walked_to: u64,
@@ -1736,7 +1756,7 @@ async fn walk_coverage(
             (
                 versions,
                 true,
-                built.clone().map(|built| Arc::new(Snapshot::new(built))),
+                built.map(|built| Arc::new(Snapshot::new(built))),
                 verified.clone(),
                 verified,
             )
@@ -1846,7 +1866,6 @@ async fn walk_coverage(
     }
     Ok(CoverageWalk {
         inputs,
-        built,
         domain: coverage.clone(),
         walked_to,
         last: previous,

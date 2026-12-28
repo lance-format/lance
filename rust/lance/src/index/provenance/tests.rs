@@ -4236,3 +4236,90 @@ async fn test_a_later_commit_round_continues_the_coverage_walk() {
             .is_empty()
     );
 }
+
+/// The table versions the walks of `walks` keep, counted once per allocation.
+fn retained_walk_snapshots(walks: &CoverageWalks) -> usize {
+    let state = walks.0.lock().unwrap();
+    state
+        .walks
+        .values()
+        .filter_map(|walk| walk.last.as_ref().map(Arc::as_ptr))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+/// The walks of a commit with many segments keep one table version between
+/// attempts, not one per segment: each holds a lookup of every fragment.
+#[tokio::test]
+async fn test_coverage_walks_of_many_segments_share_the_table_version() {
+    const FRAGMENTS: u64 = 128;
+    const SEGMENTS: u32 = 16;
+    let test_dir = TempStrDir::default();
+    let (mut writer, template) = segment_without_record(&test_dir, "vector").await;
+    let built = writer.clone();
+    // Fragment metadata only: the walk compares manifests, never reads data.
+    let with_fragments = |dataset: &Dataset| {
+        let mut manifest = dataset.manifest.as_ref().clone();
+        let fragment = manifest.fragments[0].clone();
+        manifest.fragments = Arc::new(
+            (0..FRAGMENTS)
+                .map(|id| Fragment {
+                    id,
+                    ..fragment.clone()
+                })
+                .collect(),
+        );
+        dataset.with_manifest_view(Arc::new(manifest))
+    };
+    let built = with_fragments(&built);
+    let walks = CoverageWalks::default();
+    for _attempt in 0..2 {
+        commit_config_changes(&mut writer, "concurrent", 1).await;
+        let current = with_fragments(&writer);
+        for id in 0..SEGMENTS {
+            let segment = IndexMetadata {
+                uuid: Uuid::from_u128(u128::from(id)),
+                fragment_bitmap: Some(RoaringBitmap::from_iter([id])),
+                ..template.clone()
+            };
+            let unverified = unverified_coverage_at_commit(
+                &current,
+                &segment,
+                Some(&built),
+                None,
+                &[],
+                Some(&walks),
+            )
+            .await
+            .unwrap();
+            assert!(unverified.is_empty());
+        }
+        assert_eq!(retained_walk_snapshots(&walks), 1);
+    }
+}
+
+/// A version removed after the walk stopped breaks the chain a resumed walk
+/// compares, so the coverage it verified is withheld, as a walk from the
+/// build would withhold it.
+#[tokio::test]
+async fn test_a_resumed_coverage_walk_withholds_coverage_across_a_removed_version() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    commit_config_changes(&mut writer, "before_read", 2).await;
+    let read = Dataset::open(&test_dir).await.unwrap();
+    let hook = prepared_hook(&read, &segment, CoverageWalks::default()).await;
+    commit_config_changes(&mut writer, "concurrent", 3).await;
+    let policy = CleanupPolicyBuilder::default()
+        .versions(vec![read.manifest.version + 2])
+        .unwrap()
+        .build();
+    writer.cleanup_with_policy(policy).await.unwrap();
+
+    let current = Dataset::open(&test_dir).await.unwrap();
+    assert_eq!(
+        hook.unverified_coverage(&current, &segment, Some(read.manifest.version))
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([0])
+    );
+}
