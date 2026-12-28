@@ -492,10 +492,8 @@ class LanceDataset(pa.dataset.Dataset):
         The table name is inferred from the model class name converted to snake_case.
         Unless you pass an Arrow schema, Lance infers the schema from the model's
         field annotations, so optional fields keep their type even when all values
-        in a batch are None. For models with custom serialization, Lance keeps
-        compatible declared types and infers other columns from the serialized
-        records. An explicit schema must preserve serialized values, including
-        floating-point precision. Nested field names must match the dump.
+        in a batch are None. Fractional values cannot be written to integer
+        fields. Pass a floating-point schema to preserve serialized fractions.
 
         Parameters
         ----------
@@ -8529,7 +8527,9 @@ def write_dataset(
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)
         - A dict of columns, or a non-empty list of row dicts
-        - A non-empty list of instances of the same Pydantic model class
+        - A non-empty list of instances of the same Pydantic model class.
+          Field annotations determine the default schema. To write fractional
+          values serialized from integer fields, pass a floating-point schema.
         - Huggingface dataset
     uri: str, Path, LanceDataset, or None
         Where to write the dataset to (directory). If a LanceDataset is passed,
