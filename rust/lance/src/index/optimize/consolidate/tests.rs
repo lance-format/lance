@@ -7,6 +7,7 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
 use crate::index::segment::test_minor_version;
+use crate::index::tests::support::ConcurrentWriter;
 use crate::index::{CreateIndexBuilder, vector::VectorIndexParams};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use arrow_array::cast::AsArray;
@@ -2287,62 +2288,6 @@ async fn segments_at_an_older_index_version_are_not_upgraded(#[case] plugin: &st
     );
 }
 
-/// Lands `commits` versions from another writer before each of the first
-/// `attempts` commit attempts, so that each of them loses.
-#[derive(Debug)]
-struct ConcurrentWriter {
-    writer: tokio::sync::Mutex<Dataset>,
-    attempts: std::sync::atomic::AtomicUsize,
-    commits: usize,
-}
-
-#[lance_derive::async_trait]
-impl lance_table::io::commit::CommitHandler for ConcurrentWriter {
-    async fn commit(
-        &self,
-        manifest: &mut lance_table::format::Manifest,
-        indices: Option<Vec<IndexMetadata>>,
-        base_path: &lance_io::storage::Path,
-        storage: &lance_io::storage::Storage,
-        manifest_writer: lance_table::io::commit::ManifestWriter,
-        naming_scheme: lance_table::io::commit::ManifestNamingScheme,
-        transaction: Option<lance_table::format::Transaction>,
-    ) -> std::result::Result<
-        lance_table::io::commit::ManifestLocation,
-        lance_table::io::commit::CommitError,
-    > {
-        use std::sync::atomic::Ordering;
-        if self
-            .attempts
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
-        {
-            let mut writer = self.writer.lock().await;
-            writer.checkout_latest().await.unwrap();
-            for i in 0..self.commits {
-                writer
-                    .update_config([("concurrent", i.to_string().as_str())])
-                    .await
-                    .unwrap();
-            }
-            return Err(lance_table::io::commit::CommitError::CommitConflict);
-        }
-        lance_table::io::commit::RenameCommitHandler
-            .commit(
-                manifest,
-                indices,
-                base_path,
-                storage,
-                manifest_writer,
-                naming_scheme,
-                transaction,
-            )
-            .await
-    }
-}
-
 /// A consolidation that loses its first commit attempts to concurrent
 /// writers reads each table version at most once to check its outputs.
 #[tokio::test]
@@ -2367,11 +2312,11 @@ async fn a_consolidation_on_a_busy_table_reads_history_once() {
             .await
             .unwrap();
     }
-    let handler = Arc::new(ConcurrentWriter {
-        writer: tokio::sync::Mutex::new(concurrent),
-        attempts: ATTEMPTS_LOST.into(),
-        commits: COMMITS_PER_ATTEMPT,
-    });
+    let handler = Arc::new(ConcurrentWriter::new(
+        concurrent,
+        ATTEMPTS_LOST,
+        COMMITS_PER_ATTEMPT,
+    ));
     let mut dataset = DatasetBuilder::from_uri(dir.as_str())
         .with_commit_handler(handler)
         .with_version(dataset.manifest.version)
