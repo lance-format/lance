@@ -1015,6 +1015,49 @@ def test_fragment_to_table_preserves_positional_arguments(tmp_path: Path):
     assert table["id"].to_pylist() == [1]
 
 
+@pytest.mark.parametrize(
+    "columns,filter_expr",
+    [
+        (["id"], pc.field("val") > 3),
+        (["val", "id"], None),
+    ],
+)
+def test_fragment_scanner_accepts_pyarrow_schema(tmp_path: Path, columns, filter_expr):
+    data = pa.table({"id": list(range(6)), "val": [i % 4 for i in range(6)]})
+    write_dataset(data, tmp_path, max_rows_per_file=3)
+    lance.dataset(tmp_path).delete("id = 2")
+    dataset = lance.dataset(tmp_path)
+    fragment = dataset.get_fragments()[0]
+
+    expected = fragment.scanner(columns=columns, filter=filter_expr).to_table()
+    assert expected.column_names == columns
+    for scanner in (
+        fragment.scanner(dataset.schema, columns=columns, filter=filter_expr),
+        fragment.scanner(schema=dataset.schema, columns=columns, filter=filter_expr),
+    ):
+        assert scanner.to_table() == expected
+
+
+@pytest.mark.parametrize(
+    "case", ["view_default_scan_options", "schema_mismatch", "not_a_schema"]
+)
+def test_fragment_scanner_rejects_unsupported_schema(tmp_path: Path, case):
+    data = pa.table({"id": list(range(6)), "val": [i % 4 for i in range(6)]})
+    write_dataset(data, tmp_path, max_rows_per_file=3)
+    fragment = lance.dataset(tmp_path).get_fragments()[0]
+
+    if case == "view_default_scan_options":
+        view = lance.dataset(tmp_path, default_scan_options={"filter": "val > 1"})
+        with pytest.raises(NotImplementedError, match="default_scan_options"):
+            view.get_fragments()[0].scanner(view.schema, columns=["id"])
+    elif case == "schema_mismatch":
+        with pytest.raises(NotImplementedError, match="schema"):
+            fragment.scanner(pa.schema([pa.field("id", pa.int64())]), columns=["id"])
+    else:
+        with pytest.raises(TypeError, match="pyarrow.Schema"):
+            fragment.scanner(["id"])
+
+
 @pytest.mark.parametrize("enable_stable_row_ids", [False, True])
 def test_fragment_metadata_pickle(tmp_path: Path, enable_stable_row_ids: bool):
     ds = write_dataset(
