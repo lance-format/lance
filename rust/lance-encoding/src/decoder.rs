@@ -227,7 +227,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt, StreamExt};
 use lance_arrow::DataTypeExt;
-use lance_core::cache::{Context, DeepSizeOf, LanceCache};
+use lance_core::cache::{CacheAdmissionScope, Context, DeepSizeOf, LanceCache};
 use lance_core::datatypes::{
     BLOB_DESC_LANCE_FIELD, Field, Schema, validate_fixed_size_list_dimensions,
 };
@@ -240,7 +240,7 @@ use tokio::sync::mpsc::{self, unbounded_channel};
 
 use lance_core::error::{CloneableError, LanceOptionExt};
 use lance_core::{ArrowResult, Error, Result};
-use tracing::instrument;
+use tracing::{Instrument, instrument};
 
 use crate::array_encoding::logical::list::OffsetPageInfo;
 use crate::array_encoding::logical::r#struct::{SimpleStructDecoder, SimpleStructScheduler};
@@ -3854,10 +3854,26 @@ impl ReusableStructuralScheduler {
         {
             return Ok(pinned);
         }
+        // Initialization holds a per-column tokio mutex across I/O, and that
+        // mutex hands off to queued waiters even if they are never polled. A
+        // task keeps progress independent of the caller being polled; one task
+        // per read keeps sibling columns' page reads merged into one request.
+        let root_scheduler = self.root_scheduler.clone();
+        let requested_ranges = requested_ranges.to_vec();
+        let filter = FilterExpression(filter.0.clone());
         let context = SchedulerContext::new(io.clone(), self.cache.clone());
-        self.root_scheduler
-            .initialize_and_pin(Some(requested_ranges), filter, &context)
-            .await
+        let initialize = async move {
+            root_scheduler
+                .initialize_and_pin(Some(&requested_ranges), &filter, &context)
+                .await
+        };
+        // Dropping the remote handle cancels the task.
+        let (task, handle) = CacheAdmissionScope::current()
+            .apply(initialize)
+            .in_current_span()
+            .remote_handle();
+        lance_core::utils::tokio::spawn(task);
+        handle.await
     }
 
     /// Schedules and returns a stream of [`ReadBatchTask`]s using the reusable
@@ -8962,6 +8978,281 @@ mod tests {
             inits_after_full,
             "overlapping projection should reuse initialized page schedulers without rebuilding"
         );
+    }
+
+    /// Encodes `num_columns` non-nullable Int32 columns of `num_rows` rows each
+    /// (column `c` holds `c * 1000 + row`) into an in-memory file.
+    async fn encode_int32_columns(
+        num_columns: u32,
+        num_rows: u64,
+    ) -> (
+        lance_core::datatypes::Schema,
+        Vec<Arc<ColumnInfo>>,
+        bytes::Bytes,
+    ) {
+        use arrow_array::Int32Array;
+        use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        let arrow_schema = ArrowSchema::new(
+            (0..num_columns)
+                .map(|col| ArrowField::new(format!("c{col}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        );
+        let schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let opts = EncodingOptions {
+            cache_bytes_per_column: 0,
+            max_page_bytes: 1024,
+            keep_original_array: false,
+            buffer_alignment: 64,
+        };
+        let mut column_indices = ColumnIndexSequence::default();
+        let mut file_bytes = Vec::new();
+        let mut column_infos = Vec::new();
+        for col in 0..num_columns {
+            let mut encoder = create_test_field_encoder(
+                strategy.as_ref(),
+                &schema.fields[col as usize],
+                &mut column_indices,
+                &opts,
+            )
+            .unwrap();
+            encoder.prepare_for_flush();
+            let values = (0..num_rows).map(|row| (col as u64 * 1000 + row) as i32);
+            let tasks = encoder
+                .maybe_encode(
+                    Arc::new(Int32Array::from_iter_values(values)),
+                    &mut OutOfLineBuffers::new(0, 64),
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    num_rows,
+                )
+                .unwrap();
+            let mut page_infos = Vec::new();
+            for task in tasks {
+                let page = task.await.unwrap();
+                let mut offsets = Vec::new();
+                for buf in page.data {
+                    offsets.push((file_bytes.len() as u64, buf.len() as u64));
+                    file_bytes.extend_from_slice(&buf);
+                }
+                page_infos.push(PageInfo {
+                    num_rows: page.num_rows,
+                    priority: page.row_number,
+                    encoding: page.description,
+                    buffer_offsets_and_sizes: Arc::from(offsets),
+                });
+            }
+            column_infos.push(Arc::new(ColumnInfo {
+                index: col,
+                page_infos: Arc::from(page_infos),
+                buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+                encoding: crate::format::pb::ColumnEncoding {
+                    column_encoding: Some(
+                        crate::format::pb::column_encoding::ColumnEncoding::Values(()),
+                    ),
+                },
+            }));
+        }
+        (schema, column_infos, bytes::Bytes::from(file_bytes))
+    }
+
+    fn pooled_scheduler(
+        schema: &lance_core::datatypes::Schema,
+        column_infos: &[Arc<ColumnInfo>],
+        pool: &PageSchedulerPool,
+    ) -> ReusableStructuralScheduler {
+        let column_indices = (0..column_infos.len() as u32).collect::<Vec<_>>();
+        ReusableStructuralScheduler::try_new(
+            schema,
+            &column_indices,
+            column_infos,
+            &DecoderConfig::default(),
+            pool,
+        )
+        .unwrap()
+    }
+
+    async fn read_first_value(
+        sched: &ReusableStructuralScheduler,
+        row: u64,
+        io: Arc<dyn EncodingsIo>,
+    ) -> i32 {
+        let batches: Vec<RecordBatch> = sched
+            .schedule_and_decode_direct(
+                RequestedRows::Ranges(vec![row..row + 1]),
+                FilterExpression::no_filter(),
+                16,
+                None,
+                io,
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        batches[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .value(0)
+    }
+
+    /// A read that starts initializing a column's pages and is then never polled
+    /// again (for example, it sits in a buffered stream while its consumer awaits
+    /// another read) must not block other reads of the same column.
+    #[tokio::test]
+    async fn test_unpolled_page_initialization_does_not_block_other_reads() {
+        let (schema, column_infos, file) = encode_int32_columns(1, 128).await;
+        let io: Arc<dyn EncodingsIo> = Arc::new(crate::BufferScheduler::new(file));
+        let pool = PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(1024 * 1024)));
+        let sched = pooled_scheduler(&schema, &column_infos, &pool);
+
+        // Start a read until it waits on its page-metadata I/O, then stop
+        // polling it without dropping it.
+        let mut paused = Box::pin(read_first_value(&sched, 0, io.clone()));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(paused.as_mut().poll(&mut cx).is_pending());
+
+        let value = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_first_value(&sched, 5, io.clone()),
+        )
+        .await
+        .expect("a read must not wait on another read that is never polled");
+        assert_eq!(value, 5);
+        drop(paused);
+    }
+
+    /// Page initialization runs in its own task, which must keep the caller's
+    /// cache admission policy.
+    #[tokio::test]
+    async fn test_page_initialization_keeps_cache_admission_policy() {
+        let (schema, column_infos, file) = encode_int32_columns(1, 128).await;
+        let io: Arc<dyn EncodingsIo> = Arc::new(crate::BufferScheduler::new(file));
+
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let pool = PageSchedulerPool::new(cache.clone());
+        let sched = pooled_scheduler(&schema, &column_infos, &pool);
+        let value = cache
+            .without_admission(read_first_value(&sched, 5, io.clone()))
+            .await;
+        assert_eq!(value, 5);
+        assert_eq!(cache.size().await, 0, "no page entry may be admitted");
+
+        // The same read admits page entries outside the policy.
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let pool = PageSchedulerPool::new(cache.clone());
+        let sched = pooled_scheduler(&schema, &column_infos, &pool);
+        assert_eq!(read_first_value(&sched, 5, io).await, 5);
+        assert!(cache.size().await > 0);
+    }
+
+    /// Never completes a read, and counts the reads that were dropped unfinished.
+    #[derive(Debug, Default)]
+    struct StalledIo {
+        submitted: AtomicUsize,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    struct CountDrop(Arc<AtomicUsize>);
+
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl EncodingsIo for StalledIo {
+        fn submit_request(
+            &self,
+            _ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<bytes::Bytes>>> {
+            self.submitted.fetch_add(1, Ordering::SeqCst);
+            let dropped = CountDrop(self.dropped.clone());
+            async move {
+                let _dropped = dropped;
+                std::future::pending().await
+            }
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_dropped_read_cancels_page_initialization() {
+        let (schema, column_infos, _) = encode_int32_columns(1, 128).await;
+        let io = Arc::new(StalledIo::default());
+        let pool = PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(1024 * 1024)));
+        let sched = pooled_scheduler(&schema, &column_infos, &pool);
+
+        let mut read = Box::pin(read_first_value(&sched, 0, io.clone()));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while io.submitted.load(Ordering::SeqCst) == 0 {
+                assert!(read.as_mut().poll(&mut cx).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the read must submit its page-metadata read");
+        drop(read);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while io.dropped.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the read must cancel its page-metadata read");
+    }
+
+    /// Forwards to a [`BufferScheduler`] and counts the requests it receives.
+    #[derive(Debug)]
+    struct CountingIo {
+        inner: crate::BufferScheduler,
+        requests: AtomicUsize,
+    }
+
+    impl EncodingsIo for CountingIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<bytes::Bytes>>> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            self.inner.submit_request(ranges, priority)
+        }
+    }
+
+    /// The page-metadata reads of sibling columns initialized by one read are
+    /// sent together, whichever worker threads the runtime uses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_cold_wide_read_merges_page_metadata_requests() {
+        const NUM_COLUMNS: u32 = 100;
+        let (schema, column_infos, file) = encode_int32_columns(NUM_COLUMNS, 128).await;
+        let pool = PageSchedulerPool::new(Arc::new(LanceCache::with_capacity(64 * 1024 * 1024)));
+        let sched = pooled_scheduler(&schema, &column_infos, &pool);
+        let io = Arc::new(CountingIo {
+            inner: crate::BufferScheduler::new(file),
+            requests: AtomicUsize::new(0),
+        });
+
+        let mut pinned = PinnedPages::new();
+        assert!(
+            !sched
+                .root_scheduler
+                .try_pin_initialized(Some(&[0..1]), &mut pinned)
+        );
+        let io_dyn: Arc<dyn EncodingsIo> = io.clone();
+        drop(
+            sched
+                .ensure_initialized(&[0..1], &FilterExpression::no_filter(), &io_dyn)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(io.requests.load(Ordering::SeqCst), 1);
     }
 
     #[test]

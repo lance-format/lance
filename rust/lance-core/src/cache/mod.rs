@@ -687,6 +687,47 @@ tokio::task_local! {
     static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
 }
 
+/// The admission policies that [`LanceCache::without_admission`] and
+/// [`LanceCache::with_scoped_prewarm`] apply to the current task.
+///
+/// They are task-local, so cache work moved to a spawned task would lose them.
+/// Capture them with [`Self::current`] before spawning and run the task's
+/// future under [`Self::apply`].
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CacheAdmissionScope {
+    non_admitting: Option<Arc<dyn CacheBackend>>,
+    prewarm: Option<Arc<ScopedPrewarm>>,
+}
+
+impl CacheAdmissionScope {
+    /// Captures the admission policies of the current task.
+    pub fn current() -> Self {
+        Self {
+            non_admitting: NON_ADMITTING_CACHE.try_with(Arc::clone).ok(),
+            prewarm: PREWARM.try_with(Arc::clone).ok(),
+        }
+    }
+
+    /// Runs `future` under the captured admission policies.
+    pub async fn apply<F: Future>(self, future: F) -> F::Output {
+        let Self {
+            non_admitting,
+            prewarm,
+        } = self;
+        let future = async move {
+            match prewarm {
+                Some(prewarm) => PREWARM.scope(prewarm, future).await,
+                None => future.await,
+            }
+        };
+        match non_admitting {
+            Some(backend) => NON_ADMITTING_CACHE.scope(backend, future).await,
+            None => future.await,
+        }
+    }
+}
+
 /// Result of a synchronous in-memory cache probe.
 #[derive(Debug)]
 pub enum ImmediateCacheLookup<T> {
@@ -700,7 +741,8 @@ pub enum ImmediateCacheLookup<T> {
 
 impl LanceCache {
     /// Reuse existing hits and load misses without admitting new entries to this backend.
-    /// The operation must await its cache work in the current task.
+    /// The operation must await its cache work in the current task, or carry
+    /// this policy into a spawned task with [`CacheAdmissionScope`].
     pub async fn without_admission<T>(&self, operation: impl Future<Output = T>) -> T {
         NON_ADMITTING_CACHE
             .scope(self.state.backend.clone(), operation)
@@ -4110,6 +4152,66 @@ mod tests {
         assert!(Arc::ptr_eq(&resident, &owner_value));
         assert_eq!(*backend.estimates.lock().unwrap(), vec![Some(13)]);
         assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn admission_scope_carries_into_spawned_tasks() {
+        let cache = Arc::new(LanceCache::with_capacity(1024 * 1024));
+        let spawned_insert = |scope: CacheAdmissionScope, id: u64| {
+            let cache = cache.clone();
+            crate::utils::tokio::spawn(scope.apply(async move {
+                cache
+                    .insert_with_key(&TestKey::new(id), Arc::new(vec![1]))
+                    .await;
+            }))
+        };
+        cache
+            .without_admission(async {
+                spawned_insert(CacheAdmissionScope::current(), 1)
+                    .await
+                    .unwrap();
+                let cache = cache.clone();
+                crate::utils::tokio::spawn(async move {
+                    cache
+                        .insert_with_key(&TestKey::new(2), Arc::new(vec![1]))
+                        .await;
+                })
+                .await
+                .unwrap();
+            })
+            .await;
+        assert!(cache.get_with_key(&TestKey::new(1)).await.is_none());
+        assert!(
+            cache.get_with_key(&TestKey::new(2)).await.is_some(),
+            "a spawned task does not inherit the scope by itself"
+        );
+
+        let backend = cache.state.backend.clone();
+        let prewarm_active = || {
+            let backend = backend.clone();
+            async move { ScopedPrewarm::is_active(&backend) }
+        };
+        let policy = CachePrewarmPolicy {
+            collection: InternalCacheKey::from_bytes([1; 16]),
+            reclaim_before: None,
+            protected_segments: std::collections::HashSet::new(),
+        };
+        cache
+            .with_scoped_prewarm(policy, async {
+                let scope = CacheAdmissionScope::current();
+                assert!(
+                    crate::utils::tokio::spawn(scope.apply(prewarm_active()))
+                        .await
+                        .unwrap()
+                );
+                assert!(
+                    !crate::utils::tokio::spawn(prewarm_active()).await.unwrap(),
+                    "a spawned task does not inherit scoped prewarm by itself"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

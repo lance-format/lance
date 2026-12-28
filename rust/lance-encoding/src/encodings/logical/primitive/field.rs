@@ -314,7 +314,9 @@ struct SharedColumnPages {
     page_row_ends: Arc<[u64]>,
     pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
     // Records a successful speculative load for this column in this pool,
-    // independently of subsequent cache eviction.
+    // independently of subsequent cache eviction. Held across I/O, so async
+    // reads initialize pages in their own task (see
+    // `ReusableStructuralScheduler::ensure_initialized`).
     init_lock: tokio::sync::Mutex<bool>,
     cache: Arc<LanceCache>,
     page_source: PageSchedulerSource,
