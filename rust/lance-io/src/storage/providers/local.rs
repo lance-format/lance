@@ -21,6 +21,93 @@ use url::Url;
 #[derive(Default, Debug)]
 pub struct FileStoreProvider;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Buffered,
+    Direct,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadEngine {
+    Standard,
+    IoUring,
+}
+
+fn scheme_io(scheme: &str) -> LocalIo {
+    match scheme {
+        "file+uring" => LocalIo::Uring,
+        "file+direct" => LocalIo::DirectIo,
+        "file-object-store" => LocalIo::Backend,
+        _ => LocalIo::Direct,
+    }
+}
+
+// A scheme constrains only the axis it names. Resolve the pair to a reader
+// before opening files so an unsupported combination cannot silently degrade.
+pub(super) fn local_reader(scheme: &str, params: &StorageParams) -> Result<LocalIo> {
+    let option = |key| {
+        params
+            .storage_options()
+            .and_then(|options| StorageOptions::local_option(options, key))
+            .map(|value| value.trim().to_ascii_lowercase())
+    };
+    let mode = option("local_read_mode");
+    let engine = option("local_read_engine");
+    let default = scheme_io(scheme);
+    if mode.is_none() && engine.is_none() {
+        return Ok(default);
+    }
+    let mode = match mode.as_deref() {
+        None if default == LocalIo::DirectIo => ReadMode::Direct,
+        Some("buffered") if default == LocalIo::DirectIo => {
+            return Err(Error::invalid_input(
+                "file+direct conflicts with local_read_mode=buffered",
+            ));
+        }
+        None | Some("buffered") => ReadMode::Buffered,
+        Some("direct") => ReadMode::Direct,
+        Some(value) => {
+            return Err(Error::invalid_input(format!(
+                "storage option local_read_mode must be `buffered` or `direct`, got `{value}`"
+            )));
+        }
+    };
+    let engine = match engine.as_deref() {
+        None if default == LocalIo::Uring => ReadEngine::IoUring,
+        Some("standard") if default == LocalIo::Uring => {
+            return Err(Error::invalid_input(
+                "file+uring conflicts with local_read_engine=standard",
+            ));
+        }
+        None | Some("standard") => ReadEngine::Standard,
+        Some("io_uring") => ReadEngine::IoUring,
+        Some(value) => {
+            return Err(Error::invalid_input(format!(
+                "storage option local_read_engine must be `standard` or `io_uring`, got `{value}`"
+            )));
+        }
+    };
+    let (reader, requested) = match (mode, engine) {
+        (ReadMode::Buffered, ReadEngine::Standard) => return Ok(default),
+        (ReadMode::Direct, ReadEngine::Standard) => (LocalIo::DirectIo, "local_read_mode=direct"),
+        (ReadMode::Buffered, ReadEngine::IoUring) => (LocalIo::Uring, "local_read_engine=io_uring"),
+        (ReadMode::Direct, ReadEngine::IoUring) => {
+            return Err(Error::invalid_input(
+                "local_read_mode=direct cannot be combined with local_read_engine=io_uring",
+            ));
+        }
+    };
+    if default == LocalIo::Backend || !params.backend_wrappers.is_empty() {
+        return Err(Error::not_supported(format!(
+            "{requested} requires an unwrapped native local file reader"
+        )));
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(Error::not_supported(format!("{requested} requires Linux")));
+    }
+    Ok(reader)
+}
+
 impl FileStoreProvider {
     pub(super) fn default_backend() -> BackendConfig {
         let mut config = BackendConfig::new(
@@ -35,6 +122,7 @@ impl FileStoreProvider {
         config.list_is_lexically_ordered = false;
         config.direct_local_io = true;
         config.local_io = LocalIo::Direct;
+        config.native_local_writer = true;
         config.is_local = true;
         config.is_remote = false;
         config.prefers_lite_scheduler = false;
@@ -223,6 +311,7 @@ impl StorageProvider for FileStoreProvider {
         ))
     }
     async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
+        let local_io = local_reader(base_path.scheme(), params)?;
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
         let local_fsync = storage_options.local_bool("local_fsync")?;
@@ -251,13 +340,7 @@ impl StorageProvider for FileStoreProvider {
         let local_dir_operations: Option<Arc<dyn LocalDirOperations>> = None;
 
         let scheme = base_path.scheme().to_owned();
-        let local_io = match scheme.as_str() {
-            "file+uring" => LocalIo::Uring,
-            "file+direct" => LocalIo::DirectIo,
-            "file-object-store" => LocalIo::Backend,
-            _ => LocalIo::Direct,
-        };
-        let max_iop_size = if scheme == "file+direct" {
+        let max_iop_size = if local_io == LocalIo::DirectIo {
             (*DEFAULT_MAX_IOP_SIZE).max(DIRECT_IO_MIN_IOP_SIZE)
         } else {
             *DEFAULT_MAX_IOP_SIZE
@@ -277,6 +360,8 @@ impl StorageProvider for FileStoreProvider {
         config.local_dir_operations = local_dir_operations;
         config.local_fsync = local_fsync;
         config.local_io = local_io;
+        // Keep the original writer for each scheme regardless of read options.
+        config.native_local_writer = scheme_io(&scheme) == LocalIo::Direct;
         config.is_local = scheme != "file-object-store";
         config.is_remote = scheme == "file-object-store";
         config.prefers_lite_scheduler = false;
@@ -621,6 +706,26 @@ mod tests {
         assert!(windows::extract_unc_path(&storage_url).unwrap().is_none());
     }
 
+    #[rstest]
+    #[case("file+direct", "local_read_mode", "buffered")]
+    #[case("file+uring", "local_read_engine", "standard")]
+    #[case("file+direct", "local_read_engine", "io_uring")]
+    #[case("file+uring", "local_read_mode", "direct")]
+    #[case("file-object-store", "local_read_mode", "direct")]
+    fn test_local_read_conflicts(#[case] scheme: &str, #[case] key: &str, #[case] value: &str) {
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(key.to_owned(), value.to_owned())]),
+            ))),
+            ..Default::default()
+        };
+        let error = local_reader(scheme, &params).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("{key}={value}")),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_file_new_backend_preserves_scheme_policies() {
         let provider = FileStoreProvider;
@@ -631,6 +736,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file.local_io, LocalIo::Direct);
+        assert!(file.native_local_writer);
         assert_eq!(file.io_parallelism, DEFAULT_LOCAL_IO_PARALLELISM);
         assert!(file.is_local);
         assert!(!file.is_remote);
@@ -641,6 +747,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(uring.local_io, LocalIo::Uring);
+        assert!(!uring.native_local_writer);
         assert!(uring.is_local);
         assert!(!uring.is_remote);
         assert!(!uring.prefers_lite_scheduler);
@@ -650,6 +757,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(direct.local_io, LocalIo::DirectIo);
+        assert!(!direct.native_local_writer);
         assert!(direct.is_local);
         assert!(!direct.is_remote);
         assert!(direct.max_iop_size >= DIRECT_IO_MIN_IOP_SIZE);

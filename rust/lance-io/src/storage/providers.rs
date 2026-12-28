@@ -24,15 +24,15 @@ use url::Url;
 
 use lance_core::error::{Error, LanceOptionExt, Result};
 
-/// How local filesystem reads and writes are dispatched for a [`BackendConfig`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// How local filesystem reads are dispatched for a [`BackendConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LocalIo {
-    /// Route all reads and writes through the configured `StorageBackend`.
+    /// Route reads through the configured `StorageBackend`.
     #[default]
     Backend,
-    /// Direct local file reads and writes using standard OS calls.
+    /// Buffered local file reads using standard OS calls.
     Direct,
-    /// Direct local file reads using Linux io_uring.
+    /// Buffered local file reads using Linux io_uring.
     Uring,
     /// Direct local file reads using `O_DIRECT` (`file+direct://`).
     DirectIo,
@@ -72,6 +72,7 @@ pub struct BackendConfig {
     pub(crate) local_fsync: bool,
     pub(crate) direct_local_io: bool,
     pub(crate) local_io: LocalIo,
+    pub(crate) native_local_writer: bool,
     /// Whether this backend exposes local directory semantics.
     pub is_local: bool,
     /// Whether this backend uses remote/cloud IO policies.
@@ -111,6 +112,7 @@ impl BackendConfig {
             local_fsync: false,
             direct_local_io: false,
             local_io: LocalIo::Backend,
+            native_local_writer: false,
             is_local: false,
             is_remote: true,
             prefers_lite_scheduler: false,
@@ -561,6 +563,7 @@ struct StorageCacheKey {
     hf_authority: Option<String>,
     params: StorageParams,
     accessor_id: Option<String>,
+    local_io: LocalIo,
     scheduler_error_mode: SchedulerErrorMode,
     pin_default_revision: bool,
 }
@@ -571,6 +574,7 @@ impl StorageCacheKey {
         metrics_base: String,
         #[cfg(feature = "huggingface")] hf_authority: Option<String>,
         params: &StorageParams,
+        local_io: LocalIo,
         scheduler_error_mode: SchedulerErrorMode,
         pin_default_revision: bool,
     ) -> Self {
@@ -586,6 +590,7 @@ impl StorageCacheKey {
             hf_authority,
             params,
             accessor_id,
+            local_io,
             scheduler_error_mode,
             pin_default_revision,
         }
@@ -874,6 +879,7 @@ impl StorageRegistry {
             local_fsync: config.local_fsync,
             direct_local_io: config.direct_local_io,
             local_io: config.local_io,
+            native_local_writer: config.native_local_writer,
             is_local: config.is_local,
             is_remote: config.is_remote,
             prefers_lite_scheduler: config.prefers_lite_scheduler,
@@ -1042,12 +1048,21 @@ impl StorageRegistry {
             authorized_read && huggingface::needs_default_revision_pin(&base_path, params)?;
         #[cfg(not(feature = "huggingface"))]
         let pin_default_revision = false;
+        // A dynamic accessor can share its ID across different initial read options.
+        let local_io = match provider
+            .builtin_physical_provider_token()
+            .map(BuiltinPhysicalProviderToken::kind)
+        {
+            Some(BuiltinPhysicalStoreKind::Local) => local::local_reader(scheme, params)?,
+            _ => LocalIo::Backend,
+        };
         let cache_key = StorageCacheKey::new(
             &provider,
             metrics_base.clone(),
             #[cfg(feature = "huggingface")]
             hf_authority,
             params,
+            local_io,
             scheduler_error_mode,
             pin_default_revision,
         );
@@ -1246,11 +1261,9 @@ mod tests {
     use crate::storage::{StorageOptionsAccessor, StorageOptionsProvider};
     use rstest::rstest;
 
-    /// `file+direct` bypasses the page cache and must never be reachable unless the
-    /// embedder registers it, so restricting local access via `without_providers`
-    /// of the other local schemes leaves no local provider behind.
-    #[test]
-    fn test_file_direct_requires_explicit_registration() {
+    /// Local read options cannot enable a scheme removed by the embedder.
+    #[tokio::test]
+    async fn test_file_direct_requires_explicit_registration() {
         let registry = StorageRegistry::default();
         assert!(registry.get_provider("file+direct").is_none());
         let registry = registry
@@ -1259,6 +1272,17 @@ mod tests {
         for scheme in ["file", "file-object-store", "file+uring", "file+direct"] {
             assert!(registry.get_provider(scheme).is_none(), "{scheme}");
         }
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([("local_read_mode".into(), "direct".into())]),
+            ))),
+            ..Default::default()
+        };
+        let error = registry
+            .get_store(Url::parse("file:///tmp/a").unwrap(), &params)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No object store provider found"));
         registry.insert("file+direct", Arc::new(local::FileStoreProvider));
         assert!(registry.get_provider("file+direct").is_some());
     }
@@ -1519,6 +1543,45 @@ mod tests {
         let store_scoped = registry.get_store(url.clone(), &with_scoped).await.unwrap();
         let store_plain = registry.get_store(url, &without_scoped).await.unwrap();
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_local_read_options_with_shared_accessor_id() {
+        let registry = StorageRegistry::default();
+        let url = Url::parse("file:///tmp/a").unwrap();
+        let provider = Arc::new(StableStorageOptionsProvider);
+        let params_for = |key: &str, value: &str| StorageParams {
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_initial_and_provider(
+                    HashMap::from([(key.to_owned(), value.to_owned())]),
+                    provider.clone(),
+                ),
+            )),
+            ..Default::default()
+        };
+        let buffered = registry
+            .get_store(url.clone(), &params_for("local_read_mode", "buffered"))
+            .await
+            .unwrap();
+        let direct = registry
+            .get_store(url.clone(), &params_for("LOCAL_READ_MODE", " Direct "))
+            .await
+            .unwrap();
+        let uring = registry
+            .get_store(url.clone(), &params_for("local_read_engine", "io_uring"))
+            .await
+            .unwrap();
+        assert_eq!(buffered.local_io, LocalIo::Direct);
+        assert!(direct.is_direct_io());
+        assert!(direct.supports_whole_page_reads());
+        assert!(direct.max_iop_size() >= crate::storage::DIRECT_IO_MIN_IOP_SIZE);
+        assert!(uring.prefers_lite_scheduler());
+        for store in [buffered, direct, uring] {
+            assert_eq!(store.scheme(), "file");
+            assert!(store.uses_native_local_writer());
+        }
+        assert_eq!(registry.stats().misses, 3);
     }
 
     #[tokio::test]

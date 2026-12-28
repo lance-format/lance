@@ -9,7 +9,7 @@ use super::future::UringReadFuture;
 use super::reader::UringReader;
 use super::requests::{IoRequest, PendingRequests, RequestState};
 use super::thread::push_to_sq;
-use crate::storage::Storage;
+use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use crate::utils::tracking_store::IOTracker;
 use bytes::BytesMut;
 use io_uring::IoUring;
@@ -142,14 +142,24 @@ async fn test_read_small_file() -> Result<()> {
     Ok(())
 }
 
+#[rstest]
+#[case("file+uring")]
+#[case("file")]
 #[tokio::test]
-async fn test_read_range() -> Result<()> {
+async fn test_read_range(#[case] scheme: &str) -> Result<()> {
     skip_if_no_uring_workers!();
     let (file, expected_data) = create_test_file(4096)?;
     let file_path = file.path().to_str().unwrap();
-    let uri = format!("file+uring://{}", file_path);
-
-    let (store, path) = Storage::from_uri(&uri).await?;
+    let uri = format!("{scheme}://{file_path}");
+    let params = StorageParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            [("local_read_engine".into(), "io_uring".into())].into(),
+        ))),
+        ..Default::default()
+    };
+    let (store, path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &params).await?;
+    assert!(store.prefers_lite_scheduler());
     let reader = store.open(&path).await?;
 
     // Read a range in the middle

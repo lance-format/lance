@@ -4494,6 +4494,65 @@ def test_pickle_fragment(tmp_path: Path):
     assert fragment.to_table() == unpickled.to_table()
 
 
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_local_read_options(tmp_path: Path, as_uri: bool):
+    path = tmp_path / "frames #1.lance"
+    table = pa.table({"id": range(6), "action": [1, 2, None, 4, 5, 6]})
+    lance.write_dataset(table, path, max_rows_per_file=3)
+    uri = path.as_uri() if as_uri else path
+    session = lance.Session()
+    # Keep the block size below each file's size to exercise range reads.
+    buffered = lance.dataset(
+        uri,
+        session=session,
+        block_size=512,
+        storage_options={
+            "local_read_mode": "buffered",
+            "local_read_engine": "standard",
+        },
+    )
+    assert buffered.to_table().equals(table)
+    if sys.platform != "linux":
+        for options in [
+            {"local_read_mode": "direct"},
+            {"local_read_engine": "io_uring"},
+        ]:
+            with pytest.raises(ValueError, match="requires Linux"):
+                lance.dataset(uri, session=session, storage_options=options)
+        return
+
+    direct = lance.dataset(
+        uri,
+        session=session,
+        block_size=512,
+        storage_options={"local_read_mode": "direct"},
+    )
+    indices = [5, 2, 0, 5]
+    assert direct.take(indices, columns=["action"]).equals(
+        buffered.take(indices, columns=["action"])
+    )
+    assert direct.to_table().equals(table)
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"local_read_mode": "unknown"}, "local_read_mode.*buffered.*direct.*unknown"),
+        (
+            {"local_read_engine": "unknown"},
+            "local_read_engine.*standard.*io_uring.*unknown",
+        ),
+        (
+            {"local_read_mode": "direct", "local_read_engine": "io_uring"},
+            "local_read_mode=direct.*local_read_engine=io_uring",
+        ),
+    ],
+)
+def test_invalid_local_read_options(tmp_path: Path, options, message):
+    with pytest.raises(ValueError, match=message):
+        lance.dataset(tmp_path, storage_options=options)
+
+
 def test_scheduler_error_mode_storage_option(tmp_path: Path):
     table = pa.table({"a": range(10)})
     uri = tmp_path / "scheduler_error_mode"

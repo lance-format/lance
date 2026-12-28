@@ -226,7 +226,7 @@ const DEFAULT_LOCAL_BLOCK_SIZE: usize = 4 * 1024; // 4KB block size
 ))]
 const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
 
-/// Minimum IOP size for `file+direct://` stores, so that a data page up to this
+/// Minimum IOP size for direct I/O stores, so that a data page up to this
 /// size is read as a single zero-copy read instead of being split.
 ///
 /// A page is about as large as the arrays the writer hands a column: file
@@ -503,6 +503,7 @@ pub struct Storage {
     local_fsync: bool,
     direct_local_io: bool,
     local_io: LocalIo,
+    native_local_writer: bool,
     is_local: bool,
     is_remote: bool,
     prefers_lite_scheduler: bool,
@@ -1469,6 +1470,10 @@ impl Storage {
         self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
     }
 
+    fn uses_native_local_writer(&self) -> bool {
+        self.native_local_writer && self.has_direct_local_paths()
+    }
+
     /// File durability policy for an unwrapped native store with absolute paths.
     #[doc(hidden)]
     pub fn native_initial_manifest_fsync(&self) -> Option<bool> {
@@ -1744,7 +1749,7 @@ impl Storage {
         self.is_remote
     }
 
-    /// Whether reads from this store use direct I/O (`file+direct://`): each
+    /// Whether reads from this store use direct I/O. Each
     /// read is one `O_DIRECT` read returned as a zero-copy buffer, so
     /// splitting a request into smaller reads only adds a reassembly copy.
     pub fn is_direct_io(&self) -> bool {
@@ -2397,7 +2402,7 @@ impl Storage {
             return Ok(Box::new(writer));
         }
         if let Some(collector) = pending_single_puts
-            && !(self.local_io == LocalIo::Direct && self.has_direct_local_paths())
+            && !self.uses_native_local_writer()
         {
             let writer = ObjectWriter::new(self, path)
                 .await?
@@ -2412,7 +2417,7 @@ impl Storage {
         path: &Path,
         diagnostics: &CopyDiagnostics,
     ) -> Result<Box<dyn Writer>> {
-        if self.local_io == LocalIo::Direct && self.has_direct_local_paths() {
+        if self.uses_native_local_writer() {
             let local_path = super::local::to_local_path(path);
             let local_path = std::path::PathBuf::from(&local_path);
             let parent = local_path
@@ -2582,7 +2587,7 @@ impl Storage {
     /// A helper function to create a file and write content to it.
     pub async fn put(&self, path: &Path, content: &[u8]) -> Result<WriteResult> {
         let mut writer = self.create(path).await?;
-        let direct_local = self.local_io == LocalIo::Direct && self.has_direct_local_paths();
+        let direct_local = self.uses_native_local_writer();
         writer.write_all(content).await.map_err(|source| {
             if direct_local {
                 local_error(source)
@@ -3123,8 +3128,7 @@ impl Storage {
             .unwrap_or(usize::MAX)
             .max(1);
         Span::current().record("read_chunk_size", read_chunk_size as u64);
-        let uses_object_writer = destination_store.local_io != LocalIo::Direct
-            || !destination_store.has_direct_local_paths();
+        let uses_object_writer = !destination_store.uses_native_local_writer();
         let mut bytes_transferred = 0usize;
         if source_size > 0 {
             let first_range = 0..read_chunk_size.min(source_size);
@@ -3786,13 +3790,16 @@ impl StorageOptions {
         Ok(Some(threshold))
     }
 
-    fn local_bool(&self, option: &str) -> LanceResult<bool> {
-        let Some((_, value)) = self
-            .0
+    fn local_option<'a>(options: &'a HashMap<String, String>, option: &str) -> Option<&'a str> {
+        options
             .iter()
             .filter(|(key, _)| key.eq_ignore_ascii_case(option))
             .min_by_key(|(key, _)| (key.as_str() != option, key.as_str()))
-        else {
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn local_bool(&self, option: &str) -> LanceResult<bool> {
+        let Some(value) = Self::local_option(&self.0, option) else {
             return Ok(false);
         };
         match value.trim().to_ascii_lowercase().as_str() {

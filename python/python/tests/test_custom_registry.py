@@ -20,7 +20,6 @@ Providers that implement the versioned C interface through
 
 import ctypes
 import gc
-import sys
 
 import lance
 import pyarrow as pa
@@ -118,40 +117,6 @@ def test_missing_scheme_raises_helpful_error():
     assert "no-such-scheme" in str(excinfo.value), (
         "expected the missing scheme name in the error, got: " + str(excinfo.value)
     )
-
-
-def test_direct_io_session(tmp_path):
-    path = tmp_path / "frames #1.lance"
-    uri = path.as_uri().replace("file:", "file+direct:", 1)
-    with pytest.raises(
-        ValueError, match=r"No object store provider found.*file\+direct"
-    ):
-        lance.dataset(uri)
-
-    if sys.platform != "linux":
-        with pytest.raises(NotImplementedError, match="requires Linux"):
-            lance.StorageRegistry(enable_direct_io=True)
-        return
-
-    table = pa.table({"id": range(6), "action": [1, 2, None, 4, 5, 6]})
-    lance.write_dataset(table, path, max_rows_per_file=3)
-
-    registry = lance.StorageRegistry(enable_direct_io=True)
-    session = lance.Session(store_registry=registry)
-    # Keep the block size below each file's size so the whole-file buffer
-    # for small files does not bypass the range readers under test.
-    buffered = lance.dataset(path, session=session, block_size=512)
-    direct = lance.dataset(uri, session=session, block_size=512)
-    indices = [5, 2, 0, 5]
-    assert direct.take(indices, columns=["action"]).equals(
-        buffered.take(indices, columns=["action"])
-    )
-    assert direct.to_table().equals(table)
-
-    # Opting in on one registry must not affect other sessions.
-    other = lance.Session(store_registry=lance.StorageRegistry())
-    with pytest.raises(ValueError, match=r"file\+direct"):
-        lance.dataset(uri, session=other)
 
 
 def test_register_provider_rejects_empty_scheme():

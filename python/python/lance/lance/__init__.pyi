@@ -430,13 +430,9 @@ class _StorageRegistry:
     A new registry knows the built-in schemes. Pass it as
     ``Session(store_registry=...)`` to open URIs whose scheme is registered
     on it with ``lance.dataset(uri, session=...)``.
-
-    On Linux, ``enable_direct_io=True`` registers ``file+direct://`` for local
-    reads that bypass the OS page cache when supported by the filesystem.
-    Other platforms raise ``NotImplementedError`` if enabled.
     """
 
-    def __init__(self, *, enable_direct_io: bool = False) -> None: ...
+    def __init__(self) -> None: ...
     def register_provider(self, scheme: str, provider: Any) -> None:
         """Register ``provider`` under ``scheme``.
 

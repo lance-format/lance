@@ -130,6 +130,35 @@ For example, a Lance Spark catalog named `lance` forwards settings below its
 spark-sql --conf "spark.sql.catalog.lance.storage.scheduler_error_mode=fail_fast"
 ```
 
+### Local file reads
+
+For a local path or `file://` URI, select a reader through `storage_options`.
+No extra provider registration is needed. The options leave the dataset URI
+and write behavior unchanged.
+
+| `local_read_mode` | `local_read_engine` | Behavior |
+| --- | --- | --- |
+| `buffered` (default) | `standard` (default) | Read through the OS page cache. |
+| `direct` | `standard` | Request `O_DIRECT` on Linux to bypass the page cache. |
+| `buffered` | `io_uring` | Submit buffered reads through Linux io_uring. |
+| `direct` | `io_uring` | Unsupported combination. Opening the dataset fails. |
+
+```python
+import lance
+
+dataset = lance.dataset("/data/frames.lance", storage_options={"local_read_mode": "direct"})
+```
+
+Direct I/O can help with large reads of data that will not be reused soon.
+Repeated small reads may benefit more from the page cache. Files no larger
+than the read block size may be buffered in full. If the filesystem reports
+that direct I/O is unavailable, Lance logs a warning and uses buffered reads.
+
+Both Linux options require an unwrapped native local store. The existing
+`file+uring://` scheme implies `local_read_engine=io_uring`. A registered
+`file+direct://` scheme implies `local_read_mode=direct`. Conflicting options
+raise an error.
+
 ### Local tag coordination
 
 Local tag writers that use an external lock can set `local_tag_external_coordination` to `"true"` to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See [Tags and branches](tags_and_branches.md).

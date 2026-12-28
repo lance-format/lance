@@ -237,6 +237,13 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
+        For native local paths and ``file://`` URIs, reads default to
+        ``local_read_mode="buffered"`` and ``local_read_engine="standard"``.
+        On Linux, set ``local_read_mode="direct"`` to request direct I/O or
+        ``local_read_engine="io_uring"`` for buffered io_uring reads. These
+        optimizations cannot be combined. Small files and filesystems without
+        direct I/O support may still use buffered reads.
+
         Unscoped options apply to the primary store and registered bases
         within the same storage authority. A ``base_<id>.<key>`` entry overrides
         ``<key>`` for the base with that manifest ID within that authority.
@@ -274,12 +281,7 @@ def dataset(
         ``read_memory_limit`` shared by the datasets opened with it, and its
         ``store_registry`` (a :class:`lance.StorageRegistry`) resolves the
         dataset URI to an object store, so a URI whose scheme is registered
-        there opens through the registered provider. On Linux, use
-        ``lance.Session(store_registry=lance.StorageRegistry(enable_direct_io=True))``
-        with a URI such as ``file+direct:///mnt/data/frames.lance`` to request
-        local reads that bypass the OS page cache. Plain paths and ``file://``
-        URIs keep using buffered reads. Files no larger than ``block_size``
-        may still be buffered in full.
+        there opens through the registered provider.
     namespace_client : optional, LanceNamespace
         A namespace client from which to fetch table location and storage options.
         Use lance.namespace.connect() to create a namespace instance.

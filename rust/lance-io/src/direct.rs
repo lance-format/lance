@@ -3,8 +3,8 @@
 
 //! Local file reads with `O_DIRECT` (Linux only).
 //!
-//! Enabled by opening a dataset or file with the `file+direct://` URI scheme
-//! instead of `file://`. Reads bypass the OS page cache: data goes straight
+//! Set `local_read_mode=direct` on a local path or use a registered
+//! `file+direct://` URI. Reads bypass the OS page cache: data goes straight
 //! from the device into an aligned buffer owned by the returned [`Bytes`],
 //! with no copy out of the page cache and no page-cache insertion.
 //!
@@ -17,8 +17,7 @@
 //! Trade-offs: nothing is cached, so re-reading a file always goes to the
 //! device, and a warm page cache does not help. Reads of a file that has
 //! dirty cached pages force those pages to be written back first, so use
-//! this scheme for data that is not being written concurrently. Writes
-//! through a `file+direct://` store are ordinary buffered writes.
+//! this mode for data that is not being written concurrently. Writes stay buffered.
 //!
 //! `O_DIRECT` requires the file offset, length and buffer address to be
 //! aligned to the alignment the kernel and file system require. On Linux 6.1+
@@ -513,7 +512,7 @@ impl DirectObjectReader {
         let Some((file, align)) = opened else {
             if !FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
                 log::warn!(
-                    "file+direct: the file system does not support O_DIRECT for {path}; \
+                    "the file system does not support O_DIRECT for {path}; \
                      falling back to buffered reads"
                 );
             }

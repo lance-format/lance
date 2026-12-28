@@ -49,12 +49,11 @@ use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods};
 
 use lance_io::storage::BackendConfig;
-use lance_io::storage::providers::local::FileStoreProvider;
 use lance_io::storage::providers::memory::MemoryStoreProvider;
 use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
@@ -278,34 +277,15 @@ fn provider_from_py(provider: &Bound<'_, PyAny>) -> PyResult<Arc<dyn StorageProv
 
 /// Python-facing wrapper around `Arc<StorageRegistry>`.
 ///
-/// A new registry includes the default schemes (memory, file, and the cloud
-/// providers enabled at build time). Use `register_provider` to add or
-/// override a scheme.
+/// A new instance starts from `StorageRegistry::default()`, so all
+/// built-in schemes (memory, file, and any of s3/az/gs/oss/... enabled at
+/// build time) are already registered. Additional providers can be inserted
+/// under new (or overridden) schemes via `register_provider`.
 ///
 /// Pass an instance as the `store_registry` argument of `Session(...)` to
 /// make its schemes visible to `lance.dataset(uri, session=...)` and
 /// `lance.write_dataset(..., uri, session=...)`. Python code uses it as
 /// `lance.StorageRegistry`.
-///
-/// Parameters
-/// ----------
-/// enable_direct_io : bool, default False
-///     Register ``file+direct://`` for local reads on Linux. Only URIs with
-///     this scheme request ``O_DIRECT``, bypassing the OS page cache. Plain
-///     paths, ``file://`` reads and writes remain buffered. If the filesystem
-///     reports direct I/O is unsupported, Lance logs a warning once and
-///     falls back to buffered reads. Enabling this on other platforms raises
-///     ``NotImplementedError``.
-///
-/// Examples
-/// --------
-/// ```python
-/// import lance
-///
-/// registry = lance.StorageRegistry(enable_direct_io=True)
-/// session = lance.Session(store_registry=registry)
-/// ds = lance.dataset("file+direct:///mnt/data/frames.lance", session=session)
-/// ```
 #[pyclass(name = "_StorageRegistry", module = "_lib", from_py_object)]
 #[derive(Clone)]
 pub struct PyStorageRegistry {
@@ -316,20 +296,10 @@ pub struct PyStorageRegistry {
 impl PyStorageRegistry {
     /// Create a new registry pre-populated with the built-in schemes.
     #[new]
-    #[pyo3(signature = (*, enable_direct_io=false))]
-    fn new(enable_direct_io: bool) -> PyResult<Self> {
-        let registry = StorageRegistry::default();
-        if enable_direct_io {
-            if !cfg!(target_os = "linux") {
-                return Err(PyNotImplementedError::new_err(
-                    "enable_direct_io=True requires Linux",
-                ));
-            }
-            registry.insert("file+direct", Arc::new(FileStoreProvider));
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(StorageRegistry::default()),
         }
-        Ok(Self {
-            inner: Arc::new(registry),
-        })
     }
 
     /// Register a provider under a scheme. Idempotent: registering the same
