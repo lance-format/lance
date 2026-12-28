@@ -194,93 +194,51 @@ fn gate_probe(docs: &DocSet, follower_docs: u32, clauses: usize, limit: usize) -
 
 #[test]
 fn wide_gate_thresholds() {
-    // block_size = 128, lead_cost = 1: two and three clauses need 16
-    // follower postings, four or more need 10.
-    assert!(!wide_gate(1, 15, 128, 2), "8 * 15 < 128");
-    assert!(wide_gate(1, 16, 128, 2), "equality opens the gate");
-    assert!(wide_gate(1, 16, 128, 3));
-    assert!(!wide_gate(1, 9, 128, 4), "13 * 9 < 128");
-    assert!(wide_gate(1, 10, 128, 4), "13 * 10 >= 128");
-    // Doubling the block size doubles the follower density the gate needs.
-    assert!(!wide_gate(1, 31, 256, 2));
-    assert!(wide_gate(1, 32, 256, 2));
-    // Saturating multiplication keeps the extremes defined.
-    assert!(wide_gate(1, u64::MAX, 128, 2));
-    assert!(!wide_gate(u64::MAX, 1, 128, 2));
-}
+    assert!(!wide_gate(0, 100), "zero lead never opens");
+    assert!(!wide_gate(1, 3), "3 < 4 * 1");
+    assert!(wide_gate(1, 4), "equality opens the gate");
+    assert!(!wide_gate(384, 1_535), "1535 < 4 * 384");
+    assert!(wide_gate(384, 1_536), "equality opens the gate");
+    // Division keeps the extreme `u64::MAX` boundaries exact.
+    assert!(wide_gate(1, u64::MAX));
+    assert!(!wide_gate(u64::MAX, 1));
+    assert!(!wide_gate(u64::MAX, u64::MAX));
+    assert!(wide_gate(u64::MAX / 4, u64::MAX));
 
-#[test]
-fn wide_span_gate_thresholds() {
-    // One span, 128-document blocks: two follower blocks are 256 postings.
-    assert!(!wide_span_gate(1, 255, 128, 1), "255 < 2 * 1 * 128");
-    assert!(
-        wide_span_gate(1, 256, 128, 1),
-        "equality opens the span gate"
-    );
-    // Doubling the block size doubles the follower postings the span gate needs.
+    // Span gate requires at least two follower blocks per estimated span.
+    assert_eq!(WIDE_MAX_SPAN, 65_536);
+    assert!(!wide_span_gate(1, 255, 128, 1));
+    assert!(wide_span_gate(1, 256, 128, 1));
     assert!(!wide_span_gate(1, 511, 256, 1));
     assert!(wide_span_gate(1, 512, 256, 1));
-    // Crossing 65536 documents raises the span cap from 1 to 2 when the lead
-    // is long enough to fill both spans.
-    assert_eq!(WIDE_MAX_SPAN, 65_536);
-    assert!(wide_span_gate(100, 256, 128, 65_536));
     assert!(!wide_span_gate(100, 511, 128, 65_537));
-    assert!(
-        wide_span_gate(100, 512, 128, 65_537),
-        "equality opens across the span cap"
-    );
-    // A short lead cannot create more spans than it has postings.
-    assert!(wide_span_gate(1, 256, 128, 200_000));
-    assert!(!wide_span_gate(1, 255, 128, 200_000));
-    // Saturating multiplication keeps the extremes defined.
-    // spans = min(u64::MAX, ceil(u64::MAX / 65536)) = 2^48, so the threshold
-    // is 2 * 2^48 * 128 = 2^56 and does not saturate.
-    assert!(wide_span_gate(1, u64::MAX, 128, 1));
-    assert!(!wide_span_gate(u64::MAX, 1, 128, u64::MAX));
-    assert!(!wide_span_gate(u64::MAX, (1u64 << 56) - 1, 128, u64::MAX));
-    assert!(
-        wide_span_gate(u64::MAX, 1u64 << 56, 128, u64::MAX),
-        "equality opens the saturated span estimate"
-    );
+    assert!(wide_span_gate(100, 512, 128, 65_537));
+    assert!(!wide_auto_gate(10, 200, 128, 8_192));
+    assert!(wide_auto_gate(10, 256, 128, 8_192));
 }
 
+/// Auto stays narrow when the densest follower cannot cover two blocks per
+/// estimated span, while Always still bypasses both gates.
 #[test]
-fn wide_auto_gate_requires_both_conditions() {
-    // Old density gate open, span gate closed.
-    assert!(wide_gate(10, 200, 128, 2));
-    assert!(!wide_span_gate(10, 200, 128, 8_192));
-    assert!(!wide_auto_gate(10, 200, 128, 2, 8_192));
-    // Span gate open, old density gate closed.
-    assert!(!wide_gate(100, 256, 128, 2));
-    assert!(wide_span_gate(100, 256, 128, 1));
-    assert!(!wide_auto_gate(100, 256, 128, 2, 1));
-    // Both open, including equality on the span gate.
-    assert!(wide_auto_gate(10, 256, 128, 2, 8_192));
-    assert!(wide_auto_gate(1, 256, 128, 2, 1));
-}
-
-/// Auto stays narrow when the density gate would open but each estimated
-/// span has fewer than two follower blocks. Always still bypasses both gates.
-#[test]
-fn wide_span_gate_keeps_auto_narrow_when_followers_cannot_amortize_a_span() {
+fn wide_auto_keeps_single_block_sparse_queries_narrow() {
     let docs = unit_length_docs(8_192);
-    let lead = (0..10u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let closed_follower = (0..200u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let open_follower = (0..256u32).map(|doc| (doc, 1)).collect::<Vec<_>>();
-    let closed = || {
+    let lead = (0..10u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let sparse_follower = (0..200u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let multi_block_follower = (0..256u32).map(|doc| (doc * 10, 1)).collect::<Vec<_>>();
+    let sparse = || {
         vec![
             wide_clause(0, 1.0, &lead, LEGACY_BLOCK_SIZE, 8_192),
-            wide_clause(1, 1.0, &closed_follower, LEGACY_BLOCK_SIZE, 8_192),
+            wide_clause(1, 1.0, &sparse_follower, LEGACY_BLOCK_SIZE, 8_192),
         ]
     };
-    let open = || {
+    let multi = || {
         vec![
             wide_clause(0, 1.0, &lead, LEGACY_BLOCK_SIZE, 8_192),
-            wide_clause(1, 1.0, &open_follower, LEGACY_BLOCK_SIZE, 8_192),
+            wide_clause(1, 1.0, &multi_block_follower, LEGACY_BLOCK_SIZE, 8_192),
         ]
     };
-    let auto_closed = run_wide_path(
-        &closed,
+    let auto_sparse = run_wide_path(
+        &sparse,
         &docs,
         &|| UnitScorer,
         &wide_params(1),
@@ -288,43 +246,38 @@ fn wide_span_gate_keeps_auto_narrow_when_followers_cannot_amortize_a_span() {
         WideOverride::Auto,
     );
     assert_eq!(
-        auto_closed.windows + auto_closed.fit_windows,
+        auto_sparse.windows + auto_sparse.fit_windows,
         0,
-        "{auto_closed:?}"
+        "{auto_sparse:?}"
     );
-    let always = assert_wide_paths_agree(&closed, &docs, &|| UnitScorer, &wide_params(1));
-    assert!(
-        always.windows + always.fit_windows > 0,
-        "Always bypasses the span gate"
-    );
-    let auto_open = run_wide_path(
-        &open,
+    let always = assert_wide_paths_agree(&sparse, &docs, &|| UnitScorer, &wide_params(1));
+    assert!(always.windows > 0, "Always bypasses the span gate");
+    let auto_multi = run_wide_path(
+        &multi,
         &docs,
         &|| UnitScorer,
         &wide_params(1),
         BulkAndMode::On,
         WideOverride::Auto,
     );
-    assert!(
-        auto_open.windows + auto_open.fit_windows > 0,
-        "{auto_open:?}"
-    );
-    assert_eq!(
-        auto_open.rows, auto_closed.rows,
-        "the span gate must not change results"
-    );
+    assert!(auto_multi.windows > 0, "{auto_multi:?}");
+    assert_eq!(auto_multi.rows, auto_sparse.rows);
 }
 
-/// A query built so that `8 * followers_cost == block_size * lead_cost`
-/// reaches the dispatch, and one follower posting less does not.
+/// A query built so that `max_follower_cost == 4 * lead_cost` opens the Auto
+/// gate, and one follower posting less stays narrow.
 #[rstest]
 #[case::two_clauses(2)]
 #[case::three_clauses(3)]
 fn wide_gate_opens_at_exact_equality(#[case] clauses: usize) {
     let docs = unit_length_docs(8_192);
-    let open = gate_probe(&docs, 6_144, clauses, 1);
+    let followers = clauses as u32 - 1;
+    // `gate_fixture` gives each follower `follower_docs / followers` postings,
+    // with `lead_cost = 384`, so `1536 * followers` puts each follower at 1536
+    // (`== 4 * 384`), while `1536 * followers - 1` puts each at 1535 (`< 4 * 384`).
+    let open = gate_probe(&docs, 1_536 * followers, clauses, 1);
     assert!(open.windows > 0, "{open:?}");
-    let closed = gate_probe(&docs, 6_143, clauses, 1);
+    let closed = gate_probe(&docs, 1_536 * followers - 1, clauses, 1);
     assert_eq!(closed.windows + closed.fit_windows, 0, "{closed:?}");
     assert_eq!(open.rows, closed.rows, "the gate must not change results");
 }
@@ -333,14 +286,14 @@ fn wide_gate_opens_at_exact_equality(#[case] clauses: usize) {
 fn wide_gate_opens_for_every_clause_count_from_two() {
     let docs = unit_length_docs(8_192);
     for clauses in [2usize, 3, 4, 5, 6] {
-        let probe = gate_probe(&docs, 6_144 * (clauses as u32 - 1), clauses, 1);
+        let probe = gate_probe(&docs, 1_536 * (clauses as u32 - 1), clauses, 1);
         assert!(probe.windows > 0, "{clauses}: {probe:?}");
     }
     // One clause has no follower to cut the lead block.
-    let single = gate_probe(&docs, 6_144, 1, 1);
+    let single = gate_probe(&docs, 1_536, 1, 1);
     assert_eq!(single.windows + single.fit_windows, 0, "{single:?}");
-    // Four clauses just below their density stay narrow.
-    let closed = gate_probe(&docs, 3_780, 4, 1);
+    // Four clauses just below 4x stay narrow (`1535` postings per follower).
+    let closed = gate_probe(&docs, 1_535 * 3, 4, 1);
     assert_eq!(closed.windows + closed.fit_windows, 0, "{closed:?}");
 }
 
@@ -1144,12 +1097,14 @@ fn wide_window_skips_the_last_lead_block_on_the_bound() {
 fn wide_window_decodes_lead_frequencies_only_for_windows_with_survivors() {
     let num_docs = 200_001usize;
     let docs = unit_length_docs(num_docs);
-    // Doc 0 fills the heap; the span cap splits [65536, 131071] off the lead's
-    // only block, and that span holds no lead document.
+    // Doc 0 fills the heap; follower blocks at 256..512 and 65536..65792 keep
+    // the narrow window below `WIDE_MAX_SPAN`, so the span cap opens a second
+    // wide window `[65536, 199999]` that holds no lead document.
     let lead = vec![(0u32, 9u32), (200_000, 1)];
-    let mut follower = (0..256u32)
+    let mut follower = (0..512u32)
         .map(|doc| (doc, if doc == 0 { 9 } else { 1 }))
         .collect::<Vec<_>>();
+    follower.extend((65_536..65_792u32).map(|doc| (doc, if doc == 65_536 { 9 } else { 1 })));
     follower.push((200_000, 1));
     let build = move || {
         vec![
@@ -1934,9 +1889,16 @@ fn wide_window_repeated_phrase_queries() {
             FtsSearchParams::default().with_phrase_slop(Some(slop)),
             wide_params(3).with_phrase_slop(Some(slop)),
         ] {
-            for build in topologies {
-                let run = assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &params);
-                assert!(run.windows > 0 && !run.rows.is_empty());
+            for (idx, build) in topologies.iter().enumerate() {
+                let run = assert_wide_paths_agree(build, &docs, &|| UnitScorer, &params);
+                assert!(!run.rows.is_empty());
+                if idx < 2 {
+                    assert!(run.windows > 0);
+                } else {
+                    // Single physical source (`num_phys == 1`) stays on the
+                    // zero-copy narrow path even under `WideOverride::Always`.
+                    assert_eq!(run.windows, 0);
+                }
             }
         }
     }
@@ -2472,5 +2434,302 @@ fn wide_window_p2_prefix_cutoff64_non_finite_and_u32_max_edges() {
     };
     let (tail_wide, tail_wins) = run_tail(BulkAndMode::On, WideWindowMode::On);
     assert_eq!(tail_wide, run_tail(BulkAndMode::Off, WideWindowMode::Off).0);
-    assert!(tail_wins > 0 && tail_wide.iter().any(|&(d, _)| d == u64::from(u32::MAX)));
+    // Single-block sparse postings spanning past `WIDE_MAX_SPAN` (`u32::MAX`)
+    // must not be chopped into 65536-doc micro-windows: `wide_end >= win_end`
+    // covers the whole block in one wide window.
+    assert_eq!(tail_wins, 1);
+    assert!(tail_wide.iter().any(|&(d, _)| d == u64::from(u32::MAX)));
+
+    // Single physical posting repeated across 2 logical clauses (`num_phys == 1`)
+    // must stay on narrow even under `WideWindowMode::On`.
+    let dup_list = generate_impact_posting_list_with_freqs_and_block_size(
+        vec![10u32, 20, 30, 40],
+        vec![1, 2, 3, 4],
+        vec![1; 4],
+        MAX_POSTING_BLOCK_SIZE,
+    );
+    let run_dup = |mode, wide| {
+        let mut w = Wand::new(
+            Operator::And,
+            vec![
+                shared_clause(0, 0, &dup_list, 4),
+                shared_clause(0, 1, &dup_list, 4),
+            ]
+            .into_iter(),
+            &MaxDocSource,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(mode)
+        .with_wide_window_mode(wide);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(4), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_windows)
+    };
+    let (dup_on, dup_wins) = run_dup(BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(dup_on, run_dup(BulkAndMode::Off, WideWindowMode::Off).0);
+    assert_eq!(dup_wins, 0);
+}
+
+/// Lazy lead-frequency decoding under a positive floor:
+/// 1) Zero survivors without any `weakest + rem` prune decodes 0 lead freq blocks.
+/// 2) Mid-`p == 1` transition resolves earlier `0..out` offsets and switches to
+///    borrowed lead frequencies cleanly.
+/// 3) Mid-`p == 2` transition resolves both `0..out` and `i..n` in one decode.
+#[test]
+fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
+    // Case 1: positive floor (via shared threshold = 5.0), follower block bound
+    // 10 so `weakest(1) + 10 = 11 > 5` never triggers `weakest + rem`, and all
+    // lead docs are odd while follower docs are even -> 0 survivors, 0 lead
+    // frequency decodes.
+    let num_docs = 1_024usize;
+    let docs = unit_length_docs(num_docs);
+    let odd_lead = (0..64u32).map(|i| (i * 16 + 1, 2)).collect::<Vec<_>>();
+    let even_foll = (0..512u32).map(|i| (i * 2, 10)).collect::<Vec<_>>();
+    let shared_floor = Arc::new(AtomicU32::new(5.0_f32.to_bits()));
+    let mut wand = Wand::new(
+        Operator::And,
+        vec![
+            wide_clause(0, 1.0, &odd_lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &even_foll, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+        .into_iter(),
+        &docs,
+        UnitScorer,
+    )
+    .with_bulk_and_mode(BulkAndMode::On)
+    .with_bulk_and_wide(WideOverride::Always)
+    .with_shared_threshold(shared_floor);
+    let hits = wand
+        .search(&wide_params(10), &NoOpMetricsCollector)
+        .unwrap();
+    assert!(hits.is_empty());
+    assert!(wand.and_window_stats.wide_windows > 0);
+    assert_eq!(wand.and_window_stats.wide_lead_freq_decodes, 0);
+
+    // Case 2: mid-`p == 1` transition with `lead_lo > 0` and positive floor=7.0.
+    // Block 0 of follower 1 has max_freq=10 (`1 + 10 >= 7`, no prune) and
+    // produces hits (`out > 0` holding raw offsets); block 1 has max_freq=3
+    // (`1 + 3 < 7`, triggers lazy decode + resolves `0..out`); block 2 has
+    // max_freq=8 (no prune, writes decoded frequencies directly).
+    let num_docs = 2_048usize;
+    let docs = unit_length_docs(num_docs);
+    let lead = (0..64u32)
+        .map(|i| (i * 16, if i % 4 == 0 { 6 } else { 1 }))
+        .collect::<Vec<_>>();
+    let mut f1 = (16..272u32)
+        .map(|d| (d, if d == 16 { 10 } else { 2 }))
+        .collect::<Vec<_>>();
+    f1.extend((272..528u32).map(|d| (d, if d == 272 { 3 } else { 1 })));
+    f1.extend((528..=1_008u32).map(|d| (d, if d == 528 { 8 } else { 1 })));
+    let build_p1 = move || {
+        vec![
+            wide_clause(0, 1.0, &lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &f1, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let run_p1_seeded = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(7.0_f32.to_bits()));
+        let mut w = Wand::new(Operator::And, build_p1().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(10), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        (
+            rows,
+            w.and_window_stats.wide_windows,
+            w.and_window_stats.wide_lead_freq_decodes,
+        )
+    };
+    let (classic_p1, _, _) = run_p1_seeded(BulkAndMode::Off, WideOverride::Off);
+    let (wide_p1, wins_p1, decodes_p1) = run_p1_seeded(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(wide_p1, classic_p1);
+    assert!(!wide_p1.is_empty());
+    assert_eq!(wins_p1, 1);
+    assert_eq!(decodes_p1, 1);
+
+    // Case 3: mid-`p == 2` split transition (`0..out` + `i..n`) with positive
+    // shared floor=12.0 and non-zero `lead_lo` (f1 starts at doc 16 > lead's
+    // doc 0). Block 0 of f2 has max_freq=11 (`weakest(2) + 11 = 13 > 12`, no
+    // prune, producing `out > 0` raw-offset hits); block 1 has max_freq=5
+    // (`2 + 5 = 7 <= 12` triggers `resolve_lead_freqs_split` across both
+    // non-empty `0..out` and `i..n`, while `prefix_bound(16) + 5 = 21 > 12`
+    // avoids whole-block skipping).
+    let lead3 = (0..96u32)
+        .map(|i| (i * 16, 1 + (i % 7)))
+        .collect::<Vec<_>>();
+    let f1_3 = (16..1_536u32)
+        .map(|d| (d, if d % 256 == 16 { 9 } else { 2 }))
+        .collect::<Vec<_>>();
+    let mut f2_3 = (16..272u32)
+        .map(|d| (d, if d == 16 { 11 } else { 2 }))
+        .collect::<Vec<_>>();
+    f2_3.extend((272..528u32).map(|d| (d, if d == 272 { 5 } else { 4 })));
+    f2_3.extend((528..1_536u32).map(|d| (d, if d == 528 { 8 } else { 2 })));
+    let build_p2 = move || {
+        vec![
+            wide_clause(0, 1.0, &lead3, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &f1_3, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(2, 1.0, &f2_3, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let floor_seed = 12.0_f32.to_bits();
+    let run_with_seed = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(floor_seed));
+        let mut w = Wand::new(Operator::And, build_p2().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(10), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_lead_freq_decodes)
+    };
+    let (classic_rows, _) = run_with_seed(BulkAndMode::Off, WideOverride::Off);
+    let (wide_rows, decodes) = run_with_seed(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(wide_rows, classic_rows);
+    assert!(
+        wide_rows.iter().any(|&(doc, ..)| doc < 272)
+            && wide_rows.iter().any(|&(doc, ..)| doc >= 272),
+        "Case 3 must cover surviving docs from both sides of the split: {wide_rows:?}"
+    );
+    assert_eq!(decodes, 1);
+
+    // Case 4: phrase query with `lead_lo > 0` and mid-`p == 1` borrowed-lead
+    // transition verifies lazy `st.pidx[out]` indexing matches classic.
+    let ph_lead = (0..64u32)
+        .map(|i| {
+            let pos = if i % 4 == 0 {
+                vec![0, 5, 10, 15]
+            } else {
+                vec![0]
+            };
+            (i * 16, pos)
+        })
+        .collect::<Vec<_>>();
+    let mut ph_f1 = (16..272u32)
+        .map(|d| (d, if d == 16 { vec![1, 6, 11, 16] } else { vec![1] }))
+        .collect::<Vec<_>>();
+    ph_f1.extend((272..=1_008u32).map(|d| (d, vec![1])));
+    let build_ph = move || {
+        vec![
+            wide_phrase_clause(0, 1.0, &ph_lead, num_docs),
+            wide_phrase_clause(1, 1.0, &ph_f1, num_docs),
+        ]
+    };
+    let run_ph = |mode, wide| {
+        let floor = Arc::new(AtomicU32::new(3.0_f32.to_bits()));
+        let mut w = Wand::new(Operator::And, build_ph().into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor);
+        let mut rows: Vec<_> = w
+            .search(
+                &wide_params(10).with_phrase_slop(Some(0)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let ph_classic = run_ph(BulkAndMode::Off, WideOverride::Off);
+    let ph_wide = run_ph(BulkAndMode::On, WideOverride::Always);
+    assert_eq!(ph_wide, ph_classic);
+    assert!(!ph_wide.is_empty());
+
+    // Case 5: `wide_gate_inputs` takes the max physical follower cost, not the
+    // sum: 3 distinct 2x followers sum to 6x (>= 4x) but max is 2x (< 4x), so
+    // Auto stays narrow.
+    let small_lead = (0..128u32).map(|i| (i * 8, 1)).collect::<Vec<_>>();
+    let twice_foll = (0..256u32).map(|i| (i * 4, 1)).collect::<Vec<_>>();
+    let build_max = move || {
+        vec![
+            wide_clause(0, 1.0, &small_lead, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(2, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+            wide_clause(3, 1.0, &twice_foll, LEGACY_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let max_run = run_wide_path(
+        &build_max,
+        &docs,
+        &|| UnitScorer,
+        &wide_params(10),
+        BulkAndMode::On,
+        WideOverride::Auto,
+    );
+    assert_eq!(
+        max_run.windows + max_run.fit_windows,
+        0,
+        "sum=6x but max=2x < 4x must keep Auto narrow: {max_run:?}"
+    );
+
+    // Case 6: 9 physical clauses exceed `SmallVec<[_; 8]>` inline capacity for
+    // both `WideState::mult` (len 9) and `WideState::suffix` (len 10), exercise
+    // incremental `weakest` across `p = 1..9` with pruning across 2 wide
+    // windows, and hit every segment boundary fast path (1-doc, mid-slice
+    // `i + 2..n - 1`, remaining-in-block, and final follower block).
+    let nine_lead = (0..256u32)
+        .map(|i| (i * 6, 1 + (i % 4)))
+        .collect::<Vec<_>>();
+    let nine_followers: Vec<Vec<(u32, u32)>> = (1..9usize)
+        .map(|k| {
+            let step = if k == 1 {
+                1u32
+            } else if k == 2 {
+                2
+            } else {
+                3
+            };
+            (0..num_docs as u32)
+                .step_by(step as usize)
+                .map(|d| {
+                    (
+                        d,
+                        if d % 18 == 0 {
+                            5
+                        } else {
+                            1 + ((d + k as u32) % 3)
+                        },
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    let build_nine = move || {
+        let mut clauses = Vec::with_capacity(9);
+        clauses.push(wide_clause(0, 1.0, &nine_lead, LEGACY_BLOCK_SIZE, num_docs));
+        for (idx, pairs) in nine_followers.iter().enumerate() {
+            clauses.push(wide_clause(
+                (idx + 1) as u32,
+                1.0,
+                pairs,
+                LEGACY_BLOCK_SIZE,
+                num_docs,
+            ));
+        }
+        clauses
+    };
+    let nine_run = assert_wide_paths_agree(&build_nine, &docs, &|| UnitScorer, &wide_params(4));
+    assert!(
+        nine_run.windows >= 2,
+        "9-clause test must execute across multiple wide windows: {nine_run:?}"
+    );
 }

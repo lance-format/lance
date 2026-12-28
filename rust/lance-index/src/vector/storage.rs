@@ -88,7 +88,7 @@ use super::pairwise::{
     EncodedPartition, PairwisePartition, PairwiseScorer, PairwiseSpillWriter, list_values,
 };
 use super::quantizer::{Quantizer, QuantizerMetadata};
-use super::{ApproxMode, DISTANCE_TYPE_KEY};
+use super::{ApproxMode, DISTANCE_TYPE_KEY, PART_ID_COLUMN};
 
 pub use crate::vector::bq::resident::{
     ResidentColumnStore, ResidentColumns, ResidentColumnsEntry, ResidentColumnsKey,
@@ -1654,6 +1654,19 @@ pub fn file_identity_column(schema: &lance_core::datatypes::Schema) -> &'static 
     }
 }
 
+/// Drop the legacy `__ivf_part_id` (`UInt32`) column written into v3
+/// `auxiliary.idx` files by pre-0.21 and single-partition 0.23-0.25 builders.
+fn drop_legacy_part_id(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch
+        .column_by_name(PART_ID_COLUMN)
+        .is_some_and(|column| matches!(column.data_type(), arrow_schema::DataType::UInt32))
+    {
+        Ok(batch.drop_column(PART_ID_COLUMN)?)
+    } else {
+        Ok(batch)
+    }
+}
+
 /// `batch` with its identity column renamed to [`ROW_ID`]; `batch` itself when
 /// it already uses that name.
 ///
@@ -2274,12 +2287,28 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         batch_size: u32,
         batch_readahead: u32,
     ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
+        let projection = if self
+            .file_schema
+            .field(PART_ID_COLUMN)
+            .is_some_and(|field| matches!(field.data_type(), arrow_schema::DataType::UInt32))
+        {
+            let columns: Vec<&str> = self
+                .file_schema
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .filter(|name| *name != PART_ID_COLUMN)
+                .collect();
+            self.read_projection(&columns)?.0
+        } else {
+            self.whole_file_projection()
+        };
         self.reader
             .read_stream_projected(
                 ReadBatchParams::Range(range),
                 batch_size,
                 batch_readahead,
-                self.whole_file_projection(),
+                projection,
                 FilterExpression::no_filter(),
             )
             .await
@@ -2672,6 +2701,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
     /// A partition's storage from all of its rows, as [`Self::read_partition_batch`]
     /// returns them.
     async fn storage_from_batch(&self, batch: RecordBatch) -> Result<Q::Storage> {
+        let batch = drop_legacy_part_id(batch)?;
         let (batch, remapper) = self.remap_partition_batch(batch).await?;
         match &self.quantizer {
             Some(quantizer) => Q::Storage::try_from_batch_with_quantizer(
@@ -4192,8 +4222,10 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         if let Some(remapping) = &self.batch_remapper {
             // Tagged asynchronous path.
             lance_index_core::remapping::check_batch_remapping_entry()?;
-            let batch =
-                spawn_prewarm_materialization(move || compact_prewarm_batches(batches)).await?;
+            let batch = spawn_prewarm_materialization(move || {
+                drop_legacy_part_id(compact_prewarm_batches(batches)?)
+            })
+            .await?;
             let row_id_idx = batch.schema().index_of(ROW_ID)?;
             // Row-map IO must finish outside the CPU-only materialization pool.
             let (batch, remapper) =
@@ -4220,7 +4252,7 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         // Legacy synchronous remapping path.
         let frag_reuse_index = self.frag_reuse_index.clone();
         spawn_prewarm_materialization(move || {
-            let batch = compact_prewarm_batches(batches)?;
+            let batch = drop_legacy_part_id(compact_prewarm_batches(batches)?)?;
             match &quantizer {
                 Some(quantizer) => Q::Storage::try_from_batch_with_quantizer(
                     batch,
@@ -4466,6 +4498,139 @@ mod tests {
             assert_eq!(scratch.u32.len(), 3);
             assert_eq!(scratch.u32.capacity(), 3);
         });
+    }
+
+    #[tokio::test]
+    async fn test_ivf_quantization_storage_drops_legacy_part_id() {
+        use super::{
+            DISTANCE_TYPE_KEY, IVF_METADATA_KEY, IvfQuantizationStorage, STORAGE_METADATA_KEY,
+            VectorStore,
+        };
+        use crate::vector::flat::{
+            index::{FlatBinQuantizer, FlatMetadata},
+            storage::FLAT_COLUMN,
+        };
+        use arrow_array::{FixedSizeListArray, UInt8Array, UInt32Array, cast::AsArray};
+        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_core::{ROW_ID, ROW_ID_FIELD, cache::LanceCache};
+        use lance_file::{
+            reader::{FileReader, FileReaderOptions},
+            versions::v2_1,
+            writer::FileWriterOptions,
+        };
+        use lance_io::{
+            scheduler::{ScanScheduler, SchedulerConfig},
+            storage::{Path, Storage},
+            utils::CachedFileSize,
+        };
+        use prost::Message;
+
+        let part_col = crate::vector::PART_ID_COLUMN;
+        let store = Storage::memory();
+        let path = Path::from("legacy-bin-flat.idx");
+        let vecs =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(vec![1, 2, 3, 4]), 2).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ROW_ID_FIELD.as_ref().clone(),
+                Field::new(part_col, DataType::UInt32, true),
+                Field::new(FLAT_COLUMN, vecs.data_type().clone(), true),
+            ])),
+            vec![
+                Arc::new(UInt64Array::from(vec![10u64, 20])),
+                Arc::new(UInt32Array::from(vec![0u32, 0])),
+                Arc::new(vecs),
+            ],
+        )
+        .unwrap();
+
+        let schema = lance_core::datatypes::Schema::try_from(batch.schema().as_ref()).unwrap();
+        let mut w = v2_1::create_writer(
+            store.create(&path).await.unwrap(),
+            schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        w.add_schema_metadata(
+            DISTANCE_TYPE_KEY,
+            lance_linalg::distance::DistanceType::Hamming.to_string(),
+        );
+        let meta = serde_json::to_string(&FlatMetadata { dim: 16 }).unwrap();
+        w.add_schema_metadata(
+            STORAGE_METADATA_KEY,
+            serde_json::to_string(&[meta]).unwrap(),
+        );
+        let ivf = crate::pb::Ivf {
+            lengths: vec![2],
+            offsets: vec![0],
+            ..Default::default()
+        };
+        let pos = w
+            .add_global_buffer(ivf.encode_to_vec().into())
+            .await
+            .unwrap();
+        w.add_schema_metadata(IVF_METADATA_KEY, pos.to_string());
+        w.write_batch(&batch).await.unwrap();
+        w.finish().await.unwrap();
+
+        let sched = ScanScheduler::new(
+            Arc::new(store.clone()),
+            SchedulerConfig::max_bandwidth(&store),
+        );
+        let file = sched
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let storage = IvfQuantizationStorage::<FlatBinQuantizer>::try_new(reader, None)
+            .await
+            .unwrap();
+
+        let check = |out: &RecordBatch| {
+            assert_eq!(out.num_columns(), 2);
+            assert!(out.column_by_name(part_col).is_none());
+            assert_eq!(
+                out[ROW_ID]
+                    .as_primitive::<arrow_array::types::UInt64Type>()
+                    .values(),
+                &[10, 20]
+            );
+            assert_eq!(
+                out[FLAT_COLUMN]
+                    .as_fixed_size_list()
+                    .values()
+                    .as_primitive::<arrow_array::types::UInt8Type>()
+                    .values(),
+                &[1, 2, 3, 4]
+            );
+        };
+
+        let loaded = storage.load_partition(0, None).await.unwrap();
+        check(&loaded.to_batches().unwrap().next().unwrap());
+        let streamed: Vec<RecordBatch> = storage
+            .read_range_stream(0..2, 8, 1)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(streamed.len(), 1);
+        check(&streamed[0]);
+        let prewarmed = storage
+            .materialize_partition_for_prewarm(vec![batch])
+            .await
+            .unwrap();
+        check(&prewarmed.to_batches().unwrap().next().unwrap());
     }
 
     /// Each quantizer storage applies the row-id remapper itself while it

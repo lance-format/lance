@@ -362,9 +362,8 @@ impl Default for TableSession {
                 CacheMetricsKind::Index,
             ),
             LanceCache::with_backend_and_metrics_kind(
-                Arc::new(QuickCacheBackend::with_shard_policy(
+                Arc::new(QuickCacheBackend::with_shared_capacity(
                     DEFAULT_METADATA_CACHE_SIZE,
-                    QuickCacheShardPolicy::Recommended,
                 )),
                 CacheMetricsKind::Metadata,
             ),

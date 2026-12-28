@@ -189,7 +189,7 @@ pub(super) async fn collect_blob_files_v1(
     }
     let positions = descriptions.column(0).as_primitive::<UInt64Type>();
     let sizes = descriptions.column(1).as_primitive::<UInt64Type>();
-    let mut source_cache = HashMap::<BlobSourceKey, Arc<BlobSource>>::new();
+    let mut locator = BlobLocator::new(view, blob_field_id);
     let mut files = Vec::with_capacity(row_addrs.len());
     for selection_index in 0..row_addrs.len() {
         if descriptions.is_null(selection_index)
@@ -211,29 +211,13 @@ pub(super) async fn collect_blob_files_v1(
 
         let row_addr = row_addrs.value(selection_index);
         let frag_id = RowAddress::from(row_addr).fragment_id();
-        let frag = view.find_fragment(u64::from(frag_id)).ok_or_else(|| {
-            Error::invalid_input(format!(
+        if view.find_fragment(u64::from(frag_id)).is_none() {
+            return Err(Error::invalid_input(format!(
                 "Blob row address {} references missing fragment {}",
                 row_addr, frag_id
-            ))
-        })?;
-        let data_file = frag.data_file_for_field(blob_field_id).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Blob field {} has no data file in fragment {} for row address {}",
-                blob_field_id, frag_id, row_addr
-            ))
-        })?;
-        let (store, data_file_path) = view.resolve_data_file_location(data_file).await?;
-        files.push(Some(
-            BlobFile::with_source(
-                shared_blob_source(&mut source_cache, store, &data_file_path),
-                position,
-                size,
-                BlobKind::Inline,
-                None,
-            )
-            .with_base_id(data_file.base_id),
-        ));
+            )));
+        }
+        files.push(Some(locator.locate_inline(row_addr, position, size).await?));
     }
     Ok(files)
 }

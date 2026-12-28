@@ -401,6 +401,33 @@ enum UploadState {
     Done(WriteResult),
 }
 
+/// Owns the upload until completion or the explicit error-path abort finishes.
+struct PendingMultipartCompletion {
+    upload: Option<Box<dyn MultipartUpload>>,
+    path: Arc<Path>,
+}
+
+impl Drop for PendingMultipartCompletion {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.upload.take()
+            && let Ok(handle) = Handle::try_current()
+        {
+            let path = self.path.clone();
+            handle.spawn(async move {
+                if let Err(error) = upload.abort().await
+                    && !matches!(error, StorageError::NotFound { .. })
+                {
+                    tracing::warn!(
+                        path = %path,
+                        error = %error,
+                        "Failed to abort multipart upload after cancelled completion"
+                    );
+                }
+            });
+        }
+    }
+}
+
 /// Methods for state transitions.
 impl UploadState {
     fn started_to_putting_single(
@@ -455,19 +482,31 @@ impl UploadState {
         let this = std::mem::replace(self, Self::Done(WriteResult::default()));
         *self = match this {
             Self::InProgress {
-                mut upload,
+                upload,
                 futures,
                 part_idx,
             } => {
                 debug_assert!(futures.is_empty());
                 tracing::Span::current().record("part_count", part_idx as u64);
                 let started_at = Instant::now();
+                let completion = PendingMultipartCompletion {
+                    upload: Some(upload),
+                    path: path.clone(),
+                };
                 let fut = async move {
-                    let res = match diagnostics
+                    let mut completion = completion;
+                    let upload = completion
+                        .upload
+                        .as_mut()
+                        .expect("pending multipart upload");
+                    let result = match diagnostics
                         .run(CopyOperation::CompleteMultipart, upload.complete())
                         .await
                     {
-                        Ok(result) => result,
+                        Ok(result) => Ok(WriteResult {
+                            size: 0, // This will be set properly later.
+                            e_tag: result.e_tag,
+                        }),
                         Err(source) => {
                             let elapsed = started_at.elapsed();
                             if let Err(error) = upload.abort().await {
@@ -477,7 +516,7 @@ impl UploadState {
                                     "Failed to abort multipart upload after completion error"
                                 );
                             }
-                            return Err(UploadFailure::new(
+                            Err(UploadFailure::new(
                                 format!(
                                     "completing multipart upload of {path} failed after {:?} \
                                  ({part_idx} parts, {bytes_written} bytes, {})",
@@ -485,13 +524,11 @@ impl UploadState {
                                     upload_settings()
                                 ),
                                 source,
-                            ));
+                            ))
                         }
                     };
-                    Ok(WriteResult {
-                        size: 0, // This will be set properly later.
-                        e_tag: res.e_tag,
-                    })
+                    drop(completion.upload.take());
+                    result
                 };
                 Self::Completing(Box::pin(fut))
             }
@@ -522,17 +559,22 @@ fn effective_upload_parallelism(
     configured.min(in_flight)
 }
 
+/// Upload parallelism used by ObjectWriter and callers admitting its buffers.
+#[doc(hidden)]
+pub fn resolved_upload_parallelism() -> usize {
+    effective_upload_parallelism(
+        max_upload_parallelism(),
+        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        initial_upload_size(),
+    )
+}
+
 impl ObjectWriter {
     /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
     /// an upload buffer or issuing any requests.
     pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
-        let parallelism = effective_upload_parallelism(
-            max_upload_parallelism(),
-            std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
-            lance_core::memory::cgroup_memory_limit_bytes(),
-            initial_upload_size(),
-        );
-        Self::with_upload_parallelism(storage, path, parallelism)
+        Self::with_upload_parallelism(storage, path, resolved_upload_parallelism())
     }
 
     fn with_upload_parallelism(

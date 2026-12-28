@@ -46,7 +46,9 @@ use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
 use super::adaptive_probe::interpolate_budget;
-use super::{AnnIndexMetrics, KNN_INDEX_SCHEMA, ResultRestriction, SegmentFilter};
+use super::{
+    AnnIndexMetrics, KNN_INDEX_SCHEMA, ResultRestriction, SegmentFilter, translate_top_k_to_row_ids,
+};
 use crate::dataset::Dataset;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
@@ -54,8 +56,6 @@ use crate::index::vector::ivf::IVFIndex;
 use crate::index::vector::ivf::search_memory::{PartitionReservation, with_partition_holder};
 use crate::index::vector::ivf::v2::GLOBAL_TOPK_CHUNK_BYTES;
 use crate::index::vector::vector_segments_are_address_domain;
-use crate::index::vector::vector_segments_row_addr_to_row_id;
-use crate::io::exec::knn::translate_hits_to_row_ids;
 use crate::io::exec::utils::{PreFilterMasks, PreFilterSource, build_prefilter};
 use crate::{Error, Result};
 
@@ -164,7 +164,8 @@ impl WarpParams {
 /// Each segment is probed with its own `nprobe` partitions, as IVF search
 /// treats delta segments. `m_i` instead walks the partitions of all segments
 /// together, because it estimates the `imputation_rank`-th most similar token
-/// in the whole indexed corpus.
+/// in the whole indexed corpus. A zero query token probes no partition and has
+/// an `m_i` of 0.
 ///
 /// Only centroids and partition sizes are read; they live in the IVF model
 /// loaded (and cached) when a segment is opened, so no partition data is
@@ -314,6 +315,9 @@ pub async fn warp_select(
         let nprobes = nprobes.clone();
         let offsets = offsets.clone();
         spawn_cpu(move || {
+            // A zero vector is equally similar (0) to every document, but the partition
+            // distances do not say so. It probes nothing, and 0 is imputed for it.
+            let is_zero = dot_f32(&token, &token) == 0.0;
             let similarities = centroids
                 .iter()
                 .map(|centroids| centroid_similarities(&token, centroids))
@@ -323,12 +327,15 @@ pub async fn warp_select(
                 .zip(norms.iter())
                 .zip(nprobes.iter())
                 .map(|((similarities, norms), &nprobe)| {
+                    let nprobe = if is_zero { 0 } else { nprobe };
                     probe_nearest_partitions(similarities, norms, nprobe)
                 })
                 .collect::<Vec<_>>();
             let all = similarities.concat();
             // An explicit `t'` is used as given, and so is a default of 0.
-            let missing = if explicit_rank || imputation_rank == 0 {
+            let missing = if is_zero {
+                0.0
+            } else if explicit_rank || imputation_rank == 0 {
                 missing_similarity(&all, &partition_sizes, imputation_rank)?
             } else {
                 unprobed_missing_similarity(
@@ -1162,12 +1169,8 @@ impl ExecutionPlan for WarpExec {
                     Arc::new(UInt64Array::from(row_ids)),
                 ],
             )?;
-            // WARP scores every segment into one merged top-k, so the hits are
-            // translated once here rather than per segment.
-            let batch = match vector_segments_row_addr_to_row_id(&dataset, &indices).await? {
-                Some(lookup) => translate_hits_to_row_ids(batch, lookup.as_ref())?,
-                None => batch,
-            };
+            let batch =
+                translate_top_k_to_row_ids(&dataset, &indices, address_domain, batch).await?;
             metrics.baseline_metrics.record_output(batch.num_rows());
             metrics.baseline_metrics.done();
             Result::Ok(batch)
@@ -1757,6 +1760,54 @@ mod tests {
             let num_scored = token_strides.iter().map(|s| s.row_ids.len()).sum::<usize>();
             let mean_error = total_error / num_scored as f32;
             assert!(mean_error <= max_mean_error, "mean error {mean_error}");
+        }
+    }
+
+    /// A zero query vector has no direction, so it must not decide which rows match.
+    #[rstest]
+    #[case::ivf_flat(VectorIndexParams::ivf_flat(4, DistanceType::Cosine))]
+    #[case::ivf_pq(VectorIndexParams::ivf_pq(4, 8, 4, DistanceType::Cosine, 50))]
+    #[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+        DistanceType::Cosine,
+        ivf(4),
+        SQBuildParams::default()
+    ))]
+    #[case::ivf_rq(VectorIndexParams::ivf_rq(4, 4, DistanceType::Cosine))]
+    #[tokio::test]
+    async fn test_warp_ignores_zero_query_vectors(#[case] params: VectorIndexParams) {
+        let mut rng = StdRng::seed_from_u64(42);
+        let (dataset, _) = two_segment_dataset(&params, &mut rng).await;
+        let search = async |vectors: &[[f32; DIM]], nprobes: usize| {
+            let values = Float32Array::from(vectors.concat());
+            let query = FixedSizeListArray::try_new_from_values(values, DIM as i32).unwrap();
+            let mut scanner = dataset.scan();
+            scanner.nearest("vector", &query, 10).unwrap();
+            scanner.nprobes(nprobes).with_row_id();
+            let plan = scanner.explain_plan(false).await.unwrap();
+            assert!(plan.contains("Warp:"), "{plan}");
+            let batch = scanner.try_into_batch().await.unwrap();
+            let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            let distances = batch[DIST_COL].as_primitive::<Float32Type>();
+            (row_ids.values().to_vec(), distances.values().to_vec())
+        };
+
+        let zero = [0.0; DIM];
+        let [a, b]: [[f32; DIM]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.random_range(-1.0..1.0)));
+        for nprobes in [2, 4] {
+            assert_eq!(search(&[zero], nprobes).await, (vec![], vec![]));
+            assert_eq!(search(&[zero, zero], nprobes).await, (vec![], vec![]));
+
+            let (expected, distances) = search(&[a, b], nprobes).await;
+            assert_eq!(expected.len(), 10);
+            for padded in [[a, b, zero], [zero, a, b], [a, zero, b]] {
+                let (row_ids, padded_distances) = search(&padded, nprobes).await;
+                assert_eq!(row_ids, expected);
+                // A zero vector is at distance 1 from every row.
+                for (padded, distance) in padded_distances.iter().zip(&distances) {
+                    assert!((padded - distance - 1.0).abs() < 1e-5);
+                }
+            }
         }
     }
 

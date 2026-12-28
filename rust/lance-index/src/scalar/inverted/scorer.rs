@@ -238,6 +238,7 @@ impl Scorer for MemBM25Scorer {
 
 pub struct IndexBM25Scorer<'a> {
     partitions: Vec<&'a InvertedPartition>,
+    v2_metadata: Vec<Option<std::sync::Arc<super::index::LoadedPostingMetadata>>>,
     num_docs: usize,
     avg_doc_length: f32,
 }
@@ -247,6 +248,10 @@ impl<'a> IndexBM25Scorer<'a> {
     /// before entering the CPU-only WAND executor.
     pub fn new(partitions: impl Iterator<Item = &'a InvertedPartition>) -> Self {
         let partitions = partitions.collect::<Vec<_>>();
+        let v2_metadata = partitions
+            .iter()
+            .map(|partition| partition.inverted_list.loaded_v2_metadata())
+            .collect::<Vec<_>>();
         let stats = partitions
             .iter()
             .map(|partition| {
@@ -260,6 +265,7 @@ impl<'a> IndexBM25Scorer<'a> {
         let avgdl = total_tokens as f32 / num_docs as f32;
         Self {
             partitions,
+            v2_metadata,
             num_docs,
             avg_doc_length: avgdl,
         }
@@ -268,9 +274,17 @@ impl<'a> IndexBM25Scorer<'a> {
     pub fn num_docs_containing_token(&self, token: &str) -> usize {
         self.partitions
             .iter()
-            .map(|part| {
+            .zip(self.v2_metadata.iter())
+            .map(|(part, pinned_v2)| {
                 if let Some(token_id) = part.tokens.get(token) {
-                    part.inverted_list.posting_len(token_id)
+                    if let Some(len) = part
+                        .inverted_list
+                        .posting_len_with_v2_metadata(token_id, pinned_v2.as_deref())
+                    {
+                        len
+                    } else {
+                        part.inverted_list.posting_len(token_id)
+                    }
                 } else {
                     0
                 }

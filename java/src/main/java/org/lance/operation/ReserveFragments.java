@@ -51,6 +51,11 @@ public class ReserveFragments implements Operation {
     return numFragments == that.numFragments;
   }
 
+  @Override
+  public int hashCode() {
+    return Integer.hashCode(numFragments);
+  }
+
   public static Builder builder() {
     return new Builder();
   }

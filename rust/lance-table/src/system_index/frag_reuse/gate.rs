@@ -63,6 +63,33 @@ pub fn classify(
     frag_reuse: &FragReuseUpdate,
     migration_next_row_id: Option<u64>,
 ) -> Result<Admission> {
+    let uses_tagged_fri_flag = current_manifest.is_some_and(|manifest| {
+        uses_tagged_fri(
+            manifest,
+            current_indices
+                .iter()
+                .find(|index| index.name == FRAG_REUSE_INDEX_NAME),
+        )
+    });
+    classify_with_tagged_fri_flag(
+        operation,
+        uses_tagged_fri_flag,
+        current_indices,
+        frag_reuse,
+        migration_next_row_id,
+    )
+}
+
+/// Manifest-free version of [`classify`] for pure logical operation
+/// preparation that receives only the parent header's tagged-FRI flag bit
+/// (`manifest.reader_feature_flags & FLAG_FRAGMENT_REUSE_INDEX != 0`).
+pub(crate) fn classify_with_tagged_fri_flag(
+    operation: &Operation,
+    uses_tagged_fri_flag: bool,
+    current_indices: &[IndexMetadata],
+    frag_reuse: &FragReuseUpdate,
+    migration_next_row_id: Option<u64>,
+) -> Result<Admission> {
     if matches!(operation, Operation::CompositeOperation(_)) {
         return Ok(Admission::AppliesActions);
     }
@@ -164,16 +191,7 @@ pub fn classify(
         // replacement; the commit path converts a stale v0 intent into
         // transitions before this point (`finish_rewrite`), so only a
         // writer that skipped that conversion arrives here.
-        if replaces_entry
-            && current_manifest.is_some_and(|manifest| {
-                uses_tagged_fri(
-                    manifest,
-                    current_indices
-                        .iter()
-                        .find(|index| index.name == FRAG_REUSE_INDEX_NAME),
-                )
-            })
-        {
+        if replaces_entry && uses_tagged_fri_flag {
             return Err(Error::invalid_input(
                 "a v0 fragment reuse snapshot cannot be published onto a table using \
                  the tagged fragment reuse format: the sticky feature flag makes the \

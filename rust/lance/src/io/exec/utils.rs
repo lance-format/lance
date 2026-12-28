@@ -1108,7 +1108,7 @@ impl SelectionVectorToPrefilter {
             MaskDomain::RowId
                 if !self.is_union
                     && result.upper.allow_list().is_some()
-                    && covered != *self.dataset.table_state.fragment_bitmap =>
+                    && covered != **self.dataset.fragment_bitmap() =>
             {
                 let selection =
                     PrefilterUnionExec::selection(self.dataset, covered, MaskDomain::RowId).await?;

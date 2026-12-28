@@ -753,3 +753,103 @@ fn test_search_after_boosted_collector_peak_bounded_and_exact(#[case] boost: f32
     assert_eq!(collected, oracle);
     Ok(())
 }
+
+#[rstest]
+#[case::or_1term(Operator::Or, 1)]
+#[case::or_2term(Operator::Or, 2)]
+#[case::and_2term(Operator::And, 2)]
+fn test_with_search_after_monotonic_exclusive_prunes_early_while_inclusive_preserves_ties(
+    #[case] operator: Operator,
+    #[case] num_terms: usize,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NUM_DOCS: usize = 2_560;
+    const LIMIT: usize = 10;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let doc_lengths = vec![5u32; NUM_DOCS];
+    let posting = generate_impact_posting_list_with_freqs(doc_ids, freqs, doc_lengths);
+
+    let make_postings = || {
+        (0..num_terms)
+            .map(|t| {
+                PostingIterator::with_query_weight(
+                    format!("term_{t}"),
+                    t as u32,
+                    t as u32,
+                    1.0,
+                    posting.clone(),
+                    NUM_DOCS,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Monotonic partition: `monotonic_local_rank_key = true` enables
+    //    `CompetitiveFloorMode::Exclusive`, proving WAND actually prunes the
+    //    remaining blocks of identical-score ties instead of scoring all 2,560 docs.
+    let mut mono_docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        mono_docs.append(1000 + i as u64, 5);
+    }
+    let mono_calls = AtomicUsize::new(0);
+    let mono_resolver = |key: u64| {
+        mono_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let params = FtsSearchParams::new().with_limit(Some(LIMIT));
+    let mut wand = Wand::new(
+        operator,
+        make_postings().into_iter(),
+        &mono_docs,
+        UnitScorer,
+    )
+    .with_search_after_monotonic(
+        SearchAfterConfig {
+            after: None,
+            resolve_row_addr: &mono_resolver,
+            boost: 1.0,
+        },
+        true,
+    );
+    let hits = wand.search(&params, &NoOpMetricsCollector)?;
+    let mut got: Vec<u64> = hits.iter().map(|h| h.document).collect();
+    got.sort_unstable();
+    assert_eq!(got, (1000u64..1000 + LIMIT as u64).collect::<Vec<_>>());
+    let scored_monotonic = mono_calls.load(Ordering::Relaxed);
+    assert!(
+        scored_monotonic < NUM_DOCS / 4,
+        "expected Exclusive monotonic WAND to prune tied blocks early (scored {scored_monotonic} of {NUM_DOCS})"
+    );
+
+    // 2. Non-monotonic (reversed) partition: `monotonic_local_rank_key = false`
+    //    keeps `CompetitiveFloorMode::Inclusive` so late-arriving lower addresses
+    //    are never pruned prematurely.
+    let mut rev_docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        rev_docs.append((NUM_DOCS - i) as u64, 5);
+    }
+    let rev_calls = AtomicUsize::new(0);
+    let rev_resolver = |key: u64| {
+        rev_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let mut wand_rev = Wand::new(operator, make_postings().into_iter(), &rev_docs, UnitScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: None,
+                resolve_row_addr: &rev_resolver,
+                boost: 1.0,
+            },
+            false,
+        );
+    let rev_hits = wand_rev.search(&params, &NoOpMetricsCollector)?;
+    let mut got_rev: Vec<u64> = rev_hits.iter().map(|h| h.document).collect();
+    got_rev.sort_unstable();
+    assert_eq!(got_rev, (1u64..=LIMIT as u64).collect::<Vec<_>>());
+    assert_eq!(rev_calls.load(Ordering::Relaxed), NUM_DOCS);
+
+    Ok(())
+}

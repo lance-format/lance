@@ -188,14 +188,19 @@ impl IndexVisibility {
 
     /// Load only the chosen scalar segments, and avoid metadata loading entirely
     /// when none of the requested fragments carries overlays.
-    pub(crate) async fn for_scalar_indices(
+    pub(crate) async fn for_scalar_indices<'a>(
         dataset: Arc<Dataset>,
         indices: &[(&str, &str)],
-        fragments: &[Fragment],
+        fragments: impl IntoIterator<Item = &'a Fragment> + Clone,
         segment_uuids: Option<&HashSet<Uuid>>,
     ) -> Result<Self> {
-        let overlaid = overlaid_fragments(fragments);
         let mut plan = Self::from_physical_rows(dataset, HashMap::new());
+        let overlaid: HashMap<u32, &Fragment> = fragments
+            .clone()
+            .into_iter()
+            .filter(|fragment| !fragment.overlays.is_empty())
+            .map(|fragment| (fragment.id as u32, fragment))
+            .collect();
         if overlaid.is_empty() {
             return Ok(plan);
         }
@@ -203,7 +208,7 @@ impl IndexVisibility {
         // leaf to cover a fragment. Anything else is already read in full by
         // their fallback, and must not also receive stale-row replay.
         let mut covered: RoaringBitmap = fragments
-            .iter()
+            .into_iter()
             .map(|fragment| fragment.id as u32)
             .collect();
         for &(column, name) in indices {

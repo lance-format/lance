@@ -33,63 +33,51 @@ use super::{NormKCache, Wand};
 /// `BlockMaxConjunctionBulkScorer`, so a very sparse lead block is split.
 pub(super) const WIDE_MAX_SPAN: u64 = 1 << 16;
 
-/// Follower densities at which a conjunction opens wide windows. They are
-/// tuned with benchmarks, not derived, so a change needs a benchmark rerun.
-const WIDE_GATE_K: u64 = 8;
-const WIDE_GATE_K_WIDE: u64 = 13;
+/// Minimum densest-follower to lead posting ratio for `Auto` to open wide
+/// windows. Because every compressed posting list uses the same block size, the
+/// densest physical follower crosses roughly `max_follower_cost / lead_cost`
+/// blocks per lead block regardless of block size. Once that ratio reaches 4,
+/// wide windows amortize their setup over skipped narrow windows while keeping
+/// balanced queries (where narrow synchronized leapfrog wins) on the narrow
+/// path.
+const WIDE_AUTO_MIN_RATIO: u64 = 4;
 
-/// Whether a conjunction opens wide windows. Narrow windows end at follower
-/// block ends, so one lead block is cut into about `followers_cost /
-/// lead_cost` of them; the wide window pays off once that reaches
-/// `block_size / K`. A narrow window decodes a block per clause, so four or
-/// more clauses open wide windows at a lower follower density.
-pub(super) fn wide_gate(
-    lead_cost: u64,
-    followers_cost: u64,
-    block_size: u64,
-    num_clauses: usize,
-) -> bool {
-    let k = if num_clauses >= 4 {
-        WIDE_GATE_K_WIDE
-    } else {
-        WIDE_GATE_K
-    };
-    followers_cost.saturating_mul(k) >= block_size.saturating_mul(lead_cost)
+/// Whether the densest physical follower is dense enough relative to the lead
+/// for wide windows to pay off.
+pub(super) fn wide_gate(lead_cost: u64, max_follower_cost: u64) -> bool {
+    lead_cost > 0 && max_follower_cost / WIDE_AUTO_MIN_RATIO >= lead_cost
 }
 
-/// Auto also requires enough physical follower postings to cover about two
-/// follower blocks in each estimated [`WIDE_MAX_SPAN`] window.
+/// Auto also requires the densest physical follower to cover at least two
+/// follower blocks per estimated [`WIDE_MAX_SPAN`] window so very sparse
+/// `<1ms` queries do not pay `WideState` setup to span ~1 follower block.
 ///
-/// The span count is `min(lead_cost, ceil(num_docs / WIDE_MAX_SPAN))`. That
-/// estimate assumes postings are spread uniformly over the partition document
-/// count. It does not scan posting blocks and does not read visibility or
-/// filter counts. Clustered postings, deletions, and an early Top-K stop can
-/// make the real number of wide-window spans differ from this estimate.
-/// Equality still opens Auto: `followers_cost >= 2 * spans * block_size`.
+/// This estimate assumes postings are spread uniformly over `num_docs` and does
+/// not read visibility or filter counts.
 pub(super) fn wide_span_gate(
     lead_cost: u64,
-    followers_cost: u64,
+    max_follower_cost: u64,
     block_size: u64,
     num_docs: u64,
 ) -> bool {
     let spans = lead_cost.min(num_docs.div_ceil(WIDE_MAX_SPAN));
-    followers_cost >= 2u64.saturating_mul(spans).saturating_mul(block_size)
+    max_follower_cost >= 2u64.saturating_mul(spans).saturating_mul(block_size)
 }
 
 /// Auto opens wide windows only when both [`wide_gate`] and [`wide_span_gate`]
 /// pass. Always and Off stay outside this check.
 pub(super) fn wide_auto_gate(
     lead_cost: u64,
-    followers_cost: u64,
+    max_follower_cost: u64,
     block_size: u64,
-    num_clauses: usize,
     num_docs: u64,
 ) -> bool {
-    wide_gate(lead_cost, followers_cost, block_size, num_clauses)
-        && wide_span_gate(lead_cost, followers_cost, block_size, num_docs)
+    wide_gate(lead_cost, max_follower_cost)
+        && wide_span_gate(lead_cost, max_follower_cost, block_size, num_docs)
 }
 
-/// Lead cost, follower cost, block size and clause count fed to [`wide_gate`].
+/// Lead cost, densest physical follower cost, and block size fed to
+/// [`wide_auto_gate`].
 ///
 /// Shared posting sources contribute one physical representative. Scoring
 /// still walks every logical clause. Without reuse the inputs are the
@@ -97,7 +85,7 @@ pub(super) fn wide_auto_gate(
 pub(super) fn wide_gate_inputs(
     lead: &[Box<super::posting::PostingIterator>],
     reuse: Option<&PostingReuse>,
-) -> (u64, u64, u64, usize) {
+) -> (u64, u64, u64) {
     let block_size = lead
         .iter()
         .map(|posting| match &posting.list {
@@ -106,21 +94,19 @@ pub(super) fn wide_gate_inputs(
         })
         .max()
         .unwrap_or(MAX_POSTING_BLOCK_SIZE) as u64;
-    if let Some(reuse) = reuse {
-        let physical = reuse.physical_count();
-        let followers_cost = (1..physical)
+    let max_follower_cost = if let Some(reuse) = reuse {
+        (1..reuse.physical_count())
             .map(|index| lead[reuse.physical_rep(index)].cost() as u64)
-            .sum();
-        (lead[0].cost() as u64, followers_cost, block_size, physical)
+            .max()
+            .unwrap_or(0)
     } else {
-        let followers_cost = lead[1..].iter().map(|posting| posting.cost() as u64).sum();
-        (
-            lead[0].cost() as u64,
-            followers_cost,
-            block_size,
-            lead.len(),
-        )
-    }
+        lead[1..]
+            .iter()
+            .map(|posting| posting.cost() as u64)
+            .max()
+            .unwrap_or(0)
+    };
+    (lead[0].cost() as u64, max_follower_cost, block_size)
 }
 
 const NO_POSITION_HINT: u64 = u64::MAX;
@@ -178,8 +164,14 @@ pub(super) struct WideState {
     seeks: Vec<Option<PackedDeltaSeek>>,
     // Per physical follower: the (block, position) where its next probe starts.
     fcur: SmallVec<[(usize, usize); 8]>,
-    // Per physical group `frequency_bound_lut` scaled by group multiplicity,
-    // built once a floor exists.
+    // Number of logical clauses sharing each physical group (`0..num_phys`).
+    mult: SmallVec<[u32; 8]>,
+    // Per-window conservative suffix upper bounds (`0..=num_phys`), reused
+    // across windows so 8+ physical clauses do not heap-allocate per window.
+    suffix: SmallVec<[f64; 8]>,
+    // Per physical group `0..(num_phys - 1)` `frequency_bound_lut` scaled by
+    // group multiplicity, built once a floor exists. The last physical group
+    // (`num_phys - 1`) is never queried as a prefix column `q < p`.
     lut: Vec<f64>,
     // Whether physical group 0's `lut` is non-decreasing across buckets,
     // enabling a single integer `min_freq` cutoff on the first follower.
@@ -189,16 +181,35 @@ pub(super) struct WideState {
 }
 
 impl WideState {
-    pub(super) fn new(num_phys: usize, num_lists: usize, phrase: bool) -> Self {
+    pub(super) fn new(
+        num_lists: usize,
+        num_phys: usize,
+        phrase: bool,
+        reuse: Option<&PostingReuse>,
+    ) -> Self {
         let cap = MAX_POSTING_BLOCK_SIZE;
         let phrase_rows = if phrase { cap * num_phys } else { 0 };
+        let mut mult = SmallVec::<[u32; 8]>::new();
+        mult.resize(num_phys, 0);
+        if let Some(reuse) = reuse {
+            for c in 0..num_lists {
+                mult[reuse.physical_of(c)] += 1;
+            }
+        } else {
+            mult.fill(1);
+        }
         Self {
-            docs: Vec::with_capacity(cap),
+            docs: vec![0; cap],
             freq: vec![0; cap * num_phys],
             pidx: vec![0; phrase_rows],
-            phint: vec![NO_POSITION_HINT; phrase_rows],
-            seeks: vec![None; if phrase { num_lists } else { 0 }],
+            // Allocated lazily on the first unpruned (`hints == true`) phrase
+            // window with `(num_phys - 1) * cap` entries (physical followers
+            // `1..num_phys` only; column 0 never stores a hint).
+            phint: Vec::new(),
+            seeks: Vec::new(),
             fcur: std::iter::repeat_n((usize::MAX, 0), num_phys).collect(),
+            mult,
+            suffix: SmallVec::new(),
             lut: Vec::new(),
             lead_lut_monotone: false,
             lens: Vec::with_capacity(cap),
@@ -228,21 +239,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     ) -> Result<(u64, bool)> {
         let num_lists = self.lead.len();
         let num_phys = reuse.map_or(num_lists, PostingReuse::physical_count);
+        debug_assert!(num_phys >= 2);
         let cap = MAX_POSTING_BLOCK_SIZE;
         let factor = score_sum_upper_bound_factor(num_lists);
         let mode = self.floor_mode;
         let target32 = target as u32;
         let wide_end32 = u32::try_from(wide_end).unwrap_or(u32::MAX);
         let phrase = params.phrase_slop.is_some();
-        let mut mult = SmallVec::<[u32; 8]>::new();
-        mult.resize(num_phys, 0);
-        if let Some(reuse) = reuse {
-            for c in 0..num_lists {
-                mult[reuse.physical_of(c)] += 1;
-            }
-        } else {
-            mult.fill(1);
-        }
 
         // A narrow window may have moved a follower's block cursor past the wide
         // cursor; then the block cursor is the better start. Both only move
@@ -256,9 +259,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         // (a) The lead's documents in the window are the candidates. Without
-        // one, block metadata alone gives the next target.
-        let lead_lo;
-        {
+        // one, block metadata alone gives the next target. Borrow the decoded
+        // lead slice directly during `p == 1` instead of copying all `n` rows
+        // into `st.docs`, `st.freq`, and `st.pidx` up front.
+        let (lead_lo, mut n, lead_shift) = {
             let posting = &self.lead[0];
             let PostingList::Compressed(ref list) = posting.list else {
                 unreachable!("bulk AND requires compressed postings");
@@ -267,8 +271,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // pointer addresses this iterator's live decoded lead block.
             let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
             let docs = state.doc_ids.as_slice();
-            let lo = docs.partition_point(|&doc| doc < target32);
-            let hi = lo + docs[lo..].partition_point(|&doc| doc <= wide_end32);
+            let lo = if docs.first().is_none_or(|&doc| doc >= target32) {
+                0
+            } else {
+                docs.partition_point(|&doc| doc < target32)
+            };
+            let hi = if lo == docs.len() || docs[docs.len() - 1] <= wide_end32 {
+                docs.len()
+            } else {
+                lo + docs[lo..].partition_point(|&doc| doc <= wide_end32)
+            };
             if lo == hi {
                 if hi < docs.len() {
                     return Ok((u64::from(docs[hi]), false));
@@ -278,18 +290,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 return Ok((0, true));
             }
-            st.docs.clear();
-            st.docs.extend_from_slice(&docs[lo..hi]);
-            debug_assert!(st.docs.len() <= cap);
-            if phrase {
-                let shift = list.block_shift();
-                for (i, slot) in st.pidx[..st.docs.len()].iter_mut().enumerate() {
-                    *slot = u32::try_from((lead_block << shift) | (lo + i)).unwrap_or(u32::MAX);
-                }
-            }
-            lead_lo = lo;
-        }
-        let mut n = st.docs.len();
+            debug_assert!(hi - lo <= cap);
+            (lo, hi - lo, list.block_shift())
+        };
 
         // (b) Pruning uses the floor the narrow path uses and, like it, waits
         // for a positive floor. A window whose lead block bound (including any
@@ -297,10 +300,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // retires before any frequency is decoded.
         let floor = self.threshold;
         let mut prunable = floor > 0.0;
-        let mut suffix = SmallVec::<[f64; 8]>::new();
         let mut prefix_bound = 0.0_f64;
         if prunable {
-            suffix.resize(num_phys + 1, 0.0);
+            st.suffix.resize(num_phys + 1, 0.0);
+            st.suffix[num_phys] = 0.0;
             for p in (0..num_phys).rev() {
                 let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
                 let posting = &self.lead[rep];
@@ -313,24 +316,26 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     prunable = false;
                     break;
                 }
-                // `mult[p] <= SHARED_AND_MAX_LOGICAL_CLAUSES (16)`, so scaling
-                // an `f32` bound in `f64` is exact (24 + 5 <= 53 mantissa bits).
-                let scaled = f64::from(bound) * f64::from(mult[p]);
+                // `st.mult[p] <= SHARED_AND_MAX_LOGICAL_CLAUSES (16)`, so
+                // scaling an `f32` bound in `f64` is exact (24 + 5 <= 53
+                // mantissa bits).
+                let scaled = f64::from(bound) * f64::from(st.mult[p]);
                 if p == 0 {
                     prefix_bound = scaled;
                 }
-                suffix[p] = next_up_f64(scaled + suffix[p + 1]);
+                st.suffix[p] = next_up_f64(scaled + st.suffix[p + 1]);
             }
         }
         if prunable {
-            if score_sum_cannot_compete(0.0, suffix[0], floor, factor, mode) {
+            if score_sum_cannot_compete(0.0, st.suffix[0], floor, factor, mode) {
                 return Ok((wide_end + 1, wide_end >= u32::MAX as u64));
             }
-            if num_phys > 1 && st.lut.is_empty() {
-                st.lut.reserve(num_phys * FREQ_LUT_BUCKETS);
-                for p in 0..num_phys {
+            if st.lut.is_empty() {
+                let lut_cols = num_phys - 1;
+                st.lut.reserve(lut_cols * FREQ_LUT_BUCKETS);
+                for p in 0..lut_cols {
                     let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
-                    let scale = f64::from(mult[p]);
+                    let scale = f64::from(st.mult[p]);
                     st.lut.extend(
                         self.lead[rep]
                             .frequency_bound_lut(&self.scorer)
@@ -343,22 +348,38 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
 
-        // (b') The lead column holds block offsets until the first reader needs
-        // frequencies: the frequency prune below, or else scoring. Without a
-        // floor, a window whose candidates all miss a follower never decodes the
-        // lead's frequency block.
-        for (i, slot) in st.freq[..n].iter_mut().enumerate() {
-            *slot = (lead_lo + i) as u32;
-        }
-        if prunable {
-            self.resolve_lead_freqs(lead_block, &mut st.freq[..n]);
-        }
+        // (b') Derive the borrowed lead doc-id pointer after step (b) so it
+        // never spans `self.lead[0].block_bound_at`'s mutable cache borrow.
+        // Lead frequencies stay undecoded until either a `weakest + rem` prune
+        // actually needs them or surviving candidates reach scoring. While
+        // `lead_freqs_resolved` is false, column 0 of `st.freq` stores raw lead
+        // block offsets (`lead_lo + x`); once true, it stores decoded
+        // frequencies.
+        let mut lead_docs_ptr = {
+            let posting = &self.lead[0];
+            let PostingList::Compressed(ref list) = posting.list else {
+                unreachable!("bulk AND requires compressed postings");
+            };
+            // SAFETY: `lead_block` was decoded in step (a) and stays live on
+            // `self.lead[0]` for the entire window; if frequencies are lazily
+            // decoded later, `lead_docs_ptr` is refreshed from the returned
+            // state pointer while no `&[u32]` borrow of `self.lead[0]` is live.
+            let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
+            debug_assert!(lead_lo + n <= state.doc_ids.len());
+            // SAFETY: `lead_lo < lead_lo + n <= state.doc_ids.len()`.
+            unsafe { state.doc_ids.as_ptr().add(lead_lo) }
+        };
+        let mut lead_freqs_ptr: Option<*const u32> = None;
+        let mut lead_freqs_resolved = false;
 
         // Position hints spare a phrase check a second decode of a follower
         // block that the follower's cursor has already left. Without a floor
         // every candidate that clears the followers gets that check; with one,
         // most fail on score first and the second decode stays rare.
         let hints = phrase && !prunable;
+        if hints && st.phint.is_empty() {
+            st.phint.resize(cap * (num_phys - 1), NO_POSITION_HINT);
+        }
         // Pure AND without a usable competitive floor intersects document ids
         // only. Earlier physical follower `freq` columns hold packed posting
         // indices until every follower has filtered. The last physical follower
@@ -366,7 +387,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // first hit. Phrase queries keep frequency, `pidx` and `phint` writes
         // on the hit path.
         let late_ids = !phrase && !prunable;
-        let last_late_follower = (late_ids && num_phys > 1).then_some(num_phys - 1);
+        let last_late_follower = late_ids.then_some(num_phys - 1);
 
         // (c) Filter the candidates by one physical follower at a time. A
         // follower block is decoded only when a candidate that can still
@@ -375,7 +396,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut max_next: u64 = 0;
         let mut query_done = false;
         let mut pruned = [false; MAX_POSTING_BLOCK_SIZE];
+        // Frequency one is the weakest a posting can be: maintained
+        // incrementally in ascending `0..p` order so the `f64` sum matches
+        // `(0..p).map(...).sum()` bit for bit.
+        let mut weakest = 0.0_f64;
         for p in 1..num_phys {
+            let borrowed_lead = p == 1;
             let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
             let posting = &self.lead[rep];
             let PostingList::Compressed(ref list) = posting.list else {
@@ -383,18 +409,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             };
             let num_blocks = list.blocks.len();
             let shift = list.block_shift();
+            let mult_p = st.mult[p];
+            let mult_p_f64 = f64::from(mult_p);
+            let suffix_next = if prunable { st.suffix[p + 1] } else { 0.0 };
             // Earlier late-id followers pack posting indices. The last physical
             // follower writes frequencies, matching the prune and phrase paths.
             let pack_ids = late_ids && last_late_follower != Some(p);
-            // Frequency one is the weakest a posting can be: when even that
-            // competes, no candidate can be pruned against this follower block.
-            let weakest = if prunable {
-                (0..p)
-                    .map(|q| st.lut[q * FREQ_LUT_BUCKETS + 1])
-                    .sum::<f64>()
-            } else {
-                0.0
-            };
+            if prunable {
+                weakest += st.lut[(p - 1) * FREQ_LUT_BUCKETS + 1];
+            }
             let mut cached_min_freq: Option<(u64, u32)> = None;
             let mut max_hit_block_bound = 0.0_f32;
             let (mut fb, mut fpos) = st.fcur[p];
@@ -403,21 +426,51 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let mut max_next_j: u64 = 0;
             let mut last_decoded: Option<usize> = None;
             while i < n {
-                let doc = st.docs[i];
-                if fb + 1 < num_blocks && doc >= list.block_least_doc_id(fb + 1) {
-                    fb = posting.block_idx_for_doc(list, fb, doc);
-                    fpos = 0;
-                }
-                let segment_end_doc = if fb + 1 < num_blocks {
-                    list.block_least_doc_id(fb + 1) - 1
-                } else {
-                    u32::MAX
+                let (i_end, segment_last) = {
+                    let cand_docs: &[u32] = if borrowed_lead {
+                        // SAFETY: when `borrowed_lead`, `lead_docs_ptr` addresses
+                        // `n` live decoded lead doc ids and no mutable access to
+                        // `self.lead[0]` happens inside this scope.
+                        unsafe { std::slice::from_raw_parts(lead_docs_ptr, n) }
+                    } else {
+                        &st.docs[..n]
+                    };
+                    let doc = cand_docs[i];
+                    let mut next_block_least = if fb + 1 < num_blocks {
+                        Some(list.block_least_doc_id(fb + 1))
+                    } else {
+                        None
+                    };
+                    if let Some(next_least) = next_block_least
+                        && doc >= next_least
+                    {
+                        fb = posting.block_idx_for_doc(list, fb, doc);
+                        fpos = 0;
+                        next_block_least = if fb + 1 < num_blocks {
+                            Some(list.block_least_doc_id(fb + 1))
+                        } else {
+                            None
+                        };
+                    }
+                    let i_end = match next_block_least {
+                        None => n,
+                        Some(next_least) => {
+                            if i + 1 == n || cand_docs[i + 1] >= next_least {
+                                i + 1
+                            } else if cand_docs[n - 1] < next_least {
+                                n
+                            } else {
+                                i + 2
+                                    + cand_docs[i + 2..n - 1]
+                                        .partition_point(|&doc| doc < next_least)
+                            }
+                        }
+                    };
+                    // The cursor must skip the whole block, not just its last
+                    // survivor, so remember this before any compaction.
+                    (i_end, cand_docs[i_end - 1])
                 };
-                let i_end = i + st.docs[i..n].partition_point(|&doc| doc <= segment_end_doc);
                 let seg_len = i_end - i;
-                // The cursor must skip the whole block, not just its last
-                // survivor, so remember this before any compaction.
-                let segment_last = st.docs[i_end - 1];
                 let fb_bound = if prunable {
                     posting.block_bound_at(fb, &self.scorer)
                 } else {
@@ -425,8 +478,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 };
                 let mut has_pruned = false;
                 if prunable {
-                    let rem = next_up_f64(f64::from(fb_bound) * f64::from(mult[p]) + suffix[p + 1]);
-                    if (seg_len >= 4 || mult[p] > 1)
+                    let rem = next_up_f64(f64::from(fb_bound) * mult_p_f64 + suffix_next);
+                    if (seg_len >= 4 || mult_p > 1)
                         && score_sum_cannot_compete(
                             0.0,
                             next_up_f64(prefix_bound + rem),
@@ -450,60 +503,101 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         mode,
                     ) {
                         let mut keep = seg_len;
-                        if p == 1 && st.lead_lut_monotone {
-                            let rem_bits = rem.to_bits();
-                            let cutoff = cached_min_freq
-                                .filter(|&(bits, _)| bits == rem_bits)
-                                .map(|(_, cached)| cached)
-                                .or_else(|| {
-                                    (seg_len >= 8).then(|| {
-                                        // Bucket 1 (`weakest`) already failed to
-                                        // compete, so the first competing bucket
-                                        // lies in `2..=FREQ_LUT_BUCKETS`.
-                                        let mut lo = 2usize;
-                                        let mut hi = FREQ_LUT_BUCKETS;
-                                        while lo < hi {
-                                            let mid = lo + (hi - lo) / 2;
-                                            if score_sum_cannot_compete(
-                                                0.0,
-                                                next_up_f64(st.lut[mid] + rem),
-                                                floor,
-                                                factor,
-                                                mode,
-                                            ) {
-                                                lo = mid + 1;
-                                            } else {
-                                                hi = mid;
-                                            }
-                                        }
-                                        let computed = lo as u32;
-                                        cached_min_freq = Some((rem_bits, computed));
-                                        computed
-                                    })
-                                });
-                            if let Some(cutoff) = cutoff {
-                                if cutoff >= FREQ_LUT_BUCKETS as u32 {
-                                    #[cfg(test)]
-                                    {
-                                        self.and_window_stats.wide_blocks_skipped += 1;
-                                    }
-                                    i = i_end;
-                                    continue;
-                                }
-                                for (pruned_slot, &freq) in
-                                    pruned[i..i_end].iter_mut().zip(&st.freq[i..i_end])
+                        if borrowed_lead {
+                            if lead_freqs_ptr.is_none() {
+                                let (new_docs_ptr, new_freqs_ptr) = decode_lead_freqs_borrowed(
+                                    &self.lead[0],
+                                    lead_block,
+                                    lead_lo,
+                                    &mut st.freq[..out],
+                                );
+                                #[cfg(test)]
                                 {
-                                    let drop = freq < cutoff;
-                                    *pruned_slot = drop;
-                                    keep -= usize::from(drop);
+                                    self.and_window_stats.wide_lead_freq_decodes += 1;
+                                }
+                                lead_docs_ptr = new_docs_ptr;
+                                lead_freqs_ptr = Some(new_freqs_ptr);
+                                lead_freqs_resolved = true;
+                            }
+                            // SAFETY: `lead_freqs_ptr` was populated above and
+                            // points to `n` live decoded lead frequencies.
+                            let lead_freqs = unsafe {
+                                std::slice::from_raw_parts(
+                                    lead_freqs_ptr.expect("lead frequencies decoded above"),
+                                    n,
+                                )
+                            };
+                            if st.lead_lut_monotone {
+                                let rem_bits = rem.to_bits();
+                                let cutoff = cached_min_freq
+                                    .filter(|&(bits, _)| bits == rem_bits)
+                                    .map(|(_, cached)| cached)
+                                    .or_else(|| {
+                                        (seg_len >= 8).then(|| {
+                                            // Bucket 1 (`weakest`) already failed to
+                                            // compete, so the first competing bucket
+                                            // lies in `2..=FREQ_LUT_BUCKETS`.
+                                            let mut lo = 2usize;
+                                            let mut hi = FREQ_LUT_BUCKETS;
+                                            while lo < hi {
+                                                let mid = lo + (hi - lo) / 2;
+                                                if score_sum_cannot_compete(
+                                                    0.0,
+                                                    next_up_f64(st.lut[mid] + rem),
+                                                    floor,
+                                                    factor,
+                                                    mode,
+                                                ) {
+                                                    lo = mid + 1;
+                                                } else {
+                                                    hi = mid;
+                                                }
+                                            }
+                                            let computed = lo as u32;
+                                            cached_min_freq = Some((rem_bits, computed));
+                                            computed
+                                        })
+                                    });
+                                if let Some(cutoff) = cutoff {
+                                    if cutoff >= FREQ_LUT_BUCKETS as u32 {
+                                        #[cfg(test)]
+                                        {
+                                            self.and_window_stats.wide_blocks_skipped += 1;
+                                        }
+                                        i = i_end;
+                                        continue;
+                                    }
+                                    for (pruned_slot, &freq) in
+                                        pruned[i..i_end].iter_mut().zip(&lead_freqs[i..i_end])
+                                    {
+                                        let drop = freq < cutoff;
+                                        *pruned_slot = drop;
+                                        keep -= usize::from(drop);
+                                    }
+                                } else {
+                                    // Short uncached segment (`seg_len < 8`, common
+                                    // on unquantized 128-doc blocks): direct LUT
+                                    // checks avoid a 6-step binary search for a
+                                    // handful of candidates.
+                                    for (pruned_slot, &freq) in
+                                        pruned[i..i_end].iter_mut().zip(&lead_freqs[i..i_end])
+                                    {
+                                        let bound =
+                                            st.lut[(freq as usize).min(FREQ_LUT_BUCKETS - 1)];
+                                        let drop = score_sum_cannot_compete(
+                                            0.0,
+                                            next_up_f64(bound + rem),
+                                            floor,
+                                            factor,
+                                            mode,
+                                        );
+                                        *pruned_slot = drop;
+                                        keep -= usize::from(drop);
+                                    }
                                 }
                             } else {
-                                // Short uncached segment (`seg_len < 8`, common
-                                // on unquantized 128-doc blocks): direct LUT
-                                // checks avoid a 6-step binary search for a
-                                // handful of candidates.
                                 for (pruned_slot, &freq) in
-                                    pruned[i..i_end].iter_mut().zip(&st.freq[i..i_end])
+                                    pruned[i..i_end].iter_mut().zip(&lead_freqs[i..i_end])
                                 {
                                     let bound = st.lut[(freq as usize).min(FREQ_LUT_BUCKETS - 1)];
                                     let drop = score_sum_cannot_compete(
@@ -518,6 +612,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 }
                             }
                         } else {
+                            if !lead_freqs_resolved {
+                                let (prefix, rest) = st.freq[..n].split_at_mut(i);
+                                resolve_lead_freqs_split(
+                                    &self.lead[0],
+                                    lead_block,
+                                    &mut prefix[..out],
+                                    rest,
+                                );
+                                #[cfg(test)]
+                                {
+                                    self.and_window_stats.wide_lead_freq_decodes += 1;
+                                }
+                                lead_freqs_resolved = true;
+                            }
                             // The index addresses the candidate columns and the
                             // marks alike. `factor` covers >10^8x of any f64
                             // summation rounding across `<=15` physical groups,
@@ -576,7 +684,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     if has_pruned && pruned[x] {
                         continue;
                     }
-                    let doc = st.docs[x];
+                    let doc = if borrowed_lead {
+                        // SAFETY: `x < i_end <= n` and `lead_docs_ptr` points
+                        // to `n` live decoded lead doc ids.
+                        unsafe { *lead_docs_ptr.add(x) }
+                    } else {
+                        st.docs[x]
+                    };
                     // SAFETY: docs_b points at `len_b` live decoded document
                     // ids, and fpos stays within that block.
                     fpos = unsafe { find_next_geq(docs_b, fpos, len_b, doc) };
@@ -597,7 +711,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             freqs = Some(state.freqs.as_slice());
                         }
-                        if out != x {
+                        if borrowed_lead {
+                            st.docs[out] = doc;
+                            st.freq[out] = match lead_freqs_ptr {
+                                // SAFETY: `x < i_end <= n` and `lead_freqs_ptr`
+                                // points to `n` live decoded lead frequencies.
+                                Some(ptr) => unsafe { *ptr.add(x) },
+                                None => (lead_lo + x) as u32,
+                            };
+                            if phrase {
+                                st.pidx[out] =
+                                    u32::try_from((lead_block << lead_shift) | (lead_lo + x))
+                                        .unwrap_or(u32::MAX);
+                            }
+                        } else if out != x {
                             st.docs[out] = doc;
                             for q in 0..p {
                                 st.freq[q * cap + out] = st.freq[q * cap + x];
@@ -609,7 +736,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             if hints {
                                 for q in 1..p {
-                                    st.phint[q * cap + out] = st.phint[q * cap + x];
+                                    st.phint[(q - 1) * cap + out] = st.phint[(q - 1) * cap + x];
                                 }
                             }
                         }
@@ -629,7 +756,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .map(|&freq| u64::from(freq))
                                     .sum::<u64>();
                                 delta_pos = fpos;
-                                st.phint[p * cap + out] = position_hint(delta_sum, block_deltas);
+                                st.phint[(p - 1) * cap + out] =
+                                    position_hint(delta_sum, block_deltas);
                             }
                         }
                         out += 1;
@@ -643,7 +771,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                 }
                 if i_end < n {
-                    // Non-final segment: `st.docs[i_end] >= block_least_doc_id(fb + 1)`
+                    // Non-final segment: `cand_docs[i_end] >= block_least_doc_id(fb + 1)`
                     // guarantees the next iteration moves to `fb + 1` or beyond,
                     // and every doc in block `fb` is below `wide_end + 1`.
                     fb += 1;
@@ -694,7 +822,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             if prunable {
                 prefix_bound =
-                    next_up_f64(prefix_bound + f64::from(max_hit_block_bound) * f64::from(mult[p]));
+                    next_up_f64(prefix_bound + f64::from(max_hit_block_bound) * mult_p_f64);
             }
         }
 
@@ -702,8 +830,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // query order with the narrow path's per-clause expression, so the f32
         // total is bit-identical.
         if n > 0 {
-            if !prunable {
-                self.resolve_lead_freqs(lead_block, &mut st.freq[..n]);
+            if !lead_freqs_resolved {
+                resolve_lead_freqs_split(&self.lead[0], lead_block, &mut st.freq[..n], &mut []);
+                #[cfg(test)]
+                {
+                    self.and_window_stats.wide_lead_freq_decodes += 1;
+                }
             }
             if late_ids {
                 self.resolve_late_follower_freqs(st, n, num_phys, reuse, last_late_follower);
@@ -761,7 +893,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     }
                     // The position check needs every clause parked on this
                     // candidate.
-                    st.seeks.fill(None);
+                    if hints {
+                        if st.seeks.is_empty() {
+                            st.seeks.resize(num_lists, None);
+                        } else {
+                            st.seeks.fill(None);
+                        }
+                    }
                     for (c, posting) in self.lead.iter_mut().enumerate() {
                         let col = reuse.map_or(c, |reuse| reuse.physical_of(c));
                         let index = st.pidx[col * cap + i] as usize;
@@ -775,8 +913,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // Duplicate clauses keep their own compressed state:
                         // a copied seek lets PackedDelta skip a second decode,
                         // otherwise this iterator prepares its own block.
-                        if hints && col > 0 && st.phint[col * cap + i] != NO_POSITION_HINT {
-                            let hint = st.phint[col * cap + i];
+                        if let Some(hint) = (hints && col > 0)
+                            .then(|| st.phint[(col - 1) * cap + i])
+                            .filter(|&hint| hint != NO_POSITION_HINT)
+                        {
                             let start = (hint >> 32) as usize;
                             st.seeks[c] = Some(PackedDeltaSeek {
                                 delta_start: start,
@@ -787,10 +927,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             Self::prepare_logical_position_block(posting);
                         }
                     }
+                    let seeks = hints.then_some(st.seeks.as_slice());
                     let matched = if slop == 0 {
-                        self.check_exact_positions_bulk_with_seeks(Some(&st.seeks))?
+                        self.check_exact_positions_bulk_with_seeks(seeks)?
                     } else {
-                        self.check_positions_with_seeks(slop, Some(&st.seeks))?
+                        self.check_positions_with_seeks(slop, seeks)?
                     };
                     if !matched {
                         continue;
@@ -860,23 +1001,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         posting.ensure_compressed_block_ptr(list, block_idx);
     }
 
-    /// Replace each lead block offset in `freqs` with that posting's frequency.
-    fn resolve_lead_freqs(&mut self, lead_block: usize, freqs: &mut [u32]) {
-        let posting = &self.lead[0];
-        let PostingList::Compressed(ref list) = posting.list else {
-            unreachable!("bulk AND requires compressed postings");
-        };
-        // SAFETY: the lead block stays decoded for the whole wide window.
-        let state = unsafe { &*posting.ensure_compressed_block_ptr(list, lead_block) };
-        for slot in freqs.iter_mut() {
-            *slot = state.freqs[*slot as usize];
-        }
-        #[cfg(test)]
-        {
-            self.and_window_stats.wide_lead_freq_decodes += 1;
-        }
-    }
-
     /// Replace packed follower posting indices with frequencies for the `n`
     /// surviving rows across physical columns `1..num_phys`. The last physical
     /// follower already wrote frequencies on first hit, so this loop skips that
@@ -929,5 +1053,60 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
         }
+    }
+}
+
+/// Lazily decode `lead_block`'s frequencies on `lead_posting`, resolving any
+/// raw block offsets already written in `already_written` (`0..out`) and
+/// returning refreshed raw pointers to `doc_ids[lead_lo..]` and
+/// `freqs[lead_lo..]`.
+///
+/// Callers must not hold any live `&[u32]` slice into `lead_posting`'s
+/// compressed state across this call.
+fn decode_lead_freqs_borrowed(
+    lead_posting: &PostingIterator,
+    lead_block: usize,
+    lead_lo: usize,
+    already_written: &mut [u32],
+) -> (*const u32, *const u32) {
+    let PostingList::Compressed(ref list) = lead_posting.list else {
+        unreachable!("bulk AND requires compressed postings");
+    };
+    // SAFETY: no borrow of `lead_posting`'s compressed state is live across
+    // this call; `lead_block` remains the live decoded block for the window.
+    let state = unsafe { &*lead_posting.ensure_compressed_block_ptr(list, lead_block) };
+    let freqs = state.freqs.as_slice();
+    for slot in already_written.iter_mut() {
+        *slot = freqs[*slot as usize];
+    }
+    debug_assert!(lead_lo < state.doc_ids.len() && state.doc_ids.len() == freqs.len());
+    // SAFETY: `lead_lo < state.doc_ids.len() == freqs.len()`.
+    unsafe {
+        (
+            state.doc_ids.as_ptr().add(lead_lo),
+            freqs.as_ptr().add(lead_lo),
+        )
+    }
+}
+
+/// Replace raw lead block offsets in two disjoint slices (`0..out` and `i..n`,
+/// or `0..n` with an empty tail) with decoded frequencies in one block decode.
+fn resolve_lead_freqs_split(
+    lead_posting: &PostingIterator,
+    lead_block: usize,
+    prefix: &mut [u32],
+    tail: &mut [u32],
+) {
+    let PostingList::Compressed(ref list) = lead_posting.list else {
+        unreachable!("bulk AND requires compressed postings");
+    };
+    // SAFETY: the lead block stays decoded for the whole wide window.
+    let state = unsafe { &*lead_posting.ensure_compressed_block_ptr(list, lead_block) };
+    let freqs = state.freqs.as_slice();
+    for slot in prefix.iter_mut() {
+        *slot = freqs[*slot as usize];
+    }
+    for slot in tail.iter_mut() {
+        *slot = freqs[*slot as usize];
     }
 }

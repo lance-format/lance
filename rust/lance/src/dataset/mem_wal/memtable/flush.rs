@@ -3,6 +3,8 @@
 
 //! MemTable flush to persistent storage.
 
+mod v2_0_tombstone;
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -453,6 +455,12 @@ impl MemTableFlusher {
                 })
                 .collect::<Result<Vec<usize>>>()?;
             compute_dedup_deletions(&batches, &pk_indices)
+        };
+
+        let batches = if storage_version == ConcreteFileVersion::V2_0 {
+            v2_0_tombstone::repair_v2_0_tombstone_structs(batches)?
+        } else {
+            batches
         };
 
         let uri = self.path_to_uri(path);
