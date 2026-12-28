@@ -118,6 +118,12 @@ def test_input_data(tmp_path: Path, schema, data):
     assert dataset.to_table().cast(expected.schema) == expected
 
 
+def _nested_numpy_scalar(value):
+    result = np.empty((), dtype=object)
+    result[()] = np.array(value)
+    return result
+
+
 @pytest.mark.parametrize("layout", ["rows", "columns"])
 @pytest.mark.parametrize(
     "dtype,good,bad",
@@ -128,6 +134,12 @@ def test_input_data(tmp_path: Path, schema, data):
         pytest.param(pa.int64(), 4.0, np.float32(1.75), id="numpy-scalar"),
         pytest.param(pa.int64(), 4.0, Decimal("1.75"), id="decimal"),
         pytest.param(pa.int64(), 4.0, np.array(1.75), id="numpy-0d"),
+        pytest.param(
+            pa.int64(),
+            _nested_numpy_scalar(4.0),
+            _nested_numpy_scalar(1.75),
+            id="numpy-nested-0d",
+        ),
         pytest.param(pa.list_(pa.int64()), [4.0, None], [1.75, None], id="list"),
         pytest.param(
             pa.list_(pa.int64(), 2), [4.0, None], [1.75, None], id="fixed-list"
