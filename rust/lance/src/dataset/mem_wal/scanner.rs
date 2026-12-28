@@ -223,7 +223,9 @@ fn quote_column_names(expr: &mut SqlExpr, columns: &Fields, state: &SessionState
 /// Unquoted struct children are lowercased: `info.Score` reads `score`.
 ///
 /// As in a filter on [`crate::Dataset::scan`], Lance's SQL functions are
-/// available, and a literal compared with a column takes the column's type.
+/// available, and a literal compared with a column takes the column's type. To
+/// compare a `Float32` column as `Float64`, cast the literal:
+/// `score = CAST(0.1 AS DOUBLE)`.
 pub fn parse_filter_expr(schema: &ArrowSchema, filter_expr: &str) -> Result<Expr> {
     let df_schema = unload_blob_v2_schema(schema)
         .to_dfschema()
@@ -498,6 +500,7 @@ mod tests {
     #[case::float32_in_list("f IN (0.1, 0.3)", &[1, 3], true)]
     #[case::float32_between("f BETWEEN 0.1 AND 0.3", &[1, 2, 3], true)]
     #[case::negated_float32("NOT (f = 0.1)", &[2, 3, 4], true)]
+    #[case::float32_as_double("f = CAST(0.1 AS DOUBLE) OR x = 4", &[4], true)]
     #[case::nested_float32("s.score = 0.2 OR x = 4", &[2, 4], true)]
     #[case::lance_function("contains_tokens(t, 'red')", &[1, 3], true)]
     #[case::uppercase_function("LOWER(t) = 'cat'", &[4], true)]
@@ -560,6 +563,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(ids(&from_memtable), expected, "memtable: {filter}");
+    }
+
+    /// A generated filter can chain more operands than the stack has room to
+    /// recurse over.
+    #[test]
+    fn filter_accepts_long_chain() {
+        let schema = ArrowSchema::new(vec![Field::new("x", DataType::Int32, true)]);
+        let filter = vec!["x = 1"; 150].join(" OR ");
+        parse_filter_expr(&schema, &filter).unwrap();
     }
 
     #[test]

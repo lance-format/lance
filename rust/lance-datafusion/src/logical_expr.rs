@@ -3,14 +3,16 @@
 
 //! Extends logical expression.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
 
 use crate::expr::safe_coerce_scalar;
 use crate::numeric_coercion::{extract_literal, fold_decimal_casts, rewrite as rewrite_numeric};
+use crate::planner::Planner;
 use datafusion::common::DFSchema;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::{Between, ScalarUDFImpl};
 use datafusion::logical_expr::{BinaryExpr, Operator};
@@ -569,11 +571,65 @@ fn resolve_nested(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
 fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
     match expr {
         Expr::Case(Case { expr: Some(_), .. }) => resolve_expr(expr, schema),
+        // A generated filter can chain hundreds of operands, one level each.
+        Expr::BinaryExpr(BinaryExpr { op, .. }) if is_logical(op) => {
+            let operands = logical_operands(expr, op)
+                .into_iter()
+                .map(|operand| resolve_operand(operand, schema))
+                .collect::<Result<VecDeque<_>>>()?;
+            Planner::balanced_binary_expr(operands, *op)
+        }
+        Expr::Not(inner) => Ok(Expr::Not(Box::new(resolve_operand(inner, schema)?))),
         _ if is_comparison_expr(expr) => {
             resolve_expr(expr, schema).or_else(|_| resolve_nested(expr, schema))
         }
         _ => resolve_nested(expr, schema),
     }
+}
+
+fn is_logical(op: &Operator) -> bool {
+    matches!(op, Operator::And | Operator::Or)
+}
+
+/// The operands of the chain of `op` at the top of `expr`, in order.
+fn logical_operands<'a>(expr: &'a Expr, op: &Operator) -> Vec<&'a Expr> {
+    let mut operands = Vec::new();
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::BinaryExpr(chain) if chain.op == *op => {
+                pending.extend([chain.right.as_ref(), chain.left.as_ref()]);
+            }
+            operand => operands.push(operand),
+        }
+    }
+    operands
+}
+
+/// How deep [`resolve_comparisons`] recurses, where a chain of `AND` or `OR` is
+/// one level. A level can take over 10 KiB of a 2 MiB stack in a debug build.
+const MAX_RESOLVED_DEPTH: usize = 64;
+
+fn is_nested_deeper_than(expr: &Expr, max_depth: usize) -> Result<bool> {
+    let mut pending = vec![(expr, 0)];
+    while let Some((parent, depth)) = pending.pop() {
+        if depth > max_depth {
+            return Ok(true);
+        }
+        let chain = match parent {
+            Expr::BinaryExpr(BinaryExpr { op, .. }) if is_logical(op) => Some(op),
+            _ => None,
+        };
+        parent.apply_children(|child| {
+            let continues_chain = matches!(
+                child,
+                Expr::BinaryExpr(BinaryExpr { op, .. }) if Some(op) == chain
+            );
+            pending.push((child, depth + usize::from(!continues_chain)));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    }
+    Ok(false)
 }
 
 /// Narrows the literals compared with a column in `expr` to the column's type,
@@ -582,7 +638,14 @@ fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
 /// Unlike [`resolve_expr`], a comparison whose literal does not convert to the
 /// column type, such as `int32_col = '3'`, is kept for DataFusion to coerce. Use
 /// it for expressions that DataFusion's own SQL planner built.
+///
+/// Chains of `AND` and `OR` can have any length, and come back as balanced trees.
+/// An expression with more than 64 other levels, such as a sum of 100 terms, is
+/// returned unchanged, since resolving it could overflow the stack.
 pub fn resolve_comparisons(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
+    if is_nested_deeper_than(expr, MAX_RESOLVED_DEPTH)? {
+        return Ok(expr.clone());
+    }
     resolve_operand(expr, schema)
 }
 
@@ -800,6 +863,46 @@ mod tests {
             resolve_comparisons(&expr, &schema).unwrap(),
             !column("f").in_list(vec![lit(0.1_f32)], false).or(kept)
         );
+    }
+
+    /// DataFusion nests a chain one level per operator. Resolving it must not
+    /// recurse as deep, or a generated filter overflows the stack.
+    #[rstest::rstest]
+    #[case::top_level(|chain: Expr| chain)]
+    #[case::negated(|chain: Expr| !chain)]
+    #[case::operand(|chain: Expr| chain.is_true())]
+    fn test_resolve_comparisons_in_long_chain(#[case] wrap: fn(Expr) -> Expr) {
+        let schema = ArrowSchema::new(vec![Field::new("f", DataType::Float32, true)]);
+        let column = || Expr::Column(Column::from_name("f"));
+        let chain = (0..400)
+            .map(|i| column().eq(lit(f64::from(i) + 0.1)))
+            .reduce(Expr::or)
+            .unwrap();
+        let resolved = resolve_comparisons(&wrap(chain), &schema).unwrap();
+
+        let mut narrowed = Vec::new();
+        resolved
+            .apply(|expr| {
+                if let Expr::Literal(value, _) = expr {
+                    narrowed.push(value.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        let expected = (0..400)
+            .map(|i| ScalarValue::Float32(Some((f64::from(i) + 0.1) as f32)))
+            .collect::<Vec<_>>();
+        assert_eq!(narrowed, expected);
+    }
+
+    #[test]
+    fn test_resolve_comparisons_keeps_deep_arithmetic() {
+        let schema = ArrowSchema::new(vec![Field::new("i", DataType::Int32, true)]);
+        let sum = (0..400).fold(Expr::Column(Column::from_name("i")), |sum, _| {
+            sum + lit(1_i64)
+        });
+        let filter = sum.gt(lit(5_i64));
+        assert_eq!(resolve_comparisons(&filter, &schema).unwrap(), filter);
     }
 
     #[test]
