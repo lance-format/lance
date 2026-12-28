@@ -8,7 +8,7 @@ mod update;
 
 use super::*;
 use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
-use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
+use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;
 use crate::format::{
     DeletionFile, DeletionFileType, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -23,7 +23,7 @@ use crate::transaction::test_support::{
     tagged_entry,
 };
 use crate::transaction::{
-    DataOverlayGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
+    DataOverlayGroup, DataReplacementGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::datatypes::Schema as LanceSchema;
@@ -2215,44 +2215,32 @@ fn test_create_index_build_manifest_keeps_unremoved_same_name_indices() {
 }
 
 #[test]
-fn test_create_index_build_manifest_deduplicates_relisted_indices_by_uuid() {
-    let manifest = sample_manifest();
-    let first_index = sample_index_metadata("vector_idx");
-    let second_index = sample_index_metadata("vector_idx");
-    let third_index = sample_index_metadata("vector_idx");
+fn create_index_replaces_relisted_segments_by_uuid_in_request_order() {
+    let manifest = sample_manifest_with_fragments(0..4);
+    let original = sample_index_metadata("vector_idx");
+    let mut retained = sample_index_metadata("vector_idx");
+    retained.fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
+    let mut removed = sample_index_metadata("vector_idx");
+    removed.fragment_bitmap = Some(RoaringBitmap::from_iter([2]));
+    let mut replacement = original.clone();
+    replacement.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 3]));
+    let mut added = sample_index_metadata("vector_idx");
+    added.fragment_bitmap = removed.fragment_bitmap.clone();
 
     let transaction = Transaction::new(
         manifest.version,
         Operation::CreateIndex {
-            new_indices: vec![first_index.clone(), third_index.clone()],
-            removed_indices: vec![second_index.clone()],
+            new_indices: vec![replacement.clone(), added.clone()],
+            removed_indices: vec![removed.clone()],
         },
         None,
     );
-
+    let parent = vec![original, removed, retained.clone()];
+    let expected = vec![retained, replacement, added];
     let (_, final_indices) = transaction
-        .build_manifest(
-            Some(&manifest),
-            vec![first_index.clone(), second_index.clone()],
-            "txn",
-            &default_build_config(),
-        )
+        .build_manifest(Some(&manifest), parent, "txn", &default_build_config())
         .unwrap();
-
-    assert_eq!(final_indices.len(), 2);
-    assert_eq!(
-        final_indices
-            .iter()
-            .filter(|idx| idx.uuid == first_index.uuid)
-            .count(),
-        1
-    );
-    assert!(final_indices.iter().any(|idx| idx.uuid == third_index.uuid));
-    assert!(
-        !final_indices
-            .iter()
-            .any(|idx| idx.uuid == second_index.uuid)
-    );
+    assert_eq!(final_indices, expected);
 }
 
 #[test]

@@ -85,6 +85,8 @@ pub struct BackendConfig {
     pub(crate) opendal_path_encoding: bool,
     pub(crate) native_s3_lister_backend: bool,
     pub(crate) builtin_physical_store: Option<BuiltinPhysicalStoreKind>,
+    pub(crate) physical_store_id: Option<super::PhysicalStoreId>,
+    pub(crate) physical_store_provenance: Option<BuiltinPhysicalProviderKind>,
 }
 
 impl BackendConfig {
@@ -122,6 +124,8 @@ impl BackendConfig {
             opendal_path_encoding: false,
             native_s3_lister_backend: false,
             builtin_physical_store: None,
+            physical_store_id: None,
+            physical_store_provenance: None,
         }
     }
 
@@ -405,16 +409,38 @@ pub enum BuiltinPhysicalStoreKind {
     Tos,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum BuiltinPhysicalProviderKind {
+    Physical(BuiltinPhysicalStoreKind),
+    Memory,
+    SharedMemory,
+}
+
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BuiltinPhysicalProviderToken(BuiltinPhysicalStoreKind);
+pub struct BuiltinPhysicalProviderToken(BuiltinPhysicalProviderKind);
 
 impl BuiltinPhysicalProviderToken {
     pub(crate) const fn new(kind: BuiltinPhysicalStoreKind) -> Self {
-        Self(kind)
+        Self(BuiltinPhysicalProviderKind::Physical(kind))
     }
 
-    pub(crate) const fn kind(self) -> BuiltinPhysicalStoreKind {
+    pub(crate) const fn memory() -> Self {
+        Self(BuiltinPhysicalProviderKind::Memory)
+    }
+
+    pub(crate) const fn shared_memory() -> Self {
+        Self(BuiltinPhysicalProviderKind::SharedMemory)
+    }
+
+    pub(crate) const fn kind(self) -> Option<BuiltinPhysicalStoreKind> {
+        match self.0 {
+            BuiltinPhysicalProviderKind::Physical(kind) => Some(kind),
+            BuiltinPhysicalProviderKind::Memory | BuiltinPhysicalProviderKind::SharedMemory => None,
+        }
+    }
+
+    pub(crate) const fn provenance(self) -> BuiltinPhysicalProviderKind {
         self.0
     }
 }
@@ -803,15 +829,23 @@ impl StorageRegistry {
             config.commit_handler_type = None;
             config.native_s3_lister_backend = false;
             config.builtin_physical_store = None;
+            config.physical_store_id = None;
+            config.physical_store_provenance = None;
             config.opendal_path_encoding = false;
             // A replacement backend may enforce its own read policy. A factory
             // installed for the delegated backend must not bypass it.
             config.range_reader_factory = None;
         }
-        let builtin_physical_store = provider
-            .builtin_physical_provider_token()
-            .map(BuiltinPhysicalProviderToken::kind)
+        let provider_token = provider.builtin_physical_provider_token();
+        let builtin_physical_store = provider_token
+            .and_then(BuiltinPhysicalProviderToken::kind)
             .filter(|kind| config.builtin_physical_store == Some(*kind));
+        let provenance_matches = provider_token
+            .map(BuiltinPhysicalProviderToken::provenance)
+            .is_some_and(|provenance| config.physical_store_provenance == Some(provenance));
+        if !provenance_matches {
+            config.physical_store_id = None;
+        }
         let commit_handler_type = provider
             .commit_handler()
             .or(config.commit_handler_type)
@@ -865,6 +899,16 @@ impl StorageRegistry {
         let download_retry_count =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default())
                 .download_retry_count();
+        let physical_store_id = if params.has_http_client_wrapper()
+            || config.range_reader_factory.is_some()
+            || params
+                .storage_options()
+                .is_some_and(super::physical_id::has_custom_headers_or_proxy)
+        {
+            None
+        } else {
+            config.physical_store_id
+        };
         Ok(Storage {
             inner: config.backend,
             external_blob_inner: None,
@@ -874,6 +918,7 @@ impl StorageRegistry {
             commit_handler_type: config.commit_handler_type,
             native_s3_lister_backend: config.native_s3_lister_backend,
             builtin_physical_store: config.builtin_physical_store,
+            physical_store_id,
             local_dir_operations: config.local_dir_operations,
             directory_backend: config.directory_backend,
             local_fsync: config.local_fsync,
@@ -1051,7 +1096,7 @@ impl StorageRegistry {
         // A dynamic accessor can share its ID across different initial read options.
         let local_io = match provider
             .builtin_physical_provider_token()
-            .map(BuiltinPhysicalProviderToken::kind)
+            .and_then(BuiltinPhysicalProviderToken::kind)
         {
             Some(BuiltinPhysicalStoreKind::Local) => local::local_reader(scheme, params)?,
             _ => LocalIo::Backend,
@@ -1545,6 +1590,36 @@ mod tests {
         assert!(Arc::ptr_eq(&store_scoped, &store_plain));
     }
 
+    #[rstest]
+    #[case::direct("local_read_mode", "direct")]
+    #[case::uring("local_read_engine", "io_uring")]
+    #[tokio::test]
+    async fn test_local_read_requires_native_reader(#[case] key: &str, #[case] value: &str) {
+        let registry = StorageRegistry::default();
+        let url = Url::parse("file:///tmp/a").unwrap();
+        let mut params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                HashMap::from([(key.into(), value.into())]),
+            ))),
+            ..Default::default()
+        };
+        if !cfg!(target_os = "linux") {
+            let error = registry.get_store(url.clone(), &params).await.unwrap_err();
+            assert!(error.to_string().contains("requires Linux"), "{error}");
+        }
+        params.backend_wrappers.push(Arc::new(RecordingWrapper {
+            keep_pushdown: false,
+            prefixes: Mutex::default(),
+        }));
+        let error = registry.new_store(url, &params).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unwrapped native local file reader"),
+            "{error}"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_local_read_options_with_shared_accessor_id() {
@@ -1577,7 +1652,9 @@ mod tests {
         assert!(direct.supports_whole_page_reads());
         assert!(direct.max_iop_size() >= crate::storage::DIRECT_IO_MIN_IOP_SIZE);
         assert!(uring.prefers_lite_scheduler());
+        let physical_id = buffered.physical_store_id().unwrap();
         for store in [buffered, direct, uring] {
+            assert_eq!(store.physical_store_id(), Some(physical_id));
             assert_eq!(store.scheme(), "file");
             assert!(store.uses_native_local_writer());
         }
