@@ -241,7 +241,7 @@ async fn load_counted_v2_index_with_counter(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -313,7 +313,7 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
 
     let window = indices
         .iter()
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.live_store().unwrap().io_parallelism())
         .max()
         .unwrap_or(1)
         .min(indices.len());
@@ -330,8 +330,9 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
 
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
     let index = Arc::get_mut(index).expect("test index should have one owner");
-    let partition =
-        Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+    let partitions =
+        Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
+    let partition = Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
     let inverted_list = Arc::get_mut(&mut partition.inverted_list)
         .expect("test posting reader should have one owner");
     inverted_list.grouping = PostingGrouping::SyntheticFixed { group_size };
@@ -342,7 +343,7 @@ async fn load_counted_v3_index(
 ) -> (Arc<InvertedIndex>, Arc<PostingMetadataCounter>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -695,19 +696,24 @@ async fn test_loaded_bm25_stats_reports_invalid_loaded_token_id() {
 
     {
         let index = Arc::get_mut(&mut index).expect("test index should have one owner");
+        let partitions =
+            Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
         let partition =
-            Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+            Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
         let posting_reader = Arc::get_mut(&mut partition.inverted_list)
             .expect("test posting reader should have one owner");
-        let PostingMetadata::V2 { metadata } = &mut posting_reader.metadata else {
+        let PostingMetadata::V2 { local, .. } = &mut posting_reader.metadata else {
             panic!("test requires modern posting metadata");
         };
-        Arc::get_mut(metadata)
-            .expect("test metadata should have one owner")
-            .get_mut()
-            .expect("metadata was loaded above")
-            .lengths
-            .clear();
+        Arc::get_mut(
+            Arc::get_mut(local)
+                .expect("test metadata cell should have one owner")
+                .get_mut()
+                .expect("metadata was loaded above"),
+        )
+        .expect("test loaded metadata should have one owner")
+        .lengths
+        .clear();
     }
 
     let terms = ["t0".to_string()];
@@ -1375,7 +1381,7 @@ async fn load_v2_index_with_grouped_postings(
 ) -> (Arc<InvertedIndex>, Arc<LanceCache>) {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1558,7 +1564,7 @@ async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently
 
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1861,15 +1867,61 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
 async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
     let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
     counter.docs_opened.store(0, Ordering::Relaxed);
-    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
-        .await
-        .unwrap();
+    let frequencies = read_inverted_term_frequencies(
+        index.live_store().unwrap().as_ref(),
+        &["t0", "T0", "absent"],
+    )
+    .await
+    .unwrap();
     assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
     assert_eq!(counter.read_range_calls(), 1);
     assert_eq!(counter.rows_read(), 1);
     assert_eq!(counter.metadata_rows_read(), 1);
     assert_eq!(counter.posting_rows_read(), 0);
     assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_vocabulary_diagnostic_reads_lengths_not_documents_or_postings() {
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    let (index, counter, _tmpdir) = load_counted_v2_index(1000, LanceCache::no_cache()).await;
+    counter.docs_opened.store(0, Ordering::Relaxed);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let consume = async {
+        let mut rows = 0;
+        while let Some(batch) = rx.recv().await {
+            let batch: DataFusionResult<RecordBatch> = batch;
+            rows += batch.unwrap().num_rows();
+        }
+        rows
+    };
+    let produce = async {
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+    };
+    let ((), count) = tokio::join!(produce, consume);
+    assert_eq!(count, 1000);
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(counter.posting_rows_read(), 0);
+    assert_eq!(counter.docs_opened.load(Ordering::Relaxed), 0);
+    assert!(counter.read_range_calls() < 10);
+    assert_eq!(pool.reserved(), 0);
+    // The compact length table alone needs 4 KiB. A caller with a smaller
+    // budget must fail before reading it, not allocate outside the pool.
+    let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &small_pool, &tx)
+            .await
+            .is_err()
+    );
+    drop(tx);
+    assert!(rx.recv().await.is_none());
+    assert_eq!(counter.metadata_rows_read(), 1000);
+    assert_eq!(small_pool.reserved(), 0);
 }
 
 #[rstest::rstest]
@@ -1879,7 +1931,7 @@ async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: 
 async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bool) {
     let directory = TempObjDir::default();
     let store = LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         directory.clone(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -1940,6 +1992,14 @@ async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bo
             .await
             .unwrap();
         assert_eq!(frequencies, [Some(0)]);
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        visit_inverted_term_frequencies(&store, &pool, &tx)
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
         return;
     }
     assert_eq!(corpus.document_granularity, Some(DocumentGranularity::Row));
@@ -2024,7 +2084,7 @@ impl MetricsCollector for IoMetricsCollector {
 async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stats() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2254,9 +2314,9 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     use crate::scalar::{ScalarIndex, TokenQuery};
 
     let tempdir = lance_core::utils::tempfile::TempDir::default();
-    let (object_store, base_path) = ObjectStore::from_uri(&tempdir.path_str()).await.unwrap();
+    let (storage, base_path) = Storage::from_uri(&tempdir.path_str()).await.unwrap();
     let store = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
+        storage.clone(),
         base_path,
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2334,7 +2394,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     );
 
     let sched_before_addrs = store.scheduler_stats();
-    let _ = object_store.io_stats_incremental();
+    let _ = storage.io_stats_incremental();
     let rec_cold_addrs = Arc::new(LifecycleRecorder::default());
     let metrics_cold_addrs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_addrs.clone()));
     let (doc_ids, _) = addr_index
@@ -2350,7 +2410,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         .unwrap();
     let sched_after_addrs = store.scheduler_stats();
     let sched_delta_addrs = sched_after_addrs.bytes_read - sched_before_addrs.bytes_read;
-    let store_delta_addrs = object_store.io_stats_incremental();
+    let store_delta_addrs = storage.io_stats_incremental();
     assert_eq!(doc_ids.len(), 16);
     assert!(
         sched_delta_addrs > 0,
@@ -2826,7 +2886,7 @@ async fn build_recorded_segment(
 ) -> (Arc<InvertedIndex>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2899,7 +2959,7 @@ async fn build_multi_partition_recorded_segment(
 ) -> (Arc<InvertedIndex>, TempObjDir) {
     let tmpdir = TempObjDir::default();
     let inner_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2992,7 +3052,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
 
     // Empty input issues zero reads.
     assert_eq!(
-        read_inverted_term_frequencies(index.store.as_ref(), &[])
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &[])
             .await
             .unwrap(),
         Vec::<Option<u64>>::new()
@@ -3002,7 +3062,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
 
     // Absent-only input issues zero reads.
     assert_eq!(
-        read_inverted_term_frequencies(index.store.as_ref(), &["absent"])
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &["absent"])
             .await
             .unwrap(),
         vec![Some(0)]
@@ -3012,7 +3072,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
     // Out-of-order, duplicate, contiguous, non-contiguous, and absent terms
     // must coalesce into a single ordered read_ranges([0..3, 5..6, 8..9], [LENGTH_COL]).
     let freqs = read_inverted_term_frequencies(
-        index.store.as_ref(),
+        index.live_store().unwrap().as_ref(),
         &["t5", "t1", "absent", "t2", "t5", "t8", "t0"],
     )
     .await
@@ -3047,7 +3107,8 @@ async fn test_read_inverted_term_frequencies_error_paths() {
     let (base_index, _tmpdir) =
         build_recorded_segment(&[&["alpha", "beta", "gamma"]], base_rec, 4, None, None).await;
     let inner_store = base_index
-        .store
+        .live_store()
+        .unwrap()
         .as_any()
         .downcast_ref::<BatchRecordingStore>()
         .unwrap()

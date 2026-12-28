@@ -58,7 +58,7 @@ async fn write_file_with_global_buffer(fs: &FsFixture, buffer: Bytes) {
         .unwrap();
 
     let mut file_writer = versions::v2_1::create_writer(
-        fs.object_store.create(&fs.tmp_path).await.unwrap(),
+        fs.storage.create(&fs.tmp_path).await.unwrap(),
         lance_schema,
         FileWriterOptions::default(),
     )
@@ -128,6 +128,48 @@ fn test_validate_footer_rejects_offset_past_end() {
     let error = FileReader::validate_footer(&footer, 1024).expect_err("offset past the file end");
     assert!(
         error.to_string().contains("beyond the file size"),
+        "unexpected error: {error}"
+    );
+}
+
+/// Opening a footer-only file whose offsets are out of order or past its end
+/// must return an error instead of underflowing when sizing the tail reads.
+#[rstest]
+#[case::out_of_order(30, 20, 10, "is after the")]
+#[case::past_end(0, 0, 1 << 40, "beyond the file size 40")]
+#[tokio::test]
+async fn test_open_rejects_footer_only_file_with_bad_offsets(
+    #[case] column_meta_start: u64,
+    #[case] column_meta_offsets_start: u64,
+    #[case] global_buff_offsets_start: u64,
+    #[case] expected_message: &str,
+) {
+    let mut footer = Vec::with_capacity(super::FOOTER_LEN);
+    footer.extend_from_slice(&column_meta_start.to_le_bytes());
+    footer.extend_from_slice(&column_meta_offsets_start.to_le_bytes());
+    footer.extend_from_slice(&global_buff_offsets_start.to_le_bytes());
+    footer.extend_from_slice(&1u32.to_le_bytes());
+    footer.extend_from_slice(&1u32.to_le_bytes());
+    footer.extend_from_slice(&2u16.to_le_bytes());
+    footer.extend_from_slice(&1u16.to_le_bytes());
+    footer.extend_from_slice(super::MAGIC);
+
+    let fs = FsFixture::default();
+    fs.storage.put(&fs.tmp_path, &footer).await.unwrap();
+    let scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let error = FileReader::read_all_metadata(&scheduler)
+        .await
+        .expect_err("bad footer offsets must be rejected");
+    assert!(
+        matches!(error, lance_core::Error::CorruptFile { .. }),
+        "expected CorruptFile, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains(expected_message),
         "unexpected error: {error}"
     );
 }
@@ -282,7 +324,7 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
     .await;
     // The footer ends with the major and minor version (u16 each) and the magic.
     let mut bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -290,7 +332,7 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
     let minor = bytes.len() - 6;
     assert_eq!(u16::from_le_bytes([bytes[minor], bytes[minor + 1]]), 3);
     bytes[minor..minor + 2].copy_from_slice(&2_u16.to_le_bytes());
-    fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &bytes).await.unwrap();
 
     let scheduler = fs
         .scheduler
@@ -307,7 +349,7 @@ async fn test_file_version_from_footer_rejects_decimal32_below_v2_3(#[case] entr
                 .err()
         }
         "raw_section_open" => RawSectionReader::open(
-            fs.object_store.clone(),
+            fs.storage.clone(),
             (*fs.tmp_path).clone(),
             Default::default(),
             None,
@@ -484,7 +526,7 @@ async fn test_metadata_rejects_invalid_gbo_descriptor(
     write_file_with_global_buffer(&fs, Bytes::from_static(b"hello")).await;
 
     let mut file_bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -500,10 +542,7 @@ async fn test_metadata_rejects_invalid_gbo_descriptor(
     };
     file_bytes[gbo_table_start..gbo_table_start + 8].copy_from_slice(&position.to_le_bytes());
     file_bytes[gbo_table_start + 8..gbo_table_start + 16].copy_from_slice(&size.to_le_bytes());
-    fs.object_store
-        .put(&fs.tmp_path, &file_bytes)
-        .await
-        .unwrap();
+    fs.storage.put(&fs.tmp_path, &file_bytes).await.unwrap();
 
     let scheduler = fs
         .scheduler
@@ -539,7 +578,7 @@ async fn test_metadata_rejects_invalid_gbo_descriptor(
 async fn test_read_global_buffer(#[case] within_window: bool) {
     let fs = FsFixture::default();
 
-    let block_size = fs.object_store.block_size();
+    let block_size = fs.storage.block_size();
     let buffer = if within_window {
         Bytes::from_static(b"hello")
     } else {
@@ -571,12 +610,12 @@ async fn test_read_global_buffer(#[case] within_window: bool) {
     assert_eq!(retained.contains_key(&1), within_window);
 
     // Reset the IO counters so we only measure the read_global_buffer call.
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
 
     let buf = file_reader.read_global_buffer(1).await.unwrap();
     assert_eq!(buf, buffer);
 
-    let stats = fs.object_store.io_stats_incremental();
+    let stats = fs.storage.io_stats_incremental();
     assert_eq!(stats.read_iops, expected_read_iops);
 }
 
@@ -584,8 +623,8 @@ async fn test_read_global_buffer(#[case] within_window: bool) {
 async fn test_clear_retained_global_buffers_releases_tail_copy_and_falls_back() {
     use lance_core::deepsize::DeepSizeOf;
     let fs = FsFixture::default();
-    let block_size = fs.object_store.block_size();
-    // Keep total file size > block_size so ObjectStore does not wrap it in
+    let block_size = fs.storage.block_size();
+    // Keep total file size > block_size so Storage does not wrap it in
     // SmallReader (which caches the full file), while setting a larger tail
     // read window so global buffer 1 is still retained at open time.
     let buffer = Bytes::from(vec![42u8; block_size + 256]);
@@ -615,16 +654,16 @@ async fn test_clear_retained_global_buffers_releases_tail_copy_and_falls_back() 
             .contains_key(&1)
     );
     let size_before = file_reader.metadata().deep_size_of();
-    fs.object_store.io_stats_incremental();
+    fs.storage.io_stats_incremental();
     assert_eq!(file_reader.read_global_buffer(1).await.unwrap(), buffer);
-    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 0);
+    assert_eq!(fs.storage.io_stats_incremental().read_iops, 0);
 
     file_reader.clear_retained_global_buffers();
     assert!(file_reader.metadata().retained_global_buffers.is_empty());
     assert!(file_reader.metadata().deep_size_of() < size_before);
 
     assert_eq!(file_reader.read_global_buffer(1).await.unwrap(), buffer);
-    assert_eq!(fs.object_store.io_stats_incremental().read_iops, 1);
+    assert_eq!(fs.storage.io_stats_incremental().read_iops, 1);
 }
 
 /// A file whose only global buffer is the schema (i.e. a plain data file, the
@@ -766,7 +805,7 @@ async fn test_read_all_metadata_does_not_sweep_intervening_tail_global_buffer() 
         )]))
         .unwrap();
     let mut file_writer = versions::v2_1::create_writer(
-        fs.object_store.create(&fs.tmp_path).await.unwrap(),
+        fs.storage.create(&fs.tmp_path).await.unwrap(),
         lance_schema,
         FileWriterOptions::default(),
     )
@@ -783,7 +822,7 @@ async fn test_read_all_metadata_does_not_sweep_intervening_tail_global_buffer() 
     // metadata read size so `read_all_metadata_raw` must decide whether to
     // sweep `schema_range.start..file_len` or issue targeted reads.
     let raw_reader: Arc<dyn lance_io::traits::Reader> = fs
-        .object_store
+        .storage
         .open_range_reader(&fs.tmp_path, None)
         .await
         .unwrap()
@@ -816,7 +855,7 @@ async fn test_decode_gbo_table_does_not_sweep_displaced_suffix() {
     write_file_with_global_buffer(&fs, Bytes::from_static(b"hello")).await;
 
     let orig = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -835,10 +874,10 @@ async fn test_decode_gbo_table_does_not_sweep_displaced_suffix() {
     displaced.extend_from_slice(&orig[..gbo_end]);
     displaced.resize(gbo_end + gap, 0);
     displaced.extend_from_slice(footer_bytes);
-    fs.object_store.put(&fs.tmp_path, &displaced).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &displaced).await.unwrap();
 
     let raw_reader: Arc<dyn lance_io::traits::Reader> = fs
-        .object_store
+        .storage
         .open_range_reader(&fs.tmp_path, Some(displaced.len() as u64))
         .await
         .unwrap()

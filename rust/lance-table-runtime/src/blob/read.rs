@@ -14,8 +14,8 @@ use std::{
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::Storage;
 
 pub use self::plan::BlobEntry;
 use self::plan::{
@@ -327,7 +327,7 @@ impl ReadBlobsBuilder {
                 })
             })?;
         read_partitioned_blob_selection(
-            Some(self.table.state.object_store.as_ref()),
+            Some(self.table.state.storage.as_ref()),
             &self.options,
             partitioned,
             move |blob| {
@@ -464,7 +464,7 @@ impl ReadBlobRangesBuilder {
             },
         )?;
         read_partitioned_blob_selection(
-            Some(self.inner.table.state.object_store.as_ref()),
+            Some(self.inner.table.state.storage.as_ref()),
             &self.inner.options,
             partitioned,
             move |blob| {
@@ -687,7 +687,7 @@ impl ReadBlobFilesBuilder {
             .reads
             .iter()
             .find_map(|read| read.blob_file.as_ref())
-            .map(|file| file.source.object_store.as_ref());
+            .map(|file| file.source.storage.as_ref());
         let mut options = self.options;
         options.io_buffer_size_bytes = options.io_buffer_size_bytes.or_else(|| {
             store.map(|store| SchedulerConfig::max_bandwidth(store).io_buffer_size_bytes)
@@ -735,15 +735,13 @@ impl ReadBlobsExecution {
         // Each cached scheduler retains its store Arc, so its address cannot be
         // reused for another store while this execution holds the entry.
         schedulers
-            .entry(Arc::as_ptr(&source.object_store) as usize)
+            .entry(Arc::as_ptr(&source.storage) as usize)
             .or_insert_with(|| {
                 let config = self
                     .io_buffer_size_bytes
                     .map(SchedulerConfig::new)
-                    .unwrap_or_else(|| {
-                        SchedulerConfig::max_bandwidth(source.object_store.as_ref())
-                    });
-                ScanScheduler::new(source.object_store.clone(), config)
+                    .unwrap_or_else(|| SchedulerConfig::max_bandwidth(source.storage.as_ref()));
+                ScanScheduler::new(source.storage.clone(), config)
             })
             .clone()
     }
@@ -814,7 +812,7 @@ fn partition_blob_selections<T>(
 /// value per selection. `into_value` maps each completed payload read;
 /// `partitioned.ready_values` already holds the values that need no payload I/O.
 fn read_partitioned_blob_selection<T: Send + 'static>(
-    store: Option<&ObjectStore>,
+    store: Option<&Storage>,
     options: &ReadBlobsOptions,
     partitioned: PartitionedBlobSelection<T>,
     into_value: impl Fn(IndexedReadBlob) -> Result<T> + Send + 'static,
@@ -828,7 +826,7 @@ fn read_partitioned_blob_selection<T: Send + 'static>(
     let execution = Arc::new(ReadBlobsExecution::new(options.io_buffer_size_bytes));
     let io_parallelism = options
         .io_parallelism
-        .unwrap_or_else(|| store.map(ObjectStore::io_parallelism).unwrap_or(1));
+        .unwrap_or_else(|| store.map(Storage::io_parallelism).unwrap_or(1));
     let read_values = execute_blob_read_batches_stream(batches, execution, io_parallelism)
         .map(move |result| {
             result.and_then(|blob| {
@@ -1009,7 +1007,7 @@ async fn execute_blob_read_plan(
         let scheduler = execution.scheduler_for(&task.source);
         // The plan already bounds physical reads; probing the backing object's
         // size would add a metadata request without validating the blob slice.
-        let reader = task.source.object_store.open(&task.source.path).await?;
+        let reader = task.source.storage.open(&task.source.path).await?;
         let file_scheduler = scheduler.open_reader(reader.into());
         let priority = first_range.start;
         let physical_range_count = physical_ranges.len();

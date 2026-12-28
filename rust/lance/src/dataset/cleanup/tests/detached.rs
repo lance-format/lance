@@ -69,7 +69,7 @@ async fn test_version_as_of_skips_detached_external_versions() {
     let listed_versions: Vec<_> = handler
         .list_manifest_locations(
             &dataset.table_state.base,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             true,
         )
         .map_ok(|location| location.version)
@@ -168,7 +168,7 @@ async fn cleanup_with_a_detached_version_only_keeps_more(
     ] {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&path, b"orphan")
             .await
             .unwrap();
@@ -196,7 +196,7 @@ async fn cleanup_with_a_detached_version_only_keeps_more(
     let with_detached = candidates().await;
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, detached))
         .await
         .unwrap();
@@ -255,7 +255,7 @@ async fn managed_cleanup_with_missing_files(#[case] detached: bool, #[case] shar
     .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&dataset.data_dir().join(fragment.files[0].path.as_str()))
         .await
         .unwrap();
@@ -368,7 +368,7 @@ async fn managed_cleanup_with_split_blob_files(
     );
     let deletion = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&deletion_file)
         .await
         .unwrap();
@@ -378,7 +378,7 @@ async fn managed_cleanup_with_split_blob_files(
     for index in removed {
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&dataset.data_dir().join(files[*index].path.as_str()))
             .await
             .unwrap();
@@ -386,7 +386,7 @@ async fn managed_cleanup_with_split_blob_files(
     if removes_deletion_file {
         dataset
             .table_state
-            .object_store
+            .storage
             .delete(&deletion_file)
             .await
             .unwrap();
@@ -438,7 +438,7 @@ async fn managed_cleanup_with_split_blob_files(
         // The blobs are kept, so restoring the deletion file restores the version.
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&deletion_file, &deletion)
             .await
             .unwrap();
@@ -469,14 +469,14 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
             .push(DataFile::new_legacy_from_fields(path, vec![field], None));
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&dataset.data_dir().join(path), b"data")
             .await
             .unwrap();
     }
     async fn removed(dataset: &Dataset, fragment: &Fragment) -> bool {
         BlobDescriptorFiles::new(dataset, fragment, &[1, 2])
-            .removed(&dataset.table_state.object_store)
+            .removed(&dataset.table_state.storage)
             .await
             .unwrap()
     }
@@ -485,7 +485,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     // One blob column's file is gone and the other's is not.
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&data_path("first.lance"))
         .await
         .unwrap();
@@ -495,7 +495,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     external.files[1].base_id = Some(1);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&data_path("second.lance"))
         .await
         .unwrap();
@@ -521,7 +521,7 @@ async fn blob_descriptors_are_removed_only_when_every_file_is_gone() {
     assert!(!removed(&dataset, &deleted).await);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&data_path("other.lance"))
         .await
         .unwrap();
@@ -540,20 +540,13 @@ async fn cleanup_skips_staging_detached_manifests() {
     let partial = Path::from(format!("{committed}-0b6e3c2a-1d8f-4f0e-9a51-3c7d2e8b4f10"));
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&partial, b"partial")
         .await
         .unwrap();
 
     fixture.run_cleanup(utc_now()).await.unwrap();
-    assert!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&partial)
-            .await
-            .unwrap()
-    );
+    assert!(dataset.table_state.storage.exists(&partial).await.unwrap());
 }
 
 /// A detached version whose external store record names its staging copy, as
@@ -605,22 +598,17 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     let staging = Path::parse(format!("{canonical}-{}", Uuid::new_v4())).unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .copy(&canonical, &staging)
         .await
         .unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&canonical)
         .await
         .unwrap();
-    let size = dataset
-        .table_state
-        .object_store
-        .size(&staging)
-        .await
-        .unwrap();
+    let size = dataset.table_state.storage.size(&staging).await.unwrap();
     store
         .put_if_exists("", detached, staging.as_ref(), size, None)
         .await
@@ -636,7 +624,7 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     if finalized_after_lookup.is_some() {
         *store.finalize_on_lookup.lock().unwrap() = Some((
             detached,
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             canonical.clone(),
         ));
     }
@@ -656,7 +644,7 @@ async fn cleanup_keeps_files_of_a_detached_version_recorded_at_its_staging_copy(
     } else {
         &staging
     };
-    assert!(dataset.table_state.object_store.exists(kept).await.unwrap());
+    assert!(dataset.table_state.storage.exists(kept).await.unwrap());
     assert_eq!(scanned_rows(&latest, detached).await, 4);
 }
 
@@ -731,7 +719,7 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
     let placeholder = base.clone().join("_versions").join("removed");
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&placeholder, b"removed")
         .await
         .unwrap();
@@ -756,7 +744,7 @@ async fn cleanup_skips_removed_detached_manifests(#[values(false, true)] on_bran
     let listed = dataset
         .table_state
         .commit_handler
-        .list_detached_manifest_locations(base, &dataset.table_state.object_store)
+        .list_detached_manifest_locations(base, &dataset.table_state.storage)
         .map_ok(|location| location.version)
         .try_collect::<Vec<_>>()
         .await
@@ -780,7 +768,7 @@ async fn cleanup_collects_detached_staging_manifest() {
         .join(format!("d{detached_version}.manifest-{}", Uuid::new_v4()));
     dataset
         .table_state
-        .object_store
+        .storage
         .put(&staging_manifest, b"orphan")
         .await
         .unwrap();
@@ -801,7 +789,7 @@ async fn cleanup_collects_detached_staging_manifest() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .exists(&staging_manifest)
             .await
             .unwrap(),

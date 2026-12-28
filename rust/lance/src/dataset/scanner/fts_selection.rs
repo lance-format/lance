@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use lance_index::IndexCriteria;
+use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, fill_fts_query_column};
 use lance_table::format::IndexMetadata;
@@ -13,7 +14,8 @@ use tokio::sync::OnceCell;
 use super::Scanner;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::inverted::{
-    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_named_fts_index,
+    ResolvedFtsIndex, fts_index_fragment_bitmap, load_segments, resolve_fts_field,
+    resolve_named_fts_index,
 };
 use crate::{Error, Result};
 
@@ -78,11 +80,36 @@ impl Scanner {
         }
     }
 
+    /// Bypass any on-disk FTS index on `column` and evaluate queries flat with
+    /// `params`. Used when an SSTable's index is absent or was built with
+    /// different tokenizer or position settings than the table's current index.
+    pub(in crate::dataset) fn with_flat_fts_params(
+        &mut self,
+        column: &str,
+        params: InvertedIndexParams,
+    ) -> Result<&mut Self> {
+        let field = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        Arc::make_mut(self.flat_fts_params.get_or_insert_with(Default::default))
+            .insert(field.final_field_id, params);
+        Ok(self)
+    }
+
+    pub(super) fn flat_fts_params_for(&self, column: &str) -> Result<Option<&InvertedIndexParams>> {
+        let Some(flat_fts_params) = &self.flat_fts_params else {
+            return Ok(None);
+        };
+        let field = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        Ok(flat_fts_params.get(&field.final_field_id))
+    }
+
     pub(super) async fn fts_index_metadata(
         &self,
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<IndexMetadata>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(index.segments.first().cloned());
@@ -102,6 +129,9 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<Vec<IndexMetadata>>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if let Some(index) = self.named_fts_index().await? {
             index.validate_target(&self.dataset, column, document_granularity)?;
             return Ok(Some(index.segments.to_vec()));
@@ -114,6 +144,9 @@ impl Scanner {
         column: &str,
         document_granularity: DocumentGranularity,
     ) -> Result<Option<RoaringBitmap>> {
+        if self.flat_fts_params_for(column)?.is_some() {
+            return Ok(None);
+        }
         if self.fts_index_selection.is_none() {
             return fts_index_fragment_bitmap(&self.dataset, column, document_granularity).await;
         }

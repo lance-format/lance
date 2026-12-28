@@ -5,19 +5,14 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use lance_core::cache::CacheBackend;
 use lance_file::reader::FileReaderOptions;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, StorageOptionsAccessor, StorageOptionsProvider,
-};
+use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageOptionsProvider, StorageParams};
 use lance_namespace::LanceNamespace;
 use lance_table::{
     format::Manifest,
-    io::commit::{CommitHandler, ManifestLocation},
+    io::commit::{CommitHandler, ManifestLocation, ManifestNamingScheme},
 };
 use lance_table_runtime::TableBuilder;
-#[cfg(feature = "aws")]
-use object_store::aws::AwsCredentialProvider;
-use object_store::{DynObjectStore, path::Path};
-use url::Url;
 
 use super::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE, ReadParams, WriteParams};
 use crate::{Dataset, Result, session::Session};
@@ -47,7 +42,7 @@ pub struct DatasetBuilder {
     index_cache_size_bytes: usize,
     metadata_cache_size_bytes: usize,
     index_cache_backend: Option<Arc<dyn CacheBackend>>,
-    session: Option<Arc<Session>>,
+    pub(crate) session: Option<Arc<Session>>,
 }
 
 impl std::fmt::Debug for DatasetBuilder {
@@ -174,8 +169,12 @@ impl DatasetBuilder {
         self
     }
 
-    /// Sets `version` for the builder using a branch and optional version number
-    /// If version_number is null, checkout the latest version
+    /// Selects a branch and a version to load. Pass `None` for the latest version.
+    ///
+    /// When [`Self::from_namespace`] uses a catalog to locate the manifest,
+    /// the SDK also needs the reference under `_refs/branches/` at the table
+    /// root to identify a non-main branch. This applies to both pinned and
+    /// latest versions.
     pub fn with_branch(mut self, branch: &str, version_number: Option<u64>) -> Self {
         self.table = self.table.with_branch(branch, version_number);
         self
@@ -199,34 +198,23 @@ impl DatasetBuilder {
         self
     }
 
-    /// Sets the aws credentials provider.
-    /// This only applies to aws object store.
-    #[cfg(feature = "aws")]
-    pub fn with_aws_credentials_provider(mut self, credentials: AwsCredentialProvider) -> Self {
-        self.table = self.table.with_aws_credentials_provider(credentials);
-        self
-    }
-
-    /// Directly set the object store to use.
-    #[deprecated(note = "Implement an ObjectStoreProvider instead")]
-    #[allow(deprecated)]
-    pub fn with_object_store(
-        mut self,
-        object_store: Arc<DynObjectStore>,
-        location: Url,
-        commit_handler: Arc<dyn CommitHandler>,
-    ) -> Self {
-        self.table = self
-            .table
-            .with_object_store(object_store, location, commit_handler);
-        self
-    }
-
     /// Use a serialized manifest instead of loading it from the object store.
     ///
     /// This is common when transferring a dataset across IPC boundaries.
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         self.table = self.table.with_serialized_manifest(manifest)?;
+        Ok(self)
+    }
+
+    /// See [`TableBuilder::with_serialized_manifest_naming_scheme`].
+    pub(crate) fn with_serialized_manifest_naming_scheme(
+        mut self,
+        manifest: &[u8],
+        naming_scheme: ManifestNamingScheme,
+    ) -> Result<Self> {
+        self.table = self
+            .table
+            .with_serialized_manifest_naming_scheme(manifest, naming_scheme)?;
         Ok(self)
     }
 
@@ -284,7 +272,7 @@ impl DatasetBuilder {
     /// use std::sync::Arc;
     /// use std::time::Duration;
     /// use lance_namespace_impls::ConnectBuilder;
-    /// use lance_io::object_store::{StorageOptionsProvider, LanceNamespaceStorageOptionsProvider};
+    /// use lance_io::storage::{StorageOptionsProvider, LanceNamespaceStorageOptionsProvider};
     ///
     /// // Connect to a REST namespace
     /// let namespace_client = ConnectBuilder::new("rest")
@@ -331,7 +319,7 @@ impl DatasetBuilder {
     /// ```ignore
     /// use std::sync::Arc;
     /// use std::time::Duration;
-    /// use lance_io::object_store::StorageOptionsAccessor;
+    /// use lance_io::storage::StorageOptionsAccessor;
     ///
     /// // Create an accessor with a dynamic provider
     /// let accessor = Arc::new(StorageOptionsAccessor::with_provider(
@@ -359,7 +347,7 @@ impl DatasetBuilder {
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
     ) -> Self {
         self.table = self.table.with_base_store_params(base_path, store_params);
         self
@@ -380,7 +368,7 @@ impl DatasetBuilder {
             .with_index_cache_size_bytes(read_params.index_cache_size_bytes)
             .with_metadata_cache_size_bytes(read_params.metadata_cache_size_bytes);
 
-        if let Some(options) = read_params.store_options {
+        if let Some(options) = read_params.store_params {
             self.table = self.table.with_store_params(options);
         }
         if let Some(session) = read_params.session {
@@ -425,16 +413,14 @@ impl DatasetBuilder {
     }
 
     /// Set exact object store params used as the dataset-level default binding.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.table = self.table.with_store_params(store_params);
         self
     }
 
     /// Build a Lance object store and commit handler for the given config.
-    pub async fn build_object_store(
-        self,
-    ) -> Result<(Arc<ObjectStore>, Path, Arc<dyn CommitHandler>)> {
-        self.table.build_object_store().await
+    pub async fn build_storage(self) -> Result<(Arc<Storage>, Path, Arc<dyn CommitHandler>)> {
+        self.table.build_storage().await
     }
 
     /// List manifest locations without reading the manifest contents.
@@ -525,11 +511,11 @@ impl DatasetBuilder {
         file_reader_options: Option<FileReaderOptions>,
         table_uri: String,
         version_number: Option<u64>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         commit_handler: Arc<dyn CommitHandler>,
-        store_params: Option<ObjectStoreParams>,
-        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Result<Dataset> {
         let table = TableBuilder::load_by_uri(
             session.table_session.clone(),
@@ -537,7 +523,7 @@ impl DatasetBuilder {
             file_reader_options,
             table_uri,
             version_number,
-            object_store,
+            storage,
             base_path,
             commit_handler,
             store_params,

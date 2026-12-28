@@ -285,17 +285,29 @@ struct ValuePageDecoder {
 impl ValuePageDecoder {
     fn decompress(&self) -> Result<Vec<Bytes>> {
         // for compressed page, it is guaranteed that only one range is passed
-        let bytes_u8: Vec<u8> = self.data[0].to_vec();
         let buffer_compressor = GeneralBufferCompressor::get_compressor(self.compression_config)?;
         let mut uncompressed_bytes: Vec<u8> = Vec::new();
-        buffer_compressor.decompress(&bytes_u8, &mut uncompressed_bytes)?;
+        buffer_compressor.decompress(&self.data[0], &mut uncompressed_bytes)?;
 
+        let total_requested = self
+            .uncompressed_range_offsets
+            .iter()
+            .fold(0usize, |acc, r| {
+                acc.saturating_add(r.end.saturating_sub(r.start))
+            });
         let mut bytes_in_ranges: Vec<Bytes> =
             Vec::with_capacity(self.uncompressed_range_offsets.len());
-        for range in &self.uncompressed_range_offsets {
-            let start = range.start;
-            let end = range.end;
-            bytes_in_ranges.push(Bytes::from(uncompressed_bytes[start..end].to_vec()));
+        if total_requested.saturating_mul(2) >= uncompressed_bytes.len() {
+            let uncompressed = Bytes::from(uncompressed_bytes);
+            for range in &self.uncompressed_range_offsets {
+                bytes_in_ranges.push(uncompressed.slice(range.start..range.end));
+            }
+        } else {
+            for range in &self.uncompressed_range_offsets {
+                bytes_in_ranges.push(Bytes::copy_from_slice(
+                    &uncompressed_bytes[range.start..range.end],
+                ));
+            }
         }
         Ok(bytes_in_ranges)
     }
@@ -395,5 +407,93 @@ impl ArrayEncoder for ValueEncoder {
             )),
         }?;
         Ok(EncodedArray { data, encoding })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| (((i * 31 + 17) ^ (i >> 8) ^ (i >> 16)) & 0xff) as u8)
+            .collect()
+    }
+
+    fn make_decoder(
+        config: CompressionConfig,
+        payload: &[u8],
+        ranges: Vec<Range<usize>>,
+    ) -> ValuePageDecoder {
+        let compressor = GeneralBufferCompressor::get_compressor(config).unwrap();
+        let mut compressed = Vec::new();
+        compressor.compress(payload, &mut compressed).unwrap();
+        ValuePageDecoder {
+            bytes_per_value: 8,
+            data: vec![Bytes::from(compressed)],
+            uncompressed_data: Arc::new(Mutex::new(None)),
+            uncompressed_range_offsets: ranges,
+            compression_config: config,
+        }
+    }
+
+    #[test]
+    fn test_decompress_full_dense_sparse_lz4_and_zstd() {
+        let size = 64 * 1024;
+        let payload = make_payload(size);
+        let full_ranges = vec![0..size];
+
+        let chunk = size / 8;
+        let dense_len = (chunk * 6) / 10;
+        let dense_ranges: Vec<Range<usize>> = (0..8)
+            .map(|i| {
+                let start = i * chunk;
+                start..(start + dense_len)
+            })
+            .collect();
+
+        let half_ranges = vec![0..(size / 2)];
+        let sparse_ranges = vec![1024..2048, 16384..17408, 32768..33280];
+
+        for config in [
+            CompressionConfig::new(CompressionScheme::Lz4, None),
+            CompressionConfig::new(CompressionScheme::Zstd, None),
+        ] {
+            for ranges in [&full_ranges, &dense_ranges, &half_ranges, &sparse_ranges] {
+                let decoder = make_decoder(config, &payload, ranges.clone());
+                let out = decoder.decompress().unwrap();
+                assert_eq!(out.len(), ranges.len());
+                for (slice, range) in out.iter().zip(ranges.iter()) {
+                    assert_eq!(&slice[..], &payload[range.start..range.end]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_decompress_sparse_does_not_retain_full_buffer() {
+        let size = 64 * 1024;
+        let payload = make_payload(size);
+        let config = CompressionConfig::new(CompressionScheme::Lz4, None);
+
+        // Dense read shares the single uncompressed allocation across slices.
+        let dense_ranges = vec![0..20_000, 30_000..50_000];
+        let dense_out = make_decoder(config, &payload, dense_ranges)
+            .decompress()
+            .unwrap();
+        assert!(!dense_out[0].is_unique());
+        assert!(!dense_out[1].is_unique());
+        let expected_ptr = dense_out[0].as_ptr().wrapping_add(30_000);
+        assert_eq!(dense_out[1].as_ptr(), expected_ptr);
+
+        // Sparse read copies each small range into independent allocations so the full buffer frees.
+        let sparse_ranges = vec![0..256, 32_768..33_024];
+        let sparse_out = make_decoder(config, &payload, sparse_ranges)
+            .decompress()
+            .unwrap();
+        assert!(sparse_out[0].is_unique());
+        assert!(sparse_out[1].is_unique());
+        assert_eq!(&sparse_out[0][..], &payload[0..256]);
+        assert_eq!(&sparse_out[1][..], &payload[32_768..33_024]);
     }
 }

@@ -6,6 +6,8 @@ use crate::scalar::inverted::FtsSearchMemory;
 use datafusion_common::DataFusionError;
 use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
+use super::super::posting::PackedDeltaSeek;
+
 #[test]
 fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
     let cases = [
@@ -265,6 +267,64 @@ fn test_shared_position_cursors_use_independent_scratch(
     assert_eq!(pool.reserved(), single_cursor_bytes);
     drop(posting);
     assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn packed_delta_seek_skips_frequency_decode_and_does_not_stick() -> Result<()> {
+    let posting_list = generate_posting_list_with_positions(
+        vec![0, 1],
+        vec![vec![1_u32, 3], vec![4, 5, 6]],
+        1.0,
+        true,
+    );
+    let mut posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 2);
+    posting.next(0);
+    assert_eq!(posting.frequency_blocks_decoded(), 0);
+    let first = posting.position_cursor_with_seek(Some(PackedDeltaSeek {
+        delta_start: 0,
+        delta_end: 2,
+        total_deltas: 5,
+    }))?;
+    assert_eq!(first.positions.as_slice(), &[1, 3]);
+    assert_eq!(posting.frequency_blocks_decoded(), 0);
+    drop(first);
+
+    posting.next(1);
+    let second = posting.position_cursor()?;
+    assert_eq!(second.positions.as_slice(), &[4, 5, 6]);
+    Ok(())
+}
+
+#[test]
+fn varint_position_cursor_ignores_a_packed_delta_seek() -> Result<()> {
+    let mut posting_list =
+        generate_posting_list_with_positions(vec![0], vec![vec![1_u32, 3, 10]], 1.0, true);
+    let PostingList::Compressed(ref mut list) = posting_list else {
+        unreachable!("the helper was asked for a compressed posting list");
+    };
+    let mut encoded = Vec::new();
+    encode_position_stream_block_into(
+        &[1, 3, 10],
+        &[3],
+        PositionStreamCodec::VarintDocDelta,
+        &mut encoded,
+    )?;
+    list.positions = Some(CompressedPositionStorage::SharedStream(
+        SharedPositionStream::new(
+            PositionStreamCodec::VarintDocDelta,
+            vec![0],
+            bytes::Bytes::from(encoded),
+        ),
+    ));
+    let mut posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1);
+    posting.next(0);
+    let cursor = posting.position_cursor_with_seek(Some(PackedDeltaSeek {
+        delta_start: 99,
+        delta_end: 100,
+        total_deltas: 100,
+    }))?;
+    assert_eq!(cursor.positions.as_slice(), &[1, 3, 10]);
     Ok(())
 }
 

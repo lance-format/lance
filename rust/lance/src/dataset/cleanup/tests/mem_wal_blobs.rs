@@ -104,7 +104,7 @@ async fn write_shard_manifest(
     let path =
         shard_manifest_path(&ds.table_state.base, dir_id, &shard_id).join(manifest_filename(1));
     let bytes = pb::ShardManifest::from(&manifest).encode_to_vec();
-    ds.table_state.object_store.put(&path, &bytes).await?;
+    ds.table_state.storage.put(&path, &bytes).await?;
     Ok(())
 }
 
@@ -140,7 +140,7 @@ async fn write_wal_entry_with(
         .unwrap();
     let path =
         shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(pos));
-    ds.table_state.object_store.put(&path, &bytes).await?;
+    ds.table_state.storage.put(&path, &bytes).await?;
     Ok(())
 }
 
@@ -150,7 +150,7 @@ async fn write_wal_entry(ds: &Dataset, dir_id: &str, shard_id: Uuid, pos: u64) -
 
 async fn put_object(ds: &Dataset, rel: &str) -> Result<Path> {
     let path = Path::parse(format!("{}/{rel}", ds.table_state.base))?;
-    ds.table_state.object_store.put(&path, b"payload").await?;
+    ds.table_state.storage.put(&path, b"payload").await?;
     Ok(path)
 }
 
@@ -164,14 +164,18 @@ fn freeze_recorded_times(fixture: &MockDatasetFixture) {
 }
 
 async fn exists(ds: &Dataset, path: &Path) -> Result<bool> {
-    ds.table_state.object_store.exists(path).await
+    ds.table_state
+        .storage
+        .exists(path)
+        .await
+        .map_err(Into::into)
 }
 
 async fn inventory_of(ds: &Dataset, watermark: DateTime<Utc>) -> Result<distributed::Inventory> {
     let entries = ds
         .table_state
-        .object_store
-        .read_dir_all(&ds.table_state.base, None)
+        .storage
+        .list(Some(&ds.table_state.base))
         .map_ok(|meta| InventoryEntry {
             path: meta.location,
             size: meta.size,
@@ -355,8 +359,8 @@ async fn fail_closed_keeps_blobs_but_collects_data(#[case] shard: UnsafeShard) -
     ds.delete("id >= 0").await?;
     let v1_blobs: Vec<Path> = ds
         .table_state
-        .object_store
-        .read_dir_all(&ds.table_state.base.clone().join("_blobs"), None)
+        .storage
+        .list(Some(&ds.table_state.base.clone().join("_blobs")))
         .try_filter_map(|m| future::ready(Ok((m.location != expired_blob).then_some(m.location))))
         .try_collect()
         .await?;
@@ -367,7 +371,7 @@ async fn fail_closed_keeps_blobs_but_collects_data(#[case] shard: UnsafeShard) -
             let path = shard_manifest_path(&ds.table_state.base, dir_id, &shard_id)
                 .join(manifest_filename(1));
             ds.table_state
-                .object_store
+                .storage
                 .put(&path, b"not-valid-protobuf")
                 .await?;
         }
@@ -709,8 +713,8 @@ async fn verified_blob_waits_for_the_memwal(#[values(false, true)] fast: bool) -
     let blobs_dir = ds.table_state.base.clone().join("_blobs");
     let verified: Vec<Path> = ds
         .table_state
-        .object_store
-        .read_dir_all(&blobs_dir, None)
+        .storage
+        .list(Some(&blobs_dir))
         .map_ok(|meta| meta.location)
         .try_collect()
         .await?;
@@ -809,18 +813,13 @@ async fn guard_reads_only_the_wal_entry_header(
     writer.finish()?;
     drop(writer);
     let path = shard_wal_path(&ds.table_state.base, dir_id, &shard_id).join(wal_entry_filename(2));
-    ds.table_state.object_store.put(&path, &bytes).await?;
+    ds.table_state.storage.put(&path, &bytes).await?;
 
-    let before = ds
-        .table_state
-        .object_store
-        .io_stats_snapshot()
-        .requests
-        .len();
+    let before = ds.table_state.storage.io_stats_snapshot().requests.len();
     let guard =
         super::super::mem_wal::MemWalBlobsGuard::inspect(&ds, utc_now(), TimeDelta::days(7)).await;
     assert_eq!(guard.skip_orphan_gc, oversized_header);
-    let stats = ds.table_state.object_store.io_stats_snapshot();
+    let stats = ds.table_state.storage.io_stats_snapshot();
     let read: u64 = stats.requests[before..]
         .iter()
         .filter(|request| request.path == path)

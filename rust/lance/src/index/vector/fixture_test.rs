@@ -9,19 +9,31 @@ mod test {
     use std::{
         any::Any,
         cell::OnceCell,
-        sync::{Arc, Mutex},
+        process::Command,
+        sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        thread::{ThreadId, current},
+        time::Duration,
     };
 
     use approx::assert_relative_eq;
     use arrow::array::AsArray;
-    use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array};
+    use arrow_array::{
+        Array, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator, UInt32Array,
+        types::{Float32Type, UInt64Type},
+    };
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::execution::SendableRecordBatchStream;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::deepsize::{Context, DeepSizeOf};
+    use lance_core::utils::tokio::spawn_cpu;
     use lance_core::{cache::LanceCache, utils::tempfile::TempStdFile};
+    use lance_datagen::{RowCount, array, gen_batch};
     use lance_derive::async_trait;
     use lance_index::vector::v3::subindex::SubIndexType;
+    use lance_index::vector::{ivf::IvfBuildParams, pq::PQBuildParams};
     use lance_index::{Index, IndexType, vector::Query};
     use lance_index::{metrics::MetricsCollector, vector::ivf::storage::IvfModel};
     use lance_index::{
@@ -31,9 +43,17 @@ mod test {
     use lance_io::{local::LocalObjectReader, traits::Reader};
     use lance_linalg::{distance::MetricType, kernels::normalize_arrow};
     use roaring::RoaringBitmap;
+    use rstest::rstest;
+    use tokio::sync::Notify;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{
+        Layer, layer::Context as LayerContext, prelude::*, registry::LookupSpan,
+    };
     use uuid::Uuid;
 
-    use super::super::VectorIndex;
+    use super::super::{VectorIndex, VectorIndexParams};
+    use crate::dataset::{Dataset, WriteParams};
+    use crate::index::DatasetIndexExt;
     use crate::{
         Result,
         index::{
@@ -41,6 +61,167 @@ mod test {
             vector::ivf::IVFIndex,
         },
     };
+
+    struct TrainingThreadCheck {
+        async_thread: ThreadId,
+        stages: Arc<AtomicUsize>,
+        preparation: Arc<PreparationPause>,
+    }
+
+    #[derive(Default)]
+    struct PreparationPause {
+        started: Notify,
+        released: Mutex<bool>,
+        release: Condvar,
+    }
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TrainingThreadCheck {
+        fn on_enter(&self, id: &tracing::span::Id, ctx: LayerContext<'_, S>) {
+            let span = ctx.span(id).unwrap();
+            let stage = match span.name() {
+                "train IVF kmeans" => 1,
+                "compute residual for PQ training" => 2,
+                "train quantizer" => 4,
+                "prepare PQ training" => 8,
+                _ => return,
+            };
+            assert_ne!(
+                current().id(),
+                self.async_thread,
+                "{} must not block the thread polling index creation",
+                span.name(),
+            );
+            self.stages.fetch_or(stage, Ordering::Relaxed);
+            if stage == 8 {
+                assert_ne!(current().name(), Some("lance-cpu"));
+                self.preparation.started.notify_one();
+                // Simulate admission or filesystem latency during preparation.
+                let _released = self
+                    .preparation
+                    .release
+                    .wait_while(self.preparation.released.lock().unwrap(), |released| {
+                        !*released
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::l2(MetricType::L2, 15)]
+    #[case::cosine(MetricType::Cosine, 15)]
+    #[case::dot(MetricType::Dot, 13)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_ivf_pq_training_runs_off_async_thread(
+        #[case] metric: MetricType,
+        #[case] expected_stages: usize,
+    ) {
+        // Isolate the global CPU pool from other tests and always exercise one worker.
+        const CHILD_ENV: &str = "LANCE_TEST_IVF_PQ_TRAINING_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", current().name().unwrap(), "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env("LANCE_CPU_THREADS", "1")
+                .env("LANCE_IO_CORE_RESERVATION", "0")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let data = gen_batch()
+            .col("id", array::step::<UInt64Type>())
+            .col("vector", array::rand_vec::<Float32Type>(4.into()))
+            .into_batch_rows(RowCount::from(16))
+            .unwrap();
+        let query = data["vector"].as_fixed_size_list().value(0);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 2);
+        let expected = dataset
+            .scan()
+            .nearest("vector", &query, 4)
+            .unwrap()
+            .distance_metric(metric)
+            .try_into_batch()
+            .await
+            .unwrap();
+
+        let mut ivf = IvfBuildParams::new(2);
+        ivf.max_iters = 2;
+        ivf.sample_rate = 8;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            max_iters: 2,
+            sample_rate: 1,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
+        let stages = Arc::new(AtomicUsize::new(0));
+        let preparation = Arc::new(PreparationPause::default());
+        let subscriber = tracing_subscriber::registry().with(TrainingThreadCheck {
+            async_thread: current().id(),
+            stages: stages.clone(),
+            preparation: preparation.clone(),
+        });
+        let check_cpu_pool = async {
+            let started =
+                tokio::time::timeout(Duration::from_secs(5), preparation.started.notified()).await;
+            let cpu_result = tokio::time::timeout(
+                Duration::from_secs(5),
+                spawn_cpu(|| Ok::<_, lance_core::Error>(())),
+            )
+            .await;
+            // Always release the blocking worker before asserting, including on failure.
+            *preparation.released.lock().unwrap() = true;
+            preparation.release.notify_one();
+            started.unwrap();
+            cpu_result.unwrap().unwrap();
+        };
+        // A paused setup must leave the CPU pool available even with one worker.
+        let (result, ()) = tokio::join!(
+            dataset
+                .create_index(&["vector"], IndexType::Vector, None, &params, false)
+                .with_subscriber(subscriber),
+            check_cpu_pool,
+        );
+        result.unwrap();
+        assert_eq!(stages.load(Ordering::Relaxed), expected_stages);
+
+        let found = dataset
+            .scan()
+            .nearest("vector", &query, 4)
+            .unwrap()
+            .distance_metric(metric)
+            .minimum_nprobes(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["id"].as_primitive::<UInt64Type>().values();
+        let found_ids = found["id"].as_primitive::<UInt64Type>().values();
+        let recall = expected_ids
+            .iter()
+            .filter(|id| found_ids.contains(id))
+            .count() as f64
+            / expected_ids.len() as f64;
+        assert_eq!(recall, 1.0);
+    }
 
     #[derive(Clone, Debug)]
     struct ResidualCheckMockIndex {

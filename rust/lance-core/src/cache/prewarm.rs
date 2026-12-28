@@ -93,6 +93,12 @@ impl ScopedPrewarm {
         }
     }
 
+    pub(super) fn is_active(backend: &Arc<dyn CacheBackend>) -> bool {
+        PREWARM
+            .try_with(|scope| Arc::ptr_eq(backend, &scope.backend))
+            .unwrap_or(false)
+    }
+
     pub(super) fn current(backend: &Arc<dyn CacheBackend>) -> Option<Arc<Self>> {
         PREWARM
             .try_with(|scope| Arc::ptr_eq(backend, &scope.backend).then(|| scope.clone()))

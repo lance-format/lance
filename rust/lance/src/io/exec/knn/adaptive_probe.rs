@@ -65,7 +65,8 @@ const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
 /// initial probe policy. Filtered queries need it for every `k`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AutoProbePrefilterContext {
-    /// Physical indexed rows in this segment (`VectorIndex::num_rows()`).
+    /// Physical indexed rows in this segment (`VectorIndex::num_rows()`, unless
+    /// the index holds several vectors per row and counts each of them).
     pub index_rows: u64,
     /// Equivalent to `!prefilter.is_empty()`.
     pub filter_active: bool,
@@ -327,19 +328,26 @@ pub(super) struct FilteredProbeBudget {
 impl FilteredProbeBudget {
     /// Wait for the prefilter and return the budget it asks for, or `None` when
     /// the budget [`AutoProbePolicy`] selected without it stands.
+    ///
+    /// `index_rows` are the rows of the segment, which the prefilter counts too,
+    /// not the entries of its index. Without them the pass rate is unknown.
     pub(super) async fn from_prefilter(
         query: &Query,
         index: &dyn VectorIndex,
+        index_rows: Option<u64>,
         prefilter: &dyn PreFilter,
         segment_prefilter: &dyn PreFilter,
     ) -> DataFusionResult<Option<Self>> {
+        let Some(index_rows) = index_rows else {
+            return Ok(None);
+        };
         if prefilter.is_empty() || !Self::is_supported(query, index.metric_type()) {
             return Ok(None);
         }
         prefilter.wait_for_ready().await?;
         segment_prefilter.wait_for_ready().await?;
         let context = AutoProbePrefilterContext {
-            index_rows: index.num_rows(),
+            index_rows,
             filter_active: true,
             deletions_only: prefilter.deletions_only(),
             global_allowed: prefilter.mask().max_len(),

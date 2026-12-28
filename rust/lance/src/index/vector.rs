@@ -21,6 +21,7 @@ pub(crate) mod details;
 pub mod hamming;
 pub(super) mod hnsw_statistics;
 pub mod ivf;
+pub(crate) mod merge;
 mod partition_artifact;
 pub mod pq;
 pub mod sq;
@@ -51,7 +52,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::storage::{file_identity_column, identity_column_for_version};
-use object_store::path::Path;
+use lance_io::storage::Path;
 pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;
@@ -71,7 +72,7 @@ use lance_index::vector::{
 };
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::object_reader::LazyReader;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::traits::Reader;
 use lance_linalg::distance::*;
 use lance_table::format::{IndexFile, IndexMetadata};
@@ -253,8 +254,9 @@ pub(crate) async fn vector_segments_row_addr_to_row_id(
             .into_iter()
             .collect::<Vec<_>>(),
         None => dataset
-            .manifest
-            .fragments
+            .table_view()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect(),
@@ -1291,6 +1293,7 @@ pub(crate) async fn build_distributed_vector_index(
     fragment_ids: &[u32],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<(Uuid, Vec<IndexFile>)> {
+    lance_index::resources::admission::check_unscoped_index_build("distributed vector build")?;
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
         column,
@@ -1376,7 +1379,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1406,7 +1409,7 @@ pub(crate) async fn build_distributed_vector_index(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1463,7 +1466,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -1500,7 +1503,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1540,7 +1543,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1570,7 +1573,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -1618,7 +1621,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1659,7 +1662,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1700,7 +1703,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -1739,7 +1742,7 @@ pub(crate) async fn build_distributed_vector_index(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -1905,7 +1908,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -1940,7 +1943,7 @@ async fn build_vector_index_impl(
                             params.metric_type,
                             Some(shuffler),
                             Some(ivf_params),
-                            Some(&()),
+                            Some(()),
                             (),
                             frag_reuse_index,
                         )
@@ -2023,7 +2026,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(pq_params),
+                                Some(pq_params.clone()),
                                 (),
                                 frag_reuse_index,
                             )
@@ -2067,7 +2070,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -2110,7 +2113,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         (),
                         frag_reuse_index,
                     )
@@ -2153,7 +2156,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -2188,7 +2191,7 @@ async fn build_vector_index_impl(
                                 params.metric_type,
                                 Some(shuffler),
                                 Some(ivf_params),
-                                Some(&()),
+                                Some(()),
                                 hnsw_params.clone(),
                                 frag_reuse_index,
                             )
@@ -2237,7 +2240,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(pq_params),
+                        Some(pq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2284,7 +2287,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(sq_params),
+                        Some(sq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2329,7 +2332,7 @@ async fn build_vector_index_impl(
                         params.metric_type,
                         Some(shuffler),
                         Some(ivf_params),
-                        Some(rq_params),
+                        Some(rq_params.clone()),
                         hnsw_params.clone(),
                         frag_reuse_index,
                     )
@@ -2913,14 +2916,17 @@ pub(crate) async fn open_vector_index(
 /// for older indices that did not record sizes, this falls back to `open`, which
 /// issues a HEAD to learn the size.
 pub(crate) async fn open_index_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size_u64(path, size).await,
-        None => object_store.open(path).await,
+        Some(&size) => storage
+            .open_with_size_u64(path, size)
+            .await
+            .map_err(Into::into),
+        None => storage.open(path).await.map_err(Into::into),
     }
 }
 
@@ -2934,21 +2940,21 @@ pub(crate) async fn open_index_file(
 /// Other stores hold no descriptor, and their readers cache small files in
 /// memory, so they keep the regular reader.
 pub(crate) async fn open_cache_reader(
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     path: &Path,
     file_name: &str,
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
-    if object_store.scheme().starts_with("file") {
+    if storage.scheme().starts_with("file") {
         let known_size = file_sizes.get(file_name).copied();
         Ok(Arc::new(LazyReader::new_with_size_u64(
-            object_store,
+            storage,
             path.clone(),
             known_size,
         )))
     } else {
         Ok(
-            open_index_file(object_store.as_ref(), path, file_name, file_sizes)
+            open_index_file(storage.as_ref(), path, file_name, file_sizes)
                 .await?
                 .into(),
         )
@@ -2980,7 +2986,7 @@ pub(crate) async fn open_vector_index_v2(
     // From the caller's metadata, not the listing: a segment a commit is
     // about to publish is not listed yet.
     let index_dir = dataset.indice_files_dir(index_meta)?;
-    let object_store = dataset.object_store_for_index(index_meta).await?;
+    let storage = dataset.storage_for_index(index_meta).await?;
     let file_sizes = index_meta.file_size_map();
 
     let index: Arc<dyn VectorIndex> = match index_metadata.index_type.as_str() {
@@ -2992,7 +2998,7 @@ pub(crate) async fn open_vector_index_v2(
             // The cached index keeps this reader alive, so it must not pin an
             // open descriptor (see [`open_cache_reader`]).
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -3028,7 +3034,7 @@ pub(crate) async fn open_vector_index_v2(
                 .join(uuid.to_string())
                 .join(INDEX_AUXILIARY_FILE_NAME);
             let aux_reader = open_cache_reader(
-                object_store.clone(),
+                storage.clone(),
                 &aux_path,
                 INDEX_AUXILIARY_FILE_NAME,
                 &file_sizes,
@@ -3096,6 +3102,7 @@ pub async fn initialize_vector_index(
     source_index: &IndexMetadata,
     field_names: &[&str],
 ) -> Result<()> {
+    lance_index::resources::admission::check_unscoped_index_build("initialize vector index")?;
     if field_names.is_empty() || field_names.len() > 1 {
         return Err(Error::index(format!(
             "Unsupported fields for vector index: {:?}",
@@ -3199,7 +3206,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.fragment_bitmap().as_ref().clone());
 
     let mut new_idx = IndexMetadata {
         uuid: new_uuid,
@@ -3645,11 +3652,11 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 16);
 
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let counted = count_trainable_vectors(&dataset, "vec", ROWS, 256)
             .await
             .unwrap();
-        let bounded_reads = dataset.table_state.object_store.io_stats_incremental();
+        let bounded_reads = dataset.table_state.storage.io_stats_incremental();
         assert!((256..ROWS).contains(&counted), "counted {counted}");
 
         assert_eq!(
@@ -3658,7 +3665,7 @@ mod tests {
                 .unwrap(),
             ROWS
         );
-        let full_reads = dataset.table_state.object_store.io_stats_incremental();
+        let full_reads = dataset.table_state.storage.io_stats_incremental();
         assert!(
             bounded_reads.read_bytes < full_reads.read_bytes / 2,
             "threshold check read {} bytes; full count read {} bytes",
@@ -3925,12 +3932,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
         build_vector_index(
@@ -3989,12 +3991,7 @@ mod tests {
         let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
 
         let progress = Arc::new(TrainQuantizerReads {
-            tracker: dataset
-                .table_state
-                .object_store
-                .as_ref()
-                .io_tracker()
-                .clone(),
+            tracker: dataset.table_state.storage.as_ref().io_tracker().clone(),
             ..Default::default()
         });
         let _ = progress.tracker.incremental_stats();
@@ -4243,12 +4240,12 @@ mod tests {
     async fn test_open_index_file_skips_head_when_size_known() {
         use lance_index::INDEX_FILE_NAME;
         use lance_io::assert_io_eq;
-        use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+        use lance_io::storage::{StorageParams, StorageRegistry};
 
-        let (store, base) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             "memory:///",
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
@@ -5150,7 +5147,7 @@ mod tests {
 
         let writer = dataset
             .table_state
-            .object_store
+            .storage
             .as_ref()
             .create(&training_path)
             .await
@@ -6118,5 +6115,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.num_rows(), 5, "Should return 5 nearest neighbors");
+    }
+
+    #[tokio::test]
+    async fn test_vector_segments_row_addr_to_row_id_after_manifest_replacement() {
+        use lance_core::utils::address::RowAddress;
+
+        let batch = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(8.into()))
+            .into_batch_rows(RowCount::from(16))
+            .unwrap();
+        let mut old_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        old_ds
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let mut segment = old_ds.load_indices().await.unwrap()[0].clone();
+        segment.index_version = lance_index::VECTOR_ROW_ADDR_DOMAIN_VERSION as i32;
+        assert!(segment.results_are_row_addrs());
+        segment.fragment_bitmap = None;
+
+        let mut new_ds = old_ds.clone();
+        new_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 2);
+
+        // Replacing the manifest directly leaves old_ds.table_state.fragment_bitmap stale ({0}).
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let to_row_id = vector_segments_row_addr_to_row_id(&old_ds, &[segment])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            to_row_id(u64::from(RowAddress::new_from_parts(1, 0))),
+            Some(16)
+        );
     }
 }

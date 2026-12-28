@@ -879,6 +879,40 @@ impl PrimitivePageDecoder for BinaryPageDecoder {
     }
 }
 
+/// Copies the validity bits of `target_validity` into a packed byte vector of
+/// length `ceil(target_validity.len(), 8)`, masking any unused trailing bits in
+/// the final byte.
+fn copy_validity_bytes(target_validity: &BooleanBuffer) -> Vec<u8> {
+    let num_rows = target_validity.len();
+    let num_validity_bytes = arrow_buffer::bit_util::ceil(num_rows, 8);
+    let mut validity_buffer = Vec::with_capacity(num_validity_bytes);
+
+    let bit_offset = target_validity.offset() % 8;
+    if bit_offset == 0 {
+        let byte_offset = target_validity.offset() / 8;
+        let src = target_validity.inner().as_slice();
+        validity_buffer.extend_from_slice(&src[byte_offset..byte_offset + num_validity_bytes]);
+        let rem_bits = num_rows % 8;
+        if rem_bits != 0
+            && let Some(last) = validity_buffer.last_mut()
+        {
+            *last &= (1_u8 << rem_bits) - 1;
+        }
+    } else {
+        let chunks = target_validity.bit_chunks();
+        for chunk in chunks.iter() {
+            validity_buffer.extend_from_slice(&chunk.to_le_bytes());
+        }
+        let rem_bytes = arrow_buffer::bit_util::ceil(chunks.remainder_len(), 8);
+        if rem_bytes > 0 {
+            let rem = chunks.remainder_bits().to_le_bytes();
+            validity_buffer.extend_from_slice(&rem[..rem_bytes]);
+        }
+    }
+
+    validity_buffer
+}
+
 fn decode_binary_block(
     decoded_indices: &UInt64Array,
     offsets_type: &DataType,
@@ -892,21 +926,7 @@ fn decode_binary_block(
     let target_validity = validity.slice(rows_to_skip as usize, num_rows as usize);
     let has_nulls = target_validity.count_set_bits() < target_validity.len();
 
-    let validity_buffer = if has_nulls {
-        let num_validity_bits = arrow_buffer::bit_util::ceil(num_rows as usize, 8);
-        let mut validity_buffer = Vec::with_capacity(num_validity_bits);
-
-        if rows_to_skip == 0 {
-            validity_buffer.extend_from_slice(target_validity.inner().as_slice());
-        } else {
-            // Need to copy the buffer because there may be a bit offset in first byte
-            let target_validity = BooleanBuffer::from_iter(target_validity.iter());
-            validity_buffer.extend_from_slice(target_validity.inner().as_slice());
-        }
-        Some(validity_buffer)
-    } else {
-        None
-    };
+    let validity_buffer = has_nulls.then(|| copy_validity_bytes(&target_validity));
 
     // STEP 2: offsets buffer
     let bytes_per_offset = match offsets_type {
@@ -1440,5 +1460,92 @@ mod tests {
         // Budget for page 1 only: the batch stops at the page boundary.
         let limit = root.max_rows_to_drain(6, page_bytes).unwrap();
         assert_eq!((limit.rows, limit.bytes), (3, page_bytes));
+    }
+
+    #[test]
+    fn test_copy_validity_bytes_matches_from_iter() {
+        let total_rows = 1200;
+        let num_bytes = arrow_buffer::bit_util::ceil(total_rows, 8);
+        let mut raw = Vec::with_capacity(num_bytes);
+        let mut state: u32 = 0xDEAD_BEEF;
+        for _ in 0..num_bytes {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            raw.push((state >> 24) as u8);
+        }
+        let full = BooleanBuffer::new(raw.into(), 0, total_rows);
+
+        for base_offset in [0, 3, 8, 11] {
+            let base = full.slice(base_offset, total_rows - base_offset);
+            for skip in [0, 1, 3, 7, 8, 9, 15, 16, 63, 64, 65] {
+                for num_rows in [0, 1, 7, 8, 9, 63, 64, 65, 1000] {
+                    let sliced = base.slice(skip, num_rows);
+                    let actual = copy_validity_bytes(&sliced);
+                    let expected = BooleanBuffer::from_iter(sliced.iter());
+                    assert_eq!(
+                        actual.as_slice(),
+                        expected.inner().as_slice(),
+                        "byte mismatch for base_offset={base_offset}, skip={skip}, num_rows={num_rows}"
+                    );
+                    assert_eq!(actual.len(), arrow_buffer::bit_util::ceil(num_rows, 8));
+                    let actual_bools = BooleanBuffer::new(actual.into(), 0, num_rows);
+                    assert_eq!(
+                        actual_bools, expected,
+                        "bit mismatch for base_offset={base_offset}, skip={skip}, num_rows={num_rows}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_binary_block_nullable_with_skip() {
+        let total_rows = 100;
+        let mut offsets = vec![0_u64];
+        let mut bytes = Vec::new();
+        let mut validity_bools = Vec::with_capacity(total_rows);
+        for i in 0..total_rows {
+            let is_valid = i % 3 != 0;
+            validity_bools.push(is_valid);
+            if is_valid {
+                let val = format!("v{i}");
+                bytes.extend_from_slice(val.as_bytes());
+            }
+            offsets.push(bytes.len() as u64);
+        }
+        let decoded_indices = UInt64Array::from(offsets);
+        let full_validity = BooleanBuffer::from_iter(validity_bools);
+
+        for base_offset in [0_usize, 5] {
+            let sliced_validity = full_validity.slice(base_offset, total_rows - base_offset);
+            let base_indices = decoded_indices.slice(base_offset, total_rows - base_offset + 1);
+            for (skip, num_rows) in [(0_u64, 13_u64), (3, 19), (8, 17), (15, 25), (16, 16)] {
+                let decoder = BytesDecoder {
+                    bytes: bytes.clone(),
+                };
+                let block = decode_binary_block(
+                    &base_indices,
+                    &DataType::Int32,
+                    &sliced_validity,
+                    Some(&decoder),
+                    0,
+                    skip,
+                    num_rows,
+                )
+                .unwrap();
+                let nullable = block.as_nullable().unwrap();
+                let expected = BooleanBuffer::from_iter(
+                    sliced_validity
+                        .slice(skip as usize, num_rows as usize)
+                        .iter(),
+                );
+                assert_eq!(
+                    nullable.nulls.as_ref(),
+                    expected.inner().as_slice(),
+                    "validity mismatch for base_offset={base_offset}, skip={skip}, num_rows={num_rows}"
+                );
+                let var = nullable.data.as_variable_width().unwrap();
+                assert_eq!(var.num_values, num_rows);
+            }
+        }
     }
 }

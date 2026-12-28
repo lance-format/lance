@@ -20,13 +20,14 @@ use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
 use arrow_schema::DataType;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::cache::LanceCache;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, is_system_index};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::{Path, Storage};
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
@@ -246,7 +247,7 @@ impl DatasetIndexRemapper {
         let cleanup_concurrency = self
             .dataset
             .table_state
-            .object_store
+            .storage
             .io_parallelism()
             .clamp(1, COMPACTION_REMAP_MAX_CONCURRENCY);
         let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
@@ -356,7 +357,7 @@ impl DatasetIndexRemapper {
                 if let Err(error) = self
                     .dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(intermediate_dir)
                     .await
                 {
@@ -518,7 +519,7 @@ impl LanceIndexStoreExt for LanceIndexStore {
             .file_metadata_cache(&index_dir);
         let format_version = dataset_format_version(dataset);
         Ok(Self::with_format_version(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             index_dir,
             Arc::new(cache),
             format_version,
@@ -533,7 +534,7 @@ impl LanceIndexStoreExt for LanceIndexStore {
 /// The read schedulers shared by the segments of a single pruning predicate.
 #[derive(Default)]
 pub(crate) struct IndexReadSchedulers {
-    stores: Mutex<Vec<(Arc<ObjectStore>, LanceIndexStore)>>,
+    stores: Mutex<Vec<(Arc<Storage>, LanceIndexStore)>>,
 }
 
 pub(crate) async fn open_index_store(
@@ -550,29 +551,57 @@ pub(crate) async fn open_index_store(
             .metadata_cache
             .file_metadata_cache(&index_dir),
     );
+    open_index_store_with_cache(dataset, index, index_dir, cache, shared).await
+}
+
+pub(crate) async fn open_uncached_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = dataset
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string());
+    open_index_store_with_cache(
+        dataset,
+        index,
+        index_dir,
+        Arc::new(LanceCache::no_cache()),
+        shared,
+    )
+    .await
+}
+
+async fn open_index_store_with_cache(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    index_dir: Path,
+    cache: Arc<LanceCache>,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
     let format_version = dataset_format_version(dataset);
-    let object_store = dataset.object_store_for_index(index).await?;
+    let storage = dataset.storage_for_index(index).await?;
     let store = if let Some(shared) = shared {
         // Base IDs can resolve to the same store. Compare the resolved bindings so
         // separately configured stores each keep their own I/O settings.
         let mut stores = shared.stores.lock().await;
         if let Some((_, index_store)) = stores
             .iter()
-            .find(|(store, _)| Arc::ptr_eq(store, &object_store))
+            .find(|(store, _)| Arc::ptr_eq(store, &storage))
         {
             index_store.for_index_dir(index_dir, cache)
         } else {
             let index_store = LanceIndexStore::with_format_version(
-                object_store.clone(),
+                storage.clone(),
                 index_dir,
                 cache,
                 format_version,
             );
-            stores.push((object_store, index_store.clone()));
+            stores.push((storage, index_store.clone()));
             index_store
         }
     } else {
-        LanceIndexStore::with_format_version(object_store, index_dir, cache, format_version)
+        LanceIndexStore::with_format_version(storage, index_dir, cache, format_version)
     };
     Ok(store
         .with_file_sizes(index.file_size_map())
@@ -747,7 +776,7 @@ mod tests {
         for file_name in ["index.idx", "auxiliary.idx"] {
             dataset
                 .table_state
-                .object_store
+                .storage
                 .as_ref()
                 .copy(
                     &first_segment_dir.clone().join(file_name),
@@ -976,7 +1005,7 @@ mod tests {
         dataset.index_cache.clear().await;
         let metadata_key = crate::session::index_caches::IndexMetadataKey {
             version: dataset.version().version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
@@ -1177,6 +1206,7 @@ mod tests {
         let rebuilt = crate::index::fts_covering::rebuild_segment(
             &dataset,
             &direct_idx,
+            &[&direct_idx],
             roaring::RoaringBitmap::from_iter([0]),
             noop_progress(),
         )

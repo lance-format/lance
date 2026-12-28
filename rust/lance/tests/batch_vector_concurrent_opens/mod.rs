@@ -25,13 +25,14 @@ use lance_index::IndexType;
 use lance_index::vector::DIST_COL;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
-use lance_linalg::distance::DistanceType;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
+use lance_io::storage::StorageParams;
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
+use lance_linalg::distance::DistanceType;
 use rstest::rstest;
 use uuid::Uuid;
 
@@ -138,8 +139,12 @@ impl VectorOpenProbe {
     }
 }
 
-impl WrappingObjectStore for VectorOpenProbe {
-    fn wrap(&self, _store_prefix: &str, original: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+impl BackendWrapper for VectorOpenProbe {
+    fn wrap(
+        &self,
+        _store_prefix: &str,
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         Arc::new(VectorOpenProbeStore {
             inner: original,
             in_flight: self.in_flight.clone(),
@@ -152,19 +157,11 @@ impl WrappingObjectStore for VectorOpenProbe {
             fail_delays: self.fail_delays.clone(),
         })
     }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
-    }
 }
 
 #[derive(Debug)]
 struct VectorOpenProbeStore {
-    inner: Arc<dyn ObjectStore>,
+    inner: Arc<dyn StorageBackend>,
     in_flight: Arc<AtomicUsize>,
     peak_requests: Arc<AtomicUsize>,
     active_segments: Arc<Mutex<HashMap<Uuid, usize>>>,
@@ -182,7 +179,7 @@ impl fmt::Display for VectorOpenProbeStore {
 }
 
 #[async_trait]
-impl ObjectStore for VectorOpenProbeStore {
+impl StorageBackend for VectorOpenProbeStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -245,6 +242,14 @@ impl ObjectStore for VectorOpenProbeStore {
         self.inner.get_opts(location, options).await
     }
 
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> OSResult<Vec<bytes::Bytes>> {
+        self.inner.get_ranges(location, ranges).await
+    }
+
     fn delete_stream(
         &self,
         locations: BoxStream<'static, OSResult<Path>>,
@@ -256,12 +261,32 @@ impl ObjectStore for VectorOpenProbeStore {
         self.inner.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> OSResult<()> {
+        self.inner.rename_opts(from, to, options).await
     }
 }
 
@@ -371,9 +396,9 @@ async fn write_segmented_dataset(
 async fn open_cold_dataset(uri: &str, cap: usize, probe: Arc<VectorOpenProbe>) -> Dataset {
     DatasetBuilder::from_uri(uri)
         .with_session(Arc::new(Session::default()))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(cap),
-            object_store_wrapper: Some(probe),
+            backend_wrappers: vec![probe],
             ..Default::default()
         })
         .load()
@@ -503,15 +528,15 @@ async fn test_quantized_batch_respects_registered_remote_base_cap() {
     let baseline_probe = Arc::new(VectorOpenProbe::new(1));
     let baseline_ds = DatasetBuilder::from_uri(clone_dir.as_str())
         .with_session(Arc::new(Session::default()))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(1),
             ..Default::default()
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(1),
-                object_store_wrapper: Some(baseline_probe),
+                backend_wrappers: vec![baseline_probe],
                 ..Default::default()
             },
         )
@@ -525,15 +550,15 @@ async fn test_quantized_batch_respects_registered_remote_base_cap() {
     let base_probe = Arc::new(VectorOpenProbe::new(2));
     let dataset = DatasetBuilder::from_uri(clone_dir.as_str())
         .with_session(Arc::new(Session::default()))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             ..Default::default()
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(base_probe.clone()),
+                backend_wrappers: vec![base_probe.clone()],
                 ..Default::default()
             },
         )
@@ -667,9 +692,9 @@ async fn test_quantized_batch_warm_live_handle_reuse() {
     let no_cache_probe = Arc::new(VectorOpenProbe::new(1));
     let no_cache_ds = DatasetBuilder::from_uri(uri)
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(4),
-            object_store_wrapper: Some(no_cache_probe.clone()),
+            backend_wrappers: vec![no_cache_probe.clone()],
             ..Default::default()
         })
         .load()
@@ -741,9 +766,9 @@ async fn test_ann_ivf_batch_searches_in_bounded_windows() {
         let dataset = DatasetBuilder::from_uri(uri)
             .with_index_cache_size_bytes(0)
             .with_metadata_cache_size_bytes(0)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(cap),
-                object_store_wrapper: Some(probe.clone()),
+                backend_wrappers: vec![probe.clone()],
                 ..Default::default()
             })
             .load()

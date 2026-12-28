@@ -7,10 +7,14 @@ use std::{
     sync::Arc,
 };
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, TryStreamExt, join};
-use lance_core::datatypes::{BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema};
+use lance_arrow::RecordBatchExt;
+use lance_arrow::list_merge_check::ListMergeCheck;
+use lance_core::datatypes::{
+    BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -126,18 +130,13 @@ fn weighted_flat_def_cache_owners(
     }
 }
 
-fn bounded_writer_data_cache_bytes(
-    version: ConcreteFileVersion,
-    write_schema: &Schema,
-    budget: u64,
-) -> Option<u64> {
+fn writer_weighted_cache_owners(version: ConcreteFileVersion, write_schema: &Schema) -> (u64, u64) {
     let cache_owners = write_schema
         .fields
         .iter()
         .map(|field| writer_cache_owner_count(version, field))
         .sum::<usize>()
         .max(1) as u64;
-    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
     let weighted_owners = if version == ConcreteFileVersion::V2_0 {
         cache_owners
     } else {
@@ -148,6 +147,42 @@ fn bounded_writer_data_cache_bytes(
             .sum::<u64>()
             .max(cache_owners)
     };
+    (cache_owners, weighted_owners)
+}
+
+/// Default peak cache bytes reserved across all cache-owning encoders for `write_schema`.
+pub fn writer_default_data_cache_bytes(version: ConcreteFileVersion, write_schema: &Schema) -> u64 {
+    let (_, weighted_owners) = writer_weighted_cache_owners(version, write_schema);
+    (8 * 1024 * 1024u64).saturating_mul(weighted_owners)
+}
+
+/// Build writer options capping encoder buffering and page sizes within `budget` bytes.
+pub fn writer_options_for_memory_budget(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> FileWriterOptions {
+    let budget = budget.max(1);
+    let data_cache_bytes = bounded_writer_data_cache_bytes(version, write_schema, budget);
+    let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(32 * 1024 * 1024);
+    let max_page_bytes = (budget < default_max_page).then_some(budget);
+    FileWriterOptions {
+        data_cache_bytes,
+        max_page_bytes,
+        keep_original_array: None,
+    }
+}
+
+fn bounded_writer_data_cache_bytes(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> Option<u64> {
+    let (cache_owners, weighted_owners) = writer_weighted_cache_owners(version, write_schema);
+    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
     let effective_cache_budget = ((u128::from(budget) * u128::from(cache_owners))
         / u128::from(weighted_owners))
     .clamp(1, u128::from(u64::MAX)) as u64;
@@ -216,6 +251,11 @@ pub struct Updater {
     /// Physical rows (live + restored deleted) already emitted for the current `last_input`
     /// via bounded chunk streaming.
     batch_chunks_physical_rows: u32,
+
+    /// Set once [`Self::finish`] has discarded the new data file because its lists
+    /// could not be read back with the stored ones. Later calls fail too, rather
+    /// than return the fragment without the file.
+    discarded: bool,
 }
 
 impl Updater {
@@ -369,6 +409,7 @@ impl Updater {
             blank_source: None,
             batch_chunks_rows_written: 0,
             batch_chunks_physical_rows: 0,
+            discarded: false,
         })
     }
 
@@ -1066,6 +1107,13 @@ impl Updater {
 
     /// Finish updating this fragment, and returns the updated [`Fragment`].
     pub async fn finish(&mut self) -> Result<Fragment> {
+        if self.discarded {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: the update of fragment {} has already failed and its \
+                 data file was removed; start the update again",
+                self.fragment.id(),
+            )));
+        }
         if self.last_input.is_some() {
             return Err(Error::invalid_input(
                 "Fragment Updater: cannot finish while the last input batch has not been updated",
@@ -1143,6 +1191,13 @@ impl Updater {
         if let Some(writer) = self.writer.as_mut() {
             self.seeds.flush(writer.as_mut()).await?;
             let (_, data_file) = writer.finish().await?;
+            if let Err(error) = Box::pin(self.check_new_children(&data_file)).await {
+                // The writer is finished, so it has no unfinished file to clean up.
+                self.writer = None;
+                self.discarded = true;
+                self.remove_data_file(data_file).await;
+                return Err(error);
+            }
             self.fragment.metadata_mut().files.push(data_file);
         }
         // A finished writer is no longer an unfinished resource to clean up, and
@@ -1151,6 +1206,186 @@ impl Updater {
         self.writer = None;
 
         Ok(self.fragment.metadata().clone())
+    }
+
+    /// Compare each stored list or struct that gained a child with the new values, to
+    /// catch ones that a read cannot merge.
+    ///
+    /// A child added below a stored list is written to the new data file with its
+    /// own offsets, and a read merges the fragment's files row by row. That merge
+    /// needs the same list lengths in every file, and nothing compares them while
+    /// the new values are written. Once such a file is committed, reads,
+    /// compactions and later updates of the column fail in the merge.
+    ///
+    /// The merge lets one side stand in for the other when it is null in every row
+    /// of a batch, so whether a read fails depends on where its batches end. A side
+    /// that stands in has no values for its required fields, so the merge fails if
+    /// the other side has items that need them. The new file is therefore held to
+    /// the merge of the fragment as one batch, which is the answer that holds for
+    /// every batch size; see [`ListMergeCheck`]. Rows that are deleted count,
+    /// because a compaction merges them as well, but not for required fields.
+    ///
+    /// A struct is stored in every file that has a child of it, with its own nulls,
+    /// and a read shows the row if any of them does. That fails if a file in which
+    /// the struct is null has a required child, because the child has no value. It
+    /// takes one row, and nullable children have no such limit, so a struct outside a
+    /// list is only read back if a required child is involved.
+    ///
+    /// The stored files and the new one are read side by side, a batch at a time:
+    /// one leaf of each new field from the new file, and one stored leaf of each
+    /// struct that gains a field from the stored files. A leaf carries the offsets of every
+    /// list above it, and the reader takes them from each file that has a part of
+    /// the list. The two readers can cut the rows into different batches, so the
+    /// rows are paired by position; see [`ReadBack`].
+    ///
+    /// An error of the read-back is returned as it is. The lists were then not all
+    /// compared, so the new file cannot be kept.
+    async fn check_new_children(&mut self, data_file: &DataFile) -> Result<()> {
+        let (Some(write_schema), Some(final_schema)) = (&self.write_schema, &self.final_schema)
+        else {
+            return Ok(());
+        };
+        // The read-back below is for the current file format. Legacy files are
+        // not checked, as before.
+        if self.is_legacy_v1() {
+            return Ok(());
+        }
+        let (stored_leaf_ids, leaf_ids, columns) =
+            new_children(write_schema, self.fragment.schema());
+        if leaf_ids.is_empty() {
+            return Ok(());
+        }
+        // Read through the schema the commit will publish, which is what the
+        // writer stored: from 2.2 on a legacy blob is written, and then
+        // published, as blob v2.
+        let mut read_schema = final_schema.clone();
+        if writes_blob_v2(self.write_version) {
+            for field in write_schema.fields_pre_order() {
+                if field.is_blob()
+                    && !field.is_blob_v2()
+                    && let Some(field) = read_schema.mut_field_by_id(field.id)
+                {
+                    field.promote_blob_v2()?;
+                }
+            }
+            read_schema.try_set_field_id(None)?;
+        }
+        // Read a blob as its description, as a scan does. The reader cannot
+        // decode a blob field that is still in its logical form.
+        let project = |schema: &Schema, leaf_ids: &[i32]| {
+            let mut projection = schema.project_by_ids(leaf_ids, true);
+            projection.fields = projection
+                .fields
+                .into_iter()
+                .map(|field| BlobHandling::BlobsDescriptions.unload_if_needed(field))
+                .collect();
+            projection
+        };
+        // The stored leaves were picked from the fragment's schema, so project them
+        // from it.
+        let stored_projection = project(self.fragment.schema(), &stored_leaf_ids);
+        let added_projection = project(&read_schema, &leaf_ids);
+        // Each side is read through the schema its fields come from, because a
+        // reader opens a data file only for the fields its context knows. The
+        // table's schema does not have the new fields yet. The schema to publish
+        // can lack a stored one: a cast writes a child again under a new id.
+        let stored_context = self.fragment.read_context();
+        let added_context = stored_context.with_schema(Arc::new(read_schema));
+        // Compare the data files themselves. A read merges them before it applies
+        // any overlay, so an overlay must not stand in for either side here.
+        let mut stored = self.fragment.metadata().clone();
+        stored.overlays.clear();
+        let mut added = stored.clone();
+        added.files = vec![data_file.clone()];
+        // Keep the deleted rows, which come with a null row address.
+        let config = FragReadConfig::default()
+            .with_row_address(true)
+            .with_make_deletions_null(true);
+        let batch_size = self.deletion_restorer.max_output_rows.get();
+        let stored =
+            FragmentReader::open(stored_context, &stored, &stored_projection, config.clone())
+                .await?;
+        let added = FragmentReader::open(&added_context, &added, &added_projection, config).await?;
+        let mut stored = ReadBack::new(stored.read_all_tasks(batch_size).await?);
+        let mut added = ReadBack::new(added.read_all_tasks(batch_size).await?);
+
+        let fragment_id = self.fragment.id();
+        let uneven = || {
+            Error::internal(format!(
+                "Fragment Updater: the new data file of fragment {fragment_id} and the stored \
+                 files were not read back with the same rows"
+            ))
+        };
+        // The stored batches hold one leaf of a struct, and a null struct, or a list
+        // that is null in every row, lacks the values of all of them. The new batches
+        // can lack a struct that both files hold, if its new fields need no check.
+        let stored_fields = ArrowSchema::from(self.fragment.schema()).fields;
+        let added_fields = ArrowSchema::from(write_schema).fields;
+        let mut check = ListMergeCheck::with_fields(stored_fields, added_fields);
+        loop {
+            // A read that fails on either side is returned before the rows are counted.
+            let rows = match (stored.rows_in_hand().await?, added.rows_in_hand().await?) {
+                (0, 0) => break,
+                (0, _) | (_, 0) => return Err(uneven()),
+                (stored, added) => stored.min(added),
+            };
+            let (stored, added) = (stored.take(rows), added.take(rows));
+            // A deleted row has a null row address. Its lists stay in the batch,
+            // where the check counts only whether they are null: a filter would
+            // build the arrays again, which arrow cannot do for every array a
+            // file can hold.
+            let live = stored.column_by_name(ROW_ADDR).ok_or_else(uneven)?.nulls();
+            let live = live.filter(|rows| rows.null_count() > 0).cloned();
+            let (stored, added) = (stored.drop_column(ROW_ADDR)?, added.drop_column(ROW_ADDR)?);
+            check.observe(&stored, &added, live.as_ref());
+        }
+        if let Some(lists) = check.mismatch() {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: the new values for {} do not line up with the lists \
+                 stored in fragment {fragment_id}: a stored list of `{}` has length {} where \
+                 the new list has length {}. A child added to a stored list needs a list of \
+                 the same length in every row",
+                columns.join(", "),
+                lists.path,
+                lists.left_len,
+                lists.right_len,
+            )));
+        }
+        let Some(missing) = check.missing_value() else {
+            return Ok(());
+        };
+        let (holder, field) = field_paths(final_schema, &missing.path);
+        let row = missing.row;
+        Err(Error::invalid_input(if missing.on_left {
+            format!(
+                "Fragment Updater: the stored struct `{holder}` is null in row {row} of \
+                 fragment {fragment_id} (deleted rows counted) but the new one is not, and \
+                 the stored field `{field}` is not nullable, so it would have no value in \
+                 that row. Make the new struct null in every row where the stored one is \
+                 null, or make `{field}` nullable first",
+            )
+        } else {
+            format!(
+                "Fragment Updater: the new struct `{holder}` is null in row {row} of \
+                 fragment {fragment_id} (deleted rows counted) but the stored one is not, and \
+                 the new field `{field}` is not nullable, so it would have no value in that \
+                 row. Give `{field}` a value in every row where the stored struct is not \
+                 null, or make it nullable",
+            )
+        }))
+    }
+
+    /// Remove a data file, and any blob sidecars, that `finish` wrote and will not keep.
+    async fn remove_data_file(&mut self, data_file: DataFile) {
+        let mut fragment = Fragment::new(self.fragment.id() as u64);
+        fragment.files.push(data_file);
+        cleanup_data_fragments(
+            &self.table().state.storage,
+            &self.table().state.base,
+            self.target_base.as_ref().map(std::slice::from_ref),
+            &[fragment],
+        )
+        .await;
     }
 
     /// Clean up any data file and blob sidecars created by the current unfinished writer.
@@ -1179,7 +1414,7 @@ impl Updater {
             base_id,
         ));
         cleanup_data_fragments(
-            &self.table().state.object_store,
+            &self.table().state.storage,
             &self.table().state.base,
             self.target_base.as_ref().map(std::slice::from_ref),
             &[fragment],
@@ -1195,6 +1430,168 @@ impl Updater {
     pub fn schema(&self) -> Option<&Schema> {
         self.final_schema.as_ref()
     }
+}
+
+/// One side of the read-back in [`Updater::check_new_children`]: its batches,
+/// and the rows of the batch in hand that are not compared yet.
+///
+/// The two sides come from two readers, and each cuts the rows into batches by
+/// its own columns: a byte target or a dictionary with more values than its keys
+/// can count ends a batch early. So the rows are paired by position, not by batch.
+struct ReadBack {
+    tasks: ReadBatchTaskStream,
+    in_hand: RecordBatch,
+}
+
+impl ReadBack {
+    fn new(tasks: ReadBatchTaskStream) -> Self {
+        Self {
+            tasks,
+            in_hand: RecordBatch::new_empty(Arc::new(ArrowSchema::empty())),
+        }
+    }
+
+    /// The number of rows in hand, after reading on when none are left. Zero at
+    /// the end of this side.
+    async fn rows_in_hand(&mut self) -> Result<usize> {
+        while self.in_hand.num_rows() == 0 {
+            let Some(task) = self.tasks.next().await else {
+                return Ok(0);
+            };
+            self.in_hand = task.task.await?;
+        }
+        Ok(self.in_hand.num_rows())
+    }
+
+    /// Hands out the first `rows` of the rows in hand.
+    fn take(&mut self, rows: usize) -> RecordBatch {
+        let rows = rows.min(self.in_hand.num_rows());
+        let taken = self.in_hand.slice(0, rows);
+        self.in_hand = self.in_hand.slice(rows, self.in_hand.num_rows() - rows);
+        taken
+    }
+}
+
+/// Formats the path of the struct that holds a field, and the path of the field.
+///
+/// `names` is the path in a `MissingValue`, which leaves out the items of a list of
+/// structs. A path that a user can pass on has to name them.
+fn field_paths(schema: &Schema, names: &[String]) -> (String, String) {
+    let mut path: Vec<&str> = Vec::new();
+    let mut above: Option<&LanceField> = None;
+    for name in names {
+        if let Some(list) = above.filter(|field| !field.logical_type.is_struct())
+            && let [item] = list.children.as_slice()
+            && item.logical_type.is_struct()
+        {
+            path.push(&item.name);
+            above = Some(item);
+        }
+        let siblings = above.map_or(&schema.fields, |field| &field.children);
+        above = siblings.iter().find(|field| &field.name == name);
+        path.push(name);
+    }
+    let holder = &path[..path.len().saturating_sub(1)];
+    (
+        format_field_path_minimal(holder),
+        format_field_path_minimal(&path),
+    )
+}
+
+/// Finds the fields `write_schema` adds below a list or a struct that `stored`
+/// already has, where a read can fail to merge them.
+///
+/// Returns the ids of the leaves to read back from the stored files and from the
+/// new file, along with the names of the top-level columns they belong to: one
+/// stored leaf of each struct that gains a field, and one leaf of each new field.
+/// One leaf is enough, because every leaf below a list carries that list's offsets
+/// and tells where the structs above it are null.
+///
+/// Outside a variable-size list only the nulls of the structs can be in the way,
+/// and only if a required field sits below them: the new field, or a stored field
+/// beside it or beside a struct above it. Any other new field is left out, so that
+/// adding it reads nothing back. So is one in a struct that cannot be null, because
+/// the writer refuses a null there.
+fn new_children(write_schema: &Schema, stored: &Schema) -> (Vec<i32>, Vec<i32>, Vec<String>) {
+    /// The cheapest leaf below `field` to read, or the first one where the field
+    /// has no fixed-width leaf. Blobs, packed structs and maps are read whole.
+    fn first_leaf(mut field: &LanceField) -> &LanceField {
+        for name in field.validity_leaf_path().unwrap_or_default() {
+            let child = field.children.iter().find(|child| child.name == name);
+            field = child.expect("the path names a child at every step");
+        }
+        while !(field.is_blob()
+            || field.is_packed_struct()
+            || matches!(field.data_type(), DataType::Map(..)))
+        {
+            let Some(child) = field.children.first() else {
+                break;
+            };
+            field = child;
+        }
+        field
+    }
+
+    /// The stored field above a field, and what is at or above it.
+    #[derive(Clone, Copy)]
+    struct Holder<'a> {
+        field: &'a LanceField,
+        /// A variable-size list.
+        in_list: bool,
+        /// A nullable field.
+        nullable: bool,
+        /// A struct that can be null and has a required field only `stored` has.
+        needs_value: bool,
+    }
+
+    fn visit(
+        field: &LanceField,
+        stored: &Schema,
+        holder: Option<Holder>,
+        stored_leaf_ids: &mut Vec<i32>,
+        leaf_ids: &mut Vec<i32>,
+    ) {
+        let Some(stored_field) = stored.field_by_id(field.id) else {
+            // A new field. It has nothing to line up with if it is a new column.
+            if let Some(holder) = holder
+                && (holder.in_list || holder.needs_value || holder.nullable && !field.nullable)
+            {
+                leaf_ids.push(first_leaf(field).id);
+                let stored_leaf = first_leaf(holder.field).id;
+                if !stored_leaf_ids.contains(&stored_leaf) {
+                    stored_leaf_ids.push(stored_leaf);
+                }
+            }
+            return;
+        };
+        let logical_type = &stored_field.logical_type;
+        let is_list = logical_type.is_list() || logical_type.is_large_list();
+        let only_stored = |child: &&LanceField| field.child(&child.name).is_none();
+        let mut stored_only = stored_field.children.iter().filter(only_stored);
+        let nullable = stored_field.nullable || holder.is_some_and(|holder| holder.nullable);
+        let holder = Holder {
+            field: stored_field,
+            in_list: is_list || holder.is_some_and(|holder| holder.in_list),
+            nullable,
+            needs_value: holder.is_some_and(|holder| holder.needs_value)
+                || nullable && stored_only.any(|child| !child.nullable),
+        };
+        for child in &field.children {
+            visit(child, stored, Some(holder), stored_leaf_ids, leaf_ids);
+        }
+    }
+
+    let mut stored_leaf_ids = Vec::new();
+    let mut leaf_ids = Vec::new();
+    let mut columns = Vec::new();
+    for field in &write_schema.fields {
+        let before = leaf_ids.len();
+        visit(field, stored, None, &mut stored_leaf_ids, &mut leaf_ids);
+        if leaf_ids.len() > before {
+            columns.push(format!("column `{}`", field.name));
+        }
+    }
+    (stored_leaf_ids, leaf_ids, columns)
 }
 
 fn validate_output_layout(
@@ -1803,6 +2200,8 @@ impl FileFragment {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
     use arrow_array::{
@@ -1814,6 +2213,7 @@ mod tests {
     use arrow_array::{cast::AsArray, types::Int32Type};
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema};
+    use futures::TryStreamExt;
     use lance_arrow::json::{
         ARROW_JSON_EXT_NAME, JSON_EXT_NAME, convert_json_columns, encode_json, try_decode_json,
     };
@@ -1821,13 +2221,16 @@ mod tests {
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_datagen::RowCount;
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_io::storage::{BackendWrapper, StorageBackend};
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
 
     use crate::{CommitBuilder, FragReadConfig, InsertBuilder, Table, WriteParams};
 
     use super::{
-        BlankPlan, DeletionRestorer, Error, add_blanks, blank_plans, compact_blank_source,
+        BlankPlan, DeletionRestorer, Error, Fragment, Updater, add_blanks, blank_plans,
+        compact_blank_source, new_children,
     };
 
     /// For tests that do not care which version they run against: the blank a
@@ -3438,6 +3841,15 @@ mod tests {
             Field::new("id", DataType::Int32, false),
             Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())),
         );
+        table_with_deletions(batch, deleted_offsets, version, max_rows_per_group).await
+    }
+
+    async fn table_with_deletions(
+        batch: RecordBatch,
+        deleted_offsets: &[u32],
+        version: LanceFileVersion,
+        max_rows_per_group: usize,
+    ) -> Table {
         let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let params = WriteParams {
             data_storage_version: Some(version),
@@ -3670,6 +4082,1021 @@ mod tests {
         assert!(updater.next().await.unwrap().is_none());
         let updated = updater.finish().await.unwrap();
         assert_eq!(updated.files.len(), 2);
+    }
+
+    /// A struct array with one int32 child that counts up from zero.
+    fn struct_of_ints(child: &str, rows: usize) -> StructArray {
+        let fields = Fields::from(vec![Field::new(child, DataType::Int32, true)]);
+        let values = Int32Array::from((0..rows as i32).collect::<Vec<_>>());
+        StructArray::new(fields, vec![Arc::new(values)], None)
+    }
+
+    /// One column named `s` of lists over `items`, with the given lengths and validity.
+    fn list_batch(items: ArrayRef, lengths: &[usize], valid: &[bool]) -> RecordBatch {
+        let item = Arc::new(Field::new("item", items.data_type().clone(), true));
+        let lists = GenericListArray::<i32>::new(
+            item.clone(),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            items,
+            Some(NullBuffer::from(valid.to_vec())),
+        );
+        batch_of(Field::new("s", DataType::List(item), true), Arc::new(lists))
+    }
+
+    /// One `list<struct<child: int32>>` column named `s`, with a list of the given
+    /// length in each row and a null list for `None`.
+    fn list_of_struct_batch(child: &str, lengths: &[Option<usize>]) -> RecordBatch {
+        let valid = lengths.iter().map(Option::is_some).collect::<Vec<_>>();
+        let lengths = lengths
+            .iter()
+            .map(|length| length.unwrap_or(0))
+            .collect::<Vec<_>>();
+        let items = struct_of_ints(child, lengths.iter().sum());
+        list_batch(Arc::new(items), &lengths, &valid)
+    }
+
+    /// An updater of fragment 0 that reads `batch_size` rows at a time.
+    async fn list_updater(table: &Table, batch_size: u32) -> Updater {
+        list_updater_with_schemas(table, batch_size, None).await
+    }
+
+    /// The same, for a write that names the schema to write and the one to publish.
+    async fn list_updater_with_schemas(
+        table: &Table,
+        batch_size: u32,
+        schemas: Option<(LanceSchema, LanceSchema)>,
+    ) -> Updater {
+        let fragment = table.get_fragment(0).unwrap();
+        let version = table.manifest().data_storage_format.lance_file_format();
+        fragment
+            .updater_with_version::<&str>(
+                None,
+                schemas,
+                Some(batch_size),
+                None,
+                version,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Hands `new_values` to an updater of fragment 0, `batch_size` rows at a time,
+    /// and finishes it.
+    async fn finish_update_in_batches(
+        table: &Table,
+        new_values: RecordBatch,
+        batch_size: u32,
+    ) -> (Updater, lance_core::Result<Fragment>) {
+        let updater = list_updater(table, batch_size).await;
+        finish_updater(updater, new_values).await
+    }
+
+    /// Hands `new_values` to `updater`, a batch of live rows at a time, and finishes it.
+    async fn finish_updater(
+        mut updater: Updater,
+        new_values: RecordBatch,
+    ) -> (Updater, lance_core::Result<Fragment>) {
+        let mut written = 0;
+        while let Some(batch) = updater.next().await.unwrap() {
+            let live_rows = batch.num_rows();
+            let values = new_values.slice(written, live_rows);
+            updater.update(values).await.unwrap();
+            written += live_rows;
+        }
+        assert_eq!(written, new_values.num_rows());
+        let result = updater.finish().await;
+        (updater, result)
+    }
+
+    /// Hands `new_values` to an updater of fragment 0 and finishes it.
+    async fn finish_update(
+        table: &Table,
+        new_values: RecordBatch,
+    ) -> (Updater, lance_core::Result<Fragment>) {
+        finish_update_in_batches(table, new_values, 4).await
+    }
+
+    /// Commits a schema change to fragment 0, with or without a new data file.
+    async fn commit_merge(table: &Table, fragment: Fragment, schema: LanceSchema) -> Table {
+        let operation = Operation::Merge {
+            fragments: vec![fragment],
+            schema,
+            preserves_nullability: false,
+        };
+        CommitBuilder::new(table)
+            .execute(Transaction::new(table.version_id(), operation, None))
+            .await
+            .unwrap()
+    }
+
+    fn assert_lists_do_not_line_up(result: lance_core::Result<Fragment>) {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(
+                "the new values for column `s` do not line up with the lists stored in fragment 0"
+            ) && msg.contains("a stored list of `s")
+                && msg.contains("where the new list has length"),
+            "{msg}"
+        );
+    }
+
+    /// Adds `new_values` to fragment 0 and checks that the updater keeps the new
+    /// data file only when the lists line up.
+    async fn check_added_child(table: &Table, new_values: RecordBatch, lines_up: bool) {
+        let stored_files = table.get_fragment(0).unwrap().metadata().files.len();
+        let (_, result) = finish_update(table, new_values).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), stored_files + 1);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
+    }
+
+    // The stored lists have 2, 1 and 0 items and then a null list.
+    #[rstest]
+    #[case::same_lengths(&[Some(2), Some(1), Some(0), None], &[], true)]
+    #[case::null_and_empty_swapped(&[Some(2), Some(1), None, Some(0)], &[], true)]
+    #[case::one_item_longer(&[Some(2), Some(2), Some(0), None], &[], false)]
+    #[case::same_total_shifted(&[Some(1), Some(2), Some(0), None], &[], false)]
+    #[case::items_where_the_stored_list_is_null(&[Some(2), Some(1), Some(0), Some(2)], &[], false)]
+    #[case::deleted_row_is_not_compared(&[Some(2), Some(0), None], &[1], true)]
+    #[case::longer_beside_a_deleted_row(&[Some(2), Some(1), None], &[1], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_child_added_to_a_stored_list(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] deleted_offsets: &[u32],
+        #[case] lines_up: bool,
+    ) {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1), Some(0), None]);
+        let table =
+            table_with_deletions(stored, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+
+        let (mut updater, result) =
+            finish_update(&table, list_of_struct_batch("z", new_lengths)).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+            return;
+        }
+        assert_lists_do_not_line_up(result);
+
+        // The new file is gone, so the updater must not hand out the fragment without it.
+        assert_eq!(updater.fragment().metadata().files.len(), 1);
+        let again = updater.finish().await.unwrap_err();
+        assert!(again.to_string().contains("has already failed"), "{again}");
+    }
+
+    // A read merges two files of a list when their lengths agree, or when one
+    // file is null in every row of the batch. A file that only some batch sizes
+    // can read must not get through the second rule, however it was written.
+    #[rstest]
+    #[case::stored_null_beside_new_items(
+        &[Some(1), Some(1), None], &[], &[Some(1), Some(1), Some(1)], false
+    )]
+    #[case::new_null_beside_stored_items(
+        &[Some(1), Some(1), Some(1)], &[], &[Some(1), Some(1), None], false
+    )]
+    // Only a compaction reads the lists of deleted rows, and it would fail.
+    #[case::stored_lists_in_deleted_rows_only(
+        &[Some(2), None, Some(1), Some(3)], &[0, 2, 3], &[Some(1)], false
+    )]
+    #[case::stored_null_in_every_row(
+        &[None, None, None, None], &[0], &[Some(1), Some(2), Some(0)], true
+    )]
+    #[case::same_lengths(&[Some(1), None, Some(2)], &[], &[Some(1), None, Some(2)], true)]
+    #[tokio::test]
+    async fn test_finish_judges_the_lists_of_the_whole_fragment(
+        #[case] stored_lengths: &[Option<usize>],
+        #[case] deleted_offsets: &[u32],
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+        #[values(1, 2, 4)] batch_size: u32,
+    ) {
+        let stored = list_of_struct_batch("p", stored_lengths);
+        let table =
+            table_with_deletions(stored, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+
+        let new_values = list_of_struct_batch("z", new_lengths);
+        let (updater, result) = finish_update_in_batches(&table, new_values, batch_size).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            assert_lists_do_not_line_up(result);
+            assert_eq!(updater.fragment().metadata().files.len(), 1);
+        }
+    }
+
+    /// One `list<struct<..>>` column named `s` with the given int32 children, where
+    /// each says whether it is nullable. A name with a dot is a child of a struct,
+    /// which is null in every item if `null_struct` is set.
+    fn list_of_children_batch(
+        children: &[(&str, bool)],
+        struct_nullable: bool,
+        null_struct: bool,
+        lengths: &[Option<usize>],
+    ) -> RecordBatch {
+        let total = lengths.iter().flatten().sum::<usize>();
+        let ints = || Arc::new(Int32Array::from_iter_values(0..total as i32)) as ArrayRef;
+        let mut fields = Vec::new();
+        let mut columns = Vec::new();
+        for (name, nullable) in children {
+            let (holder, name) = match name.split_once('.') {
+                Some((holder, name)) => (Some(holder), name),
+                None => (None, *name),
+            };
+            let field = Field::new(name, DataType::Int32, *nullable);
+            let Some(holder) = holder else {
+                fields.push(field);
+                columns.push(ints());
+                continue;
+            };
+            let nulls = null_struct.then(|| NullBuffer::new_null(total));
+            let inner = StructArray::new(Fields::from(vec![field]), vec![ints()], nulls);
+            fields.push(Field::new(
+                holder,
+                inner.data_type().clone(),
+                struct_nullable,
+            ));
+            columns.push(Arc::new(inner));
+        }
+        let items = StructArray::new(Fields::from(fields), columns, None);
+        let valid = lengths.iter().map(Option::is_some).collect::<Vec<_>>();
+        let lengths = lengths.iter().map(|length| length.unwrap_or(0));
+        list_batch(Arc::new(items), &lengths.collect::<Vec<_>>(), &valid)
+    }
+
+    // One side has only null lists, so a read fills its fields with nulls in the
+    // items of the other side. It cannot do that for a required field.
+    #[rstest]
+    #[case::required_stored_field(&[("p", false)], &[("z", true)], true, false, false)]
+    #[case::required_stored_field_that_is_not_read(
+        &[("o", true), ("p", false)], &[("z", true)], true, false, false
+    )]
+    #[case::required_new_field(&[("p", true)], &[("z", false)], true, false, false)]
+    #[case::required_field_in_a_shared_struct(
+        &[("o", true), ("a.x", true)], &[("a.y", false)], true, false, false
+    )]
+    #[case::shared_struct_is_null(
+        &[("o", true), ("a.x", true)], &[("a.y", false)], true, true, true
+    )]
+    #[case::shared_struct_is_required(
+        &[("o", true), ("a.x", true)], &[("a.y", true)], false, false, true
+    )]
+    #[case::required_field_in_a_struct_of_one_side(
+        &[("a.x", false)], &[("z", true)], true, false, true
+    )]
+    #[case::nullable_fields(&[("p", true)], &[("z", true)], true, false, true)]
+    #[tokio::test]
+    async fn test_finish_checks_required_fields_beside_null_lists(
+        #[case] stored_children: &[(&str, bool)],
+        #[case] new_children: &[(&str, bool)],
+        #[case] struct_nullable: bool,
+        #[case] null_struct: bool,
+        #[case] fits: bool,
+        #[values(1, 4)] batch_size: u32,
+        #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    ) {
+        let stored = |lengths: &[Option<usize>]| {
+            list_of_children_batch(stored_children, struct_nullable, null_struct, lengths)
+        };
+        let new = |lengths: &[Option<usize>]| {
+            list_of_children_batch(new_children, struct_nullable, null_struct, lengths)
+        };
+        let nulls = [None, None];
+        let items = [None, Some(1)];
+        // A required field needs a value only from the side that has the null lists.
+        let stored_needs = stored_children
+            .iter()
+            .any(|(name, nullable)| !nullable && !name.contains('.'));
+        let cases = [
+            (stored(&nulls), new(&items), fits || !stored_needs),
+            (stored(&items), new(&nulls), fits || stored_needs),
+            (stored(&nulls), new(&[None, Some(0)]), true),
+            (stored(&items), new(&items), true),
+        ];
+        for (stored, new_values, fits) in cases {
+            let table = table_with_deletions(stored, &[], version, 1024).await;
+            let (updater, result) = finish_update_in_batches(&table, new_values, batch_size).await;
+            if fits {
+                assert_eq!(result.unwrap().files.len(), 2);
+            } else {
+                assert_lists_do_not_line_up(result);
+                assert_eq!(updater.fragment().metadata().files.len(), 1);
+            }
+        }
+    }
+
+    /// A `list<struct<k: list<struct<child: int32>>>>` column named `s` with one
+    /// item in each row, whose `k` has the given length.
+    fn list_in_list_batch(child: &str, lengths: &[Option<usize>]) -> RecordBatch {
+        let k = list_of_struct_batch(child, lengths).column(0).clone();
+        let fields = Fields::from(vec![Field::new("k", k.data_type().clone(), true)]);
+        let items = StructArray::new(fields, vec![k], None);
+        list_batch(
+            Arc::new(items),
+            &vec![1; lengths.len()],
+            &vec![true; lengths.len()],
+        )
+    }
+
+    // The outer lists always line up here, so the answer is in the lists inside
+    // their items.
+    #[rstest]
+    #[case::same_lengths(&[Some(1), None, Some(2)], true)]
+    #[case::items_where_the_stored_list_is_null(&[Some(1), Some(1), Some(2)], false)]
+    #[case::one_item_longer(&[Some(1), None, Some(3)], false)]
+    #[tokio::test]
+    async fn test_finish_judges_a_list_inside_a_stored_list(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+        #[values(1, 4)] batch_size: u32,
+    ) {
+        let stored = list_in_list_batch("q", &[Some(1), None, Some(2)]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        let new_values = list_in_list_batch("z", new_lengths);
+        let (updater, result) = finish_update_in_batches(&table, new_values, batch_size).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+            return;
+        }
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("a stored list of `s.k` has length"), "{msg}");
+        assert_eq!(updater.fragment().metadata().files.len(), 1);
+    }
+
+    /// The same table, which calls `hook` before every read of a data file.
+    fn with_read_hook(
+        table: &Table,
+        hook: impl Fn() -> lance_core::Result<()> + Send + Sync + 'static,
+    ) -> Table {
+        let mut policy = ProxyBackendPolicy::new();
+        policy.set_before_policy(
+            "read_hook",
+            Arc::new(move |method, path| {
+                if method.starts_with("get") && path.as_ref().ends_with(".lance") {
+                    hook()?;
+                }
+                Ok(())
+            }),
+        );
+        let policy = Arc::new(Mutex::new(policy));
+        let wrapper: Arc<dyn BackendWrapper> = Arc::new(TestBackendWrapper::new(move |backend| {
+            Arc::new(ProxyBackend::new(backend, policy.clone())) as Arc<dyn StorageBackend>
+        }));
+        table.with_backend_wrappers([wrapper])
+    }
+
+    #[tokio::test]
+    async fn test_finish_returns_a_failed_read_back_and_removes_the_new_file() {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1)]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        // Fail every read of a data file once the new values are written.
+        let armed = Arc::new(AtomicBool::new(false));
+        let fail_reads = armed.clone();
+        let table = with_read_hook(&table, move || {
+            if fail_reads.load(Ordering::SeqCst) {
+                return Err(Error::io("injected read failure"));
+            }
+            Ok(())
+        });
+        let data_files = || async {
+            let files = table.state.storage.list(Some(&table.data_dir()));
+            files.try_collect::<Vec<_>>().await.unwrap().len()
+        };
+
+        // The new lists line up, so only the read-back can fail.
+        let mut updater = list_updater(&table, 4).await;
+        updater.next().await.unwrap().unwrap();
+        let new_values = list_of_struct_batch("z", &[Some(2), Some(1)]);
+        updater.update(new_values).await.unwrap();
+        armed.store(true, Ordering::SeqCst);
+        let err = updater.finish().await.unwrap_err();
+        armed.store(false, Ordering::SeqCst);
+
+        assert!(!matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("injected read failure"), "{err}");
+        assert_eq!(updater.fragment().metadata().files.len(), 1);
+        assert_eq!(data_files().await, 1);
+        let again = updater.finish().await.unwrap_err();
+        assert!(again.to_string().contains("has already failed"), "{again}");
+    }
+
+    /// A column `s` that holds `structs`, one in each row: as it is, in a struct, or
+    /// as the one item of a list or a fixed size list.
+    fn struct_batch(container: &str, structs: StructArray) -> RecordBatch {
+        let rows = structs.len();
+        let data_type = structs.data_type().clone();
+        let item = Arc::new(Field::new("item", data_type.clone(), true));
+        let column: ArrayRef = match container {
+            "column" => Arc::new(structs),
+            "struct" => {
+                let fields = Fields::from(vec![Field::new("a", data_type, true)]);
+                Arc::new(StructArray::new(fields, vec![Arc::new(structs)], None))
+            }
+            "list" => return list_batch(Arc::new(structs), &vec![1; rows], &vec![true; rows]),
+            "fixed_size_list" => {
+                Arc::new(FixedSizeListArray::new(item, 1, Arc::new(structs), None))
+            }
+            // The nulls are on the lists and not on their items.
+            "null_fixed_size_list" => {
+                let (fields, columns, nulls) = structs.into_parts();
+                let items = StructArray::new(fields, columns, None);
+                Arc::new(FixedSizeListArray::new(item, 1, Arc::new(items), nulls))
+            }
+            other => panic!("unknown container {other}"),
+        };
+        batch_of(Field::new("s", column.data_type().clone(), true), column)
+    }
+
+    /// Structs with one int32 child, null where `valid` is false.
+    fn structs_of(child: &str, nullable: bool, valid: &[bool]) -> StructArray {
+        let fields = Fields::from(vec![Field::new(child, DataType::Int32, nullable)]);
+        let values = Int32Array::from_iter_values(0..valid.len() as i32);
+        let nulls = NullBuffer::from(valid.to_vec());
+        StructArray::new(fields, vec![Arc::new(values)], Some(nulls))
+    }
+
+    // A read shows a struct that is null in one file and valid in the other, and
+    // then has no value for a required child in the first. `refused` is the row that
+    // the error names and whether the stored struct is the null one.
+    #[rstest]
+    #[case::stored_null((false, vec![true, false, true]), (true, vec![true; 3]), &[], Some((1, true)))]
+    #[case::new_null((true, vec![true; 3]), (false, vec![true, true, false]), &[], Some((2, false)))]
+    #[case::stored_null_everywhere((false, vec![false; 3]), (true, vec![true; 3]), &[], Some((0, true)))]
+    #[case::live_null_after_a_deleted_one(
+        (false, vec![true, false, false]), (true, vec![true, true]), &[1], Some((2, true))
+    )]
+    #[case::deleted_null((false, vec![true, false, true]), (true, vec![true, true]), &[1], None)]
+    #[case::filler_of_a_deleted_row_is_null(
+        (true, vec![true, false, true]), (false, vec![false, true]), &[0], None
+    )]
+    #[case::nullable_children((true, vec![true, false, true]), (true, vec![false, true, true]), &[], None)]
+    #[case::same_nulls((false, vec![true, false, true]), (false, vec![true, false, true]), &[], None)]
+    #[case::null_everywhere((false, vec![false; 3]), (false, vec![false; 3]), &[], None)]
+    #[case::no_nulls((false, vec![true; 3]), (false, vec![true; 3]), &[], None)]
+    #[case::required_child_has_values((false, vec![true; 3]), (true, vec![true, false, true]), &[], None)]
+    #[tokio::test]
+    async fn test_finish_checks_required_fields_beside_null_structs(
+        #[case] (stored_nullable, stored_valid): (bool, Vec<bool>),
+        #[case] (new_nullable, new_valid): (bool, Vec<bool>),
+        #[case] deleted_offsets: &[u32],
+        #[case] refused: Option<(usize, bool)>,
+        #[values("column", "struct", "list", "fixed_size_list", "null_fixed_size_list")]
+        container: &str,
+        #[values(1, 4)] batch_size: u32,
+        #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
+    ) {
+        let stored = struct_batch(container, structs_of("p", stored_nullable, &stored_valid));
+        let table = table_with_deletions(stored, deleted_offsets, version, 1024).await;
+        let new_values = struct_batch(container, structs_of("z", new_nullable, &new_valid));
+
+        let (updater, result) = finish_update_in_batches(&table, new_values, batch_size).await;
+
+        let Some((row, stored_is_null)) = refused else {
+            assert_eq!(result.unwrap().files.len(), 2);
+            return;
+        };
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert_eq!(updater.fragment().metadata().files.len(), 1);
+        let holder = match container {
+            "column" => "s",
+            "struct" => "s.a",
+            _ => "s.item",
+        };
+        let (side, field, way_out) = if stored_is_null {
+            (
+                "stored",
+                "p",
+                format!("or make `{holder}.p` nullable first"),
+            )
+        } else {
+            ("new", "z", "or make it nullable".to_string())
+        };
+        let msg = err.to_string();
+        for part in [
+            format!("the {side} struct `{holder}` is null in row {row} of fragment 0"),
+            format!("the {side} field `{holder}.{field}` is not nullable"),
+            way_out,
+        ] {
+            assert!(msg.contains(&part), "`{part}` is not in: {msg}");
+        }
+    }
+
+    // The required field can sit beside any struct above the new one.
+    #[tokio::test]
+    async fn test_finish_checks_a_required_field_beside_an_outer_struct() {
+        let column = |inner: StructArray, sibling: Option<ArrayRef>, valid: &[bool]| {
+            let mut fields = vec![Field::new("a", inner.data_type().clone(), true)];
+            let mut columns = vec![Arc::new(inner) as ArrayRef];
+            if let Some(sibling) = sibling {
+                fields.push(Field::new("q.r", sibling.data_type().clone(), false));
+                columns.push(sibling);
+            }
+            let nulls = Some(NullBuffer::from(valid.to_vec()));
+            let column = StructArray::new(Fields::from(fields), columns, nulls);
+            batch_of(
+                Field::new("s", column.data_type().clone(), true),
+                Arc::new(column),
+            )
+        };
+        // The sibling is a list, which is not read back.
+        let item = Arc::new(Field::new("item", DataType::Int32, true));
+        let values = Arc::new(Int32Array::from(vec![1, 2]));
+        let offsets = OffsetBuffer::from_lengths([1, 1]);
+        let sibling = Arc::new(GenericListArray::<i32>::new(item, offsets, values, None));
+        let stored = column(
+            structs_of("p", true, &[true; 2]),
+            Some(sibling),
+            &[true, false],
+        );
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        let new_structs = || structs_of("z", true, &[true; 2]);
+        let (_, result) = finish_update(&table, column(new_structs(), None, &[true; 2])).await;
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("the stored struct `s` is null in row 1"),
+            "{msg}"
+        );
+        assert!(msg.contains("make `s.`q.r`` nullable first"), "{msg}");
+
+        let (_, result) = finish_update(&table, column(new_structs(), None, &[true, false])).await;
+        assert_eq!(result.unwrap().files.len(), 2);
+    }
+
+    // Both files hold the required struct `sub`, so a null stored struct is no reason to
+    // refuse the new values, unless `sub` has a required field of its own. Only `z` needs
+    // a check if it does not, and `sub` is then not read back from the new file.
+    #[rstest]
+    #[tokio::test]
+    async fn test_finish_accepts_a_required_struct_that_both_files_hold(
+        #[values(true, false)] x_nullable: bool,
+        #[values("column", "struct", "list", "fixed_size_list", "null_fixed_size_list")]
+        container: &str,
+    ) {
+        let column =
+            |child: &str, child_nullable, sibling: &str, sibling_nullable, valid: &[bool]| {
+                let sub = structs_of(child, child_nullable, &[true; 2]);
+                let fields = Fields::from(vec![
+                    Field::new("sub", sub.data_type().clone(), false),
+                    Field::new(sibling, DataType::Int32, sibling_nullable),
+                ]);
+                let columns: Vec<ArrayRef> =
+                    vec![Arc::new(sub), Arc::new(Int32Array::from(vec![5, 6]))];
+                let nulls = Some(NullBuffer::from(valid.to_vec()));
+                struct_batch(container, StructArray::new(fields, columns, nulls))
+            };
+        let stored = column("x", x_nullable, "a", true, &[false, true]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        let (_, result) = finish_update(&table, column("y", true, "z", false, &[true; 2])).await;
+        if x_nullable {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("is null in row 0 of fragment 0"), "{msg}");
+            assert!(msg.contains("sub.x` nullable first"), "{msg}");
+        }
+    }
+
+    // The stored side is read back 64 rows at a time and the new one, with about 1 KiB
+    // in each row, in smaller batches. Row 3 is deleted and has the same mismatch.
+    #[rstest]
+    #[case::null_beside_the_stored_null(false)]
+    #[case::value_beside_the_stored_null(true)]
+    #[tokio::test]
+    async fn test_finish_checks_structs_read_back_in_other_batches(#[case] refused: bool) {
+        const ROWS: usize = 150;
+        let stored_valid = (0..ROWS).map(|row| row != 3 && row != 140);
+        let stored = structs_of("p", false, &stored_valid.collect::<Vec<_>>());
+        let stored = struct_batch("column", stored);
+        let mut table = table_with_deletions(stored, &[3], LanceFileVersion::V2_2, 1024).await;
+        let options = lance_file::reader::FileReaderOptions {
+            batch_size_bytes: Some(4096),
+            ..Default::default()
+        };
+        table.state.file_reader_options = Some(Arc::new(options));
+
+        let words = (0..ROWS - 1).map(|row| format!("{row:04}").repeat(256));
+        let words = Arc::new(arrow_array::StringArray::from_iter_values(words));
+        let fields = Fields::from(vec![Field::new("z", DataType::Utf8, true)]);
+        // One row before row 140 is deleted.
+        let valid = (0..ROWS - 1).map(|row| refused || row != 139);
+        let nulls = NullBuffer::from(valid.collect::<Vec<_>>());
+        let new_values = struct_batch("column", StructArray::new(fields, vec![words], Some(nulls)));
+
+        let (_, result) = finish_update_in_batches(&table, new_values, 64).await;
+        if refused {
+            let msg = result.unwrap_err().to_string();
+            assert!(msg.contains("is null in row 140 of fragment 0"), "{msg}");
+        } else {
+            assert_eq!(result.unwrap().files.len(), 2);
+        }
+    }
+
+    // Adding a child reads nothing back unless a required field can lack a value.
+    #[rstest]
+    #[case::nullable_children(true, true, true, false)]
+    #[case::stored_struct_cannot_be_null(false, false, true, false)]
+    #[case::required_stored_child(true, false, true, true)]
+    #[case::required_new_child(true, true, false, true)]
+    #[case::non_nullable_struct_required_new_child(false, true, false, false)]
+    #[tokio::test]
+    async fn test_finish_reads_back_only_for_required_fields(
+        #[case] struct_nullable: bool,
+        #[case] stored_nullable: bool,
+        #[case] new_nullable: bool,
+        #[case] reads_back: bool,
+    ) {
+        let batch = |child: &str, nullable: bool| {
+            let fields = Fields::from(vec![Field::new(child, DataType::Int32, nullable)]);
+            let values = Arc::new(Int32Array::from(vec![1, 2]));
+            let structs = StructArray::new(fields, vec![values], None);
+            let field = Field::new("s", structs.data_type().clone(), struct_nullable);
+            batch_of(field, Arc::new(structs))
+        };
+        let stored = batch("p", stored_nullable);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let table = with_read_hook(&table, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let mut updater = list_updater(&table, 4).await;
+        updater.next().await.unwrap().unwrap();
+        updater.update(batch("z", new_nullable)).await.unwrap();
+        assert!(updater.next().await.unwrap().is_none());
+        let before = reads.load(Ordering::SeqCst);
+        let fragment = updater.finish().await.unwrap();
+
+        assert_eq!(fragment.files.len(), 2);
+        let added = reads.load(Ordering::SeqCst) - before;
+        assert_eq!(added > 0, reads_back, "{added} reads");
+    }
+
+    #[tokio::test]
+    async fn test_finish_accepts_items_hidden_under_a_null_list() {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1), Some(0), None]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // The last list is null and still spans three items, which a read drops.
+        let new_values = list_batch(
+            Arc::new(struct_of_ints("z", 6)),
+            &[2, 1, 0, 3],
+            &[true, true, true, false],
+        );
+        check_added_child(&table, new_values, true).await;
+    }
+
+    // Two stored files hold children of the same list. The first holds only null
+    // lists, which line up with anything, so the second has to be read as well.
+    #[rstest]
+    #[case::same_lengths(&[Some(1), Some(1)], true)]
+    #[case::one_item_longer(&[Some(1), Some(2)], false)]
+    #[tokio::test]
+    async fn test_finish_checks_every_stored_file_of_the_list(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+    ) {
+        let stored = list_of_struct_batch("p", &[None, None]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // The first child with real lists is taken as it is.
+        let (updater, fragment) =
+            finish_update(&table, list_of_struct_batch("q", &[Some(1), Some(1)])).await;
+        let fragment = fragment.unwrap();
+        assert_eq!(fragment.files.len(), 2);
+        let table = commit_merge(&table, fragment, updater.schema().unwrap().clone()).await;
+
+        check_added_child(&table, list_of_struct_batch("z", new_lengths), lines_up).await;
+    }
+
+    // `s` is a list of structs with an int `m` and a list `k`. The fragment has a
+    // file for `m` and none for `k`, so only `m` carries the lengths of `s`.
+    #[rstest]
+    #[case::same_lengths(&[2, 1], true)]
+    #[case::other_lengths(&[1, 2], false)]
+    #[tokio::test]
+    async fn test_finish_checks_an_outer_list_when_the_inner_list_has_no_file(
+        #[case] new_lengths: &[usize],
+        #[case] lines_up: bool,
+    ) {
+        let inner_item = |child: &str| {
+            let fields = Fields::from(vec![Field::new(child, DataType::Int32, true)]);
+            Arc::new(Field::new("item", DataType::Struct(fields), true))
+        };
+        let k_of = |child: &str| Field::new("k", DataType::List(inner_item(child)), true);
+
+        let stored = list_of_struct_batch("m", &[Some(2), Some(1)]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+        // Add `s.k`, a list of `struct<p>`, to the schema alone.
+        let outer_item = Field::new(
+            "item",
+            DataType::Struct(Fields::from(vec![k_of("p")])),
+            true,
+        );
+        let with_k = Schema::new(vec![Field::new(
+            "s",
+            DataType::List(Arc::new(outer_item)),
+            true,
+        )]);
+        let mut schema = table.schema().merge(&with_k).unwrap();
+        schema
+            .try_set_field_id(table.schema().max_field_id())
+            .unwrap();
+        let fragment = table.get_fragment(0).unwrap().metadata().clone();
+        let table = commit_merge(&table, fragment, schema).await;
+
+        // Every item of the new `s` has a list `k` of one `struct<z>`.
+        let items = new_lengths.iter().sum::<usize>();
+        let k = GenericListArray::<i32>::new(
+            inner_item("z"),
+            OffsetBuffer::from_lengths(vec![1; items]),
+            Arc::new(struct_of_ints("z", items)),
+            None,
+        );
+        let outer_items = StructArray::new(Fields::from(vec![k_of("z")]), vec![Arc::new(k)], None);
+        let new_values = list_batch(
+            Arc::new(outer_items),
+            new_lengths,
+            &vec![true; new_lengths.len()],
+        );
+        check_added_child(&table, new_values, lines_up).await;
+    }
+
+    // These adds work without the check, so it has to let them through: a child
+    // that is not nullable, and a file version other than the one the tests use.
+    #[rstest]
+    #[case::required_child(LanceFileVersion::V2_2, false)]
+    #[case::version_2_3(LanceFileVersion::V2_3, true)]
+    #[tokio::test]
+    async fn test_finish_accepts_children_that_line_up(
+        #[case] version: LanceFileVersion,
+        #[case] nullable: bool,
+    ) {
+        let stored = list_of_struct_batch("p", &[Some(2), Some(1), Some(0), None]);
+        let table = table_with_deletions(stored, &[2], version, 1024).await;
+
+        let fields = Fields::from(vec![Field::new("z", DataType::Int32, nullable)]);
+        let values = Arc::new(Int32Array::from(vec![7, 8, 9]));
+        let items = StructArray::new(fields, vec![values], None);
+        let new_values = list_batch(Arc::new(items), &[2, 1, 0], &[true, true, false]);
+        check_added_child(&table, new_values, true).await;
+    }
+
+    // A cast writes a child again under a new field id, and the schema it then
+    // publishes no longer has the old one. The stored lists are still the ones to
+    // line up with. A stored side that is read without the old child goes wrong
+    // in two ways: beside a sibling in the same file a required child cannot be
+    // merged, and alone it reads as null in every row, which lines up with anything.
+    #[rstest]
+    #[case::same_lengths(&[2, 0], true)]
+    #[case::other_lengths(&[1, 1], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_child_written_again_under_a_new_id(
+        #[case] new_lengths: &[usize],
+        #[case] lines_up: bool,
+        #[values(false, true)] with_sibling: bool,
+        #[values(1, 4)] batch_size: u32,
+    ) {
+        let lists_of_required = |children: &[&str], lengths: &[usize]| {
+            let items = lengths.iter().sum::<usize>() as i32;
+            let (fields, values): (Vec<_>, Vec<_>) = children
+                .iter()
+                .map(|child| {
+                    let values = Arc::new(Int32Array::from_iter_values(0..items)) as ArrayRef;
+                    (Field::new(*child, DataType::Int32, false), values)
+                })
+                .unzip();
+            let items = StructArray::new(Fields::from(fields), values, None);
+            list_batch(Arc::new(items), lengths, &vec![true; lengths.len()])
+        };
+        // The stored lists have 2, 1 and 0 items, and the row in the middle is deleted.
+        let stored_children: &[&str] = if with_sibling { &["p", "q"] } else { &["p"] };
+        let stored = lists_of_required(stored_children, &[2, 1, 0]);
+        let table = table_with_deletions(stored, &[1], LanceFileVersion::V2_2, 1024).await;
+
+        let mut final_schema = table.schema().clone();
+        let old_id = final_schema.field("s.item.p").unwrap().id;
+        let new_id = final_schema.max_field_id().unwrap() + 1;
+        final_schema.mut_field_by_id(old_id).unwrap().id = new_id;
+        let write_schema = final_schema.project_by_ids(&[new_id], true);
+
+        let schemas = Some((write_schema, final_schema));
+        let updater = list_updater_with_schemas(&table, batch_size, schemas).await;
+        let new_values = lists_of_required(&["p"], new_lengths);
+        let (_, result) = finish_updater(updater, new_values).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
+    }
+
+    // The two sides are read back by two readers, which need not cut the rows into
+    // the same batches. A reader cuts a list over a dictionary with more values
+    // than its keys can count into small batches of its own, and a byte target
+    // cuts wide values short.
+    // The deleted rows then fall anywhere in the batches of either side.
+    #[rstest]
+    #[case::same_lengths(1, true)]
+    #[case::other_lengths(2, false)]
+    #[tokio::test]
+    async fn test_finish_checks_sides_read_back_in_other_batches(
+        #[case] odd_length: usize,
+        #[case] lines_up: bool,
+        #[values(false, true)] byte_target: bool,
+        #[values("two_rows", "every_other_row", "batch_edges")] deleted: &str,
+    ) {
+        const ROWS: u32 = 150;
+        const BATCH: u32 = 64;
+        // The stored side is read back this many rows at a time. The dictionary
+        // gets the fragment as one batch: `Updater::update` cannot yet keep a row
+        // of such a list to fill deleted rows of a later batch.
+        let batch_size = if byte_target { BATCH } else { 1024 };
+        // The deleted rows, and a live row beside them for the list of another length.
+        let (deleted, odd_row): (Vec<u32>, u32) = match deleted {
+            "two_rows" => (vec![3, 140], 141),
+            "every_other_row" => ((1..ROWS).step_by(2).collect(), 74),
+            // The first and the last row of a batch, a whole batch, and the last row.
+            _ => {
+                let whole_batch = BATCH..2 * BATCH;
+                let edges = [0, BATCH - 1].into_iter().chain(whole_batch);
+                (edges.chain([ROWS - 1]).collect(), 2 * BATCH)
+            }
+        };
+        // Every stored list has one item.
+        let stored = list_of_struct_batch("p", &[Some(1); ROWS as usize]);
+        let mut table = table_with_deletions(stored, &deleted, LanceFileVersion::V2_2, 1024).await;
+        if byte_target {
+            let options = lance_file::reader::FileReaderOptions {
+                batch_size_bytes: Some(4096),
+                ..Default::default()
+            };
+            table.state.file_reader_options = Some(Arc::new(options));
+        }
+
+        let lengths = (0..ROWS)
+            .filter(|row| !deleted.contains(row))
+            .map(|row| if row == odd_row { odd_length } else { 1 })
+            .collect::<Vec<_>>();
+        let items = lengths.iter().sum::<usize>();
+        let values: ArrayRef = if byte_target {
+            // About 1 KiB an item, beside 4 bytes an item on the stored side.
+            Arc::new(arrow_array::StringArray::from_iter_values(
+                (0..items).map(|item| format!("{item:04}").repeat(256)),
+            ))
+        } else {
+            // 130 values under keys that count to 127.
+            let keys =
+                arrow_array::Int8Array::from_iter_values((0..items).map(|i| (i % 100) as i8));
+            let words =
+                arrow_array::StringArray::from_iter_values((0..130).map(|i| format!("v{i}")));
+            Arc::new(arrow_array::DictionaryArray::new(keys, Arc::new(words)))
+        };
+        let fields = Fields::from(vec![Field::new("z", values.data_type().clone(), true)]);
+        let items = StructArray::new(fields, vec![values], None);
+        let new_values = list_batch(Arc::new(items), &lengths, &vec![true; lengths.len()]);
+
+        let (_, result) = finish_update_in_batches(&table, new_values, batch_size).await;
+        if lines_up {
+            assert_eq!(result.unwrap().files.len(), 2);
+        } else {
+            assert_lists_do_not_line_up(result);
+        }
+    }
+
+    // `s` is in the schema and in no data file, so its first child has no stored
+    // lists to line up with.
+    #[tokio::test]
+    async fn test_finish_accepts_the_first_child_of_a_list_without_a_file() {
+        let table = int_table_with_deletions(2, &[], LanceFileVersion::V2_2, 1024).await;
+        let item = |child: &str| {
+            let fields = Fields::from(vec![Field::new(child, DataType::Int32, true)]);
+            Arc::new(Field::new("item", DataType::Struct(fields), true))
+        };
+        let with_s = Schema::new(vec![Field::new("s", DataType::List(item("p")), true)]);
+        let mut schema = table.schema().merge(&with_s).unwrap();
+        schema
+            .try_set_field_id(table.schema().max_field_id())
+            .unwrap();
+        let fragment = table.get_fragment(0).unwrap().metadata().clone();
+        let table = commit_merge(&table, fragment, schema).await;
+
+        check_added_child(&table, list_of_struct_batch("z", &[Some(1), Some(2)]), true).await;
+    }
+
+    // A packed struct is stored under its own field id, not under its children's.
+    #[rstest]
+    #[case::same_lengths(&[Some(2), Some(1)], true)]
+    #[case::other_lengths(&[Some(1), Some(2)], false)]
+    #[tokio::test]
+    async fn test_finish_checks_a_stored_list_of_packed_structs(
+        #[case] new_lengths: &[Option<usize>],
+        #[case] lines_up: bool,
+    ) {
+        let ints =
+            |rows: i32| Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())) as ArrayRef;
+        let pair = Fields::from(vec![
+            Field::new("a", DataType::Int32, false),
+            Field::new("b", DataType::Int32, false),
+        ]);
+        let packed = Field::new("pk", DataType::Struct(pair.clone()), false)
+            .with_metadata(HashMap::from([("packed".to_string(), "true".to_string())]));
+        let items = StructArray::new(
+            Fields::from(vec![packed]),
+            vec![Arc::new(StructArray::new(
+                pair,
+                vec![ints(3), ints(3)],
+                None,
+            ))],
+            None,
+        );
+        let stored = list_batch(Arc::new(items), &[2, 1], &[true, true]);
+        let table = table_with_deletions(stored, &[], LanceFileVersion::V2_2, 1024).await;
+
+        check_added_child(&table, list_of_struct_batch("z", new_lengths), lines_up).await;
+    }
+
+    #[test]
+    fn test_new_children_takes_one_leaf_of_each_field_a_read_may_not_merge() {
+        let struct_of = |children: Vec<Field>| DataType::Struct(Fields::from(children));
+        let list_of = |children: Vec<Field>| {
+            DataType::List(Arc::new(Field::new("item", struct_of(children), true)))
+        };
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let schema_of = |fields: Vec<Field>| LanceSchema::try_from(&Schema::new(fields)).unwrap();
+        let required = |name: &str| Field::new(name, DataType::Int32, false);
+        // A required field beside a struct with the given children.
+        let strict = |children| vec![required("sa"), Field::new("sm", struct_of(children), true)];
+
+        let stored = schema_of(vec![
+            Field::new(
+                "lists",
+                list_of(vec![
+                    int("p"),
+                    int("q"),
+                    Field::new("m", struct_of(vec![int("r"), int("t")]), true),
+                ]),
+                true,
+            ),
+            Field::new("plain", struct_of(vec![int("a")]), true),
+            Field::new("strict", struct_of(strict(vec![int("sb")])), true),
+            Field::new("firm", struct_of(vec![required("fa")]), false),
+            int("id"),
+        ]);
+        let added = Schema::new(vec![
+            Field::new(
+                "lists",
+                list_of(vec![
+                    int("z"),
+                    Field::new("n", struct_of(vec![int("x"), int("y")]), true),
+                    Field::new("m", struct_of(vec![int("w")]), true),
+                ]),
+                true,
+            ),
+            Field::new("plain", struct_of(vec![int("b"), required("c2")]), true),
+            Field::new(
+                "strict",
+                struct_of(vec![Field::new("sm", struct_of(vec![int("sz")]), true)]),
+                true,
+            ),
+            Field::new("firm", struct_of(vec![int("fz"), required("fr")]), false),
+            Field::new("fresh", list_of(vec![int("c")]), true),
+        ]);
+        let mut merged = stored.merge(&added).unwrap();
+        merged.try_set_field_id(stored.max_field_id()).unwrap();
+        let write_schema = merged
+            .project_by_schema(
+                &added,
+                lance_core::datatypes::OnMissing::Error,
+                lance_core::datatypes::OnTypeMismatch::Error,
+            )
+            .unwrap();
+        let id_of = |name: &str| {
+            let field = merged.fields_pre_order().find(|field| field.name == name);
+            field.unwrap().id
+        };
+
+        // `lists.z`, `lists.n` and `lists.m.w` sit below a stored list, the last one
+        // in a struct of its own. `plain.c2` is required, and `strict.sa` has no value
+        // where only the new `strict` is valid. `plain.b` and the stored fields beside
+        // it are nullable, `firm` is never null in either file, and a new top-level list
+        // has nothing to line up with.
+        let (stored_leaf_ids, leaf_ids, columns) = new_children(&write_schema, &stored);
+        let ids_of = |names: &[&str]| names.iter().map(|name| id_of(name)).collect::<Vec<_>>();
+        assert_eq!(stored_leaf_ids, ids_of(&["p", "r", "a", "sb"]));
+        assert_eq!(leaf_ids, ids_of(&["z", "x", "w", "c2", "sz"]));
+        assert_eq!(
+            columns,
+            ["column `lists`", "column `plain`", "column `strict`"]
+        );
     }
 
     #[rstest]

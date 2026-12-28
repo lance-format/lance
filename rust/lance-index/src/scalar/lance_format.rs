@@ -16,7 +16,8 @@ use lance_core::{Error, Result, cache::LanceCache};
 use lance_derive::async_trait;
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression, PageEncoding, PageInfo};
 use lance_encoding::format::metadata::{
-    RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details, page_layout::Layout,
+    CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, full_zip_layout::Details,
+    page_layout::Layout,
 };
 use lance_encoding::format::pb::{
     Flat, array_encoding::ArrayEncoding, buffer::BufferType, nullable::Nullability,
@@ -31,14 +32,15 @@ use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::{self, OpenedFileReader};
 use lance_file::writer as current_writer;
 use lance_io::scheduler::{FileScheduler, PayloadReadBudget, ScanScheduler, SchedulerConfig};
+use lance_io::storage::Path;
 use lance_io::stream::RecordBatchStream;
 use lance_io::traits::Reader;
 use lance_io::utils::CachedFileSize;
-use lance_io::{ReadBatchParams, object_store::ObjectStore};
+use lance_io::{ReadBatchParams, storage::Storage};
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::format::list_index_files_with_sizes;
-use object_store::path::Path;
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::num::{NonZero, NonZeroU32};
@@ -46,6 +48,9 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+mod page_expansion;
+use page_expansion::{PageExpansion, workspace_overflow};
 
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
 /// index file.
@@ -105,6 +110,278 @@ pub trait FtsDocumentColumns: std::fmt::Debug + Send + Sync {
 /// invalidating any inherited manifest hint after an unverified overwrite, rename, or delete.
 type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)>>>>;
 
+/// Summary of physical file format version and encoding-independent output
+/// upper bound observed when opening an index file through [`LanceIndexStore`].
+#[derive(Debug, Clone)]
+struct OpenedFileMetadataSummary {
+    version: ConcreteFileVersion,
+    /// Conservative upper bound on re-encoded output bytes derived from page
+    /// metadata (`None` if any page uses unbounded compression such as Zstd/LZ4,
+    /// variable-width dictionary, or variable-width RLE).
+    rewrite_output_bound_bytes: Option<u64>,
+    /// Weak handle to the opened file's decoded metadata so in-flight callers
+    /// (such as strict covering-column remaps) can inspect per-page bounds
+    /// without retaining metadata past the reader's lifetime.
+    metadata: Weak<CachedFileMetadata>,
+}
+
+fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64> {
+    match enc.and_then(|e| e.compression.as_ref())? {
+        Compression::Flat(f) if f.bits_per_value > 0 => Some(f.bits_per_value),
+        Compression::InlineBitpacking(bp) if bp.uncompressed_bits_per_value > 0 => {
+            Some(bp.uncompressed_bits_per_value)
+        }
+        Compression::OutOfLineBitpacking(bp) if bp.uncompressed_bits_per_value > 0 => {
+            Some(bp.uncompressed_bits_per_value)
+        }
+        Compression::ByteStreamSplit(bss) if bss.bits_per_value > 0 => Some(bss.bits_per_value),
+        Compression::Rle(rle) => fixed_width_compression_bits(rle.values.as_deref()),
+        Compression::General(general) => fixed_width_compression_bits(general.values.as_deref()),
+        _ => None,
+    }
+}
+
+fn unwrap_legacy_no_nulls_flat(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<&Flat> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(flat),
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => unwrap_legacy_no_nulls_flat(nn.values.as_deref()?),
+            Nullability::SomeNulls(_) | Nullability::AllNulls(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn legacy_array_encoding_uncompressed_bound(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+    stored: u64,
+    page_rows: u64,
+) -> Option<u64> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(stored),
+        ArrayEncoding::Binary(bin) => {
+            let indices = bin.indices.as_deref()?;
+            let bytes = bin.bytes.as_deref()?;
+            if unwrap_legacy_no_nulls_flat(indices).is_some()
+                && unwrap_legacy_no_nulls_flat(bytes).is_some()
+            {
+                return Some(stored);
+            }
+            let idx_bound = legacy_array_encoding_uncompressed_bound(indices, stored, page_rows)?;
+            let bytes_bound = legacy_array_encoding_uncompressed_bound(bytes, stored, page_rows)?;
+            Some(idx_bound.saturating_add(bytes_bound))
+        }
+        ArrayEncoding::List(list) => {
+            legacy_array_encoding_uncompressed_bound(list.offsets.as_deref()?, stored, page_rows)
+        }
+        ArrayEncoding::FixedSizeList(fsl) => legacy_array_encoding_uncompressed_bound(
+            fsl.items.as_deref()?,
+            stored,
+            page_rows.saturating_mul(u64::from(fsl.dimension.max(1))),
+        ),
+        ArrayEncoding::FixedSizeBinary(fsb) => {
+            legacy_array_encoding_uncompressed_bound(fsb.bytes.as_deref()?, stored, page_rows)
+        }
+        ArrayEncoding::Bitpacked(bp) if bp.uncompressed_bits_per_value > 0 => {
+            let width = bp.uncompressed_bits_per_value.div_ceil(8).max(1);
+            Some(stored.max(page_rows.saturating_mul(width)))
+        }
+        ArrayEncoding::BitpackedForNonNeg(bp) if bp.uncompressed_bits_per_value > 0 => {
+            let width = bp.uncompressed_bits_per_value.div_ceil(8).max(1);
+            Some(stored.max(page_rows.saturating_mul(width)))
+        }
+        ArrayEncoding::Struct(_) => Some(stored),
+        ArrayEncoding::Fsst(fsst) => {
+            let inner = legacy_array_encoding_uncompressed_bound(
+                fsst.binary.as_deref()?,
+                stored,
+                page_rows,
+            )?;
+            Some(inner.saturating_mul(8))
+        }
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => {
+                legacy_array_encoding_uncompressed_bound(nn.values.as_deref()?, stored, page_rows)
+            }
+            Nullability::SomeNulls(sn) => {
+                legacy_array_encoding_uncompressed_bound(sn.values.as_deref()?, stored, page_rows)
+            }
+            Nullability::AllNulls(_) => Some(0),
+        },
+        _ => None,
+    }
+}
+
+fn legacy_flat_binary_encoding(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<(u64, usize, u64)> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Binary(bin) => {
+            let idx_flat = unwrap_legacy_no_nulls_flat(bin.indices.as_deref()?)?;
+            let bytes_flat = unwrap_legacy_no_nulls_flat(bin.bytes.as_deref()?)?;
+            if !matches!(idx_flat.bits_per_value, 32 | 64) || bytes_flat.bits_per_value != 8 {
+                return None;
+            }
+            let buf = idx_flat.buffer.as_ref()?;
+            if buf.buffer_type != BufferType::Page as i32 {
+                return None;
+            }
+            Some((
+                idx_flat.bits_per_value,
+                buf.buffer_index as usize,
+                bin.null_adjustment,
+            ))
+        }
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => legacy_flat_binary_encoding(nn.values.as_deref()?),
+            Nullability::SomeNulls(sn) => legacy_flat_binary_encoding(sn.values.as_deref()?),
+            Nullability::AllNulls(_) => None,
+        },
+        _ => None,
+    }
+}
+
+fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
+    let stored: u64 = page
+        .buffer_offsets_and_sizes
+        .iter()
+        .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+    match &page.encoding {
+        PageEncoding::Legacy(enc) => {
+            legacy_array_encoding_uncompressed_bound(enc, stored, page.num_rows)
+        }
+        PageEncoding::Structural(layout) => match layout.layout.as_ref()? {
+            Layout::ConstantLayout(constant) => {
+                let items = page
+                    .num_rows
+                    .max(constant.num_rep_values)
+                    .max(constant.num_def_values);
+                // Per `encode_constant_page`, out-of-line scalars (when
+                // `inline_value` is `None`) sit in buffer 0 (`[value]` or
+                // `[value, rep, def]`); all-null pages have 0 or 2 buffers.
+                let scalar_len = match constant.inline_value.as_ref() {
+                    Some(v) => v.len() as u64,
+                    None => match page.buffer_offsets_and_sizes.len() {
+                        0 | 2 => 0u64,
+                        1 | 3 => page.buffer_offsets_and_sizes[0].1,
+                        _ => return None,
+                    },
+                };
+                let expanded = items
+                    .saturating_mul(scalar_len)
+                    .saturating_add(items.saturating_mul(16));
+                Some(stored.max(expanded))
+            }
+            Layout::MiniBlockLayout(mb) => {
+                let items = page.num_rows.max(mb.num_items);
+                let overhead = items.saturating_mul(16);
+                if let Some(dict) = mb.dictionary.as_ref() {
+                    let bits = fixed_width_compression_bits(Some(dict))?;
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                if let Some(bits) = fixed_width_compression_bits(mb.value_compression.as_ref()) {
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                match mb
+                    .value_compression
+                    .as_ref()
+                    .and_then(|e| e.compression.as_ref())
+                {
+                    None | Some(Compression::Variable(_)) => Some(stored.saturating_add(overhead)),
+                    Some(Compression::Fsst(fsst)) => {
+                        let inner_plain = matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            None | Some(Compression::Variable(_)) | Some(Compression::Flat(_))
+                        );
+                        inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
+                    }
+                    _ => None,
+                }
+            }
+            Layout::FullZipLayout(fz) => {
+                let items = page.num_rows.max(u64::from(fz.num_items));
+                let overhead = items.saturating_mul(16);
+                if let Some(Details::BitsPerValue(bits)) = fz.details.as_ref() {
+                    let width = u64::from(*bits).div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                if let Some(bits) = fixed_width_compression_bits(fz.value_compression.as_ref()) {
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                match fz
+                    .value_compression
+                    .as_ref()
+                    .and_then(|e| e.compression.as_ref())
+                {
+                    None | Some(Compression::Variable(_)) => Some(stored.saturating_add(overhead)),
+                    Some(Compression::Fsst(fsst)) => {
+                        let inner_plain = matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            None | Some(Compression::Variable(_)) | Some(Compression::Flat(_))
+                        );
+                        inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
+                    }
+                    _ => None,
+                }
+            }
+            Layout::BlobLayout(_) => None,
+        },
+        PageEncoding::Planar(_) => None,
+    }
+}
+
+fn summarize_file_metadata(metadata: &Arc<CachedFileMetadata>) -> OpenedFileMetadataSummary {
+    let mut extra_expansion = 0u64;
+    let mut bounded = true;
+    for col in &metadata.column_infos {
+        for page in col.page_infos.iter() {
+            let stored: u64 = page
+                .buffer_offsets_and_sizes
+                .iter()
+                .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+            match page_uncompressed_upper_bound(page) {
+                Some(upper) => {
+                    extra_expansion = extra_expansion.saturating_add(upper.saturating_sub(stored));
+                }
+                None => {
+                    bounded = false;
+                    break;
+                }
+            }
+        }
+        if !bounded {
+            break;
+        }
+    }
+    OpenedFileMetadataSummary {
+        version: metadata.version(),
+        rewrite_output_bound_bytes: bounded
+            .then(|| metadata.file_size().saturating_add(extra_expansion)),
+        metadata: Arc::downgrade(metadata),
+    }
+}
+
 /// An index store that serializes scalar indices using the lance format
 ///
 /// Scalar indices are made up of named collections of record batches.  This
@@ -112,9 +389,10 @@ type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)
 /// each collection in a file in the lance format.
 #[derive(Debug, Clone)]
 pub struct LanceIndexStore {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     index_dir: Path,
-    metadata_cache: Arc<LanceCache>,
+    caller_metadata_cache: Arc<LanceCache>,
+    scoped_metadata_cache: Arc<LanceCache>,
     scheduler: Arc<ScanScheduler>,
     /// Cached file sizes (filename -> size in bytes)
     /// When set, used to avoid HEAD calls when opening files
@@ -126,6 +404,10 @@ pub struct LanceIndexStore {
     /// Exact `(size_bytes, file_metadata_size_bytes)` recorded for files written, copied,
     /// or renamed through this store (shared across priority/buffer-size clones for the same dir).
     written_metadata_sizes: WrittenMetadataSizes,
+    /// Observed Lance file format versions and encoding expansion bounds for
+    /// files opened through this store (shared across priority/buffer-size clones
+    /// for the same dir).
+    opened_file_metadata: Arc<Mutex<HashMap<String, OpenedFileMetadataSummary>>>,
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
@@ -141,11 +423,10 @@ pub struct LanceIndexStore {
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
-    /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request per shared physical `object_store::ObjectStore` (`ObjectStore::inner`)
-    /// so independent cold opens (including `open_index_store(..., None)`) cannot
-    /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
-    prefetch_permits: Arc<Semaphore>,
+    /// Optional runtime upper bound (in bytes) on destination `ObjectWriter`
+    /// multipart upload buffers enforced by `BoundedCloudUploadWriter` on
+    /// non-local writes without lowering S3's 2.5 TiB growing-part upload limit.
+    upload_memory_cap_bytes: Option<usize>,
 }
 
 pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn PayloadReadBudget> {
@@ -154,6 +435,22 @@ pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn Payloa
         .downcast_ref::<LanceIndexStore>()?
         .payload_read_budget
         .as_deref()
+}
+
+/// Verified physical storage target plus index directory for cross-open payload sharing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalStoreIdentity {
+    pub(crate) store_id: lance_io::storage::PhysicalStoreId,
+    pub(crate) index_dir: String,
+}
+
+pub(crate) fn physical_store_identity(store: &dyn IndexStore) -> Option<PhysicalStoreIdentity> {
+    let lance_store = store.as_any().downcast_ref::<LanceIndexStore>()?;
+    let store_id = lance_store.storage.physical_store_id()?;
+    Some(PhysicalStoreIdentity {
+        store_id,
+        index_dir: lance_store.index_dir.to_string(),
+    })
 }
 
 /// Lifetime-safe identity of an admitted index store's [`PayloadReadBudget`].
@@ -198,11 +495,1037 @@ pub(crate) fn admitted_index_path_len(store: &dyn IndexStore) -> usize {
         .map_or(0, |store| store.index_dir.as_ref().len())
 }
 
-type PrefetchPermitEntry = (Weak<dyn object_store::ObjectStore>, Weak<Semaphore>);
+const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
+/// Pinned Tokio `tokio::fs::File::DEFAULT_MAX_BUF_SIZE` (2 MiB) copied per
+/// `poll_write` call when `BufWriter` bypasses its 256 KiB buffer on large writes.
+const TOKIO_FS_FILE_MAX_BUF_SIZE: usize = 2 * 1024 * 1024;
 
-fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semaphore> {
+fn local_writer_memory_bound_bytes(file_size: Option<u64>) -> u64 {
+    let tokio_copy_buf = file_size
+        .map(|sz| sz.min(TOKIO_FS_FILE_MAX_BUF_SIZE as u64))
+        .unwrap_or(TOKIO_FS_FILE_MAX_BUF_SIZE as u64);
+    (LOCAL_WRITER_BUFFER_CAPACITY as u64).saturating_add(tokio_copy_buf)
+}
+
+fn is_in_memory_storage(storage: &Storage) -> bool {
+    matches!(storage.scheme(), "memory" | "shared-memory")
+}
+
+fn effective_object_writer_upload_parallelism() -> u64 {
+    lance_io::object_writer::resolved_upload_parallelism() as u64
+}
+
+/// Returns `true` when `Storage::create` / `create_with_diagnostics`
+/// selects `LocalWriter` (`LocalIo::Direct && has_direct_local_paths()`)
+/// instead of `ObjectWriter`.
+fn storage_uses_local_writer(dest: &Storage) -> bool {
+    dest.has_direct_local_paths()
+        && !dest.is_direct_io()
+        && !dest.prefers_lite_scheduler()
+        && dest.scheme() != "file-object-store"
+}
+
+/// Returns the observed Lance [`ConcreteFileVersion`] for an index file
+/// previously opened through `store`, when `store` is a [`LanceIndexStore`].
+pub(crate) fn opened_index_file_version(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<ConcreteFileVersion> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_metadata
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .map(|s| s.version)
+}
+
+/// Returns the observed page-metadata uncompressed upper bound (if bounded) for
+/// an index file previously opened through `store`.
+pub(crate) fn opened_index_file_uncompressed_bound_bytes(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<Option<u64>> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_metadata
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .map(|s| s.rewrite_output_bound_bytes)
+}
+
+/// Returns a weak handle to the decoded [`CachedFileMetadata`] for an index
+/// file previously opened through `store`, when `store` is a [`LanceIndexStore`].
+/// Callers performing same-store remaps can snapshot this before opening a
+/// destination writer at the same path so source metadata remains available
+/// while the source reader is still alive.
+pub(crate) fn opened_index_file_metadata(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<Weak<CachedFileMetadata>> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_metadata
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .map(|s| s.metadata.clone())
+}
+
+/// Verify that reading `range` of variable-width covering `columns` from
+/// `doc_path` in `src_store` will not exceed `max_bytes` of decoded payload
+/// memory before calling `IndexReader::read_range`.
+///
+/// Fails closed with `Error::Backpressure` whenever the decoded size exceeds
+/// `max_bytes` or cannot be bounded from page metadata / offsets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn check_index_file_variable_read_budget(
+    src_store: &dyn IndexStore,
+    doc_path: &str,
+    reader: &dyn IndexReader,
+    columns: &[&str],
+    range: Range<usize>,
+    max_bytes: usize,
+    needs_filter_copy: bool,
+    cached_meta_override: Option<&Weak<CachedFileMetadata>>,
+) -> Result<usize> {
+    if columns.is_empty() || range.is_empty() {
+        return Ok(0);
+    }
+    let effective_max = if needs_filter_copy {
+        max_bytes / 2
+    } else {
+        max_bytes
+    };
+    let lance_store = src_store.as_any().downcast_ref::<LanceIndexStore>();
+    let cached_meta = cached_meta_override.and_then(Weak::upgrade).or_else(|| {
+        lance_store.and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(doc_path)
+                .and_then(|summary| summary.metadata.upgrade())
+        })
+    });
+    let mut raw_file_reader: Option<Arc<dyn Reader>> = None;
+    let mut mini_block_io: Option<Arc<dyn lance_encoding::EncodingsIo>> = None;
+    let mut total_bytes = 0usize;
+
+    for &col_name in columns {
+        // Fast path: V2.1+ Binary/LargeBinary single-row probe via IndexReader.
+        if range.len() == 1
+            && let Ok(Some(prepared)) = reader
+                .try_prepare_binary_value(col_name, range.start as u64)
+                .await
+        {
+            let row_bytes = usize::try_from(prepared.len())
+                .unwrap_or(usize::MAX)
+                .saturating_add(64);
+            total_bytes = total_bytes.saturating_add(row_bytes);
+            if total_bytes > effective_max {
+                return Err(super::inverted::remap_budget::refusal(format!(
+                    "FTS covering column {col_name:?} row {} requires {total_bytes} bytes \
+                     (filter_copy={needs_filter_copy}), exceeding strict memory budget {max_bytes} bytes",
+                    range.start
+                )));
+            }
+            continue;
+        }
+
+        let (Some(store), Some(metadata)) = (lance_store, cached_meta.as_ref()) else {
+            return Err(super::inverted::remap_budget::refusal(format!(
+                "FTS covering column {col_name:?} decoded size unavailable under strict memory budget {max_bytes} bytes"
+            )));
+        };
+
+        let metadata_free = lance_core::datatypes::Schema {
+            fields: metadata.file_schema.fields.clone(),
+            metadata: HashMap::new(),
+        };
+        let projection = versions::reader_projection_from_column_names(
+            metadata.version(),
+            &metadata_free,
+            &[col_name],
+        )?;
+        let [col_idx] = projection.column_indices.as_slice() else {
+            return Err(super::inverted::remap_budget::refusal(format!(
+                "FTS covering column {col_name:?} physical projection unsupported under strict memory budget {max_bytes} bytes"
+            )));
+        };
+        let col_info = metadata
+            .column_infos
+            .get(*col_idx as usize)
+            .ok_or_else(|| {
+                super::inverted::remap_budget::refusal(format!(
+                    "FTS covering column {col_name:?} metadata missing under strict memory budget {max_bytes} bytes"
+                ))
+            })?;
+
+        let mut page_first_row = 0usize;
+        let mut col_bytes = 0usize;
+        for page in col_info.page_infos.iter() {
+            let page_rows = usize::try_from(page.num_rows).unwrap_or(usize::MAX);
+            let page_end = page_first_row.saturating_add(page_rows);
+            let overlap_start = range.start.max(page_first_row);
+            let overlap_end = range.end.min(page_end);
+            if overlap_start < overlap_end {
+                let rel_start = overlap_start - page_first_row;
+                let rel_end = overlap_end - page_first_row;
+                let remaining = effective_max.saturating_sub(total_bytes.saturating_add(col_bytes));
+                // Fast path 1 (0 I/O): bounded whole-page uncompressed size fits.
+                if let Some(page_bound) = page_uncompressed_upper_bound(page)
+                    && usize::try_from(page_bound).unwrap_or(usize::MAX) <= remaining
+                {
+                    col_bytes = col_bytes.saturating_add(page_bound as usize);
+                } else if rel_end == rel_start + 1
+                    && !matches!(page.encoding, PageEncoding::Legacy(_))
+                {
+                    // Fast path 2: V2.1/V2.2 MiniBlock variable-width (Utf8/LargeUtf8/Binary/LargeBinary).
+                    let io = if let Some(io) = mini_block_io.as_ref() {
+                        io.clone()
+                    } else {
+                        let path = store.index_file_path(doc_path)?;
+                        let file_sched = store
+                            .scheduler
+                            .open_file_with_priority(
+                                &path,
+                                store.io_priority,
+                                &CachedFileSize::new(metadata.file_size()),
+                            )
+                            .await?;
+                        let io: Arc<dyn lance_encoding::EncodingsIo> =
+                            Arc::new(LanceEncodingsIo::new(file_sched));
+                        mini_block_io = Some(io.clone());
+                        io
+                    };
+                    let Some(prepared) =
+                        lance_encoding::encodings::logical::primitive::MiniBlockScheduler::try_prepare_binary_value(
+                            page,
+                            rel_start as u64,
+                            &io,
+                        )
+                        .await?
+                    else {
+                        return Err(super::inverted::remap_budget::refusal(format!(
+                            "FTS covering column {col_name:?} row {overlap_start} size exceeds \
+                             or cannot be bounded within strict memory budget {max_bytes} bytes"
+                        )));
+                    };
+                    let row_bytes = usize::try_from(prepared.len())
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(64);
+                    col_bytes = col_bytes.saturating_add(row_bytes);
+                } else if let PageEncoding::Legacy(enc) = &page.encoding
+                    && let Some((bits_per_offset, idx_buf_idx, null_adjustment)) =
+                        legacy_flat_binary_encoding(enc)
+                {
+                    // Fast path 3: V2.0 flat Binary/LargeBinary/Utf8/LargeUtf8
+                    // exact range length from only 1-2 offsets (4-16 bytes).
+                    let Some(&(buf_off, buf_len)) = page.buffer_offsets_and_sizes.get(idx_buf_idx)
+                    else {
+                        return Err(super::inverted::remap_budget::refusal(format!(
+                            "FTS covering column {col_name:?} offset buffer missing under strict memory budget {max_bytes} bytes"
+                        )));
+                    };
+                    let width = bits_per_offset / 8;
+                    let required_buf = (rel_end as u64).saturating_mul(width);
+                    if required_buf > buf_len {
+                        return Err(Error::corrupt_file(
+                            store.index_file_path(doc_path)?,
+                            "V2.0 binary offsets buffer truncated",
+                        ));
+                    }
+                    let file_reader = if let Some(r) = raw_file_reader.as_ref() {
+                        r.clone()
+                    } else {
+                        let path = store.index_file_path(doc_path)?;
+                        let r: Arc<dyn Reader> = store.storage.open(&path).await?.into();
+                        raw_file_reader = Some(r.clone());
+                        r
+                    };
+                    let normalize = |raw: u64| -> u64 {
+                        if null_adjustment > 0 && raw >= null_adjustment {
+                            raw - null_adjustment
+                        } else {
+                            raw
+                        }
+                    };
+                    let read_offset = |bytes: &[u8]| -> Result<u64> {
+                        if bits_per_offset == 32 {
+                            let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+                                super::inverted::remap_budget::refusal(
+                                    "truncated V2.0 binary 32-bit offset",
+                                )
+                            })?;
+                            Ok(u32::from_le_bytes(arr) as u64)
+                        } else {
+                            let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                                super::inverted::remap_budget::refusal(
+                                    "truncated V2.0 binary 64-bit offset",
+                                )
+                            })?;
+                            Ok(u64::from_le_bytes(arr))
+                        }
+                    };
+                    let (start_off, end_off) = if rel_start == 0 {
+                        let pos = buf_off
+                            .checked_add(((rel_end - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| {
+                                super::inverted::remap_budget::refusal("offset range overflow")
+                            })?;
+                        let end_pos = pos.checked_add(width).ok_or_else(|| {
+                            super::inverted::remap_budget::refusal("offset range overflow")
+                        })?;
+                        let end_bytes = file_reader.get_range_u64(pos..end_pos).await?;
+                        (0u64, normalize(read_offset(&end_bytes)?))
+                    } else if rel_end == rel_start + 1 {
+                        let pos = buf_off
+                            .checked_add(((rel_start - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| {
+                                super::inverted::remap_budget::refusal("offset range overflow")
+                            })?;
+                        let end_pos =
+                            pos.checked_add(width.saturating_mul(2)).ok_or_else(|| {
+                                super::inverted::remap_budget::refusal("offset range overflow")
+                            })?;
+                        let w = width as usize;
+                        let pair = file_reader.get_range_u64(pos..end_pos).await?;
+                        if pair.len() < 2 * w {
+                            return Err(super::inverted::remap_budget::refusal(
+                                "truncated V2.0 binary offset pair",
+                            ));
+                        }
+                        (
+                            normalize(read_offset(&pair[..w])?),
+                            normalize(read_offset(&pair[w..2 * w])?),
+                        )
+                    } else {
+                        let s_pos = buf_off
+                            .checked_add(((rel_start - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| {
+                                super::inverted::remap_budget::refusal("offset range overflow")
+                            })?;
+                        let s_end = s_pos.checked_add(width).ok_or_else(|| {
+                            super::inverted::remap_budget::refusal("offset range overflow")
+                        })?;
+                        let e_pos = buf_off
+                            .checked_add(((rel_end - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| {
+                                super::inverted::remap_budget::refusal("offset range overflow")
+                            })?;
+                        let e_end = e_pos.checked_add(width).ok_or_else(|| {
+                            super::inverted::remap_budget::refusal("offset range overflow")
+                        })?;
+                        let s_bytes = file_reader.get_range_u64(s_pos..s_end).await?;
+                        let e_bytes = file_reader.get_range_u64(e_pos..e_end).await?;
+                        (
+                            normalize(read_offset(&s_bytes)?),
+                            normalize(read_offset(&e_bytes)?),
+                        )
+                    };
+                    let payload_bytes =
+                        usize::try_from(end_off.saturating_sub(start_off)).unwrap_or(usize::MAX);
+                    let offsets_bytes = (rel_end - rel_start)
+                        .saturating_add(1)
+                        .saturating_mul(width as usize);
+                    col_bytes = col_bytes
+                        .saturating_add(payload_bytes)
+                        .saturating_add(offsets_bytes)
+                        .saturating_add(64);
+                } else {
+                    return Err(super::inverted::remap_budget::refusal(format!(
+                        "FTS covering column {col_name:?} rows {overlap_start}..{overlap_end} \
+                         exceed or cannot be bounded within strict memory budget {max_bytes} bytes"
+                    )));
+                }
+                if total_bytes.saturating_add(col_bytes) > effective_max {
+                    return Err(super::inverted::remap_budget::refusal(format!(
+                        "FTS covering column {col_name:?} rows {}..{} require {} bytes \
+                         (filter_copy={needs_filter_copy}), exceeding strict memory budget {max_bytes} bytes",
+                        range.start,
+                        range.end,
+                        total_bytes.saturating_add(col_bytes)
+                    )));
+                }
+            }
+            page_first_row = page_end;
+            if page_first_row >= range.end {
+                break;
+            }
+        }
+        total_bytes = total_bytes.saturating_add(col_bytes);
+    }
+    Ok(if needs_filter_copy {
+        total_bytes.saturating_mul(2)
+    } else {
+        total_bytes
+    })
+}
+
+/// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
+/// crosses Lance physical file format versions (for example `V2_2`
+/// constant-encoded columns rewritten into `V2_0`), where compressed source
+/// bytes no longer upper-bound the destination file size.
+pub(crate) fn index_file_rewrite_may_expand_encoding(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+) -> bool {
+    let Some(dest_version) = dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map(|s| s.format_version)
+    else {
+        return false;
+    };
+    match opened_index_file_version(src_store, src_name) {
+        Some(src_version) => src_version != dest_version,
+        None => {
+            // Custom wrapper stores cannot be downcast to `LanceIndexStore`.
+            // On `CurrentIndexReader`, `guarantees_byte_splitting()` is `true`
+            // for V2.0 (and V1) and `false` for V2.1+ readers without an
+            // explicit `read_batch_size_bytes` cap, so `!guarantees_byte_splitting()`
+            // targeting a V2.0 destination crosses physical format versions.
+            dest_version == ConcreteFileVersion::V2_0
+                && src_reader.is_some_and(|r| !r.guarantees_byte_splitting())
+        }
+    }
+}
+
+/// Conservative physical Lance V2 file framing overhead (file footer, schema &
+/// column metadata, per-page / miniblock chunk metadata, and buffer alignment)
+/// added to logical payload estimates so fixed-width files just below
+/// `initial_upload_size()` cannot silently cross into multipart startup while
+/// ordinary high-row-count fixed-width files are not inflated per row.
+pub(crate) fn lance_file_framing_overhead_bytes(
+    payload_bytes: u64,
+    num_rows: u64,
+    num_columns: usize,
+) -> u64 {
+    let cols = (num_columns as u64).max(1);
+    let est_pages = payload_bytes.div_ceil(1 << 20).max(1);
+    let est_chunks = num_rows.div_ceil(4_096);
+    65_536u64
+        .saturating_add(cols.saturating_mul(4_096))
+        .saturating_add(est_pages.saturating_mul(cols).saturating_mul(4_096))
+        .saturating_add(est_chunks.saturating_mul(cols).saturating_mul(32))
+        .saturating_add(payload_bytes / 32)
+}
+
+/// Maximum single-object upload size supported by `ObjectWriter`'s native
+/// growing-part schedule (2.5 TB).
+pub(crate) const MAX_GROWING_MULTIPART_OBJECT_BYTES: u64 = 2_500_000_000_000;
+
+const UPLOAD_CAP_EXCEEDED_PREFIX: &str = "index file upload memory cap exceeded: ";
+
+/// Returns `true` when `err` is a runtime `Error::Backpressure` triggered by
+/// `BoundedCloudUploadWriter` exceeding its configured upload memory ceiling.
+pub(crate) fn is_upload_cap_backpressure(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Backpressure { message, .. } if message.starts_with(UPLOAD_CAP_EXCEEDED_PREFIX)
+    )
+}
+
+/// Returns the next higher `ObjectWriter` multipart upload memory ceiling
+/// strictly above `current_cap` and at most `max_cap` for a growing-part cloud
+/// store, or `None` when no higher tier fits within `max_cap`.
+pub(crate) fn next_growing_cloud_upload_cap(
+    dest_store: &dyn IndexStore,
+    current_cap: usize,
+    max_cap: usize,
+) -> Option<usize> {
+    if current_cap >= max_cap || !index_file_write_uses_growing_cloud_parts(dest_store) {
+        return None;
+    }
+    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+    let initial_part_usize = usize::try_from(initial_part).unwrap_or(usize::MAX);
+    if current_cap < initial_part_usize {
+        return Some(initial_part_usize.min(max_cap));
+    }
+    let effective_slots = effective_object_writer_upload_parallelism().saturating_add(1);
+    for parts in 1u64..=effective_slots {
+        let probe = initial_part.saturating_mul(parts);
+        let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe));
+        if bound > current_cap {
+            return (bound <= max_cap).then_some(bound);
+        }
+    }
+    let step = 5u64 * 1024 * 1024;
+    let mut covered = 0u64;
+    for tier in 0u64..=100 {
+        let part_size = initial_part.max((tier + 1).saturating_mul(step));
+        covered = covered.saturating_add(part_size.saturating_mul(100));
+        let probe = covered
+            .saturating_add(1)
+            .min(MAX_GROWING_MULTIPART_OBJECT_BYTES);
+        let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe));
+        if bound > current_cap {
+            return (bound <= max_cap).then_some(bound);
+        }
+        if covered >= MAX_GROWING_MULTIPART_OBJECT_BYTES {
+            break;
+        }
+    }
+    None
+}
+
+/// Returns `true` when `dest_store` is a non-local [`LanceIndexStore`] whose
+/// writers enforce a runtime upload-memory ceiling via
+/// `BoundedCloudUploadWriter`.
+pub(crate) fn index_store_enforces_runtime_upload_cap(dest_store: &dyn IndexStore) -> bool {
+    dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| !storage_uses_local_writer(s.storage.as_ref()))
+}
+
+/// Computes the runtime upload memory cap for an exclusive single-file write
+/// under a strict byte budget:
+/// - Fail-closed unknown bounds (`estimated_upload_bound == usize::MAX`) always
+///   return `None`.
+/// - Stores without runtime enforcement (`LocalWriter` or opaque custom
+///   `IndexStore`s) require `available_upload_headroom >= estimated_upload_bound`.
+/// - Non-local `LanceIndexStore`s with runtime `BoundedCloudUploadWriter`
+///   enforcement allow an exclusive attempt whenever `available_upload_headroom > 0`,
+///   capping upload buffers at `available_upload_headroom` so conservative
+///   framing estimates do not falsely reject compressed outputs that fit within
+///   the budget while preserving hard runtime enforcement.
+pub(crate) fn exclusive_runtime_upload_cap(
+    dest_store: &dyn IndexStore,
+    estimated_upload_bound: usize,
+    available_upload_headroom: usize,
+) -> Option<usize> {
+    if estimated_upload_bound == usize::MAX {
+        return None;
+    }
+    if !index_store_enforces_runtime_upload_cap(dest_store) {
+        return (available_upload_headroom >= estimated_upload_bound)
+            .then_some(estimated_upload_bound);
+    }
+    let min_attempt_cap =
+        estimated_upload_bound.min(lance_io::object_writer::initial_upload_size().max(1));
+    if available_upload_headroom < min_attempt_cap {
+        return None;
+    }
+    if index_file_write_uses_growing_cloud_parts(dest_store) {
+        let max_cloud_cap = index_file_write_upload_bound_bytes(
+            dest_store,
+            Some(MAX_GROWING_MULTIPART_OBJECT_BYTES),
+        )
+        .max(estimated_upload_bound);
+        Some(available_upload_headroom.min(max_cloud_cap))
+    } else {
+        Some(available_upload_headroom.min(estimated_upload_bound))
+    }
+}
+
+/// Upload-memory reservation charged during exclusive admission planning when
+/// checking whether a single-file write is irreducibly over budget.
+pub(crate) fn exclusive_effective_upload_reservation(
+    dest_store: &dyn IndexStore,
+    estimated_upload_bound: usize,
+    budget_bytes: usize,
+    non_upload_bytes: usize,
+) -> usize {
+    let headroom = budget_bytes.saturating_sub(non_upload_bytes);
+    match exclusive_runtime_upload_cap(dest_store, estimated_upload_bound, headroom) {
+        Some(cap) => estimated_upload_bound.min(cap),
+        None => estimated_upload_bound,
+    }
+}
+
+/// Returns a cloned [`IndexStore`] whose non-local [`LanceIndexStore`] writers
+/// enforce a runtime `ObjectWriter` upload memory ceiling of `cap_bytes` via
+/// `BoundedCloudUploadWriter`, keeping native growing multipart part sizes
+/// (up to 2.5 TB) and preserving `same_backend` without cloning [`Storage`].
+pub(crate) fn index_store_with_upload_memory_cap(
+    store: &dyn IndexStore,
+    cap_bytes: usize,
+) -> Arc<dyn IndexStore> {
+    if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>()
+        && !storage_uses_local_writer(lance_store.storage.as_ref())
+    {
+        let merged = lance_store
+            .upload_memory_cap_bytes
+            .map_or(cap_bytes, |prev| prev.min(cap_bytes));
+        return Arc::new(LanceIndexStore {
+            upload_memory_cap_bytes: Some(merged),
+            ..lance_store.clone()
+        });
+    }
+    store.clone_arc()
+}
+
+/// Selects the destination store and upload memory bound for an unknown-size or
+/// expanding index file rewrite:
+/// - `LocalWriter`: returns `256 KiB + 2 MiB` (`local_writer_memory_bound_bytes(None)`).
+/// - Positively identified cloud stores (`Storage::is_cloud()`): keeps native
+///   multipart settings (no forced 50 GiB / 10,000-part constant-part limit on
+///   growing-part stores), sizes the initial upload memory cap from
+///   `min_known_bytes` plus bounded framing/re-encoding headroom when
+///   `min_known_bytes > 0` on growing-part cloud stores (which can escalate via
+///   `exclusive_runtime_upload_cap` / `next_growing_cloud_upload_cap`; constant-
+///   part cloud stores like Cloudflare R2 and unknown-size probes with
+///   `min_known_bytes == 0` preserve the conservative `100 * initial_upload_size()`
+///   probe so constant-part stores never get trapped under an un-escalatable
+///   sub-part cap), and wraps `dest_store` with `index_store_with_upload_memory_cap`
+///   so `ObjectWriter` can never silently grow past its reserved upload budget
+///   (returning `Error::Backpressure` before allocating a larger part buffer,
+///   allowing callers to retry in exclusive mode or escalate via
+///   `next_growing_cloud_upload_cap`).
+/// - In-memory (`memory://`, `shared-memory://`) and opaque custom `IndexStore`
+///   wrappers: fail closed (`usize::MAX`).
+pub(crate) fn select_unknown_size_upload_store_and_bound(
+    dest_store: &dyn IndexStore,
+    min_known_bytes: u64,
+) -> (Arc<dyn IndexStore>, usize) {
+    let Some(lance_store) = dest_store.as_any().downcast_ref::<LanceIndexStore>() else {
+        return (dest_store.clone_arc(), usize::MAX);
+    };
+    if storage_uses_local_writer(lance_store.storage.as_ref()) {
+        return (
+            dest_store.clone_arc(),
+            usize::try_from(local_writer_memory_bound_bytes(None)).unwrap_or(usize::MAX),
+        );
+    }
+    if !lance_store.storage.is_cloud() {
+        return (dest_store.clone_arc(), usize::MAX);
+    }
+    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+    let probe_bytes =
+        if min_known_bytes > 0 && index_file_write_uses_growing_cloud_parts(dest_store) {
+            let headroom = (min_known_bytes / 4)
+                .min(initial_part)
+                .saturating_add(65_536);
+            min_known_bytes.saturating_add(headroom)
+        } else {
+            initial_part.saturating_mul(100)
+        };
+    let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe_bytes));
+    let bounded = index_store_with_upload_memory_cap(dest_store, bound);
+    (bounded, bound)
+}
+
+/// Selects the destination store and exact upload memory bound for rewriting
+/// `src_name` from `src_store` into `dest_store`:
+/// - When the output size is bounded (known `effective` bytes plus physical
+///   Lance framing overhead): charges `index_file_write_upload_bound_bytes`
+///   and wraps non-local `LanceIndexStore`s with `index_store_with_upload_memory_cap`
+///   as a runtime guard against unexpected boundary crossings.
+/// - When the output size is unbounded (`format_may_expand` or `None` page
+///   metadata bound, such as V2.2 LZ4 `Variable` dictionaries): delegates to
+///   `select_unknown_size_upload_store_and_bound` (growing parts + runtime cap
+///   on cloud stores, `256 KiB + 2 MiB` on local, fail-closed `usize::MAX` on
+///   in-memory/opaque stores).
+pub(crate) fn select_rewrite_upload_store_and_bound(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+    known_file_bytes: Option<u64>,
+    format_may_expand: bool,
+) -> (Arc<dyn IndexStore>, usize) {
+    let summary = src_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(src_name)
+                .cloned()
+        });
+    if format_may_expand
+        || index_file_rewrite_may_expand_encoding(src_store, src_name, src_reader, dest_store)
+    {
+        let min_known = known_file_bytes.unwrap_or(0).max(
+            summary
+                .and_then(|s| s.rewrite_output_bound_bytes)
+                .unwrap_or(0),
+        );
+        return select_unknown_size_upload_store_and_bound(dest_store, min_known);
+    }
+    if let Some(summary) = summary {
+        return match summary.rewrite_output_bound_bytes {
+            Some(meta_bound) => {
+                let framed_meta = meta_bound.saturating_add(lance_file_framing_overhead_bytes(
+                    meta_bound,
+                    src_reader.map_or(0, |r| r.num_rows() as u64),
+                    src_reader.map_or(4, |r| r.schema().fields.len()),
+                ));
+                let effective = if index_file_write_uses_growing_cloud_parts(dest_store)
+                    && let Some(k) = known_file_bytes
+                    && k > 0
+                {
+                    let expected = k
+                        .saturating_add((k / 16).min(256 << 10))
+                        .saturating_add(65_536);
+                    expected.min(framed_meta).max(k)
+                } else {
+                    known_file_bytes
+                        .map(|k| k.max(framed_meta))
+                        .unwrap_or(framed_meta)
+                };
+                let bound = index_file_write_upload_bound_bytes(dest_store, Some(effective));
+                (index_store_with_upload_memory_cap(dest_store, bound), bound)
+            }
+            None => select_unknown_size_upload_store_and_bound(
+                dest_store,
+                known_file_bytes.unwrap_or(0),
+            ),
+        };
+    }
+    let framed_known = known_file_bytes.map(|k| {
+        k.saturating_add(lance_file_framing_overhead_bytes(
+            k,
+            src_reader.map_or(0, |r| r.num_rows() as u64),
+            src_reader.map_or(4, |r| r.schema().fields.len()),
+        ))
+    });
+    let bound = index_file_write_upload_bound_bytes(dest_store, framed_known);
+    let store = if bound < usize::MAX {
+        index_store_with_upload_memory_cap(dest_store, bound)
+    } else {
+        dest_store.clone_arc()
+    };
+    (store, bound)
+}
+
+/// Upper bound on destination upload buffer memory when rewriting `src_name`
+/// from `src_store` into `dest_store`, accounting for both cross-version format
+/// changes and same-version page expansion (e.g. V2.2 `ConstantLayout` pages
+/// expanding across smaller destination writer caches, or LZ4/Zstd variable-width
+/// dictionary pages whose exact re-encoded output size is not known up front).
+#[cfg(test)]
+pub(crate) fn index_file_rewrite_upload_bound_bytes(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+    known_file_bytes: Option<u64>,
+    format_may_expand: bool,
+) -> usize {
+    if format_may_expand
+        || index_file_rewrite_may_expand_encoding(src_store, src_name, src_reader, dest_store)
+    {
+        return index_file_write_unknown_size_upload_bound_bytes(dest_store);
+    }
+    if let Some(summary) = src_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(src_name)
+                .cloned()
+        })
+    {
+        return match summary.rewrite_output_bound_bytes {
+            Some(meta_bound) => {
+                let effective = known_file_bytes
+                    .map(|k| k.max(meta_bound))
+                    .unwrap_or(meta_bound);
+                index_file_write_upload_bound_bytes(dest_store, Some(effective))
+            }
+            None => index_file_write_unknown_size_upload_bound_bytes(dest_store),
+        };
+    }
+    index_file_write_upload_bound_bytes(dest_store, known_file_bytes)
+}
+
+/// Returns `true` when writing an index file to `dest_store` uses
+/// `LocalWriter` (`256 KiB` `BufWriter` + up to `2 MiB` Tokio `File` buffer)
+/// rather than `ObjectWriter`.
+pub(crate) fn index_file_write_uses_local_writer(dest_store: &dyn IndexStore) -> bool {
+    dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| storage_uses_local_writer(s.storage.as_ref()))
+}
+
+/// Returns `true` when writing an index file to `dest_store` uses a cloud
+/// `ObjectWriter` with growing multipart upload parts (S3/GCS/Azure default).
+pub(crate) fn index_file_write_uses_growing_cloud_parts(dest_store: &dyn IndexStore) -> bool {
+    dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| s.storage.is_cloud() && !s.storage.use_constant_size_upload_parts)
+}
+
+/// Returns `true` when `copy_index_file_to` from `src_store` to `dest_store`
+/// executes `std::fs::copy` directly on local paths without user-space
+/// streaming buffers.
+pub(crate) fn index_file_copy_uses_native_local_copy(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+) -> bool {
+    let (Some(src_lance), Some(dest_lance)) = (
+        src_store.as_any().downcast_ref::<LanceIndexStore>(),
+        dest_store.as_any().downcast_ref::<LanceIndexStore>(),
+    ) else {
+        return false;
+    };
+    let src = &src_lance.storage;
+    let dest = &dest_lance.storage;
+    src.has_direct_local_paths()
+        && dest.has_direct_local_paths()
+        && dest.native_initial_manifest_fsync() == Some(false)
+}
+
+/// Computes `(write_loop_peak, complete_peak)` for an `ObjectWriter` writing
+/// `file_size` bytes to `dest` with `effective_parallelism` in-flight parts.
+///
+/// - When `single_write_chunk` is `Some(read_chunk)` and `file_size <= read_chunk`,
+///   single-PUT `ObjectWriter` allocates `file_size` once; otherwise incremental
+///   page writes may double the staging `Vec` up to `min(2 * file_size, initial_part)`.
+/// - On in-memory stores (`memory://`, `shared-memory://`), `InMemoryUpload`
+///   retains every submitted part's backing capacity (up to `file_size + part_size_upper`
+///   when the final part buffer retains full `part_size` capacity or an empty
+///   staging buffer remains allocated), then allocates a second contiguous
+///   `file_size` buffer during `complete()` (`2 * file_size + part_size_upper`).
+fn object_writer_upload_peaks(
+    dest: Option<&Storage>,
+    file_size: u64,
+    single_write_chunk: Option<u64>,
+    effective_parallelism: u64,
+) -> (u64, u64) {
+    if file_size == 0 {
+        return (0, 0);
+    }
+    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+    if file_size < initial_part {
+        let single_put = match single_write_chunk {
+            Some(chunk) if file_size <= chunk => file_size,
+            _ => file_size.saturating_mul(2).min(initial_part),
+        };
+        return (single_put, single_put);
+    }
+    let full_upload_bound = match dest {
+        Some(obj) => obj.upload_memory_bound_bytes(file_size),
+        None => lance_io::object_writer::upload_memory_bound_bytes(file_size, false),
+    };
+    let configured_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
+        .saturating_add(1)
+        .max(1);
+    let part_size_upper = full_upload_bound.div_ceil(configured_slots);
+    let effective_slots = effective_parallelism.saturating_add(1).max(1);
+    let effective_upload_bound = part_size_upper.saturating_mul(effective_slots);
+    let max_buffers_needed = (file_size / initial_part).saturating_add(1);
+    let standard_peak = max_buffers_needed
+        .saturating_mul(part_size_upper)
+        .min(effective_upload_bound);
+    let is_in_memory = dest.is_some_and(is_in_memory_storage);
+    if is_in_memory {
+        let retained_parts_cap = file_size.saturating_add(part_size_upper);
+        let write_loop_peak = standard_peak.max(retained_parts_cap);
+        let complete_peak = retained_parts_cap.saturating_add(file_size);
+        (write_loop_peak, complete_peak)
+    } else {
+        (standard_peak, standard_peak)
+    }
+}
+
+/// Upper bound on destination writer / upload buffer memory held while writing
+/// a single index file of approximately `output_size_bytes` to `dest_store`.
+pub(crate) fn index_file_write_upload_bound_bytes(
+    dest_store: &dyn IndexStore,
+    output_size_bytes: Option<u64>,
+) -> usize {
+    let dest_obj = dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map(|s| s.storage.as_ref());
+    if dest_obj.is_some_and(storage_uses_local_writer) {
+        return usize::try_from(local_writer_memory_bound_bytes(output_size_bytes))
+            .unwrap_or(usize::MAX);
+    }
+    let Some(file_size) = output_size_bytes else {
+        return usize::MAX;
+    };
+    let (write_peak, complete_peak) = object_writer_upload_peaks(
+        dest_obj,
+        file_size,
+        None,
+        effective_object_writer_upload_parallelism(),
+    );
+    usize::try_from(write_peak.max(complete_peak)).unwrap_or(usize::MAX)
+}
+
+/// Upper bound on destination writer / upload buffer memory when writing an
+/// index file whose exact output byte size is unknown up front (for example,
+/// `docs.lance` with variable-width covering columns, cross-version rewrites,
+/// or LZ4/Zstd variable-width dictionary pages in V2.2 `invert.lance`).
+///
+/// - Local stores (`LocalWriter`) stay bounded to `256 KiB + 2 MiB`.
+/// - Positively identified cloud stores (`Storage::is_cloud()`) with either
+///   constant multipart part sizes (`use_constant_size_upload_parts == true`)
+///   or an explicit runtime `upload_memory_cap_bytes` enforced by
+///   `BoundedCloudUploadWriter` return their exact enforced ceiling.
+/// - All other stores (unbounded growing-part cloud stores without a runtime
+///   cap, in-memory `memory://` / `shared-memory://`, or opaque custom
+///   `IndexStore` wrappers) fail closed (`usize::MAX`).
+#[cfg(test)]
+pub(crate) fn index_file_write_unknown_size_upload_bound_bytes(
+    dest_store: &dyn IndexStore,
+) -> usize {
+    let Some(lance_store) = dest_store.as_any().downcast_ref::<LanceIndexStore>() else {
+        return usize::MAX;
+    };
+    let dest_obj = lance_store.storage.as_ref();
+    if storage_uses_local_writer(dest_obj) {
+        return usize::try_from(local_writer_memory_bound_bytes(None)).unwrap_or(usize::MAX);
+    }
+    if !dest_obj.is_cloud() {
+        return usize::MAX;
+    }
+    if dest_obj.use_constant_size_upload_parts {
+        let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+        let effective_slots = effective_object_writer_upload_parallelism()
+            .saturating_add(1)
+            .max(1);
+        let const_bound =
+            usize::try_from(initial_part.saturating_mul(effective_slots)).unwrap_or(usize::MAX);
+        return lance_store
+            .upload_memory_cap_bytes
+            .map_or(const_bound, |cap| cap.min(const_bound));
+    }
+    lance_store.upload_memory_cap_bytes.unwrap_or(usize::MAX)
+}
+
+/// Upper bound on user-space memory held during a single `copy_index_file_to`
+/// of `file_size_bytes` from `src_store` to `dest_store`.
+///
+/// Mirrors `Storage::copy_bulk`, `copy_via_stream_inner`, `create_with_diagnostics`,
+/// `LocalWriter` (including Tokio's 2 MiB `fs::File` copy buffer),
+/// `ObjectWriter::new` / `poll_write` (including constrained-cgroup upload
+/// parallelism capping), and `InMemoryUpload`:
+/// - Native local-to-local copies without `local_fsync` use `std::fs::copy`
+///   with negligible user-space buffering (`0`).
+/// - Same-client cloud copies with `LANCE_IO_SERVER_SIDE_COPY_ENABLED` enabled
+///   and a file within the destination backend's copy limit use server-side
+///   copy without streaming buffers (`0`).
+/// - Durable local copies (`local_fsync = true`, `LocalIo::Direct`) stream into
+///   `LocalWriter` (`256 KiB` `BufWriter` + `min(file_size, 2 MiB)` Tokio
+///   `fs::File` copy buffer) instead of `ObjectWriter` multipart buffers.
+/// - Remote / `ObjectWriter` copies hold up to two overlapped `max_iop_size`
+///   read chunks (`min(file_size, 2 * read_chunk)`) plus `ObjectWriter` buffers
+///   (and on `memory://` / `shared-memory://`, all retained multipart part
+///   capacity plus the `complete()` assembly buffer `2 * file_size + part_size`).
+/// - Unknown file sizes on streaming stores fail closed (`usize::MAX`).
+pub(crate) fn index_file_copy_memory_bound_bytes(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size_bytes: Option<u64>,
+) -> usize {
+    index_file_copy_bound(
+        src_store,
+        dest_store,
+        file_size_bytes,
+        effective_object_writer_upload_parallelism(),
+        None,
+        false,
+    )
+}
+
+pub(crate) fn admitted_index_file_copy_memory_bound_bytes(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size_bytes: Option<u64>,
+) -> usize {
+    index_file_copy_bound(
+        src_store,
+        dest_store,
+        file_size_bytes,
+        effective_object_writer_upload_parallelism(),
+        None,
+        true,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn index_file_copy_memory_bound_bytes_with_policy(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size_bytes: Option<u64>,
+    effective_upload_parallelism: u64,
+    server_side_copy_enabled: bool,
+) -> usize {
+    index_file_copy_bound(
+        src_store,
+        dest_store,
+        file_size_bytes,
+        effective_upload_parallelism,
+        Some(server_side_copy_enabled),
+        false,
+    )
+}
+
+fn index_file_copy_bound(
+    src_store: &dyn IndexStore,
+    dest_store: &dyn IndexStore,
+    file_size_bytes: Option<u64>,
+    effective_upload_parallelism: u64,
+    server_side_copy_enabled: Option<bool>,
+    admitted: bool,
+) -> usize {
+    if index_file_copy_uses_native_local_copy(src_store, dest_store) {
+        return 0;
+    }
+    let Some(file_size) = file_size_bytes else {
+        return usize::MAX;
+    };
+    let src_obj = src_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map(|s| s.storage.as_ref());
+    let dest_obj = dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map(|s| s.storage.as_ref());
+    let (read_peak, write_chunk) = match src_obj {
+        Some(source) => match source.bulk_copy_read_plan(
+            dest_obj,
+            file_size,
+            server_side_copy_enabled,
+            admitted,
+        ) {
+            Some(plan) => plan,
+            None => return 0,
+        },
+        None => {
+            let chunk = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE).max(1);
+            (file_size.min(chunk.saturating_mul(2)), Some(chunk))
+        }
+    };
+    if dest_obj.is_some_and(storage_uses_local_writer) {
+        return usize::try_from(
+            read_peak.saturating_add(local_writer_memory_bound_bytes(Some(file_size))),
+        )
+        .unwrap_or(usize::MAX);
+    }
+    let (write_peak, complete_peak) = object_writer_upload_peaks(
+        dest_obj,
+        file_size,
+        write_chunk,
+        effective_upload_parallelism,
+    );
+    let total_peak = read_peak.saturating_add(write_peak).max(complete_peak);
+    usize::try_from(total_peak).unwrap_or(usize::MAX)
+}
+
+type PrefetchPermitEntry = (lance_io::storage::BackendIdentity, Weak<Semaphore>);
+
+fn prefetch_permits_for(store: &Storage) -> Arc<Semaphore> {
     static REGISTRY: OnceLock<Mutex<HashMap<usize, Vec<PrefetchPermitEntry>>>> = OnceLock::new();
-    let addr = Arc::as_ptr(inner) as *const () as usize;
+    let identity = store.backend_identity();
+    let addr = identity.addr();
     let mut map = REGISTRY
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -210,7 +1533,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
 
     if map.len() > 64 {
         map.retain(|_, entries| {
-            entries.retain(|(os, sem)| os.strong_count() > 0 && sem.strong_count() > 0);
+            entries.retain(|(os, sem)| os.is_alive() && sem.strong_count() > 0);
             !entries.is_empty()
         });
     }
@@ -218,13 +1541,13 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     let entries = map.entry(addr).or_default();
     let mut found = None;
     entries.retain(|(weak_os, weak_sem)| {
-        let Some(live_os) = weak_os.upgrade() else {
+        if !weak_os.is_alive() {
             return false;
-        };
+        }
         let Some(live_sem) = weak_sem.upgrade() else {
             return false;
         };
-        if (Arc::as_ptr(&live_os) as *const () as usize) == addr {
+        if weak_os.ptr_eq(&identity) {
             found = Some(live_sem);
         }
         true
@@ -235,7 +1558,7 @@ fn prefetch_permits_for(inner: &Arc<dyn object_store::ObjectStore>) -> Arc<Semap
     }
 
     let sem = Arc::new(Semaphore::new(1));
-    entries.push((Arc::downgrade(inner), Arc::downgrade(&sem)));
+    entries.push((identity, Arc::downgrade(&sem)));
     sem
 }
 
@@ -245,7 +1568,7 @@ impl DeepSizeOf for LanceIndexStore {
         // `Session::deep_size_of_children`): it is not this store's own footprint, and
         // sizing it here makes every opened index that holds a store report the whole
         // cache as its own bytes — inflating and N-times double-counting it.
-        self.object_store.deep_size_of_children(context)
+        self.storage.deep_size_of_children(context)
             + self.index_dir.as_ref().deep_size_of_children(context)
     }
 }
@@ -281,51 +1604,62 @@ impl LanceIndexStore {
     }
 
     /// Lifetime-safe storage binding identity for independently cached index payloads:
-    /// matches `is_same_storage_binding` (`Arc::ptr_eq(&object_store) && index_dir == index_dir`)
-    /// while returning a `Weak<ObjectStore>` guard that reserves the `ArcInner` address against
+    /// matches `is_same_storage_binding` (`Arc::ptr_eq(&storage) && index_dir == index_dir`)
+    /// while returning a `Weak<Storage>` guard that reserves the `ArcInner` address against
     /// allocator reuse (ABA) for as long as the cached value remains resident.
-    pub(crate) fn cache_binding_identity(&self) -> (usize, std::sync::Weak<ObjectStore>, String) {
+    pub(crate) fn cache_binding_identity(&self) -> (usize, std::sync::Weak<Storage>, String) {
         (
-            Arc::as_ptr(&self.object_store) as usize,
-            Arc::downgrade(&self.object_store),
+            Arc::as_ptr(&self.storage) as usize,
+            Arc::downgrade(&self.storage),
             self.index_dir.to_string(),
         )
     }
 
     /// Create a new index store at the given directory
-    pub fn new(
-        object_store: Arc<ObjectStore>,
-        index_dir: Path,
-        metadata_cache: Arc<LanceCache>,
-    ) -> Self {
+    pub fn new(storage: Arc<Storage>, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
         Self::with_format_version(
-            object_store,
+            storage,
             index_dir,
             metadata_cache,
             ConcreteFileVersion::V2_0,
         )
     }
 
+    /// Derive the physical-store-scoped metadata cache unconditionally so
+    /// capacity changes (e.g. `QuickCache::resize(0 -> N)`) never expose an
+    /// unscoped namespace across distinct endpoints or unverified stores.
+    fn scope_metadata_cache(storage: &Storage, caller: &Arc<LanceCache>) -> Arc<LanceCache> {
+        match storage.physical_store_id() {
+            Some(store_id) => Arc::new(caller.with_key_prefix(&format!("phys/{store_id}"))),
+            None => Arc::new(LanceCache::no_cache()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_metadata_cache(&self) -> &LanceCache {
+        self.scoped_metadata_cache.as_ref()
+    }
+
     /// Create a new index store at the given directory with a specific format version
     pub fn with_format_version(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         index_dir: Path,
         metadata_cache: Arc<LanceCache>,
         format_version: ConcreteFileVersion,
     ) -> Self {
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        );
-        let prefetch_permits = prefetch_permits_for(&object_store.inner);
+        let scheduler =
+            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
+        let scoped_metadata_cache = Self::scope_metadata_cache(&storage, &metadata_cache);
         Self {
-            object_store,
+            storage,
             index_dir,
-            metadata_cache,
+            caller_metadata_cache: metadata_cache,
+            scoped_metadata_cache,
             scheduler,
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             written_metadata_sizes: Arc::default(),
+            opened_file_metadata: Arc::default(),
             format_version,
             io_priority: 0,
             has_custom_io_budget: false,
@@ -335,8 +1669,31 @@ impl LanceIndexStore {
             read_batch_size_bytes: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
-            prefetch_permits,
+            upload_memory_cap_bytes: None,
         }
+    }
+
+    /// Return whether this store has the default request-free binding for
+    /// `(storage, index_dir, metadata_cache, format_version)` so a warm cached
+    /// index can be reused before constructing a new [`LanceIndexStore`].
+    pub(crate) fn matches_warm_cache_binding(
+        &self,
+        storage: &Arc<Storage>,
+        index_dir: &Path,
+        metadata_cache: &LanceCache,
+        format_version: ConcreteFileVersion,
+    ) -> bool {
+        self.payload_read_budget.is_none()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && self.admitted_file_roster.is_none()
+            && self.upload_memory_cap_bytes.is_none()
+            && Arc::ptr_eq(&self.storage, storage)
+            && self.index_dir == *index_dir
+            && self.format_version == format_version
+            && self
+                .caller_metadata_cache
+                .matches_child_handle(metadata_cache, index_dir.as_ref())
     }
 
     /// Open another index directory on the same backend and read scheduler.
@@ -347,10 +1704,10 @@ impl LanceIndexStore {
     /// # use std::sync::Arc;
     /// # use lance_core::cache::LanceCache;
     /// # use lance_index::scalar::lance_format::LanceIndexStore;
-    /// # use lance_io::object_store::ObjectStore;
-    /// # use object_store::path::Path;
+    /// # use lance_io::storage::Storage;
+    /// # use lance_io::storage::Path;
     /// # async fn example() {
-    /// let store = Arc::new(ObjectStore::memory());
+    /// let store = Arc::new(Storage::memory());
     /// let segment = LanceIndexStore::new(
     ///     store, Path::from("segment-1"), Arc::new(LanceCache::no_cache()),
     /// );
@@ -360,18 +1717,24 @@ impl LanceIndexStore {
     /// # }
     /// ```
     pub fn for_index_dir(&self, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
-        let metadata_cache = if self.payload_read_budget.is_some() {
-            self.metadata_cache.clone()
+        let (caller_metadata_cache, scoped_metadata_cache) = if self.payload_read_budget.is_some() {
+            (
+                self.caller_metadata_cache.clone(),
+                self.scoped_metadata_cache.clone(),
+            )
         } else {
-            metadata_cache
+            let scoped = Self::scope_metadata_cache(&self.storage, &metadata_cache);
+            (metadata_cache, scoped)
         };
         Self {
             index_dir,
-            metadata_cache,
+            caller_metadata_cache,
+            scoped_metadata_cache,
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             admitted_file_roster: None,
             written_metadata_sizes: Arc::default(),
+            opened_file_metadata: Arc::default(),
             ..self.clone()
         }
     }
@@ -392,6 +1755,15 @@ impl LanceIndexStore {
         self
     }
 
+    /// Bind this index store's file reads to a caller-supplied [`ScanScheduler`]
+    /// so index reads share the caller's request concurrency and read-ahead budgets.
+    #[doc(hidden)]
+    pub fn with_scheduler(mut self, scheduler: Arc<ScanScheduler>) -> Self {
+        self.scheduler = scheduler;
+        self.has_custom_io_budget = true;
+        self
+    }
+
     /// Bind the physical reads of a request-owned index store to a caller's
     /// payload budget. Metadata parsing and decoding require separate
     /// admission by the caller.
@@ -402,7 +1774,7 @@ impl LanceIndexStore {
             // backend prefers the lite queue reads budgeted payloads through
             // a standard one with the same read-ahead budget.
             self.scheduler = ScanScheduler::new(
-                self.object_store.clone(),
+                self.storage.clone(),
                 SchedulerConfig {
                     use_lite_scheduler: Some(false),
                     ..SchedulerConfig::new(self.scheduler.io_buffer_size())
@@ -410,7 +1782,9 @@ impl LanceIndexStore {
             );
         }
         self.payload_read_budget = Some(budget);
-        self.metadata_cache = Arc::new(LanceCache::no_cache());
+        let no_cache = Arc::new(LanceCache::no_cache());
+        self.caller_metadata_cache = no_cache.clone();
+        self.scoped_metadata_cache = no_cache;
         self
     }
 
@@ -551,7 +1925,7 @@ impl LanceIndexStore {
     ) -> Result<Option<CoveringFile>> {
         let path = self.index_file_path(name)?;
         let Some(metadata) = self
-            .metadata_cache
+            .scoped_metadata_cache
             .get_resident_with_key(&IndexFileMetadataKey { path: &path })
             .await
         else {
@@ -592,11 +1966,9 @@ impl LanceIndexStore {
         // deriving any byte ranges or allocations from it, including on cache hits
         // for the footer. Small-file GETs validate the length before reading the body.
         let reader = if size == 0 {
-            self.object_store.open(path).await?
+            self.storage.open(path).await?
         } else {
-            self.object_store
-                .open_with_expected_size(path, size)
-                .await?
+            self.storage.open_with_expected_size(path, size).await?
         };
         let actual_size = reader.size_u64().await?;
         let file = self
@@ -614,7 +1986,7 @@ impl LanceIndexStore {
             file.clone()
         };
         let metadata = self
-            .metadata_cache
+            .scoped_metadata_cache
             .get_or_insert_with_key(IndexFileMetadataKey { path }, || {
                 CurrentFileReader::read_all_metadata(&metadata_file)
             })
@@ -647,26 +2019,162 @@ impl LanceIndexStore {
     }
 }
 
+/// Wraps a non-local `lance_io::traits::Writer` (`ObjectWriter`) and enforces a
+/// hard runtime ceiling on its worst-case multipart upload buffer footprint
+/// before forwarding bytes, preserving native growing part sizes (up to 2.5 TB)
+/// while guaranteeing `ObjectWriter` can never allocate past `cap_bytes`.
+struct BoundedCloudUploadWriter {
+    path: String,
+    inner: Box<dyn lance_io::traits::Writer>,
+    storage: Arc<Storage>,
+    bytes_written: u64,
+    cap_bytes: usize,
+    effective_parallelism: u64,
+    exceeded: Arc<Mutex<Option<String>>>,
+}
+
+impl BoundedCloudUploadWriter {
+    fn exceeded_message(&self) -> Option<String> {
+        self.exceeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_exceeded(&self, msg: String) -> std::io::Error {
+        let mut slot = self.exceeded.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(msg.clone());
+        }
+        std::io::Error::other(msg)
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedCloudUploadWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        let next_total = self.bytes_written.saturating_add(buf.len() as u64);
+        let (write_peak, complete_peak) = object_writer_upload_peaks(
+            Some(self.storage.as_ref()),
+            next_total,
+            None,
+            self.effective_parallelism,
+        );
+        let next_peak = usize::try_from(write_peak.max(complete_peak)).unwrap_or(usize::MAX);
+        if next_peak > self.cap_bytes {
+            let msg = format!(
+                "{UPLOAD_CAP_EXCEEDED_PREFIX}upload to {} requires {} upload buffer bytes at {} bytes written, \
+                 exceeding strict upload memory cap {} bytes",
+                self.path, next_peak, next_total, self.cap_bytes
+            );
+            return std::task::Poll::Ready(Err(self.record_exceeded(msg)));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(written)) => {
+                self.bytes_written = self.bytes_written.saturating_add(written as u64);
+                std::task::Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[async_trait]
+impl lance_io::traits::Writer for BoundedCloudUploadWriter {
+    async fn tell(&mut self) -> Result<usize> {
+        self.inner.tell().await
+    }
+
+    async fn shutdown(&mut self) -> Result<lance_io::object_writer::WriteResult> {
+        if let Some(msg) = self.exceeded_message() {
+            return Err(Error::backpressure(msg));
+        }
+        self.inner.shutdown().await
+    }
+
+    fn needs_batch_flush(&self) -> bool {
+        self.inner.needs_batch_flush()
+    }
+}
+
 struct LanceIndexWriter {
     path: String,
     inner: current_writer::FileWriter,
     written_metadata_sizes: WrittenMetadataSizes,
+    upload_cap_exceeded: Option<Arc<Mutex<Option<String>>>>,
+    remap_budget_active: bool,
+}
+
+impl LanceIndexWriter {
+    fn map_upload_cap_error(&self, err: Error) -> Error {
+        if let Some(msg) = self
+            .upload_cap_exceeded
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        {
+            if self.remap_budget_active {
+                return super::inverted::remap_budget::upload_refusal(msg);
+            }
+            return Error::backpressure(msg);
+        }
+        err
+    }
 }
 
 #[async_trait]
 impl IndexWriter for LanceIndexWriter {
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
-        let offset = self.inner.tell().await?;
-        self.inner.write_batch(&batch).await?;
+        let offset = self
+            .inner
+            .tell()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
+        self.inner
+            .write_batch(&batch)
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         Ok(offset)
     }
 
     async fn add_global_buffer(&mut self, data: Bytes) -> Result<u32> {
-        self.inner.add_global_buffer(data).await
+        self.inner
+            .add_global_buffer(data)
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))
     }
 
     async fn finish(&mut self) -> Result<IndexFile> {
-        let result = self.inner.finish_with_metadata_size().await?;
+        let result = self
+            .inner
+            .finish_with_metadata_size()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         let size_bytes = result.summary().size_bytes;
         self.written_metadata_sizes
             .lock()
@@ -688,7 +2196,11 @@ impl IndexWriter for LanceIndexWriter {
         metadata.into_iter().for_each(|(k, v)| {
             self.inner.add_schema_metadata(k, v);
         });
-        let result = self.inner.finish_with_metadata_size().await?;
+        let result = self
+            .inner
+            .finish_with_metadata_size()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         let size_bytes = result.summary().size_bytes;
         self.written_metadata_sizes
             .lock()
@@ -778,9 +2290,9 @@ impl IndexReader for V1IndexReader {
 pub(super) struct CurrentIndexReader(CurrentFileReader, usize);
 
 impl CurrentIndexReader {
-    fn from_reader(reader: CurrentFileReader, object_store: &ObjectStore) -> Self {
+    fn from_reader(reader: CurrentFileReader, storage: &Storage) -> Self {
         let file_size = reader.metadata().file_size();
-        let small_reader_retained_bytes = if file_size <= object_store.block_size() as u64 {
+        let small_reader_retained_bytes = if file_size <= storage.block_size() as u64 {
             usize::try_from(file_size).unwrap_or(usize::MAX)
         } else {
             0
@@ -790,7 +2302,7 @@ impl CurrentIndexReader {
 }
 
 /// Keeps a speculative prefetch semaphore permit alive for the full lifetime of
-/// any underlying `object_store` I/O task spawned by the isolated prefetch
+/// any underlying `storage` I/O task spawned by the isolated prefetch
 /// `ScanScheduler`, even if the caller drops the prefetch future early.
 #[derive(Debug)]
 struct PermitGuardedReader {
@@ -818,15 +2330,18 @@ impl Reader for PermitGuardedReader {
         self.inner.io_parallelism()
     }
 
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>> {
+    fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
         self.inner.size()
     }
 
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
         self.inner.size_u64()
     }
 
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range(
+        &self,
+        range: Range<usize>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range(range);
         async move {
@@ -840,7 +2355,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<usize>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats(range, stats);
         async move {
@@ -850,7 +2365,10 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(
+        &self,
+        range: Range<u64>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_u64(range);
         async move {
@@ -860,14 +2378,14 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn try_get_range_sync(&self, range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, range: Range<u64>) -> Option<lance_io::storage::Result<Bytes>> {
         self.inner.try_get_range_sync(range)
     }
 
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_after_sync_miss_u64(range);
         async move {
@@ -881,7 +2399,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self
             .inner
@@ -897,7 +2415,7 @@ impl Reader for PermitGuardedReader {
         &self,
         range: Range<u64>,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
         let permit = Arc::clone(&self.permit);
         let fut = self.inner.get_range_with_stats_u64(range, stats);
         async move {
@@ -907,7 +2425,7 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
+    fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
 }
@@ -928,9 +2446,55 @@ impl OpenedIndexFile {
         }
     }
 
-    /// Bound the I/O and Arrow scratch for reading distinct rows from a plain
-    /// Binary column without assuming uniform row sizes.
-    pub(super) fn plain_binary_read_bound(&self, column: &str, rows: usize) -> Option<u64> {
+    /// Split a plain Binary column into windows of whole pages, each of which
+    /// can be read within `limit` bytes of I/O and Arrow scratch. Pages that
+    /// are not plain, or that exceed `limit` alone, are in no window.
+    ///
+    /// The bound holds for any `rows` distinct rows of a window, without
+    /// assuming uniform row sizes. They are read in one stream, or by up to
+    /// `point_reads` concurrent reads of one row each.
+    pub(super) fn plain_binary_read_windows(
+        &self,
+        column: &str,
+        rows: usize,
+        point_reads: usize,
+        limit: u64,
+    ) -> Vec<BinaryReadWindow> {
+        let bound = |pages: &PlainBinaryPages| {
+            pages
+                .read_bound(rows, point_reads)
+                .filter(|bytes| *bytes <= limit)
+        };
+        let mut windows: Vec<(PlainBinaryPages, u64)> = Vec::new();
+        let mut first_row = 0;
+        for page in self.binary_pages(column).unwrap_or_default() {
+            let page_rows = first_row..first_row + page.num_rows as usize;
+            first_row = page_rows.end;
+            let Some(page) = PlainBinaryPages::try_new(page, page_rows) else {
+                continue;
+            };
+            let previous = windows
+                .last_mut()
+                .filter(|(pages, _)| pages.rows.end == page.rows.start);
+            if let Some((pages, bytes)) = previous
+                && let Some(joined_bytes) = bound(&pages.join(&page))
+            {
+                *pages = pages.join(&page);
+                *bytes = joined_bytes;
+            } else if let Some(bytes) = bound(&page) {
+                windows.push((page, bytes));
+            }
+        }
+        windows
+            .into_iter()
+            .map(|(pages, bytes)| BinaryReadWindow {
+                rows: pages.rows,
+                bytes,
+            })
+            .collect()
+    }
+
+    fn binary_pages(&self, column: &str) -> Option<&[PageInfo]> {
         let Self::Current(reader) = self else {
             return None;
         };
@@ -941,38 +2505,73 @@ impl OpenedIndexFile {
         let [column_index] = projection.column_indices.as_slice() else {
             return None;
         };
-        let pages = &reader
+        let column = reader
             .0
             .metadata()
             .column_infos
-            .get(*column_index as usize)?
-            .page_infos;
-        let index_bytes = match pages.as_ref() {
-            // FullZip can schedule whole pages including their padding. Limit
-            // admission to one page, with one index copy per in-flight read.
-            [page] if matches!(page.encoding, PageEncoding::Structural(_)) => {
-                plain_full_zip_index_bytes(page)?
-            }
-            pages => {
-                pages.iter().try_for_each(plain_legacy_binary)?;
-                0
-            }
+            .get(*column_index as usize)?;
+        Some(&column.page_infos)
+    }
+}
+
+/// Rows of a plain Binary column that can be read together, and a bound on the
+/// memory for reading them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BinaryReadWindow {
+    pub(super) rows: Range<usize>,
+    pub(super) bytes: u64,
+}
+
+/// Consecutive plain Binary pages.
+struct PlainBinaryPages {
+    rows: Range<usize>,
+    /// File span of all page buffers. It includes gaps, which a scheduler may
+    /// read when coalescing buffers.
+    span: Range<u64>,
+    /// What a point read can load besides its own value: the page index, or
+    /// the other values of a chunk.
+    point_scratch: u64,
+}
+
+impl PlainBinaryPages {
+    fn try_new(page: &PageInfo, rows: Range<usize>) -> Option<Self> {
+        let point_scratch = if matches!(page.encoding, PageEncoding::Structural(_)) {
+            plain_full_zip_index_bytes(page).or_else(|| plain_mini_block_bytes(page))?
+        } else {
+            plain_legacy_binary(page)?;
+            0
         };
-        let (start, end) = pages.iter().try_fold((u64::MAX, 0), |span, page| {
-            page.buffer_offsets_and_sizes.iter().try_fold(
-                span,
-                |(start, end), &(position, size)| {
-                    Some((start.min(position), end.max(position.checked_add(size)?)))
-                },
-            )
-        })?;
-        // The span includes gaps a scheduler may read when coalescing buffers.
-        // Payloads for distinct rows are disjoint. Budget for their staging
-        // and copies, including repeated offset/index reads and Arrow scratch.
-        let scratch_per_read = index_bytes.checked_mul(3)?.checked_add(128)?;
-        end.checked_sub(start)?
+        let (start, end) = page.buffer_offsets_and_sizes.iter().try_fold(
+            (u64::MAX, 0),
+            |(start, end), &(position, size)| {
+                Some((start.min(position), end.max(position.checked_add(size)?)))
+            },
+        )?;
+        Some(Self {
+            rows,
+            span: start..end,
+            point_scratch,
+        })
+    }
+
+    fn join(&self, next: &Self) -> Self {
+        Self {
+            rows: self.rows.start..next.rows.end,
+            span: self.span.start.min(next.span.start)..self.span.end.max(next.span.end),
+            point_scratch: self.point_scratch.max(next.point_scratch),
+        }
+    }
+
+    /// FullZip can schedule whole pages including their padding, and payloads
+    /// for distinct rows are disjoint. Budget for their staging and copies,
+    /// including repeated offset/index reads and Arrow scratch.
+    fn read_bound(&self, rows: usize, point_reads: usize) -> Option<u64> {
+        self.span
+            .end
+            .checked_sub(self.span.start)?
+            .checked_add(self.point_scratch.checked_mul(point_reads as u64)?)?
             .checked_mul(3)?
-            .checked_add((rows as u64).checked_mul(scratch_per_read)?)
+            .checked_add((rows as u64).checked_mul(128)?)
     }
 }
 
@@ -1006,6 +2605,38 @@ fn plain_legacy_binary(page: &PageInfo) -> Option<()> {
     (plain_page_buffer(data, 8) && plain_page_buffer(offsets, 64)).then_some(())
 }
 
+/// Whether `encoding` stores variable-width values and their offsets as is.
+fn is_plain_variable(encoding: Option<&CompressiveEncoding>) -> bool {
+    let Some(Compression::Variable(values)) = encoding.and_then(|e| e.compression.as_ref()) else {
+        return false;
+    };
+    let offsets = values.offsets.as_ref().and_then(|e| e.compression.as_ref());
+    matches!(offsets, Some(Compression::Flat(flat)) if matches!(flat.bits_per_value, 32 | 64))
+}
+
+/// The size of all chunks of a plain mini-block page, the encoding of small
+/// values. The page description has no chunk sizes, so this is also the only
+/// bound on the size of one chunk.
+fn plain_mini_block_bytes(page: &PageInfo) -> Option<u64> {
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return None;
+    };
+    let Layout::MiniBlockLayout(layout) = layout.layout.as_ref()? else {
+        return None;
+    };
+    let [_, (_, chunk_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
+        return None;
+    };
+    (is_plain_variable(layout.value_compression.as_ref())
+        && layout.rep_compression.is_none()
+        && layout.def_compression.is_none()
+        && layout.dictionary.is_none()
+        && layout.num_buffers == 1
+        && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
+        && layout.num_items == page.num_rows)
+        .then_some(*chunk_bytes)
+}
+
 fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
     let PageEncoding::Structural(layout) = &page.encoding else {
         return None;
@@ -1013,24 +2644,17 @@ fn plain_full_zip_index_bytes(page: &PageInfo) -> Option<u64> {
     let Layout::FullZipLayout(layout) = layout.layout.as_ref()? else {
         return None;
     };
-    let Compression::Variable(values) = layout.value_compression.as_ref()?.compression.as_ref()?
-    else {
-        return None;
-    };
-    let Compression::Flat(offsets) = values.offsets.as_ref()?.compression.as_ref()? else {
-        return None;
-    };
     let [_, (_, index_bytes)] = page.buffer_offsets_and_sizes.as_ref() else {
         return None;
     };
     let index_width = index_bytes.checked_div(page.num_rows.checked_add(1)?)?;
-    (matches!(layout.details, Some(Details::BitsPerOffset(32)))
+    (is_plain_variable(layout.value_compression.as_ref())
+        && matches!(layout.details, Some(Details::BitsPerOffset(32)))
         && layout.bits_rep == 0
         && layout.bits_def == 0
         && layout.layers == [RepDefLayer::RepdefAllValidItem as i32]
         && u64::from(layout.num_items) == page.num_rows
         && layout.num_visible_items == layout.num_items
-        && matches!(offsets.bits_per_value, 32 | 64)
         && matches!(index_width, 1 | 2 | 4 | 8)
         && (page.num_rows + 1) * index_width == *index_bytes)
         .then_some(*index_bytes)
@@ -1114,37 +2738,37 @@ impl CurrentIndexReader {
         batch_size: u64,
         columns: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>> {
+        if batch_numbers.is_empty() {
+            return Ok(Vec::new());
+        }
         if let [batch_number] = batch_numbers {
             let range = self.batch_range(*batch_number, batch_size);
             return Ok(vec![self.read_range(range, columns).await?]);
         }
 
         let projection = self.resolve_projection(columns)?;
-        let mut runs: Vec<Range<u64>> = Vec::with_capacity(batch_numbers.len());
+        let mut runs: Vec<Range<usize>> = Vec::with_capacity(batch_numbers.len());
         let mut page_rows = Vec::with_capacity(batch_numbers.len());
         for &batch_number in batch_numbers {
             let range = self.batch_range(batch_number, batch_size);
             page_rows.push(range.len());
-            if range.is_empty() {
-                continue;
-            }
-            let start = range.start as u64;
-            let end = range.end as u64;
             if let Some(last) = runs.last_mut()
-                && last.end == start
+                && last.end == range.start
             {
-                last.end = end;
+                last.end = range.end;
             } else {
-                runs.push(start..end);
+                runs.push(range);
             }
         }
+        let admitted_reader = self.0.admit_flat_index_ranges(&runs, &projection).await?;
+        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
         let params = match runs.as_slice() {
-            [] => {
-                let schema = Arc::new(projection.schema.as_ref().into());
-                return Ok(vec![RecordBatch::new_empty(schema); batch_numbers.len()]);
-            }
-            [run] => ReadBatchParams::Range(run.start as usize..run.end as usize),
-            _ => ReadBatchParams::Ranges(runs.into()),
+            [run] => ReadBatchParams::Range(run.clone()),
+            _ => ReadBatchParams::Ranges(
+                runs.into_iter()
+                    .map(|run| run.start as u64..run.end as u64)
+                    .collect(),
+            ),
         };
 
         // Small fixed-width requests (including ids-only reads) can decode in
@@ -1171,8 +2795,7 @@ impl CurrentIndexReader {
             };
         // Short cold reads can decode page-sized batches inline without a
         // separate task for each page or a larger variable-width allocation.
-        let batches = self
-            .0
+        let batches = reader
             .read_stream_projected_with_inline_decode(
                 params,
                 u32::try_from(rows_per_decode).unwrap_or(u32::MAX),
@@ -1181,7 +2804,7 @@ impl CurrentIndexReader {
                 FilterExpression::no_filter(),
             )
             .await?;
-        collect_index_batches(&self.0, batches, page_rows).await
+        collect_index_batches(reader, batches, page_rows).await
     }
 }
 
@@ -1193,15 +2816,10 @@ async fn collect_index_batches(
     page_rows: Vec<usize>,
 ) -> Result<Vec<RecordBatch>> {
     let schema = batches.schema();
-    let empty = RecordBatch::new_empty(schema.clone());
-    let mut decoded = empty.clone();
+    let mut decoded = RecordBatch::new_empty(schema.clone());
     let mut offset = 0;
     let mut pages = Vec::with_capacity(page_rows.len());
     for mut remaining in page_rows {
-        if remaining == 0 {
-            pages.push(empty.clone());
-            continue;
-        }
         let mut pieces = Vec::new();
         loop {
             if offset == decoded.num_rows() {
@@ -1219,7 +2837,7 @@ async fn collect_index_batches(
             let piece = if take == decoded.num_rows() {
                 decoded.clone()
             } else {
-                decoded.slice(offset, take)
+                reader.assemble_decode_batch(1, || Ok(decoded.slice(offset, take)))?
             };
             remaining -= take;
             offset += take;
@@ -1228,8 +2846,9 @@ async fn collect_index_batches(
                     pages.push(piece);
                 } else {
                     pieces.push(piece);
-                    let page = arrow_select::concat::concat_batches(&schema, &pieces)?;
-                    pages.push(reader.retain_decode_reservation(page)?);
+                    pages.push(reader.assemble_decode_batch(pieces.len(), || {
+                        Ok(arrow_select::concat::concat_batches(&schema, &pieces)?)
+                    })?);
                 }
                 break;
             }
@@ -1308,29 +2927,45 @@ impl IndexReader for CurrentIndexReader {
         if batch_numbers.is_empty() {
             return Ok(Vec::new());
         }
-        if batch_numbers.windows(2).all(|pair| pair[0] < pair[1]) {
+        let is_sorted = batch_numbers.windows(2).all(|pair| pair[0] < pair[1]);
+        // The scheduler needs disjoint ascending ranges. Out-of-bounds pages
+        // form a suffix in that order and share a single empty source batch.
+        let _sort_hold;
+        let ordered = if is_sorted {
+            Cow::Borrowed(batch_numbers)
+        } else {
+            let bytes = batch_numbers
+                .len()
+                .checked_mul(size_of::<u64>())
+                .ok_or_else(workspace_overflow)?;
+            _sort_hold = self.0.reserve_payload_workspace(bytes as u64)?;
+            let mut ordered = batch_numbers.to_vec();
+            ordered.sort_unstable();
+            ordered.dedup();
+            Cow::Owned(ordered)
+        };
+        let populated =
+            ordered.partition_point(|&number| !self.batch_range(number, batch_size).is_empty());
+        let unique = &ordered[..populated];
+        let has_empty = populated != ordered.len();
+        if is_sorted && !has_empty {
             return self
-                .read_sorted_batches(batch_numbers, batch_size, projection)
+                .read_sorted_batches(unique, batch_size, projection)
                 .await;
         }
 
-        // The scheduler needs disjoint ascending ranges. Read each unique
-        // page once and restore the caller's order and multiplicity.
-        let mut unique = batch_numbers.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let projected = self.resolve_projection(projection)?;
+        let expansion = PageExpansion::reserve(
+            &self.0,
+            Arc::new(projected.schema.as_ref().into()),
+            batch_numbers.len(),
+            unique.len(),
+            has_empty,
+        )?;
         let batches = self
-            .read_sorted_batches(&unique, batch_size, projection)
+            .read_sorted_batches(unique, batch_size, projection)
             .await?;
-        batch_numbers
-            .iter()
-            .map(|number| {
-                let index = unique.binary_search(number).map_err(|_| {
-                    Error::internal(format!("batch {number} missing from index page request"))
-                })?;
-                Ok(batches[index].clone())
-            })
-            .collect()
+        expansion.expand(batch_numbers, unique, batches)
     }
 
     async fn read_global_buffer(&self, n: u32) -> Result<Bytes> {
@@ -1378,14 +3013,16 @@ impl IndexReader for CurrentIndexReader {
         while let Some(batch) = batches.try_next().await? {
             pieces.push(batch);
         }
-        let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
-        if batch.num_rows() != rows {
-            return Err(Error::internal(format!(
-                "index range read returned {} rows, expected {rows}",
-                batch.num_rows()
-            )));
-        }
-        reader.retain_decode_reservation(batch)
+        reader.assemble_decode_batch(pieces.len(), || {
+            let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
+            if batch.num_rows() != rows {
+                return Err(Error::internal(format!(
+                    "index range read returned {} rows, expected {rows}",
+                    batch.num_rows()
+                )));
+            }
+            Ok(batch)
+        })
     }
 
     async fn estimate_read(
@@ -1452,8 +3089,11 @@ impl IndexReader for CurrentIndexReader {
             1 => batches.into_iter().next().unwrap(),
             _ => {
                 let schema = batches[0].schema();
-                let batch = arrow_select::concat::concat_batches(&schema, &batches)?;
-                reader.retain_decode_reservation(batch)?
+                let batch = reader.assemble_decode_batch(batches.len(), || {
+                    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+                })?;
+                drop(batches);
+                batch
             }
         };
         if already_sorted {
@@ -1480,8 +3120,9 @@ impl IndexReader for CurrentIndexReader {
             }
         }
         let take_arr = arrow_array::UInt32Array::from(take_indices);
-        let batch = arrow_select::take::take_record_batch(&merged, &take_arr)?;
-        reader.retain_decode_reservation(batch)
+        reader.assemble_decode_batch(1, || {
+            Ok(arrow_select::take::take_record_batch(&merged, &take_arr)?)
+        })
     }
 
     async fn read_range_stream(
@@ -1525,11 +3166,20 @@ impl IndexReader for CurrentIndexReader {
             .await
     }
 
+    fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_batch_size_bytes(bytes), self.1)))
+    }
+
     fn guarantees_byte_splitting(&self) -> bool {
         // The V2.0 decoder splits a batch before its i32 offsets overflow
-        // (#9225). The V2.1+ structural decoder drains by row count alone, so
-        // a multi-row batch of huge rows can overflow inside one batch.
+        // (#9225). The V2.1+ structural decoder drains by row count, unless it
+        // has a byte limit: without one, a multi-row batch of huge rows can
+        // overflow inside one batch.
         self.0.metadata().version() == ConcreteFileVersion::V2_0
+            || self
+                .0
+                .batch_size_bytes()
+                .is_some_and(|bytes| bytes <= i32::MAX as u64)
     }
 
     // V2 format has removed the row group concept,
@@ -1574,7 +3224,119 @@ impl IndexReader for CurrentIndexReader {
     }
 }
 
+enum IndexCopyAdmission {
+    Unbounded,
+    Admitted(Option<u64>),
+}
+
+pub(crate) async fn copy_index_file_for_remap(
+    source: &dyn IndexStore,
+    name: &str,
+    destination: &dyn IndexStore,
+    strict: bool,
+    admitted_size: Option<u64>,
+) -> Result<IndexFile> {
+    if strict
+        && let Some(source) = source.as_any().downcast_ref::<LanceIndexStore>()
+        && destination.as_any().is::<LanceIndexStore>()
+    {
+        return source
+            .copy_index_file_to_inner(
+                name,
+                name,
+                destination,
+                None,
+                IndexCopyAdmission::Admitted(admitted_size),
+            )
+            .await;
+    }
+    source.copy_index_file_to(name, name, destination).await
+}
+
 impl LanceIndexStore {
+    async fn copy_index_file_to_inner(
+        &self,
+        name: &str,
+        new_name: &str,
+        dest_store: &dyn IndexStore,
+        observer: Option<&dyn lance_io::storage::CopyObserver>,
+        admission: IndexCopyAdmission,
+    ) -> Result<IndexFile> {
+        let path = self.index_file_path(name)?;
+
+        match dest_store.as_any().downcast_ref::<Self>() {
+            Some(dest_store) => {
+                let dest_path = dest_store.index_file_path(new_name)?;
+                let result = match admission {
+                    IndexCopyAdmission::Unbounded => {
+                        self.storage
+                            .copy_bulk_with_observer(
+                                &path,
+                                &dest_store.storage,
+                                &dest_path,
+                                observer,
+                            )
+                            .await?
+                    }
+                    IndexCopyAdmission::Admitted(size) => {
+                        self.storage
+                            .copy_admitted_index_file(&path, &dest_store.storage, &dest_path, size)
+                            .await?
+                    }
+                };
+                let actual_size = result.size as u64;
+                let copied_hint = self.lookup_verified_metadata_size(name, actual_size);
+                {
+                    let mut dest_written = dest_store
+                        .written_metadata_sizes
+                        .lock()
+                        .expect("written_metadata_sizes lock poisoned");
+                    dest_written.insert(
+                        new_name.to_string(),
+                        copied_hint.map(|meta_size| (actual_size, meta_size)),
+                    );
+                }
+                let copied_summary = self
+                    .opened_file_metadata
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(name)
+                    .cloned();
+                {
+                    let mut dest_meta = dest_store
+                        .opened_file_metadata
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match copied_summary {
+                        Some(summary) => {
+                            dest_meta.insert(new_name.to_string(), summary);
+                        }
+                        None => {
+                            dest_meta.remove(new_name);
+                        }
+                    }
+                }
+                Ok(IndexFile {
+                    path: new_name.to_string(),
+                    size_bytes: actual_size,
+                })
+            }
+            _ => {
+                let reader = self.open_index_file(name).await?;
+                let mut writer = dest_store
+                    .new_index_file(new_name, Arc::new(reader.schema().into()))
+                    .await?;
+
+                for offset in (0..reader.num_rows()).step_by(4096) {
+                    let next_offset = min(offset + 4096, reader.num_rows());
+                    let batch = reader.read_range(offset..next_offset, None).await?;
+                    writer.write_record_batch(batch).await?;
+                }
+                writer.finish().await
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
         self.scheduler.stats()
@@ -1589,7 +3351,7 @@ impl LanceIndexStore {
     }
 
     pub(crate) fn can_prefetch_index_file(&self, name: &str) -> bool {
-        !self.object_store.is_local()
+        !self.storage.is_local()
             && !self.readers_may_pin_local_files()
             && !self.has_custom_io_budget
             && self.payload_read_budget.is_none()
@@ -1614,20 +3376,27 @@ impl LanceIndexStore {
             None,
             Arc::<DecoderPlugins>::default(),
             metadata,
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options,
         )
         .await?;
         Ok(Arc::new(CurrentIndexReader::from_reader(
             reader,
-            &self.object_store,
+            &self.storage,
         )))
     }
 
+    fn record_opened_file_metadata(&self, name: &str, summary: OpenedFileMetadataSummary) {
+        self.opened_file_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), summary);
+    }
+
     /// Speculatively open a current-format index file's metadata on an isolated
-    /// single-slot `ScanScheduler` bounded by `self.prefetch_permits`, so
-    /// speculative I/O consumes zero slots of `self.scheduler` and holds at most
-    /// one in-flight physical request per store. Legacy V1 files return `Ok(None)`
+    /// single-slot `ScanScheduler` bounded by `prefetch_permits_for(&self.storage)`,
+    /// so speculative I/O consumes zero slots of `self.scheduler` and holds at most
+    /// one in-flight physical request per backend. Legacy V1 files return `Ok(None)`
     /// immediately to preserve existing lazy opening.
     pub(crate) async fn prefetch_index_file(
         &self,
@@ -1641,7 +3410,8 @@ impl LanceIndexStore {
         let metadata_key = IndexFileMetadataKey { path: &path };
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+        if let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await {
+            self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -1653,19 +3423,19 @@ impl LanceIndexStore {
             return Ok(Some(reader));
         }
 
-        // Non-blocking permit: skip speculation if another prefetch (including an
-        // in-flight stalled request from a cancelled load) is already active.
-        let Ok(permit) = self.prefetch_permits.clone().try_acquire_owned() else {
+        // Non-blocking permit: resolve lazily only on cold metadata cache miss
+        // so normal store construction avoids touching the global registry mutex.
+        let Ok(permit) = prefetch_permits_for(&self.storage).try_acquire_owned() else {
             return Ok(None);
         };
 
         let file_size = if let Some(&size) = self.file_sizes.get(name) {
             size
         } else {
-            self.object_store.size(&path).await?
+            self.storage.size(&path).await?
         };
         let inner: Arc<dyn Reader> = self
-            .object_store
+            .storage
             .open_with_size_u64(&path, file_size)
             .await?
             .into();
@@ -1674,8 +3444,8 @@ impl LanceIndexStore {
             permit: Arc::new(permit),
         });
         let prefetch_scheduler = ScanScheduler::new_with_io_parallelism(
-            self.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&self.object_store),
+            self.storage.clone(),
+            SchedulerConfig::max_bandwidth(&self.storage),
             NonZeroU32::new(1).expect("1 is non-zero"),
         );
         let prefetch_file_scheduler = prefetch_scheduler
@@ -1696,7 +3466,7 @@ impl LanceIndexStore {
         match versions::open_self_described_reader(
             prefetch_file_scheduler,
             Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options.clone(),
         )
         .await?
@@ -1704,7 +3474,8 @@ impl LanceIndexStore {
             OpenedFileReader::V1 { .. } => Ok(None),
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
-                self.metadata_cache
+                self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
+                self.scoped_metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
                 // Drop `reader` / `prefetch_scheduler` before rebinding bare `inner`
@@ -1769,8 +3540,9 @@ impl LanceIndexStore {
         // same (immutable) file. Build the reader from it directly so that no
         // footer/schema/column-metadata bytes are fetched again.
         if self.payload_read_budget.is_none()
-            && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
+            && let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await
         {
+            self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
             } else {
@@ -1798,7 +3570,7 @@ impl LanceIndexStore {
         match versions::open_self_described_reader(
             open_file_scheduler,
             Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options.clone(),
         )
         .await?
@@ -1809,24 +3581,33 @@ impl LanceIndexStore {
                         "legacy index files cannot use admitted payload reads",
                     ));
                 }
+                self.record_opened_file_metadata(
+                    name,
+                    OpenedFileMetadataSummary {
+                        version: ConcreteFileVersion::V1,
+                        rewrite_output_bound_bytes: None,
+                        metadata: Weak::new(),
+                    },
+                );
                 // Legacy files are not cached; they are opened through the v1
                 // reader which has its own (manifest-based) metadata handling.
                 let reader = V1FileReader::try_new_self_described(
-                    &self.object_store,
+                    &self.storage,
                     &path,
-                    Some(&self.metadata_cache),
+                    Some(&self.scoped_metadata_cache),
                 )
                 .await?;
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
+                self.record_opened_file_metadata(name, summarize_file_metadata(reader.metadata()));
                 if self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
-                        CurrentIndexReader::from_reader(reader, &self.object_store),
+                        CurrentIndexReader::from_reader(reader, &self.storage),
                     )));
                 }
                 let metadata = reader.metadata().clone();
-                self.metadata_cache
+                self.scoped_metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
                 if open_io_stats.is_some() && !bind_returned_reader {
@@ -1840,7 +3621,7 @@ impl LanceIndexStore {
                     return Ok(OpenedIndexFile::Current(unbound));
                 }
                 Ok(OpenedIndexFile::Current(Arc::new(
-                    CurrentIndexReader::from_reader(reader, &self.object_store),
+                    CurrentIndexReader::from_reader(reader, &self.storage),
                 )))
             }
         }
@@ -1865,13 +3646,13 @@ impl IndexStore for LanceIndexStore {
                 _ => false,
             };
             same_budget
-                && Arc::ptr_eq(&self.object_store, &other.object_store)
+                && Arc::ptr_eq(&self.storage, &other.storage)
                 && self.index_dir == other.index_dir
         })
     }
 
     fn readers_may_pin_local_files(&self) -> bool {
-        self.object_store.has_direct_local_paths()
+        self.storage.has_direct_local_paths()
     }
 
     fn can_cache_readers_in(&self, cache: &lance_core::cache::WeakLanceCache) -> bool {
@@ -1879,11 +3660,11 @@ impl IndexStore for LanceIndexStore {
             && !self.has_custom_io_budget
             && self.payload_read_budget.is_none()
             && self.io_priority == 0
-            && !cache.shares_backend_with(&self.metadata_cache)
+            && !cache.shares_backend_with(&self.caller_metadata_cache)
     }
 
     fn io_parallelism(&self) -> usize {
-        self.object_store.io_parallelism()
+        self.storage.io_parallelism()
     }
 
     async fn new_index_file(
@@ -1893,7 +3674,29 @@ impl IndexStore for LanceIndexStore {
     ) -> Result<Box<dyn IndexWriter>> {
         let path = self.index_file_path(name)?;
         let schema = schema.as_ref().try_into()?;
-        let writer = self.object_store.create(&path).await?;
+        let raw_writer = self.storage.create(&path).await?;
+        let (writer, upload_cap_exceeded): (
+            Box<dyn lance_io::traits::Writer>,
+            Option<Arc<Mutex<Option<String>>>>,
+        ) = if let Some(cap_bytes) = self.upload_memory_cap_bytes
+            && !storage_uses_local_writer(self.storage.as_ref())
+        {
+            let exceeded = Arc::new(Mutex::new(None));
+            (
+                Box::new(BoundedCloudUploadWriter {
+                    path: name.to_string(),
+                    inner: raw_writer,
+                    storage: self.storage.clone(),
+                    bytes_written: 0,
+                    cap_bytes,
+                    effective_parallelism: effective_object_writer_upload_parallelism(),
+                    exceeded: exceeded.clone(),
+                }),
+                Some(exceeded),
+            )
+        } else {
+            (raw_writer, None)
+        };
         let writer = versions::create_writer(
             self.format_version,
             writer,
@@ -1903,10 +3706,16 @@ impl IndexStore for LanceIndexStore {
                 ..Default::default()
             },
         )?;
+        self.opened_file_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         Ok(Box::new(LanceIndexWriter {
             path: name.to_string(),
             inner: writer,
             written_metadata_sizes: self.written_metadata_sizes.clone(),
+            upload_cap_exceeded,
+            remap_budget_active: super::inverted::remap_budget::active(),
         }))
     }
 
@@ -1934,7 +3743,7 @@ impl IndexStore for LanceIndexStore {
         // scheduler. The object store underneath is still shared.
         Arc::new(Self {
             scheduler: ScanScheduler::new(
-                self.object_store.clone(),
+                self.storage.clone(),
                 SchedulerConfig {
                     io_buffer_size_bytes: bytes,
                     // Keep the queue type: a store with a payload budget must stay on the
@@ -1992,58 +3801,26 @@ impl IndexStore for LanceIndexStore {
         name: &str,
         new_name: &str,
         dest_store: &dyn IndexStore,
-        observer: Option<&dyn lance_io::object_store::CopyObserver>,
+        observer: Option<&dyn lance_io::storage::CopyObserver>,
     ) -> Result<IndexFile> {
-        let path = self.index_file_path(name)?;
-
-        match dest_store.as_any().downcast_ref::<Self>() {
-            Some(dest_store) => {
-                let dest_path = dest_store.index_file_path(new_name)?;
-                let result = self
-                    .object_store
-                    .copy_bulk_with_observer(&path, &dest_store.object_store, &dest_path, observer)
-                    .await?;
-                let actual_size = result.size as u64;
-                let copied_hint = self.lookup_verified_metadata_size(name, actual_size);
-                {
-                    let mut dest_written = dest_store
-                        .written_metadata_sizes
-                        .lock()
-                        .expect("written_metadata_sizes lock poisoned");
-                    dest_written.insert(
-                        new_name.to_string(),
-                        copied_hint.map(|meta_size| (actual_size, meta_size)),
-                    );
-                }
-                Ok(IndexFile {
-                    path: new_name.to_string(),
-                    size_bytes: actual_size,
-                })
-            }
-            _ => {
-                let reader = self.open_index_file(name).await?;
-                let mut writer = dest_store
-                    .new_index_file(new_name, Arc::new(reader.schema().into()))
-                    .await?;
-
-                for offset in (0..reader.num_rows()).step_by(4096) {
-                    let next_offset = min(offset + 4096, reader.num_rows());
-                    let batch = reader.read_range(offset..next_offset, None).await?;
-                    writer.write_record_batch(batch).await?;
-                }
-                writer.finish().await
-            }
-        }
+        self.copy_index_file_to_inner(
+            name,
+            new_name,
+            dest_store,
+            observer,
+            IndexCopyAdmission::Unbounded,
+        )
+        .await
     }
 
     async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
         let path = self.index_file_path(name)?;
         let new_path = self.index_file_path(new_name)?;
         let result = self
-            .object_store
-            .copy_bulk(&path, &self.object_store, &new_path)
+            .storage
+            .copy_bulk(&path, &self.storage, &new_path)
             .await?;
-        self.object_store.delete(&path).await?;
+        self.storage.delete(&path).await?;
         let actual_size = result.size as u64;
         let renamed_hint = self.lookup_verified_metadata_size(name, actual_size);
         {
@@ -2059,6 +3836,17 @@ impl IndexStore for LanceIndexStore {
                 renamed_hint.map(|meta_size| (actual_size, meta_size)),
             );
         }
+        {
+            let mut meta = self
+                .opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(summary) = meta.remove(name) {
+                meta.insert(new_name.to_string(), summary);
+            } else if name != new_name {
+                meta.remove(new_name);
+            }
+        }
         Ok(IndexFile {
             path: new_name.to_string(),
             size_bytes: actual_size,
@@ -2067,16 +3855,20 @@ impl IndexStore for LanceIndexStore {
 
     async fn delete_index_file(&self, name: &str) -> Result<()> {
         let path = self.index_file_path(name)?;
-        self.object_store.delete(&path).await?;
+        self.storage.delete(&path).await?;
         self.written_metadata_sizes
             .lock()
             .expect("written_metadata_sizes lock poisoned")
             .insert(name.to_string(), None);
+        self.opened_file_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         Ok(())
     }
 
     async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
-        let files = list_index_files_with_sizes(&self.object_store, &self.index_dir).await?;
+        let files = list_index_files_with_sizes(&self.storage, &self.index_dir).await?;
         Ok(files
             .into_iter()
             .map(|f| IndexFile {
@@ -2127,20 +3919,20 @@ mod tests {
 
     fn test_store(tempdir: &TempDir) -> Arc<dyn IndexStore> {
         let test_path = tempdir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (storage, test_path) = Storage::from_uri(test_path.as_ref())
             .now_or_never()
             .unwrap()
             .unwrap();
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
             128 * 1024 * 1024,
         ));
-        Arc::new(LanceIndexStore::new(object_store, test_path, cache))
+        Arc::new(LanceIndexStore::new(storage, test_path, cache))
     }
 
     #[tokio::test]
     async fn cold_index_open_admits_the_footer_even_when_an_ordinary_reader_is_cached() {
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("admitted-index"),
             Arc::new(LanceCache::with_capacity(1024 * 1024)),
         );
@@ -2171,7 +3963,7 @@ mod tests {
     #[tokio::test]
     async fn cold_index_open_admits_schema_workspace_before_reading_column_metadata() {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("reserved-schema"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -2209,14 +4001,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::budget(false)]
-    #[case::budget_then_io_buffer_size(true)]
+    #[case::budget(false, false)]
+    #[case::budget_then_io_buffer_size(true, false)]
+    #[case::whole_page_budget(false, true)]
     #[tokio::test]
     async fn admitted_index_reader_keeps_decode_reservation_with_the_result(
         #[case] resize_io_buffer: bool,
+        #[case] whole_page_reads: bool,
     ) {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory().with_whole_page_reads_for_test(whole_page_reads)),
             Path::from("reserved-decode"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -2269,7 +4063,7 @@ mod tests {
     #[tokio::test]
     async fn admitted_index_reader_flat_lookup_projection_fallback_and_cancellation() {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("flat-lookup-admitted"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -2395,14 +4189,252 @@ mod tests {
         assert_eq!(tight_pool.reserved(), 0);
     }
 
+    async fn nullable_assembly_fixture() -> (LanceIndexStore, RecordBatch) {
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(Storage::memory()),
+            Path::from(""),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("a", Int64, [None, Some(11)]),
+            ("b", Int64, [Some(22), None]),
+            ("c", Int64, [None, Some(33)]),
+            ("d", Int64, [Some(44), None])
+        )
+        .unwrap();
+        let mut writer = store
+            .new_index_file("assembly.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+        (store, batch)
+    }
+
+    #[tokio::test]
+    async fn repeated_index_pages_reserve_result_expansion() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let oversized = [1, 0].repeat(16_384);
+        let error = reader.read_record_batches(&oversized, 1).await.unwrap_err();
+        assert!(FtsSearchMemory::is_budget_error(&error), "{error}");
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let order = [1, u64::MAX, 0, 1];
+        let first = reader.read_record_batches(&order, 1).await.unwrap();
+        let first_reserved = pool.reserved() - open_reserved;
+        drop(first);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let repeated = order.repeat(64);
+        let pages = reader.read_record_batches(&repeated, 1).await.unwrap();
+        let expected = [
+            original.slice(1, 1),
+            original.slice(0, 0),
+            original.slice(0, 1),
+            original.slice(1, 1),
+        ];
+        for (page, expected) in pages.iter().zip(expected.iter().cycle()) {
+            assert_eq!(page, expected);
+        }
+        assert!(Arc::ptr_eq(pages[0].column(0), pages[3].column(0)));
+        let extra_occurrences = repeated.len() - order.len();
+        let occurrence_bytes =
+            size_of::<RecordBatch>() + original.num_columns() * size_of::<arrow_array::ArrayRef>();
+        assert!(
+            pool.reserved() - open_reserved - first_reserved
+                >= extra_occurrences * occurrence_bytes
+        );
+        drop((pages, reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn sorted_index_pages_reserve_empty_batches() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let oversized: Vec<u64> = (0..32_768).collect();
+        let error = reader.read_record_batches(&oversized, 1).await.unwrap_err();
+        assert!(FtsSearchMemory::is_budget_error(&error), "{error}");
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let requested: Vec<u64> = (0..256).collect();
+        let pages = reader.read_record_batches(&requested, 1).await.unwrap();
+        assert_eq!(pages.len(), requested.len());
+        assert_eq!(pages[0], original.slice(0, 1));
+        assert_eq!(pages[1], original.slice(1, 1));
+        let empty = original.slice(0, 0);
+        assert!(pages[2..].iter().all(|page| page == &empty));
+        let occurrence_bytes =
+            size_of::<RecordBatch>() + original.num_columns() * size_of::<arrow_array::ArrayRef>();
+        assert!(pool.reserved() >= open_reserved + requested.len() * occurrence_bytes);
+        drop(pages);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let pages = reader
+            .read_record_batches(&requested[2..], 1)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), requested.len() - 2);
+        assert!(pages.iter().all(|page| page == &empty));
+        drop((pages, reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn index_page_slice_releases_result_metadata() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let control = reader.read_record_batches(&[0, 1], 1).await.unwrap();
+        let control_slice = control[1].slice(0, 1);
+        drop(control);
+        let decoded_reserved = pool.reserved();
+        assert!(decoded_reserved > open_reserved);
+        drop(control_slice);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let order = [1, 0].repeat(8_192);
+        let pages = reader.read_record_batches(&order, 1).await.unwrap();
+        assert_eq!(pages.len(), order.len());
+        let page = &pages[0];
+        let value = page
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(value.value(0), 11);
+        let slice = page.slice(0, 1);
+        let empty_independent_slice = page.column(0).slice(0, 0);
+        drop(pages);
+        assert_eq!(slice, original.slice(1, 1));
+        assert_eq!(pool.reserved(), decoded_reserved);
+
+        let retry = reader.read_record_batches(&order, 1).await.unwrap();
+        assert_eq!(retry.len(), order.len());
+        drop((retry, slice, empty_independent_slice));
+        assert_eq!(pool.reserved(), open_reserved);
+        drop((reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::normal(false)]
+    #[case::byte_limited(true)]
+    #[tokio::test]
+    async fn admitted_index_assembly_keeps_fresh_batch_lease(#[case] is_byte_limited: bool) {
+        let (store, original) = nullable_assembly_fixture().await;
+        let store = if is_byte_limited {
+            store.with_read_batch_size_bytes(1)
+        } else {
+            store
+        };
+        if is_byte_limited {
+            let mut writer = store
+                .new_index_file("assembly-pages.lance", original.schema())
+                .await
+                .unwrap();
+            writer.write_record_batch(original.clone()).await.unwrap();
+            writer.write_record_batch(original.clone()).await.unwrap();
+            writer.finish().await.unwrap();
+        }
+        let ordinary = store.open_index_file("assembly.lance").await.unwrap();
+        let decoded: Vec<_> = ordinary
+            .read_range_stream(0..2, None, 2, 1)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(decoded.len(), if is_byte_limited { 2 } else { 1 });
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+        let lease = lance_encoding::decoder::batch_decode_workspace(
+            original
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone()),
+        )
+        .unwrap()
+        .retained as usize;
+        let contiguous = reader.read_range(0..2, None).await.unwrap();
+        assert_eq!(contiguous, original);
+        assert!(pool.reserved() >= open_reserved + lease);
+        drop(contiguous);
+        if is_byte_limited {
+            let page_reader = store.open_index_file("assembly-pages.lance").await.unwrap();
+            let page_open_reserved = pool.reserved();
+            let pages = page_reader.read_record_batches(&[0, 1], 2).await.unwrap();
+            assert_eq!(pages, [original.clone(), original.clone()]);
+            assert!(pool.reserved() >= page_open_reserved + 2 * lease);
+            drop((pages, page_reader));
+            assert_eq!(pool.reserved(), open_reserved);
+        }
+        let pages = reader.read_record_batches(&[1, 0], 1).await.unwrap();
+        assert_eq!(pages, [original.slice(1, 1), original.slice(0, 1)]);
+        assert!(pool.reserved() >= open_reserved + 2 * lease);
+        drop(pages);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let sorted = reader.read_ranges(&[0..1, 1..2], None).await.unwrap();
+        assert_eq!(sorted, original);
+        let sorted_bytes = pool.reserved() - open_reserved;
+        assert!(sorted_bytes >= lease);
+        drop(sorted);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let expected = arrow_select::take::take_record_batch(
+            &original,
+            &arrow_array::UInt32Array::from(vec![1, 0]),
+        )
+        .unwrap();
+        let mut outputs = Vec::new();
+        loop {
+            let before = pool.reserved();
+            match reader.read_ranges(&[1..2, 0..1], None).await {
+                Ok(batch) => {
+                    assert_eq!(batch, expected);
+                    assert_eq!(pool.reserved() - before, sorted_bytes);
+                    outputs.push(batch);
+                }
+                Err(error) if FtsSearchMemory::is_budget_error(&error) => {
+                    assert_eq!(pool.reserved(), before);
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(outputs.len() > 1);
+        let slice = outputs.last().unwrap().column(0).slice(0, 1);
+        assert_eq!(slice.as_ref(), expected.column(0).slice(0, 1).as_ref());
+        drop((outputs, reader, store));
+        assert_eq!(pool.reserved(), open_reserved + sorted_bytes);
+        drop(slice);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     #[tokio::test]
     async fn binary_slices_index_reader_preserves_named_column_and_fallback() -> Result<()> {
         let tempdir = TempDir::default();
         let (_, store) = concrete_test_store(&tempdir);
         let store = LanceIndexStore::with_format_version(
-            store.object_store.clone(),
+            store.storage.clone(),
             store.index_dir.clone(),
-            store.metadata_cache.clone(),
+            store.caller_metadata_cache.clone(),
             ConcreteFileVersion::V2_3,
         );
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -2484,6 +4516,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_read_windows_do_not_span_a_page_that_is_not_plain() -> Result<()> {
+        use lance_encoding::constants::{
+            COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+        };
+
+        let tempdir = TempDir::default();
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(Storage::local()),
+            tempdir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let encoding = HashMap::from([
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_FULLZIP.to_string(),
+            ),
+            (COMPRESSION_META_KEY.to_string(), "none".to_string()),
+        ]);
+        let field = Field::new("value", DataType::Binary, true).with_metadata(encoding);
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        // Every batch is flushed to a page of its own. The third one has
+        // definition levels.
+        let mut writer = store
+            .with_write_buffer_size(1)?
+            .new_index_file("pages.lance", schema.clone())
+            .await?;
+        for page in [0..4u8, 4..6, 6..8, 8..11] {
+            let values = page.map(|row| (row != 7).then(|| vec![row; 300 + row as usize]));
+            let values = arrow_array::BinaryArray::from_iter(values);
+            writer
+                .write_record_batch(RecordBatch::try_new(
+                    schema.clone(),
+                    vec![Arc::new(values)],
+                )?)
+                .await?;
+        }
+        writer.finish().await?;
+        let file = store.open_bitmap_postings("pages.lance").await?;
+        let rows = file
+            .plain_binary_read_windows("value", 4, 0, u64::MAX)
+            .into_iter()
+            .map(|window| window.rows)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [0..6, 8..11]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_store_deep_size_excludes_metadata_cache() {
         // The metadata cache is session-scoped and shared; a store must not count
         // it as its own footprint, so growing the cache must not change store size.
@@ -2509,14 +4590,14 @@ mod tests {
 
         let index_dir = TempDir::default();
         let test_path = index_dir.obj_path();
-        let (object_store, test_path) = ObjectStore::from_uri(test_path.as_ref())
+        let (storage, test_path) = Storage::from_uri(test_path.as_ref())
             .now_or_never()
             .unwrap()
             .unwrap();
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
             128 * 1024 * 1024,
         ));
-        let store = LanceIndexStore::new(object_store, test_path, cache.clone());
+        let store = LanceIndexStore::new(storage, test_path, cache.clone());
 
         let before = store.deep_size_of();
         cache
@@ -2534,16 +4615,16 @@ mod tests {
 
     /// Build a concrete store over `tempdir` so tests can reach the object store's
     /// IO counters and the store's scheduler.
-    fn concrete_test_store(tempdir: &TempDir) -> (Arc<ObjectStore>, LanceIndexStore) {
-        let (object_store, test_path) = ObjectStore::from_uri(&tempdir.path_str())
+    fn concrete_test_store(tempdir: &TempDir) -> (Arc<Storage>, LanceIndexStore) {
+        let (storage, test_path) = Storage::from_uri(&tempdir.path_str())
             .now_or_never()
             .unwrap()
             .unwrap();
         let cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
             128 * 1024 * 1024,
         ));
-        let store = LanceIndexStore::new(object_store.clone(), test_path, cache);
-        (object_store, store)
+        let store = LanceIndexStore::new(storage.clone(), test_path, cache);
+        (storage, store)
     }
 
     async fn write_int_index_file(store: &dyn IndexStore, name: &str) -> RecordBatch {
@@ -2685,12 +4766,12 @@ mod tests {
         use arrow_array::Array;
 
         let dir = TempDir::default();
-        let (object_store, base) = concrete_test_store(&dir);
-        let object_store = Arc::new(object_store.with_block_size(1 << 20));
+        let (storage, base) = concrete_test_store(&dir);
+        let storage = Arc::new(storage.with_block_size(1 << 20));
         let store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             base.index_dir,
-            base.metadata_cache,
+            base.caller_metadata_cache,
             ConcreteFileVersion::V2_1,
         );
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -2707,30 +4788,30 @@ mod tests {
         let mut writer = store.new_index_file(name, schema).await?;
         writer.write_record_batch(batch).await?;
         let size = writer.finish().await?.size_bytes;
-        assert!(size > large.len() as u64 && size < object_store.block_size() as u64);
+        assert!(size > large.len() as u64 && size < storage.block_size() as u64);
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         assert!(
             store
                 .open_covering_file_from_cache(name, size)
                 .await?
                 .is_none()
         );
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
 
         // The scorer normally loads this metadata. A later bounded projection
         // must validate the object without fetching a whole block or a footer.
         drop(store.open_index_file(name).await?);
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let file = store
             .open_covering_file_from_cache(name, size)
             .await?
             .unwrap();
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
         let buffered = file
             .buffer_column(file.column_buffers("tag")?.unwrap())
             .await?;
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         for points in [file.points(), buffered.points()] {
             let col = points.column_index("id")?.unwrap();
             let winner = points
@@ -2738,7 +4819,7 @@ mod tests {
                 .await?
                 .unwrap();
             assert_eq!(winner.to_data(), ids.slice(0, 1).to_data());
-            let bytes = object_store.io_stats_incremental().read_bytes;
+            let bytes = storage.io_stats_incremental().read_bytes;
             assert!(
                 (1..=32).contains(&bytes),
                 "read {bytes} bytes for a 3-byte winner"
@@ -2750,7 +4831,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
 
         // The shared reader can serve tag locally. Only the reader whose id
         // projection falls back to storage should receive I/O statistics.
@@ -2834,7 +4915,7 @@ mod tests {
     async fn test_open_index_file_reuses_cached_metadata() {
         const FILE_NAME: &str = "pages.lance";
         let tempdir = TempDir::default();
-        let (object_store, store) = concrete_test_store(&tempdir);
+        let (storage, store) = concrete_test_store(&tempdir);
         let expected = write_int_index_file(&store, FILE_NAME).await;
 
         // Provide the file size (as the manifest does in production) so that no
@@ -2849,10 +4930,10 @@ mod tests {
         let store = store.with_file_sizes(file_sizes);
 
         // Cold open: the footer/schema/column metadata must be read from storage.
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let sched_before = store.scheduler.stats();
         let first = store.open_index_file(FILE_NAME).await.unwrap();
-        let cold_stats = object_store.io_stats_incremental();
+        let cold_stats = storage.io_stats_incremental();
         let sched_after = store.scheduler.stats();
         assert!(
             cold_stats.read_iops > 0,
@@ -2866,7 +4947,7 @@ mod tests {
         // and no bytes fetched at all.
         let sched_before = store.scheduler.stats();
         let second = store.open_index_file(FILE_NAME).await.unwrap();
-        let warm_stats = object_store.io_stats_incremental();
+        let warm_stats = storage.io_stats_incremental();
         let sched_after = store.scheduler.stats();
         assert_eq!(
             warm_stats.read_iops, 0,
@@ -2894,9 +4975,9 @@ mod tests {
         // Priority views are cheap clones sharing the same cache, so they must
         // also open without I/O.
         let prioritized = store.with_io_priority(7);
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let third = prioritized.open_index_file(FILE_NAME).await.unwrap();
-        let prio_stats = object_store.io_stats_incremental();
+        let prio_stats = storage.io_stats_incremental();
         assert_eq!(
             prio_stats.read_iops, 0,
             "priority clone must share the metadata cache, got {:?}",
@@ -2906,10 +4987,10 @@ mod tests {
 
         // A store with a fresh cache over the same directory has to read the
         // metadata again, proving the savings come from the cache.
-        let (object_store2, store2) = concrete_test_store(&tempdir);
-        let _ = object_store2.io_stats_incremental();
+        let (storage2, store2) = concrete_test_store(&tempdir);
+        let _ = storage2.io_stats_incremental();
         let fresh = store2.open_index_file(FILE_NAME).await.unwrap();
-        let fresh_stats = object_store2.io_stats_incremental();
+        let fresh_stats = storage2.io_stats_incremental();
         assert!(fresh_stats.read_iops > 0, "got {:?}", fresh_stats);
         assert_eq!(fresh.num_rows(), 1000);
     }
@@ -2957,7 +5038,7 @@ mod tests {
     async fn test_index_file_metadata_cache_is_keyed_by_full_path() {
         // Two different files in the same store must not share cached metadata.
         let tempdir = TempDir::default();
-        let (object_store, store) = concrete_test_store(&tempdir);
+        let (storage, store) = concrete_test_store(&tempdir);
         let _small = write_int_index_file(&store, "a.lance").await;
 
         let schema = Arc::new(ArrowSchema::new(vec![Field::new(
@@ -2987,18 +5068,18 @@ mod tests {
         // Warm the cache with a.lance, then open b.lance: it must be read from
         // storage and describe b's schema, not a's.
         store.open_index_file("a.lance").await.unwrap();
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let b = store.open_index_file("b.lance").await.unwrap();
-        let stats = object_store.io_stats_incremental();
+        let stats = storage.io_stats_incremental();
         assert!(stats.read_iops > 0, "got {:?}", stats);
         assert_eq!(b.num_rows(), 5);
         assert_eq!(&ArrowSchema::from(b.schema()), big.schema().as_ref());
         assert_eq!(b.read_range(0..5, None).await.unwrap(), big);
 
         // And now b is cached too.
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let b2 = store.open_index_file("b.lance").await.unwrap();
-        let stats = object_store.io_stats_incremental();
+        let stats = storage.io_stats_incremental();
         assert_eq!(stats.read_iops, 0, "got {:?}", stats);
         assert_eq!(b2.read_range(0..5, None).await.unwrap(), big);
     }
@@ -3689,6 +5770,20 @@ mod tests {
             .unwrap();
 
         assert!(result.is_exact());
+        let rows = result.row_addrs();
+        assert!(rows.true_rows().is_empty());
+        assert_eq!(rows.null_rows().len(), Some(6));
+        for row_addr in 1..=6 {
+            assert!(rows.null_rows().contains(row_addr));
+        }
+
+        let result = index
+            .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        assert!(result.is_exact());
+        assert!(result.row_addrs().null_rows().is_empty());
         let row_addrs = result.row_addrs().true_rows();
         assert_eq!(Some(1), row_addrs.len());
         assert!(row_addrs.contains(2));
@@ -4390,11 +6485,11 @@ mod tests {
         #[case] byte_budget: Option<u64>,
     ) -> Result<()> {
         let tempdir = TempDir::default();
-        let (object_store, store) = concrete_test_store(&tempdir);
+        let (storage, store) = concrete_test_store(&tempdir);
         let store = LanceIndexStore::with_format_version(
-            object_store,
+            storage,
             store.index_dir,
-            store.metadata_cache,
+            store.caller_metadata_cache,
             version,
         );
         let batch = arrow_array::record_batch!(
@@ -4427,7 +6522,7 @@ mod tests {
                 scheduler,
                 None,
                 Arc::default(),
-                &store.metadata_cache,
+                &store.scoped_metadata_cache,
                 FileReaderOptions {
                     batch_size_bytes: Some(bytes),
                     ..Default::default()
@@ -4471,16 +6566,77 @@ mod tests {
         Ok(())
     }
 
+    /// Streams of posting lists rely on this limit to keep the i32 offsets of
+    /// a batch from overflowing.
+    #[rstest::rstest]
+    #[case::mini_block(8)]
+    #[case::full_zip(4096)]
+    #[tokio::test]
+    async fn test_with_batch_size_bytes_limits_batches(#[case] value_bytes: usize) -> Result<()> {
+        const LIMIT: usize = 64 * 1024;
+        const ROWS: usize = 2000;
+        let tempdir = TempDir::default();
+        let (storage, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            storage,
+            store.index_dir,
+            store.caller_metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        // One value in the middle is larger than the limit on its own.
+        let values = arrow_array::BinaryArray::from_iter_values((0..ROWS).map(|row| {
+            let len = if row == ROWS / 2 {
+                3 * LIMIT
+            } else {
+                value_bytes + row % 7
+            };
+            vec![row as u8; len]
+        }));
+        let batch = RecordBatch::try_from_iter([("values", Arc::new(values) as _)])?;
+        let mut writer = store.new_index_file("values.lance", batch.schema()).await?;
+        writer.write_record_batch(batch.clone()).await?;
+        writer.finish().await?;
+
+        let reader = store.open_index_file("values.lance").await?;
+        assert!(!reader.guarantees_byte_splitting());
+        let reader = reader.with_batch_size_bytes(LIMIT as u64).unwrap();
+        assert!(reader.guarantees_byte_splitting());
+        let batches = reader
+            .read_range_stream(0..ROWS, None, ROWS as u64, 2)
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        for batch in &batches {
+            let bytes = batch["values"].as_binary::<i32>().values().len();
+            assert!(
+                bytes <= LIMIT || batch.num_rows() == 1,
+                "{} rows with {bytes} bytes in one batch",
+                batch.num_rows()
+            );
+        }
+        let total = ROWS * (value_bytes + 3);
+        assert!(
+            batches.len() <= 4 * total.div_ceil(LIMIT) + 4,
+            "{} batches for {total} bytes",
+            batches.len()
+        );
+        assert_eq!(
+            arrow::compute::concat_batches(&batch.schema(), &batches)?,
+            batch
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_current_index_reader_with_io_stats_isolates_concurrent_reads() -> Result<()> {
         use lance_io::scheduler::IoStats;
 
         let tempdir = TempDir::default();
-        let (object_store, store) = concrete_test_store(&tempdir);
+        let (storage, store) = concrete_test_store(&tempdir);
         let store = LanceIndexStore::with_format_version(
-            object_store,
+            storage,
             store.index_dir,
-            store.metadata_cache,
+            store.caller_metadata_cache,
             ConcreteFileVersion::V2_2,
         );
         let batch = arrow_array::record_batch!(
@@ -4527,10 +6683,10 @@ mod tests {
     async fn test_file_metadata_size_hint_single_get_fallback_copy_rename_and_dir_switch()
     -> Result<()> {
         let tempdir = TempDir::default();
-        let (object_store, base_store) = concrete_test_store(&tempdir);
+        let (storage, base_store) = concrete_test_store(&tempdir);
         let dir = base_store.index_dir.clone();
         let writer_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4564,15 +6720,15 @@ mod tests {
 
         // 1. Unhinted open requires >= 2 read IOPs (footer probe + metadata fetch).
         let unhinted_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         )
         .with_file_sizes(file_sizes.clone());
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let _ = unhinted_store.open_index_file(&index_file.path).await?;
-        let unhinted_iops = object_store.io_stats_incremental().read_iops;
+        let unhinted_iops = storage.io_stats_incremental().read_iops;
         assert!(
             unhinted_iops >= 2,
             "expected >= 2 GETs without metadata hint, got {unhinted_iops}"
@@ -4580,16 +6736,16 @@ mod tests {
 
         // 2. Hinted open fetches full metadata in exactly 1 GET (0 HEADs).
         let hinted_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         )
         .with_file_sizes(file_sizes.clone())
         .with_file_metadata_sizes(meta_sizes.clone());
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let reader = hinted_store.open_index_file(&index_file.path).await?;
-        let hinted_iops = object_store.io_stats_incremental().read_iops;
+        let hinted_iops = storage.io_stats_incremental().read_iops;
         assert_eq!(
             hinted_iops, 1,
             "expected exactly 1 GET with valid file_metadata_size_bytes hint, got {hinted_iops}"
@@ -4599,7 +6755,7 @@ mod tests {
         // 3. Invalid, undersized, oversized, or over-budget hints fall back cleanly without error.
         for bad_hint in [0u64, 12, index_file.size_bytes + 4096] {
             let bad_store = LanceIndexStore::with_format_version(
-                object_store.clone(),
+                storage.clone(),
                 dir.clone(),
                 Arc::new(LanceCache::no_cache()),
                 ConcreteFileVersion::V2_2,
@@ -4616,7 +6772,7 @@ mod tests {
         // 4. copy_index_file_to & rename_index_file preserve verified hints and clear on mismatch.
         let dest_dir = dir.clone().join("copied");
         let dest_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dest_dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4647,7 +6803,7 @@ mod tests {
 
         // Copy from a store with mismatched recorded size must NOT carry a stale hint.
         let mismatched_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4666,7 +6822,7 @@ mod tests {
         // Equal-length overwrite of a file with an inherited persisted manifest hint MUST
         // tombstone that hint so a subsequent copy to another name does NOT resurrect it.
         let persisted_dest = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dest_dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4681,7 +6837,7 @@ mod tests {
             .copy_index_file_to(&index_file.path, "a.lance", &dest_store)
             .await?;
         let unhinted_src = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4718,10 +6874,10 @@ mod tests {
     async fn test_short_metadata_hint_never_shrinks_default_window_for_pre_descriptor_global_buffer()
     -> Result<()> {
         let tempdir = TempDir::default();
-        let (object_store, base_store) = concrete_test_store(&tempdir);
+        let (storage, base_store) = concrete_test_store(&tempdir);
         let dir = base_store.index_dir.clone();
         let writer_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -4756,7 +6912,7 @@ mod tests {
             .unwrap()
             .enrich_table_index_files(vec![file.clone()]);
         let meta_size = enriched[0].file_metadata_size_bytes.unwrap().get();
-        let default_read_size = object_store.block_size() as u64;
+        let default_read_size = storage.block_size() as u64;
         assert!(
             file.size_bytes > default_read_size,
             "file ({}) should exceed block_size ({default_read_size})",
@@ -4771,16 +6927,16 @@ mod tests {
 
         // Unhinted baseline: open + read_global_buffer.
         let unhinted_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         )
         .with_file_sizes(file_sizes.clone());
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let reader_unhinted = unhinted_store.open_index_file(&file.path).await?;
         let got_unhinted = reader_unhinted.read_global_buffer(gbo_idx).await?;
-        let unhinted_iops = object_store.io_stats_incremental().read_iops;
+        let unhinted_iops = storage.io_stats_incremental().read_iops;
         assert_eq!(got_unhinted, gbo_payload);
         assert_eq!(
             unhinted_iops, 1,
@@ -4789,22 +6945,74 @@ mod tests {
 
         // Hinted open with short meta_size < block_size must NOT shrink the window or add GETs.
         let hinted_store = LanceIndexStore::with_format_version(
-            object_store.clone(),
+            storage.clone(),
             dir,
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
         )
         .with_file_sizes(file_sizes)
         .with_file_metadata_sizes(HashMap::from([(file.path.clone(), meta_size)]));
-        let _ = object_store.io_stats_incremental();
+        let _ = storage.io_stats_incremental();
         let reader_hinted = hinted_store.open_index_file(&file.path).await?;
         let got_hinted = reader_hinted.read_global_buffer(gbo_idx).await?;
-        let hinted_iops = object_store.io_stats_incremental().read_iops;
+        let hinted_iops = storage.io_stats_incremental().read_iops;
         assert_eq!(got_hinted, gbo_payload);
         assert_eq!(
             hinted_iops, unhinted_iops,
             "short file_metadata_size_bytes hint must not regress open+read_global_buffer IOPs"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_legacy_binary_nullable_no_nulls_flat_bound_and_probe() {
+        use lance_encoding::format::pb;
+
+        let idx_flat = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Flat(pb::Flat {
+                bits_per_value: 64,
+                buffer: Some(pb::Buffer {
+                    buffer_index: 0,
+                    buffer_type: pb::buffer::BufferType::Page as i32,
+                }),
+                compression: None,
+            })),
+        };
+        let wrapped_indices = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Nullable(Box::new(
+                pb::Nullable {
+                    nullability: Some(pb::nullable::Nullability::NoNulls(Box::new(
+                        pb::nullable::NoNull {
+                            values: Some(Box::new(idx_flat)),
+                        },
+                    ))),
+                },
+            ))),
+        };
+        let bytes_flat = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Flat(pb::Flat {
+                bits_per_value: 8,
+                buffer: Some(pb::Buffer {
+                    buffer_index: 1,
+                    buffer_type: pb::buffer::BufferType::Page as i32,
+                }),
+                compression: None,
+            })),
+        };
+        let binary = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Binary(Box::new(
+                pb::Binary {
+                    indices: Some(Box::new(wrapped_indices)),
+                    bytes: Some(Box::new(bytes_flat)),
+                    null_adjustment: 1024,
+                },
+            ))),
+        };
+
+        assert_eq!(
+            legacy_array_encoding_uncompressed_bound(&binary, 4096, 16),
+            Some(4096)
+        );
+        assert_eq!(legacy_flat_binary_encoding(&binary), Some((64, 0, 1024)));
     }
 }

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use bytes::Buf;
 use lance_core::Error;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::IndexMetadata;
 use lance_table::format::pb::fragment_reuse_index_details::{
     self as pb_fri, Content, InlineContent,
@@ -15,7 +16,6 @@ use lance_table::system_index::frag_reuse::{
     FRAG_REUSE_DETAILS_FILE_NAME, FRAG_REUSE_INDEX_NAME, FragReuseGroup, FragReuseIndexDetails,
     FragReuseVersion, PreloadedFragReuseHistory, history::HistoryFormat,
 };
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use tokio::io::AsyncWriteExt;
@@ -125,17 +125,17 @@ async fn fri_external_location(
     dataset: &Table,
     index: &IndexMetadata,
     file: &ExternalFile,
-) -> lance_core::Result<(Arc<ObjectStore>, Path)> {
+) -> lance_core::Result<(Arc<Storage>, Path)> {
     let path = dataset
         .view()
         .indice_files_dir(index)?
         .join(index.uuid.to_string())
         .join(file.path.as_str());
-    Ok((dataset.object_store(index.base_id).await?, path))
+    Ok((dataset.storage(index.base_id).await?, path))
 }
 
 async fn read_fri_external_range(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     file: &ExternalFile,
 ) -> lance_core::Result<bytes::Bytes> {
@@ -178,7 +178,7 @@ pub async fn build_frag_reuse_index_metadata(
             .indices_dir()
             .join(index_id.to_string())
             .join(FRAG_REUSE_DETAILS_FILE_NAME);
-        let mut writer = dataset.state.object_store.create(&file_path).await?;
+        let mut writer = dataset.state.storage.create(&file_path).await?;
         writer
             .write_all(new_index_details_proto.encode_to_vec().as_slice())
             .await?;
@@ -498,7 +498,7 @@ pub async fn build_frag_reuse_entry(
 ) -> lance_core::Result<IndexMetadata> {
     let index_id = Uuid::new_v4();
     let details_value = encode_frag_reuse_details(
-        &dataset.state.object_store,
+        &dataset.state.storage,
         dataset.indices_dir(),
         index_id,
         content,
@@ -534,7 +534,7 @@ pub async fn build_frag_reuse_entry(
 /// spilling to `<indices_dir>/<index_id>/details.binpb` above the inline
 /// threshold.
 pub(super) async fn encode_frag_reuse_details(
-    object_store: &ObjectStore,
+    storage: &Storage,
     indices_dir: Path,
     index_id: Uuid,
     content: &[u8],
@@ -543,7 +543,7 @@ pub(super) async fn encode_frag_reuse_details(
         let file_path = indices_dir
             .join(index_id.to_string())
             .join(FRAG_REUSE_DETAILS_FILE_NAME);
-        let mut writer = object_store.create(&file_path).await?;
+        let mut writer = storage.create(&file_path).await?;
         writer.write_all(content).await?;
         writer.shutdown().await?;
         let external_file = ExternalFile {
@@ -615,7 +615,7 @@ pub async fn spill_frag_reuse_history(
         })
         .await?;
         let value = encode_frag_reuse_details(
-            &dataset.state.object_store,
+            &dataset.state.storage,
             dataset.indices_dir(),
             entry.uuid,
             &content,

@@ -534,6 +534,96 @@ fn inner_list_versions_before<'local>(
     versions_to_java_list(env, versions)
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeTransactionHistory<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    limit: jlong,
+    before_version: jlong,
+    property_keys: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_transaction_history(&mut env, java_dataset, limit, before_version, property_keys)
+    )
+}
+
+fn inner_transaction_history<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    limit: jlong,
+    before_version: jlong,
+    property_keys: JObject,
+) -> Result<JObject<'local>> {
+    let limit = usize::try_from(limit)
+        .map_err(|_| Error::input_error(format!("invalid limit: {limit}")))?;
+    let before_version = match before_version {
+        -1 => None,
+        value => Some(
+            u64::try_from(value)
+                .map_err(|_| Error::input_error(format!("invalid beforeVersion: {value}")))?,
+        ),
+    };
+    let keys = env.get_strings(&property_keys)?;
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let page = block_on(
+        dataset
+            .inner
+            .transaction_history(limit, before_version, &keys),
+    )?;
+    let entries = env.new_object("java/util/ArrayList", "()V", &[])?;
+    for row in page.entries {
+        env.with_local_frame(16, |env| -> Result<()> {
+            let operation = match row.operation {
+                Some(name) => JObject::from(env.new_string(name)?),
+                None => JObject::null(),
+            };
+            let properties = HashMap::from_iter(row.transaction_properties).into_java(env)?;
+            let entry = env.new_object(
+                "org/lance/TransactionHistoryPage$Entry",
+                "(JJILjava/lang/String;Ljava/util/Map;)V",
+                &[
+                    JValue::Long(row.version as jlong),
+                    JValue::Long(row.timestamp.timestamp()),
+                    JValue::Int(row.timestamp.timestamp_subsec_nanos() as jint),
+                    JValue::Object(&operation),
+                    JValue::Object(&properties),
+                ],
+            )?;
+            env.call_method(
+                &entries,
+                "add",
+                "(Ljava/lang/Object;)Z",
+                &[JValue::Object(&entry)],
+            )?;
+            Ok(())
+        })?;
+    }
+    let gaps = env.new_object("java/util/ArrayList", "()V", &[])?;
+    for gap in page.gaps {
+        let range = env.new_object(
+            "org/lance/TransactionHistoryPage$Gap",
+            "(JJ)V",
+            &[
+                JValue::Long(*gap.start() as jlong),
+                JValue::Long(*gap.end() as jlong),
+            ],
+        )?;
+        env.call_method(
+            &gaps,
+            "add",
+            "(Ljava/lang/Object;)Z",
+            &[JValue::Object(&range)],
+        )?;
+        env.delete_local_ref(range)?;
+    }
+    Ok(env.new_object(
+        "org/lance/TransactionHistoryPage",
+        "(Ljava/util/List;Ljava/util/List;)V",
+        &[JValue::Object(&entries), JValue::Object(&gaps)],
+    )?)
+}
+
 fn versions_to_java_list<'local>(
     env: &mut JNIEnv<'local>,
     versions: Vec<Version>,
@@ -739,6 +829,40 @@ fn inner_get_data_statistics<'local>(
         )?;
     }
     Ok(data_stats)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeIoStats<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    reset: jboolean,
+) -> JObject<'local> {
+    ok_or_throw!(env, inner_io_stats(&mut env, java_dataset, reset != 0))
+}
+
+fn inner_io_stats<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    reset: bool,
+) -> Result<JObject<'local>> {
+    let stats = {
+        let dataset = clone_dataset(env, &java_dataset)?;
+        if reset {
+            dataset.inner.io_stats_incremental()
+        } else {
+            dataset.inner.io_stats_snapshot()
+        }
+    };
+    Ok(env.new_object(
+        "org/lance/IoStats",
+        "(JJJJ)V",
+        &[
+            JValue::Long(stats.read_iops as jlong),
+            JValue::Long(stats.read_bytes as jlong),
+            JValue::Long(stats.write_iops as jlong),
+            JValue::Long(stats.written_bytes as jlong),
+        ],
+    )?)
 }
 
 #[unsafe(no_mangle)]
@@ -1231,6 +1355,36 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetUUID<'local>(
         Some(uuid) => ok_or_throw!(env, uuid.into_java(&mut env)),
         None => JObject::null(),
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeReadSnapshot<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+) -> JObject<'local> {
+    ok_or_throw!(env, inner_read_snapshot(&mut env, java_dataset))
+}
+
+fn inner_read_snapshot<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+) -> Result<JObject<'local>> {
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let snapshot = block_on(dataset.inner.read_snapshot())?;
+    let branch = match snapshot.branch() {
+        Some(branch) => env.new_string(branch)?.into(),
+        None => JObject::null(),
+    };
+    let json = env.new_string(serde_json::to_string(&snapshot)?)?;
+    Ok(env.new_object(
+        "org/lance/ReadSnapshot",
+        "(JLjava/lang/String;Ljava/lang/String;)V",
+        &[
+            JValue::Long(snapshot.version() as jlong),
+            JValue::Object(&branch),
+            JValue::Object(&json),
+        ],
+    )?)
 }
 
 #[unsafe(no_mangle)]

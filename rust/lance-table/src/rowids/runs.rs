@@ -180,7 +180,7 @@ impl HoleRuns {
         &self,
         first_rank: u32,
         last_rank: u32,
-    ) -> impl Iterator<Item = Range<u32>> + '_ {
+    ) -> impl DoubleEndedIterator<Item = Range<u32>> + '_ {
         let lo = self.runs_before_position(first_rank);
         let hi = self.runs_before_position(last_rank);
         (lo..hi).map(move |k| self.starts[k]..self.end(k))

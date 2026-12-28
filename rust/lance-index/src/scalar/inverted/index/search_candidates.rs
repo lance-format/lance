@@ -53,6 +53,8 @@ pub(super) struct ModernSearchRequest<'a> {
     pub(super) limit: usize,
     /// Exclusive raw-score floor used to seed standalone Match WAND.
     pub(super) initial_score_floor: Option<f32>,
+    /// Optional live cross-segment threshold (`AtomicU32` of `f32` bits).
+    pub(super) shared_threshold: Option<Arc<std::sync::atomic::AtomicU32>>,
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
@@ -370,6 +372,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                  document,
                  freqs,
                  doc_length,
+                 ..
              }| {
                 position_scores.fill(0.0);
                 let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
@@ -419,6 +422,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
              document,
              freqs,
              doc_length,
+             ..
          }| {
             position_scores.fill(0.0);
             let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();

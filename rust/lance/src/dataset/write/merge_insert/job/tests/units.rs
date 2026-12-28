@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::{UInt32Array, record_batch};
+use arrow_array::{DictionaryArray, Int8Array, ListArray, UInt32Array, record_batch};
+use arrow_buffer::OffsetBuffer;
 use datafusion::execution::{
     disk_manager::{DiskManagerBuilder, DiskManagerMode},
     memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool},
@@ -642,4 +643,73 @@ async fn failed_adaptive_move_merge_insert_reclaims_moved_fragments_and_deletion
         !deletion_file.exists(),
         "reclaimed adaptive move deletion file should not exist on disk"
     );
+}
+
+/// Only a dictionary with more entries than its keys address is trimmed. Any other
+/// source keeps its columns, not copies of them, and the provider type that planning
+/// takes its statistics from.
+#[tokio::test]
+async fn test_merge_sources_keep_dictionaries_their_keys_address() {
+    let dictionary = |entries: usize| -> ArrayRef {
+        Arc::new(DictionaryArray::new(
+            Int8Array::from(vec![Some(0), None, Some(127)]),
+            Arc::new(StringArray::from_iter_values(
+                (0..entries).map(|entry| format!("tag-{entry}")),
+            )) as ArrayRef,
+        ))
+    };
+    let full = dictionary(128);
+    let list: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", full.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 0, 2]),
+        full.clone(),
+        None,
+    ));
+    let ids: ArrayRef = Arc::new(UInt32Array::from(vec![1, 2, 3]));
+    let batch = |tag: ArrayRef| {
+        RecordBatch::try_from_iter([("id", ids.clone()), ("tag", tag), ("tags", list.clone())])
+            .unwrap()
+    };
+    let addressable = batch(full);
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![addressable.clone()])
+            .await
+            .unwrap(),
+    );
+    let job = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .conflict_retries(0)
+        .try_build()
+        .unwrap();
+
+    for (source, entries) in [(addressable, None), (batch(dictionary(129)), Some(128))] {
+        let provider = job.batches_to_provider(vec![source.clone()]).unwrap();
+        assert!(provider.is::<MemTable>());
+        let from_batches = job.scan_source(provider).await.unwrap();
+
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            source.schema(),
+            futures::stream::iter([Ok(source.clone())]),
+        ));
+        let (provider, _) = job.stream_source_to_provider(stream).await.unwrap();
+        assert!(provider.is::<StreamingTable>());
+        let from_stream = job.scan_source(provider).await.unwrap();
+
+        for read in [from_batches, from_stream] {
+            let read = read.try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(read.len(), 1);
+            for (column, (read, given)) in
+                read[0].columns().iter().zip(source.columns()).enumerate()
+            {
+                match entries {
+                    Some(entries) if column == 1 => {
+                        assert_eq!(read.as_any_dictionary().values().len(), entries);
+                    }
+                    _ => assert!(Arc::ptr_eq(read, given), "column {column} was copied"),
+                }
+            }
+        }
+    }
 }

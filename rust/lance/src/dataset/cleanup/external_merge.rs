@@ -12,7 +12,7 @@ use futures::{
     stream::{self, BoxStream},
 };
 use lance_core::{Error, Result};
-use object_store::path::Path;
+use lance_io::storage::Path;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, hash_map::DefaultHasher};
 use std::fs::File;

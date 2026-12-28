@@ -97,11 +97,9 @@ pub trait HttpClientWrapper: std::fmt::Debug + Send + Sync + 'static {
 }
 
 /// Preserve the native transport and its options when no customization is requested.
-#[derive(Debug)]
-#[allow(dead_code)]
+#[derive(Debug, Clone)]
 pub(crate) struct Transport(Option<Arc<dyn HttpClientWrapper>>);
 
-#[allow(dead_code)]
 impl Transport {
     pub(crate) fn new(wrapper: Option<&Arc<dyn HttpClientWrapper>>) -> Self {
         Self(wrapper.cloned())
@@ -130,7 +128,6 @@ impl native::HttpConnector for Transport {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 struct ConfiguredClient(native::HttpClient);
 
@@ -152,7 +149,6 @@ impl HttpClient for ConfiguredClient {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 struct CustomizedClient(Arc<dyn HttpClient>);
 
@@ -185,7 +181,6 @@ impl native::HttpService for CustomizedClient {
     }
 }
 
-#[allow(dead_code)]
 fn from_error(error: native::HttpError) -> HttpError {
     let kind = match error.kind() {
         native::HttpErrorKind::Connect => HttpErrorKind::Connect,
@@ -198,7 +193,6 @@ fn from_error(error: native::HttpError) -> HttpError {
     HttpError::new(kind, error)
 }
 
-#[allow(dead_code)]
 fn to_error(error: HttpError) -> native::HttpError {
     let kind = match error.kind {
         HttpErrorKind::Connect => native::HttpErrorKind::Connect,

@@ -151,7 +151,7 @@ mod row_id_domain_writers {
 
         let (mut params, mut ivf) = single_centroid_ivf_flat(&batch);
         ivf.precomputed_shuffle_buffers = Some((
-            object_store::path::Path::from(format!("{}/data", aux.as_str())),
+            lance_io::storage::Path::from(format!("{}/data", aux.as_str())),
             vec![],
         ));
         params.stages[0] = crate::index::vector::StageParams::Ivf(ivf);

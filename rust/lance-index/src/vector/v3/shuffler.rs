@@ -24,15 +24,15 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::FileWriterOptions;
+use lance_io::storage::Path;
 use lance_io::{
     ReadBatchParams,
-    object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
     spill::SpillStore,
+    storage::Storage,
     stream::{RecordBatchStream, RecordBatchStreamAdapter},
     utils::CachedFileSize,
 };
-use object_store::path::Path;
 
 use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 
@@ -264,7 +264,7 @@ impl ScratchDir {
 }
 
 pub struct IvfShuffler {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     output_dir: Path,
     num_partitions: usize,
     format_version: ConcreteFileVersion,
@@ -284,7 +284,7 @@ impl IvfShuffler {
 
     fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
-            object_store: Arc::new(ObjectStore::local()),
+            storage: Arc::new(Storage::local()),
             output_dir: scratch.output_dir().clone(),
             num_partitions,
             format_version: ConcreteFileVersion::V2_0,
@@ -324,22 +324,22 @@ impl Shuffler for IvfShuffler {
                     .output_dir
                     .clone()
                     .join(format!("ivf_{}.spill", partition_id));
-                let object_store = self.object_store.clone();
+                let storage = self.storage.clone();
                 let schema = schema.clone();
                 let format_version = self.format_version;
                 async move {
-                    let writer = object_store.create(&part_path).await?;
+                    let writer = storage.create(&part_path).await?;
                     let file_writer = versions::create_writer(
                         format_version,
                         writer,
                         lance_core::datatypes::Schema::try_from(&schema)?,
                         FileWriterOptions::default(),
                     )?
-                    .with_page_metadata_spill(object_store.clone(), spill_path);
+                    .with_page_metadata_spill(storage.clone(), spill_path);
                     Result::Ok(file_writer)
                 }
             })
-            .buffered(self.object_store.io_parallelism())
+            .buffered(self.storage.io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         let mut parallel_sort_stream = data
@@ -409,7 +409,7 @@ impl Shuffler for IvfShuffler {
 
         Ok(Box::new(
             IvfShufflerReader::new(
-                self.object_store.clone(),
+                self.storage.clone(),
                 self.output_dir.clone(),
                 partition_sizes,
                 total_loss,
@@ -437,13 +437,13 @@ pub struct IvfShufflerReader {
 
 impl IvfShufflerReader {
     pub fn new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         output_dir: Path,
         partition_sizes: Vec<usize>,
         loss: f64,
     ) -> Self {
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        let scheduler = ScanScheduler::new(object_store, scheduler_config);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+        let scheduler = ScanScheduler::new(storage, scheduler_config);
         Self {
             scheduler,
             output_dir,
@@ -770,7 +770,7 @@ fn shuffle_batch_bytes() -> usize {
 ///
 /// Then we read those ranges from the data file.
 pub struct TwoFileShuffler {
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     output_dir: Path,
     num_partitions: usize,
     batch_size_bytes: usize,
@@ -790,7 +790,7 @@ impl TwoFileShuffler {
 
     fn new_in(scratch: ScratchDir, num_partitions: usize) -> Self {
         Self {
-            object_store: Arc::new(ObjectStore::local()),
+            storage: Arc::new(Storage::local()),
             output_dir: scratch.output_dir().clone(),
             num_partitions,
             batch_size_bytes: shuffle_batch_bytes(),
@@ -917,25 +917,22 @@ impl Shuffler for TwoFileShuffler {
         // Page metadata still uses the file writer's local sidecars.
         let mut files = ShuffleFiles::from(self.output_dir.clone());
         let spill_path = self.output_dir.clone().join("shuffle_data.spill");
-        let writer = files.data.create(&self.object_store, spill_store).await?;
+        let writer = files.data.create(&self.storage, spill_store).await?;
         let mut file_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(&schema)?,
             Default::default(),
         )?
-        .with_page_metadata_spill(self.object_store.clone(), spill_path);
+        .with_page_metadata_spill(self.storage.clone(), spill_path);
 
         let spill_path = self.output_dir.clone().join("shuffle_offsets.spill");
-        let writer = files
-            .offsets
-            .create(&self.object_store, spill_store)
-            .await?;
+        let writer = files.offsets.create(&self.storage, spill_store).await?;
         let mut offsets_writer = versions::v2_1::create_writer(
             writer,
             lance_core::datatypes::Schema::try_from(offsets_schema.as_ref())?,
             Default::default(),
         )?
-        .with_page_metadata_spill(self.object_store.clone(), spill_path);
+        .with_page_metadata_spill(self.storage.clone(), spill_path);
 
         let mut num_batches: u64 = 0;
         let mut partition_counts: Vec<u64> = vec![0; num_partitions];
@@ -1011,7 +1008,7 @@ impl Shuffler for TwoFileShuffler {
         offsets_writer.finish().await?;
 
         TwoFileShuffleReader::try_new_with_preload_limit(
-            self.object_store.clone(),
+            self.storage.clone(),
             files,
             num_partitions,
             num_batches,
@@ -1173,7 +1170,7 @@ fn preloaded_partition_ranges(
 
 impl TwoFileShuffleReader {
     pub(super) async fn try_new(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         output_dir: Path,
         num_partitions: usize,
         num_batches: u64,
@@ -1182,7 +1179,7 @@ impl TwoFileShuffleReader {
         scratch_dir_guard: Option<Arc<tempfile::TempDir>>,
     ) -> Result<Box<dyn ShuffleReader>> {
         Self::try_new_with_preload_limit(
-            object_store,
+            storage,
             output_dir,
             num_partitions,
             num_batches,
@@ -1200,7 +1197,7 @@ impl TwoFileShuffleReader {
     // instance to attach it to afterwards the way `IvfShufflerReader` does.
     #[allow(clippy::too_many_arguments)]
     async fn try_new_with_preload_limit(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         files: impl Into<ShuffleFiles>,
         num_partitions: usize,
         num_batches: u64,
@@ -1214,8 +1211,8 @@ impl TwoFileShuffleReader {
             return Ok(Box::new(EmptyReader));
         }
 
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        let scheduler = ScanScheduler::new(object_store, scheduler_config);
+        let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+        let scheduler = ScanScheduler::new(storage, scheduler_config);
 
         let files = files.into();
         let file_reader = files.data.open(&scheduler).await?;
@@ -2400,11 +2397,9 @@ mod tests {
         let stream = batches_to_stream(vec![batch]);
         let reader = shuffler.shuffle(stream).await.unwrap();
 
-        let object_store = Arc::new(ObjectStore::local());
-        let scheduler = ScanScheduler::new(
-            object_store.clone(),
-            SchedulerConfig::max_bandwidth(&object_store),
-        );
+        let storage = Arc::new(Storage::local());
+        let scheduler =
+            ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
         for filename in ["shuffle_data.lance", "shuffle_offsets.lance"] {
             let file_reader = FileReader::try_open(
                 scheduler
@@ -2637,7 +2632,7 @@ mod tests {
         // Force the bounded-memory fallback and verify its u64 range reads
         // produce the same partition order and empty-partition behavior.
         let fallback_reader = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir,
             num_partitions,
             4,
@@ -2752,7 +2747,7 @@ mod tests {
         drop(reader);
 
         let on_demand = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir,
             1,
             num_batches as u64,
@@ -2785,7 +2780,7 @@ mod tests {
         drop(reader);
 
         let fallback_reader = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir.clone(),
             3,
             2,
@@ -2808,7 +2803,7 @@ mod tests {
         // Writer-side offsets that exceed the byte cap must take the same
         // sidecar on-demand path rather than staying Preloaded.
         let over_limit_reader = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir,
             3,
             2,
@@ -2940,7 +2935,7 @@ mod tests {
             return;
         }
         let reopened = TwoFileShuffleReader::try_new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir,
             3,
             2,
@@ -3007,7 +3002,7 @@ mod tests {
         // under the default 256 MiB cap. ForcedOnDemand must still stay
         // on-demand instead of retrying a full sidecar preload.
         let forced = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir.clone(),
             3,
             2,
@@ -3029,7 +3024,7 @@ mod tests {
         );
 
         let sidecar = TwoFileShuffleReader::try_new_with_preload_limit(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             output_dir,
             3,
             2,

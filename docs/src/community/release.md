@@ -40,8 +40,9 @@ major performance regressions, or reverts of unintended breaking changes.
 Any fixes applied in a patch release should have corresponding fixes applied to the main branch.
 It is strongly discouraged to continue adding patch releases to old versions.
 
-For major version releases, it is recommended to include a migration guide for users to understand how to
-handle any breaking changes introduced in the major version.
+In Lance, PRs labeled `breaking-change` must update the [migration guide](../guide/migration.md)
+unless they also carry `no-migration-needed`. The exemption only applies to the guide.
+The breaking change still counts toward the version bump.
 
 ## Project Specific Release Process
 

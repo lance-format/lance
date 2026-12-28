@@ -4,7 +4,7 @@
 use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::dataset::scanner::validate_batch_size;
-use crate::dataset::udtf::{HybridQueryUDTF, hybrid::HybridTableProvider};
+use crate::dataset::udtf::{HybridQueryUDTF, VectorQueryUDTF, search::SearchTableProvider};
 use crate::dataset::utils::to_logical_stream;
 use arrow_array::RecordBatch;
 use datafusion::common::{
@@ -13,11 +13,13 @@ use datafusion::common::{
 };
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
-use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::runtime_env::RuntimeEnv;
+use datafusion::execution::{SendableRecordBatchStream, SessionStateBuilder};
 use datafusion::logical_expr::{
     Expr as LogicalExpr, LogicalPlan,
     logical_plan::{Projection, TableScan, TableScanBuilder},
 };
+use datafusion::optimizer::Optimizer;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
@@ -30,7 +32,9 @@ use datafusion::sql::{
     },
 };
 use futures::TryStreamExt;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
+use lance_datafusion::simplify_expressions::replace_simplify_expressions_rule;
 use lance_datafusion::udf::register_functions;
 use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
 
@@ -187,6 +191,9 @@ impl SqlQueryBuilder {
                  (received {n_batches} batches); use register_table with a MemTable for an empty relation"
             ))
         })?;
+        // Arrow panics on a dictionary with more entries than its keys address when the
+        // query filters, sorts or joins the rows.
+        let batches = batches.into_iter().map(trim_batch_dictionaries).collect();
         Ok(self.register_table(name, Arc::new(MemTable::try_new(schema, vec![batches])?)))
     }
 
@@ -276,11 +283,18 @@ impl SqlQueryBuilder {
             validate_batch_size(batch_size)?;
         }
 
-        let ctx = if let Some(batch_size) = self.batch_size {
-            SessionContext::new_with_config(SessionConfig::new().with_batch_size(batch_size))
+        let session_config = if let Some(batch_size) = self.batch_size {
+            SessionConfig::new().with_batch_size(batch_size)
         } else {
-            SessionContext::new()
+            SessionConfig::new()
         };
+        let state = SessionStateBuilder::new()
+            .with_config(session_config)
+            .with_runtime_env(Arc::new(RuntimeEnv::default()))
+            .with_default_features()
+            .with_optimizer_rules(replace_simplify_expressions_rule(Optimizer::new().rules))
+            .build();
+        let ctx = SessionContext::new_with_state(state);
         let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];
         // DataFusion parses a table name as a SQL identifier, lowercasing the unquoted parts, and
         // resolves it to a catalog.schema.table slot. Resolve names the same way here so the
@@ -312,6 +326,13 @@ impl SqlQueryBuilder {
             ctx.register_udtf(
                 "hybrid",
                 Arc::new(HybridQueryUDTF::for_dataset_sql(
+                    dataset_table.clone(),
+                    provider.clone(),
+                )),
+            );
+            ctx.register_udtf(
+                "vector_search",
+                Arc::new(VectorQueryUDTF::for_dataset_sql(
                     dataset_table.clone(),
                     provider.clone(),
                 )),
@@ -468,7 +489,7 @@ fn subquery_projects_system_columns(plan: &LogicalPlan, columns: &[(bool, &str)]
 /// Add metadata along a proven row-preserving spine of the data-only plan.
 /// Reuse its expressions verbatim so scalar subqueries keep their original
 /// datasets, wildcard arity, grouping keys, and results. Reuse the resolved
-/// source from the enriched plan, including any already configured Hybrid query.
+/// source from the enriched plan, including any already configured search query.
 fn graft_outer_system_columns(
     plan: &LogicalPlan,
     data_provider: &Arc<LanceTableProvider>,
@@ -483,9 +504,9 @@ fn graft_outer_system_columns(
             let same_source = if let Some(table) = base.downcast_ref::<LanceTableProvider>() {
                 std::ptr::eq(table, data_provider.as_ref())
                     && enriched.downcast_ref::<LanceTableProvider>().is_some()
-            } else if let Some(hybrid) = base.downcast_ref::<HybridTableProvider>() {
-                hybrid.reads_from(data_provider)
-                    && enriched.downcast_ref::<HybridTableProvider>().is_some()
+            } else if let Some(search) = base.downcast_ref::<SearchTableProvider>() {
+                search.reads_from(data_provider)
+                    && enriched.downcast_ref::<SearchTableProvider>().is_some()
             } else {
                 false
             };
@@ -995,7 +1016,7 @@ fn protect_implicit_wildcards(
 ///    column name (e.g. `SELECT (_rowid + 1) AS _rowid` in a subquery), so
 ///    the injected identifiers can only bind to the real scan columns.
 /// 3. Table identity: the scan reads the selected dataset directly or through
-///    its hybrid function. Other registered tables may use system-like names.
+///    its search functions. Other registered tables may use system-like names.
 fn system_column_scan<'a>(
     plan: &'a LogicalPlan,
     columns: &[(bool, &str)],
@@ -1008,8 +1029,8 @@ fn system_column_scan<'a>(
                 .downcast_ref::<LanceTableProvider>()
                 .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
                 || source
-                    .downcast_ref::<HybridTableProvider>()
-                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table)))
+                    .downcast_ref::<SearchTableProvider>()
+                    .is_some_and(|search| search.reads_from(dataset_table)))
             .then_some(scan)
         }
         LogicalPlan::Projection(projection) => {

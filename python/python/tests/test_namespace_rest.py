@@ -754,6 +754,28 @@ class TestDynamicContextProvider:
                 # Context provider should have been called
                 assert call_count["count"] >= 2
 
+    def test_provider_can_read_dataset(self, tmp_path):
+        """The provider runs on a Lance thread. Reading there used to panic."""
+        tokens = lance.write_dataset(pa.table({"token": ["secret"]}), tmp_path / "t")
+        seen = []
+
+        class TestProvider(lance.namespace.DynamicContextProvider):
+            def provide_context(self, info):
+                # Count first: it fails without the fix, while a table read can hang.
+                rows = tokens.count_rows()
+                token = tokens.to_table()["token"][0].as_py()
+                seen.append((rows, token))
+                return {"headers.Authorization": f"Bearer {token}"}
+
+        backend_config = {"root": str(tmp_path / "root")}
+        with lance.namespace.RestAdapter("dir", backend_config, port=0) as adapter:
+            ns_client = lance.namespace.RestNamespace(
+                uri=f"http://127.0.0.1:{adapter.port}",
+                context_provider=TestProvider(),
+            )
+            ns_client.create_namespace(CreateNamespaceRequest(id=["workspace"]))
+        assert seen and set(seen) == {(1, "secret")}
+
     def test_explicit_provider_takes_precedence(self):
         """Test that explicit provider takes precedence over class path."""
         explicit_called = {"called": False}

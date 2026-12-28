@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{DataFile, Fragment};
-use object_store::path::Path;
 
 use crate::blob::BlobPayloadInventory;
 use crate::write::{TargetBaseInfo, cleanup_data_files, cleanup_data_fragments};
@@ -131,10 +131,10 @@ impl CommitArtifacts {
     ///
     /// Callers must only invoke this before attempting publication or after
     /// publication is confirmed `ManifestPublication::NotPublished`.
-    pub async fn reclaim(self, object_store: &ObjectStore, base_path: &Path) {
+    pub async fn reclaim(self, storage: &Storage, base_path: &Path) {
         if !self.data_fragments.is_empty() {
             cleanup_data_fragments(
-                object_store,
+                storage,
                 base_path,
                 self.target_bases.as_deref(),
                 &self.data_fragments,
@@ -143,7 +143,7 @@ impl CommitArtifacts {
         }
         if !self.data_files.is_empty() {
             cleanup_data_files(
-                object_store,
+                storage,
                 base_path,
                 self.target_bases.as_deref(),
                 &self.data_files,
@@ -158,8 +158,8 @@ impl CommitArtifacts {
                 .split('/')
                 .filter(|seg| !seg.is_empty())
                 .fold(base_path.clone(), |acc, seg| acc.join(seg));
-            if let Err(error) = object_store.delete(&full_path).await
-                && !error.is_not_found()
+            if let Err(error) = storage.delete(&full_path).await
+                && !matches!(error, lance_io::storage::Error::NotFound { .. })
             {
                 log::warn!(
                     "Failed to remove uncommitted deletion file '{}': {error}",
@@ -168,8 +168,8 @@ impl CommitArtifacts {
             }
         }
         for directory in self.minted_index_dirs {
-            if let Err(error) = object_store.remove_dir_all(directory.clone()).await
-                && !error.is_not_found()
+            if let Err(error) = storage.remove_dir_all(directory.clone()).await
+                && !matches!(error, lance_io::storage::Error::NotFound { .. })
             {
                 log::warn!("Failed to remove uncommitted index directory '{directory}': {error}");
             }

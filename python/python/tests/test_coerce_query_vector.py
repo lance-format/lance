@@ -184,6 +184,36 @@ def vector_dataset(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "list_type",
+    [pa.list_, pa.large_list, lambda field: pa.list_(field, 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_float16_arrow_batch_on_float32_vectors(vector_dataset, list_type):
+    field = pa.field("coordinate", pa.float16(), metadata={"unit": "pixels"})
+    rows = np.array([[9, 9], *QUERIES, [8, 8]], dtype=np.float16)
+    query = pa.array(list(rows), type=list_type(field)).slice(1, 2)
+    nearest = {"column": "vector", "q": query, "k": 1, "use_index": False}
+    result = vector_dataset.to_table(columns=["id", "_distance"], nearest=nearest)
+    assert result.to_pydict() == {
+        "query_index": [0, 1],
+        "id": [1, 4],
+        "_distance": [0.0, 0.0],
+    }
+
+    nullable = pa.array(
+        [rows[0], [np.float16(np.nan), None], None, rows[-1]], type=list_type(field)
+    ).slice(1, 2)
+    widened, dim = _coerce_query_vector(nullable, target_element_type=pa.float32())
+    assert dim == 2
+    assert widened.type.value_field.equals(
+        field.with_type(pa.float32()), check_metadata=True
+    )
+    assert np.isnan(widened[0].values[0].as_py())
+    assert widened[0].values[1].as_py() is None
+    assert not widened[1].is_valid
+
+
 @pytest.mark.parametrize("values", [QUERIES[0], QUERIES], ids=["single", "batch"])
 def test_nearest_series_with_integer_labels(vector_dataset, values):
     import pandas as pd
@@ -193,6 +223,37 @@ def test_nearest_series_with_integer_labels(vector_dataset, values):
     expected = vector_dataset.to_table(nearest={**options, "q": values})
     actual = vector_dataset.to_table(nearest={**options, "q": query})
     assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("query_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("kind", ["array", "chunked", "scalar", "series"])
+@pytest.mark.parametrize("column_type", [pa.float16(), pa.float32(), pa.float64()])
+def test_nearest_casts_single_query_to_column(tmp_path, column_type, query_type, kind):
+    vectors = np.array([[0, 0], [1, 3], [4, 0], [2, 2]], np.float64)
+    values = np.array([1.5, 2], query_type.to_pandas_dtype())
+    storage = pa.array(vectors.ravel().astype(column_type.to_pandas_dtype()))
+    dataset = lance.write_dataset(
+        pa.table({"vector": pa.FixedSizeListArray.from_arrays(storage, 2)}), tmp_path
+    )
+    query = pa.array(values)
+    if kind == "chunked":
+        query = pa.chunked_array([query.slice(0, 1), query.slice(1)])
+    elif kind == "scalar":
+        query = pa.FixedSizeListArray.from_arrays(query, 2)[0]
+    elif kind == "series":
+        query = pytest.importorskip("pandas").Series(values)
+
+    result = dataset.to_table(
+        columns=["_distance"],
+        nearest={"column": "vector", "q": query, "k": 4, "use_index": False},
+        with_row_id=True,
+    )
+
+    # All values are exact in every float type, so NumPy gives the exact answer.
+    expected = ((vectors - values) ** 2).sum(axis=1)
+    order = np.argsort(expected)
+    assert result["_rowid"].to_pylist() == order.tolist()
+    assert result["_distance"].to_pylist() == expected[order].tolist()
 
 
 @pytest.mark.parametrize(

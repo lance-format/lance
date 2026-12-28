@@ -121,7 +121,11 @@ impl FieldEncodingStrategy for FieldStrategy {
 
 /// Compose the v2.2 field encoding mechanisms.
 pub fn encoding_strategy(params: CompressionParams) -> Arc<dyn FieldEncodingStrategy> {
-    let compression = Arc::new(compression::Strategy::new(params));
+    compose_encoding_strategy(compression::Strategy::new(params))
+}
+
+fn compose_encoding_strategy(strategy: compression::Strategy) -> Arc<dyn FieldEncodingStrategy> {
+    let compression = Arc::new(strategy);
     Arc::new(FieldStrategy {
         primitive: PrimitiveFieldEncoding::new([
             PrimitivePageEncoding::reject_sparse(),

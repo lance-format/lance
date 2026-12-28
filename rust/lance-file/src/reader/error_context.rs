@@ -10,7 +10,7 @@ use lance_arrow::RecordBatchExt;
 use lance_core::{Error, error::CorruptFileSnafu};
 use lance_encoding::decoder::{DecodeColumnError, ReadBatchTask};
 use lance_io::scheduler::FileScheduler;
-use object_store::path::Path;
+use lance_io::storage::Path;
 use snafu::IntoError as _;
 
 use super::CachedProjectionPlan;

@@ -222,11 +222,11 @@ async fn test_merge_insert_defaults_to_unenforced_primary_key() {
 }
 
 #[rstest::rstest]
-#[case::hyphen("user-id", "`user-id`")]
-#[case::quotes("a\"\"b", "`a\"\"b`")]
-#[case::backticks("`id`", "```id```")]
+#[case::hyphen("user-id")]
+#[case::quotes("a\"\"b")]
+#[case::backticks("`id`")]
 #[tokio::test]
-async fn merge_insert_preserves_inferred_key_path(#[case] name: &str, #[case] path: &str) {
+async fn merge_insert_infers_key_name(#[case] name: &str) {
     let key =
         Field::new(name, DataType::Int32, false).with_metadata(std::collections::HashMap::from([
             (
@@ -248,7 +248,7 @@ async fn merge_insert_preserves_inferred_key_path(#[case] name: &str, #[case] pa
     .unwrap();
     let dataset = Arc::new(ds);
     let builder = MergeInsertBuilder::try_new(dataset.clone(), Vec::new()).unwrap();
-    assert_eq!(builder.params.on, [path]);
+    assert_eq!(builder.params.on, [name]);
     assert_eq!(
         builder.params.primary_key_field_ids(dataset.schema()),
         Some(vec![dataset.schema().fields[1].id])

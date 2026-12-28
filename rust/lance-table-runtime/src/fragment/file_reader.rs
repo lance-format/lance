@@ -502,12 +502,12 @@ impl FragmentReadContext {
             return Ok(None);
         }
 
-        let (object_store, path) = self
+        let (storage, path) = self
             .storage()
             .resolve_data_file_location(data_file, self.base_paths())
             .await?;
         let (store_scheduler, reader_priority) =
-            read_config.scheduler_for_file(data_file.base_id, &object_store);
+            read_config.scheduler_for_file(data_file.base_id, &storage);
         let file_reader_options = read_config
             .file_reader_options
             .clone()
@@ -524,7 +524,7 @@ impl FragmentReadContext {
             // SmallReader retains the whole object after any metadata request.
             // A reader reused after overlay planning must hold only metadata.
             let file_size = data_file.file_size_bytes.get().map(|size| size.get());
-            let reader = object_store.open_range_reader(&path, file_size).await?;
+            let reader = storage.open_range_reader(&path, file_size).await?;
             // Current-format footers occupy 40 bytes. A full tail block may
             // otherwise fetch image payload before the structural read begins.
             let scheduler = store_scheduler
@@ -560,7 +560,7 @@ impl FragmentReadContext {
         let metadata_cache = self
             .storage()
             .metadata_cache
-            .data_file_metadata_cache(&object_store.store_prefix, &path);
+            .data_file_metadata_cache(&storage.store_prefix, &path);
         let field_id_to_column_idx = open_state.field_id_to_column_idx.clone();
         // The read map is keyed by field id, so repeated tombstones collapse
         // there. Byte attribution needs every slot, and only storage_stats

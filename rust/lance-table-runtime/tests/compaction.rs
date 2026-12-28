@@ -230,7 +230,7 @@ async fn forced_binary_copy_preserves_source_pages() {
     .await;
     assert_eq!(table.count_fragments(), FILES);
     let inputs = table.fragments().clone();
-    let store = table.object_store(None).await.unwrap();
+    let store = table.storage(None).await.unwrap();
     let _ = store.io_stats_incremental();
     let metrics = compact_files(
         &mut table,
@@ -259,7 +259,7 @@ async fn forced_binary_copy_preserves_source_pages() {
 
     let reopened = Table::open(uri).await.unwrap();
     let file = &reopened.fragments()[0].files[0];
-    let store = reopened.object_store(None).await.unwrap();
+    let store = reopened.storage(None).await.unwrap();
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
     let reader = scheduler
         .open_file_with_priority(

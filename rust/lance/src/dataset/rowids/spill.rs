@@ -971,7 +971,7 @@ mod tests {
         manifest.next_row_id = 70_001;
         placed.apply(&mut Arc::make_mut(&mut manifest.fragments)[0]);
         crate::dataset::write_manifest_file(
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
             dataset.table_state.commit_handler.as_ref(),
             &dataset.table_state.base,
             &mut manifest,

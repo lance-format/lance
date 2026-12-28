@@ -24,9 +24,11 @@ import java.util.Optional;
  *
  * <p>Setting any indexed or unindexed cap separates fragments by scalar index coverage in manifest
  * order. A fragment is indexed if every index search selected for the scan filter covers it.
- * Fragments with overlays, unknown coverage or no applicable search use the unindexed caps. Filters
- * on individual aggregates do not affect coverage. Workers still apply the scan filter at the same
- * dataset version.
+ * Fragments with overlays, unknown coverage or no applicable search use the unindexed caps. A
+ * logical row ID mask makes all fragments use the unindexed caps because the worker applies the
+ * filter to the masked rows. The caps do not bound the size of the mask. Filters on individual
+ * aggregates do not affect coverage. Workers still apply the scan filter at the same dataset
+ * version.
  *
  * <pre>{@code
  * SplitOptions caps = SplitOptions.builder()

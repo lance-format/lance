@@ -13,9 +13,10 @@ use arrow::ffi::FFI_ArrowSchema;
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString};
 use jni::sys::jlong;
-use lance::dataset::CommitBuilder;
 use lance::dataset::transaction::{Operation, Transaction};
-use lance::io::ObjectStoreParams;
+use lance::dataset::{CommitBuilder, ReadSnapshot};
+use lance::io::StorageParams;
+
 use lance::table::format::ClusteringDefinition;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::LanceFileVersion;
@@ -28,7 +29,7 @@ impl BlockingDataset {
         &mut self,
         transaction: Transaction,
         commit_metadata: CommitMetadata,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
         detached: bool,
         enable_v2_manifest_paths: bool,
         use_stable_row_ids: Option<bool>,
@@ -39,6 +40,7 @@ impl BlockingDataset {
         commit_timeout: Option<std::time::Duration>,
         clustering_definitions: Option<Vec<ClusteringDefinition>>,
         append_idempotency_property: Option<String>,
+        read_snapshot: Option<ReadSnapshot>,
     ) -> Result<Self> {
         let mut builder = CommitBuilder::new(Arc::new(self.clone().inner))
             .with_store_params(store_params)
@@ -65,6 +67,9 @@ impl BlockingDataset {
         }
         if let Some(property) = append_idempotency_property {
             builder = builder.with_append_idempotency_property(property);
+        }
+        if let Some(snapshot) = read_snapshot {
+            builder = builder.with_read_snapshot(snapshot);
         }
         let builder = commit_metadata.configure_builder(builder);
         let new_dataset = block_on(builder.execute(transaction))?;

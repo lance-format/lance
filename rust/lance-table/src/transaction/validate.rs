@@ -1226,11 +1226,19 @@ fn merge_schema_valid(
         let Some(prior_field) = prior_paths.get(&new_path) else {
             continue;
         };
+        // A child of a packed struct is rewritten with the struct, which then has a new id too.
+        let packed = new_schema
+            .field_ancestry_by_id(field.id)
+            .into_iter()
+            .flatten()
+            .find(|ancestor| {
+                ancestor.is_packed_struct() && prior_schema.field_by_id(ancestor.id).is_none()
+            });
         let materialized = fragments.iter().all(|fragment| {
-            fragment
-                .files
-                .iter()
-                .any(|file| file_materializes_field(file.fields.as_ref(), field))
+            fragment.files.iter().any(|file| {
+                file_materializes_field(file.fields.as_ref(), field)
+                    || packed.is_some_and(|packed| file_stores_packed_struct(file, packed))
+            })
         });
         if !materialized {
             return Err(Error::invalid_input(format!(
@@ -1251,6 +1259,21 @@ fn file_materializes_field(file_field_ids: &[i32], field: &Field) -> bool {
             .children
             .iter()
             .any(|child| file_materializes_field(file_field_ids, child))
+}
+
+/// Whether `file` stores `packed` as one column, listed under the struct's own id.
+///
+/// A file that also lists a child stores the children in separate columns, and
+/// some of them can be missing.
+fn file_stores_packed_struct(file: &crate::format::DataFile, packed: &Field) -> bool {
+    file.fields
+        .iter()
+        .zip(file.column_indices.iter())
+        .any(|(&id, &index)| id == packed.id && index >= 0)
+        && !packed
+            .children
+            .iter()
+            .any(|child| file_materializes_field(&file.fields, child))
 }
 
 fn is_field_binding_fully_rewritten(
@@ -1311,7 +1334,16 @@ fn shared_field_binding_changes(prior: &Field, new: &Field) -> Option<String> {
             prior.encoding, new.encoding
         ));
     }
-    if prior.dictionary != new.dictionary {
+    // A schema held since a write still has the dictionary values it was inferred
+    // with. The manifest persists only the position, so compare positions when one
+    // side comes from there and has no values.
+    let is_dictionary_changed = match (&prior.dictionary, &new.dictionary) {
+        (Some(prior), Some(new)) if prior.values.is_some() != new.values.is_some() => {
+            prior.offset != new.offset || prior.length != new.length
+        }
+        (prior, new) => prior != new,
+    };
+    if is_dictionary_changed {
         changes.push("dictionary".to_string());
     }
     if changes.is_empty() {
@@ -1390,9 +1422,11 @@ mod tests {
         AddField, AlterField, CompositeOperation, DropField, FieldRef, Ref, SetDeletionFile,
         UserStep,
     };
+    use arrow_array::StringArray;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
     use roaring::RoaringBitmap;
+    use rstest::rstest;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -3062,6 +3096,42 @@ mod tests {
         );
     }
 
+    /// A schema held since a write carries dictionary values that the persisted
+    /// manifest does not, so only the positions can tell the two apart.
+    #[rstest]
+    #[case::same_position((0, 0), (0, 0), None)]
+    #[case::moved((100, 2), (0, 0), Some("dictionary"))]
+    #[case::resized((100, 2), (100, 3), Some("dictionary"))]
+    fn test_merge_dictionary_with_values_on_one_side(
+        #[case] persisted: (usize, usize),
+        #[case] held: (usize, usize),
+        #[case] expected: Option<&str>,
+    ) {
+        let field = |(offset, length), values| {
+            let mut field = LanceCoreField::try_from(&ArrowField::new(
+                "d",
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+                true,
+            ))
+            .unwrap();
+            field.dictionary = Some(lance_core::datatypes::Dictionary {
+                offset,
+                length,
+                values,
+            });
+            field
+        };
+        let persisted = field(persisted, None);
+        let held = field(held, Some(Arc::new(StringArray::from(vec!["a", "b"]))));
+
+        for (prior, new) in [(&persisted, &held), (&held, &persisted)] {
+            assert_eq!(
+                shared_field_binding_changes(prior, new).as_deref(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn test_merge_shared_id_change_rejects_retained_overlay() {
         let schema = one_field_schema();
@@ -3101,6 +3171,58 @@ mod tests {
         let mut rewritten = manifest.fragments[0].clone();
         rewritten.files[0] = DataFile::new_legacy_from_fields("rewritten.lance", vec![1], None);
         merge_schema_valid(&manifest, &rewritten_schema, &[rewritten]).unwrap();
+    }
+
+    #[test]
+    fn test_merge_packed_struct_child_needs_a_rewritten_struct() {
+        let children = vec![
+            ArrowField::new("x", DataType::Int32, true),
+            ArrowField::new("y", DataType::Int32, true),
+        ];
+        let schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("s", DataType::Struct(children.into()), true).with_metadata(
+                HashMap::from([("lance-encoding:packed".to_string(), "true".to_string())]),
+            ),
+        ]))
+        .unwrap();
+        let manifest = manifest_with_file_fields(schema.clone(), vec![0]);
+        let check = |schema: &LanceSchema, fields: Vec<i32>, columns: Vec<i32>| {
+            let mut fragment = manifest.fragments[0].clone();
+            fragment.files = vec![DataFile::new(
+                "new.lance",
+                fields,
+                columns,
+                ConcreteFileVersion::V2_1,
+                None,
+                None,
+            )];
+            merge_schema_valid(&manifest, schema, &[fragment])
+        };
+
+        let mut rewritten = schema.clone();
+        let packed = &mut rewritten.fields[0];
+        packed.id = 3;
+        for (child, id) in packed.children.iter_mut().zip([4, 5]) {
+            child.id = id;
+            child.parent_id = 3;
+        }
+        check(&rewritten, vec![3], vec![0]).unwrap();
+
+        let mut only_child_is_new = schema;
+        only_child_is_new.fields[0].children[0].id = 4;
+        for (schema, fields, columns) in [
+            // Only x is stored, alone or beside its struct.
+            (&rewritten, vec![4], vec![0]),
+            (&rewritten, vec![3, 4], vec![0, 1]),
+            // The struct is listed without a column.
+            (&rewritten, vec![3], vec![-1]),
+            // The struct keeps its id, so nothing shows that x was rewritten.
+            (&only_child_is_new, vec![0], vec![0]),
+        ] {
+            let err = check(schema, fields, columns).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains("without rewriting"), "{err}");
+        }
     }
 
     #[rstest::rstest]

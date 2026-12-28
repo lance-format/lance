@@ -978,7 +978,7 @@ async fn write_file(
         .clone()
         .join("data")
         .join(filename.as_str());
-    let writer = dataset.table_state.object_store.create(&path).await?;
+    let writer = dataset.table_state.storage.create(&path).await?;
     let file_version = dataset.manifest.data_storage_format.lance_file_format();
     let mut writer = lance_file::versions::create_writer(
         file_version,

@@ -44,7 +44,7 @@ const INDEX_NAME: &str = "val_zonemap";
 /// Indices the manifest itself carries, bypassing the usable-index filter.
 async fn raw_manifest_indices(dataset: &Dataset) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -310,7 +310,7 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
         assert!(plan.tasks.is_empty() && plan.merges.is_empty());
     }
 
-    let old_fragments = dataset.table_state.fragment_bitmap.clone();
+    let old_fragments = dataset.fragment_bitmap().clone();
     let arrow_schema = Arc::new(ArrowSchema::from(dataset.schema()));
     let ids = Int64Array::from(vec![100, 101, 102]);
     let values = Decimal128Array::from(vec![200i128, 900, 250])
@@ -333,7 +333,7 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
         .unwrap();
     let options = OptimizeOptions::default().max_rows_per_task(task_limit);
     if task_limit.is_some() {
-        let appended = dataset.table_state.fragment_bitmap.as_ref() - old_fragments.as_ref();
+        let appended = dataset.fragment_bitmap().as_ref() - old_fragments.as_ref();
         assert_eq!(appended.len(), 3);
         let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
@@ -351,7 +351,7 @@ async fn test_v8_zonemap_segment_is_rebuilt_as_version_1(#[case] task_limit: Opt
     assert_ne!(after[0].uuid, before[0].uuid);
     assert_eq!(
         after[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref(),
+        dataset.fragment_bitmap().as_ref(),
         "the rebuilt segment covers every fragment"
     );
     assert_eq!(
@@ -460,7 +460,7 @@ async fn test_version_0_float_segment_is_read_then_rebuilt() {
     );
     assert_eq!(
         v1.fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     // Appended rows: 8:20.0 9:NaN 10:-NaN 11:2.5.
     assert_finite_rows(
@@ -690,7 +690,7 @@ async fn test_staged_version_1_intermediates_merge_beside_version_0_coverage() {
     assert_eq!(upgraded[0].index_version, 1);
     assert_eq!(
         upgraded[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     assert_eq!(
         assert_query_agrees(&dataset, "val IS NULL", true).await,

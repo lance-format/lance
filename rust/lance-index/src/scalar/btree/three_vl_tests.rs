@@ -28,7 +28,7 @@ use lance_core::utils::tempfile::TempObjDir;
 use lance_core::{ROW_ADDR, Result};
 use lance_derive::async_trait;
 use lance_index_core::remapping::BatchRowIdRemapper;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_select::{RowAddrTreeMap, RowSetOps};
 
 use super::{
@@ -247,7 +247,7 @@ async fn write_custom_btree(
 ) -> (TempObjDir, Arc<LanceIndexStore>) {
     let tmp = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -411,7 +411,7 @@ async fn test_stock_btree_full_3vl_oracle_cold_warm_sync_and_async_fri() {
 
     let tmp = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -765,7 +765,7 @@ async fn test_like_prefix_utf8_large_utf8_utf8_view_and_null() {
         };
         let tmp = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmp.as_ref().clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -865,7 +865,7 @@ async fn test_float64_signed_zero_and_both_nan_signs_3vl() {
     ];
     let tmp = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -975,7 +975,7 @@ async fn test_float64_signed_zero_and_both_nan_signs_3vl() {
     // Verify all 8 half-NULL Range bound combinations match DataFusion's normalized-zero 3VL!
     let z_tmp = TempObjDir::default();
     let z_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         z_tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1267,7 +1267,7 @@ async fn test_dictionary_string_like_prefix_partial_page_cross_width() {
 
         let tmp = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmp.as_ref().clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1569,7 +1569,7 @@ async fn test_dictionary_float64_signed_zero_consistency_across_some_and_all_pag
 
     let tmp = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1820,7 +1820,7 @@ async fn test_unordered_directory_statistics_and_scan_summary_bounds() {
     // Page 0's `max` is NULL.
     let tmp = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         tmp.as_ref().clone(),
         Arc::new(LanceCache::no_cache()),
     ));

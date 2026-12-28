@@ -78,13 +78,13 @@ use lance_index::{
 };
 use lance_io::local::to_local_path;
 use lance_io::spill::SpillStore;
+use lance_io::storage::Path;
 use lance_io::stream::{BatchStream, RecordBatchStream};
-use lance_io::{object_store::ObjectStore, stream::RecordBatchStreamAdapter};
+use lance_io::{storage::Storage, stream::RecordBatchStreamAdapter};
 use lance_linalg::distance::{DistanceType, Dot, L2, Normalize};
 use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::IndexFile;
 use log::info;
-use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
@@ -648,7 +648,7 @@ impl ExistingIndex {
 // To build the index for given IVF, quantizer, data stream,
 // call `with_ivf`, `with_quantizer`, `shuffle_data_input`, and `build` in order.
 pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
-    store: ObjectStore,
+    store: Storage,
     column: String,
     index_dir: Path,
     distance_type: DistanceType,
@@ -656,7 +656,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     dataset: Option<Dataset>,
     shuffler: Option<Arc<dyn Shuffler>>,
     ivf_params: Option<IvfBuildParams>,
-    quantizer_params: Option<Q::BuildParams>,
+    quantizer_params: Option<Arc<Q::BuildParams>>,
     sub_index_params: Option<S::BuildParams>,
 
     // fields will be set during build
@@ -930,14 +930,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         }
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             column,
             index_dir,
             distance_type,
             dataset: Some(dataset),
             shuffler: Some(shuffler.into()),
             ivf_params,
-            quantizer_params,
+            quantizer_params: quantizer_params.map(Arc::new),
             sub_index_params: Some(sub_index_params),
             // fields will be set during build
             ivf: None,
@@ -989,6 +989,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         index_dir: Path,
         index: Arc<dyn VectorIndex>,
     ) -> Result<Self> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         let ivf_index = index
             .as_any()
             .downcast_ref::<IVFIndex<S, Q>>()
@@ -996,7 +997,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.object_store.as_ref().clone(),
+            store: dataset.table_state.storage.as_ref().clone(),
             column,
             index_dir,
             distance_type: ivf_index.metric_type(),
@@ -1027,6 +1028,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     /// Build the index and return the files created by the writer.
     pub async fn build(&mut self) -> Result<VectorIndexBuildSummary> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF builder")?;
         let sources = if self.optimize_options.is_some() {
             self.existing_indices.clone()
         } else {
@@ -1045,7 +1047,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
     }
 
-    fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
+    fn build_options(&self) -> pipeline::BuildOptions<S, Q> {
         pipeline::BuildOptions {
             dataset: self.dataset.clone(),
             column: self.column.clone(),
@@ -1054,7 +1056,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             distance_type: self.distance_type,
             shuffler: self.shuffler.clone(),
             ivf_params: self.ivf_params.clone(),
-            quantizer_params: self.quantizer_params.as_ref(),
+            quantizer_params: self.quantizer_params.clone(),
             sub_index_params: self.sub_index_params.clone(),
             fragment_filter: self.fragment_filter.clone(),
             format_version: self.format_version,
@@ -1115,6 +1117,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// per-partition tasks are `'static`, so the map is shared through an
     /// owned translator (the same clone this method always made).
     pub async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         self.remap_with(RowAddrTranslator::sync(mapping.clone()), None)
             .await
     }
@@ -1122,6 +1125,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// Remap through a translator whose payload may need reads, one
     /// partition's addresses at a time.
     pub async fn remap_streaming(&mut self, mapping: &RowAddrTranslator) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         self.remap_with(mapping.clone(), None).await
     }
 
@@ -1210,6 +1214,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         shared_budget: Option<Arc<SharedDecodedBudget>>,
         #[cfg(test)] subrange_rows_override: Option<usize>,
     ) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         if self.existing_indices.is_empty() {
             return Err(Error::invalid_input(
                 "No existing indices available for remapping",
@@ -1640,10 +1645,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// the raw values so a later `build()` can assign them under split centroids.
     /// Input rows must contain `_rowid` and the vector column; `None` selects no
     /// new rows. Fresh and fixed-model builds also accept prepared codes.
+    ///
+    /// With a process-wide index build policy installed, supplying a stream
+    /// returns [`Error::NotSupported`] before polling it or creating scratch.
+    /// [`Self::shuffle_data_input`] defers admission to [`Self::build`].
     pub async fn shuffle_data(
         &mut self,
         data: Option<impl Stream<Item = Result<RecordBatch>> + Unpin + Send + 'static>,
     ) -> Result<&mut Self> {
+        if data.is_some() {
+            lance_index::resources::admission::check_unscoped_index_build("IVF eager shuffle")?;
+        }
         if self.ivf.is_none() {
             return Err(Error::invalid_input("IVF not set before shuffle data"));
         }
@@ -2140,7 +2152,7 @@ async fn take_partition_batches(
 
 /// Where and how `merge_partitions` writes the index files.
 struct MergeTarget<'a> {
-    store: &'a ObjectStore,
+    store: &'a Storage,
     index_dir: &'a Path,
     format_version: ConcreteFileVersion,
     distance_type: DistanceType,
@@ -3308,7 +3320,7 @@ mod tests {
                 assert!(
                     !dataset
                         .table_state
-                        .object_store
+                        .storage
                         .exists(&index_dir.join(INDEX_FILE_NAME))
                         .await?
                 );
@@ -3366,7 +3378,7 @@ mod tests {
         }
 
         let index = IVFIndex::<FlatIndex, FlatQuantizer>::try_new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.indices_dir(),
             uuid,
             None,
@@ -3459,6 +3471,12 @@ mod tests {
         fn total_loss(&self) -> Option<f64> {
             None
         }
+    }
+
+    /// Window reads run in their own tasks, so give admitted ones time to start.
+    async fn settled_windows_read(windows_read: &AtomicUsize) -> usize {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        windows_read.load(Ordering::Relaxed)
     }
 
     struct WindowedBatchReader {
@@ -3663,7 +3681,7 @@ mod tests {
         }
         // The 4-byte budget admits two 2-byte windows while the first window is gated.
         let expected_windows = get_num_compute_intensive_cpus().min(2);
-        assert_eq!(windows_read.load(Ordering::Relaxed), expected_windows);
+        assert_eq!(settled_windows_read(&windows_read).await, expected_windows);
         first_window_gate.notify_one();
         while let Some(result) = build_stream.try_next().await.unwrap() {
             ordered_results
@@ -3728,9 +3746,9 @@ mod tests {
             // The byte budget admits every window. Only the compute-stage limit
             // prevents another read while the first window is pending.
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             first_window_gate.notify_one();
 
             let mut built_partition_ids = Vec::with_capacity(num_partitions);
@@ -5724,7 +5742,7 @@ mod tests {
         )
         .unwrap();
         let ivf = IvfModel::new(centroids, None);
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let quantizer_field = arrow_schema::Field::new(
             PQ_CODE_COLUMN,
             DataType::FixedSizeList(
@@ -6210,9 +6228,9 @@ mod tests {
             .unwrap();
 
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             assert!(futures::poll!(build_stream.try_next()).is_pending());
-            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert_eq!(settled_windows_read(&windows_read).await, 1);
             first_window_gate.notify_one();
 
             let mut ordered = OrderedPartitionResults::new(num_partitions);

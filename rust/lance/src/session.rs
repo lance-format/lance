@@ -14,9 +14,9 @@ use lance_core::cache::{
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use lance_index::IndexType;
-use lance_io::object_store::ObjectStoreRegistry;
 use lance_io::read_budget::ReadMemoryBudget;
 use lance_io::spill::SpillStore;
+use lance_io::storage::StorageRegistry;
 
 pub use lance_core::utils::request_planner::{
     RequestPlannerConfig, RequestTimeModel, RequestTimeSegment,
@@ -214,7 +214,7 @@ impl Session {
     pub fn new(
         index_cache_size: usize,
         metadata_cache_size: usize,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         Self::with_cache_backends(
             CacheSpec::Size(index_cache_size),
@@ -230,7 +230,7 @@ impl Session {
     pub fn with_index_cache_backend(
         index_cache_backend: Arc<dyn CacheBackend>,
         metadata_cache_size: usize,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         Self::with_cache_backends(
             CacheSpec::Backend(index_cache_backend),
@@ -326,8 +326,10 @@ impl Session {
     /// columns of their storage files (row ids and factors) resident in a
     /// store charged in the index cache, so that reads fetch only the code
     /// columns from the files. [`ResidentColumnsSetting::Auto`] (the default)
-    /// keeps them when the store's charge fits the cache entry limit,
-    /// whatever the origin;
+    /// requires the store's charge to fit the cache entry limit. For remote
+    /// native plane scans, Auto may instead read the small columns with
+    /// each partition when the file groups its pages by partition and
+    /// loading just the small columns would require many separate reads.
     /// [`ResidentColumnsSetting::On`] keeps them always and
     /// [`ResidentColumnsSetting::Off`] never. Each index resolves the setting
     /// when it opens; results do not depend on it. Other index types ignore
@@ -394,10 +396,13 @@ impl Session {
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
     ///
-    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit uses the
-    /// built-in scorer so preparations can be reserved per partition. Index
-    /// opening still creates the strategy and resolves its cache layout. Its
-    /// search methods are skipped, which can lose sparse reads and promotion.
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit reserves
+    /// memory per partition. It calls a strategy's search methods only when
+    /// [`RabitScan::prepares_admitted_probes`] returns `true`; otherwise it
+    /// uses the built-in scorer, which can lose sparse reads and promotion.
+    /// Index opening still creates the strategy and resolves its cache layout.
+    ///
+    /// [`RabitScan::prepares_admitted_probes`]: crate::index::vector::ivf::v2::rabit_scan::RabitScan::prepares_admitted_probes
     ///
     /// ```
     /// use std::sync::Arc;
@@ -526,6 +531,17 @@ impl Session {
         self.table_session.spill_store()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance::session::Session) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.table_session.shared_spill_store()
+    }
+
     /// Create a session with custom backends for both caches.
     ///
     /// Each [`CacheSpec`] controls one tier. [`CacheSpec::Default`] uses that
@@ -559,7 +575,7 @@ impl Session {
     pub fn with_cache_backends(
         index_cache: CacheSpec,
         metadata_cache: CacheSpec,
-        store_registry: Arc<ObjectStoreRegistry>,
+        store_registry: Arc<StorageRegistry>,
     ) -> Self {
         let metadata_cache_is_shared = matches!(metadata_cache, CacheSpec::Backend(_));
         let index_cache = Self::build_cache(
@@ -571,7 +587,7 @@ impl Session {
         let metadata_cache = Self::build_cache(
             metadata_cache,
             DEFAULT_METADATA_CACHE_SIZE,
-            QuickCacheBackend::with_capacity,
+            QuickCacheBackend::with_shared_capacity,
             CacheMetricsKind::Metadata,
         );
         let index_cache = GlobalIndexCache(index_cache);
@@ -678,7 +694,7 @@ impl Session {
     }
 
     /// Get the object store registry.
-    pub fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    pub fn store_registry(&self) -> Arc<StorageRegistry> {
         self.table_session.store_registry()
     }
 
@@ -819,7 +835,7 @@ impl Default for Session {
         Self::new(
             DEFAULT_INDEX_CACHE_SIZE,
             DEFAULT_METADATA_CACHE_SIZE,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         )
     }
 }
@@ -1070,6 +1086,36 @@ mod tests {
                 .get_with_key(&TestKey("shared-session"))
                 .await
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_metadata_caches_use_one_shared_weight_budget() {
+        let session = Session::new(0, 8 << 30, Default::default());
+        for (index, gibibytes) in [3usize, 2, 2].into_iter().enumerate() {
+            session
+                .file_metadata_cache()
+                .insert_with_key(
+                    &WeightedKey(index as u64),
+                    Arc::new(DeclaredWeight(gibibytes << 30)),
+                )
+                .await;
+        }
+        for index in 0..3u64 {
+            assert!(
+                session
+                    .file_metadata_cache()
+                    .get_with_key(&WeightedKey(index))
+                    .await
+                    .is_some(),
+                "metadata entry {index} should remain resident under shared budget"
+            );
+        }
+
+        let default_session = Session::default();
+        assert_eq!(
+            default_session.file_metadata_cache().capacity_bytes(),
+            Some(DEFAULT_METADATA_CACHE_SIZE)
         );
     }
 

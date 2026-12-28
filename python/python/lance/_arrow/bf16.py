@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import sys
 from typing import Any, Optional, Union
 
 import pyarrow as pa
@@ -92,13 +93,11 @@ class BFloat16Scalar(pa.ExtensionScalar):
             return BFloat16.from_bytes(self.value.as_py(**kwargs))
 
     def __eq__(self, other: Any):
-        from ml_dtypes import bfloat16
-
         if isinstance(other, BFloat16):
             return self.as_py() == other
         elif isinstance(other, BFloat16Scalar):
             return self.as_py() == other.as_py()
-        elif isinstance(other, bfloat16):
+        elif isinstance(other, getattr(sys.modules.get("ml_dtypes"), "bfloat16", ())):
             return self.as_py() == BFloat16.from_bytes(other.tobytes())
         else:
             return False
@@ -216,24 +215,28 @@ if _PANDAS_AVAILABLE:
         def take(self, indices, *, allow_fill=False, fill_value=None):
             indices = np.asarray(indices, dtype=np.intp)
             n = len(self)
+            minimum = indices.min(initial=0)
+            maximum = indices.max(initial=-1)
             if allow_fill:
                 if not isna(fill_value):
                     raise ValueError(
                         "PandasBFloat16Array only supports null as fill_value"
                     )
-                if (indices < -1).any():
+                if minimum < -1:
                     raise ValueError(
                         "Invalid value in 'indices'. Must be all >= -1 "
                         "when allow_fill is True"
                     )
-                mask = indices == -1
-                if (indices >= n).any():
+                if maximum >= n:
                     raise IndexError("indices are out-of-bounds")
+                mask = indices == -1 if minimum < 0 else None
                 take_indices = pa.array(indices, mask=mask)
             else:
-                if ((indices < -n) | (indices >= n)).any():
+                if minimum < -n or maximum >= n:
                     raise IndexError("indices are out-of-bounds")
-                take_indices = pa.array(np.where(indices < 0, indices + n, indices))
+                if minimum < 0:
+                    indices = np.where(indices < 0, indices + n, indices)
+                take_indices = pa.array(indices)
             return PandasBFloat16Array(self.data.take(take_indices))
 
         def copy(self):
@@ -311,7 +314,7 @@ if _PANDAS_AVAILABLE:
                     is_nan = isinstance(na_value, float) and np.isnan(na_value)
                     dtype = bfloat16 if is_nan else object
             if dtype is not None:
-                values = values.astype(dtype, copy=False)
+                return values.astype(dtype, copy=copy)
             if copy:
                 values = values.copy()
             return values

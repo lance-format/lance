@@ -43,11 +43,11 @@ pub(super) fn field_id_of(field: &ArrowField) -> Option<i32> {
 }
 
 /// `column` under `data_type`, which differs from its own only in the field
-/// ids it carries.
+/// metadata it carries, such as field ids.
 ///
 /// The two describe the same values as two different Arrow types, because the
-/// ids sit inside the type. Only the labels differ, so this relabels the array
-/// rather than converting it.
+/// metadata sits inside the type. Only the labels differ, so this relabels the
+/// array rather than converting it.
 pub(super) fn relabel_to(column: &ArrayRef, data_type: &DataType) -> Result<ArrayRef> {
     if column.data_type() == data_type {
         return Ok(column.clone());
@@ -347,7 +347,7 @@ pub(super) fn with_prepared_blobs_held(
 }
 
 /// `data_type` holding `children`, for a type [`children_of`] returns them for.
-fn with_children(data_type: &DataType, children: arrow_schema::Fields) -> DataType {
+pub(super) fn with_children(data_type: &DataType, children: arrow_schema::Fields) -> DataType {
     match data_type {
         DataType::List(_) => DataType::List(Arc::clone(&children[0])),
         DataType::LargeList(_) => DataType::LargeList(Arc::clone(&children[0])),
@@ -366,7 +366,7 @@ fn is_nested(data_type: &DataType) -> bool {
 }
 
 /// The child fields of a nested type, if it has them.
-fn children_of(data_type: &DataType) -> Option<arrow_schema::Fields> {
+pub(super) fn children_of(data_type: &DataType) -> Option<arrow_schema::Fields> {
     match data_type {
         DataType::Struct(children) => Some(children.clone()),
         // A list has exactly one child: its element. Its name is part of the

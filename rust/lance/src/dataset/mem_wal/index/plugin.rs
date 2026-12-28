@@ -24,9 +24,9 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::expression::ScalarQueryParser;
 use lance_index::scalar::registry::TrainingCriteria;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::IndexMetadata;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::RowPosition;
@@ -245,7 +245,7 @@ pub struct GenerationWrite<'a> {
     /// Directory holding the generation's files.
     pub path: &'a Path,
     /// Store to write through.
-    pub object_store: &'a Arc<ObjectStore>,
+    pub storage: &'a Arc<Storage>,
     /// The generation as committed.
     pub dataset: &'a Dataset,
     /// How many rows the generation holds.
@@ -278,7 +278,7 @@ impl GenerationWrite<'_> {
             fields: field_ids,
             covering_fields: vec![],
             dataset_version: self.dataset.version().version,
-            fragment_bitmap: Some(self.dataset.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(self.dataset.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(index_details)),
             index_version,
             created_at: Some(chrono::Utc::now()),
@@ -702,6 +702,28 @@ impl MemIndexSpec {
         self.plugin
             .create(&self.build_context(schema, capacity_rows, capacity_batches))
     }
+
+    /// Build the index for read-only WAL recovery.
+    ///
+    /// Built-in [`FtsMemIndexPlugin`](super::FtsMemIndexPlugin) disables
+    /// background tiered-merge threads so dropped, cancelled, or retried
+    /// recovery attempts never retain detached partitions on background
+    /// threads.
+    pub(crate) fn build_for_recovery(
+        &self,
+        schema: &LanceSchema,
+        capacity_rows: usize,
+        capacity_batches: usize,
+    ) -> Result<Arc<dyn MemIndex>> {
+        check_column_count(&self.name, &self.columns, &self.field_ids)?;
+        let ctx = self.build_context(schema, capacity_rows, capacity_batches);
+        if let Some(fts_plugin) =
+            (self.plugin.as_ref() as &dyn Any).downcast_ref::<super::FtsMemIndexPlugin>()
+        {
+            return fts_plugin.create_with_maintenance(&ctx, false);
+        }
+        self.plugin.create(&ctx)
+    }
 }
 
 /// Columns and field ids are parallel lists; a plugin indexes them pairwise.
@@ -747,11 +769,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let object_store = dataset.object_store(None).await.unwrap();
+        let storage = dataset.storage(None).await.unwrap();
         let path = Path::from("generation");
         let generation = GenerationWrite {
             path: &path,
-            object_store: &object_store,
+            storage: &storage,
             dataset: &dataset,
             total_rows: 1,
             name: "idx",

@@ -154,10 +154,11 @@ pub fn validate_compaction_index_recording(indices: &[IndexMetadata]) -> Result<
     }
     let listed = list_incompatible(&incompatible);
     Err(Error::invalid_input(format!(
-        "Cannot compact with defer_index_remap: the dataset uses stable row IDs, and the \
-         fragment reuse index that records the row-address moves is applied to every index, \
-         so each index must be one this build of Lance can confirm stores row addresses and \
-         applies the fragment reuse index. These indices cannot be confirmed: {listed}"
+        "Cannot compact with defer_index_remap: on a dataset with stable row IDs, every \
+         index must store row addresses and apply the fragment reuse index. These indices \
+         cannot be confirmed: {listed}. For index types without fragment reuse support, \
+         use defer_index_remap=false only if there are no pending remaps from an earlier \
+         compaction."
     )))
 }
 
@@ -248,7 +249,7 @@ pub fn ensure_frag_reuse_applies(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -554,6 +555,34 @@ mod tests {
         ensure_frag_reuse_recording_allowed(&manifest, std::slice::from_ref(&list_index)).unwrap();
     }
 
+    #[test]
+    fn test_deferred_compaction_reports_address_indices_without_remap_support() {
+        let btree = details(&pbold::BTreeIndexDetails::default());
+        let indices = [
+            index_with("id_idx", btree.clone(), 1),
+            index_with("doc_idx", json_over(btree), 1),
+            index_with("text_idx", details(&pb::FmIndexDetails::default()), 0),
+            index_with(
+                "hash_idx",
+                details(&pb::MinHashLshIndexDetails::default()),
+                1,
+            ),
+        ];
+        assert!(indices.iter().all(IndexMetadata::results_are_row_addrs));
+
+        let error =
+            ensure_frag_reuse_recording_allowed(&stable_row_id_manifest(), &indices).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(!message.contains("`id_idx`"), "{message}");
+        for (index, kind) in indices[1..].iter().zip(["JSON", "FM", "MinHashLsh"]) {
+            let expected = format!("`{}` ({}): a {kind} index", index.name, index.uuid);
+            assert!(message.contains(&expected), "{message}");
+        }
+        assert!(message.contains("defer_index_remap=false"), "{message}");
+        assert!(message.contains("no pending remaps"), "{message}");
+    }
+
     async fn stable_row_id_dataset(uri: &str) -> Dataset {
         gen_batch()
             .col("i", array::step::<Int32Type>())
@@ -605,7 +634,7 @@ mod tests {
     }
 
     /// Publishes below `write_manifest_file`'s checks, as another writer could.
-    async fn plant(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+    pub async fn plant(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.transaction_file = None;
@@ -618,7 +647,7 @@ mod tests {
                 &mut manifest,
                 Some(indices),
                 &dataset.table_state.base,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 write_manifest_file_to_path,
                 dataset.table_state.manifest_location.naming_scheme,
                 None,

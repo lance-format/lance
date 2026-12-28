@@ -131,7 +131,7 @@ fn has_blob_v2_extension(field: &ArrowField) -> bool {
         .unwrap_or(false)
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub enum NullabilityComparison {
     // If the nullabilities don't match then the fields don't match
     #[default]
@@ -142,7 +142,7 @@ pub enum NullabilityComparison {
     Ignore,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SchemaCompareOptions {
     /// Should the metadata be compared (default false)
     pub compare_metadata: bool,
@@ -157,11 +157,24 @@ pub struct SchemaCompareOptions {
     ///
     /// Fields in the schema being tested must always be present in the expected schema
     /// regardless of this flag.
+    ///
+    /// A field of a map can never be missing, and neither can a field of a packed
+    /// struct unless `allow_missing_packed_struct_fields` is set.
     pub allow_missing_if_nullable: bool,
     /// Allow out of order fields (default false)
     pub ignore_field_order: bool,
     /// Allow the source schema to be a subset of the target schema (default false)
+    ///
+    /// A field of a map can never be missing, and neither can a field of a packed
+    /// struct unless `allow_missing_packed_struct_fields` is set.
     pub allow_subschema: bool,
+    /// Let `allow_missing_if_nullable` and `allow_subschema` apply to the fields of a
+    /// packed struct as well (default false)
+    ///
+    /// Lance 2.x files store a packed struct as one column, so data written without
+    /// one of its fields cannot be read back. Legacy files store each field in its
+    /// own column.
+    pub allow_missing_packed_struct_fields: bool,
 }
 
 /// Blob column format version.
@@ -430,19 +443,20 @@ impl Field {
                 self_name
             ));
         }
+        let child_options = &expected.child_compare_options(options);
         let children_differences =
             if let Some(shared_child_count) = self.blob_v2_logical_shared_child_count(expected) {
                 explain_fields_difference(
                     &self.children[..shared_child_count],
                     &expected.children[..shared_child_count],
-                    options,
+                    child_options,
                     Some(&self_name),
                 )
             } else {
                 explain_fields_difference(
                     &self.children,
                     &expected.children,
-                    options,
+                    child_options,
                     Some(&self_name),
                 )
             };
@@ -455,6 +469,25 @@ impl Field {
             differences.push(children_differences);
         }
         differences
+    }
+
+    /// The options for comparing a field's children with the children of this
+    /// expected field.
+    ///
+    /// A packed struct is stored as one column and the children of a map stay
+    /// together, so data written without one of their fields cannot be read
+    /// back. Below either, a missing field is a difference even when `options`
+    /// allows a missing nullable field or a subschema. The one exception is a
+    /// packed struct when `options.allow_missing_packed_struct_fields` is set,
+    /// as it is for legacy files.
+    fn child_compare_options(&self, options: &SchemaCompareOptions) -> SchemaCompareOptions {
+        let stored_whole = self.logical_type.is_map()
+            || (self.is_packed_struct() && !options.allow_missing_packed_struct_fields);
+        SchemaCompareOptions {
+            allow_missing_if_nullable: options.allow_missing_if_nullable && !stored_whole,
+            allow_subschema: options.allow_subschema && !stored_whole,
+            ..options.clone()
+        }
     }
 
     pub fn explain_difference(
@@ -483,16 +516,17 @@ impl Field {
     }
 
     pub fn compare_with_options(&self, expected: &Self, options: &SchemaCompareOptions) -> bool {
+        let child_options = &expected.child_compare_options(options);
         let children_match = self
             .blob_v2_logical_shared_child_count(expected)
             .map(|shared_child_count| {
                 compare_fields(
                     &self.children[..shared_child_count],
                     &expected.children[..shared_child_count],
-                    options,
+                    child_options,
                 )
             })
-            .unwrap_or_else(|| compare_fields(&self.children, &expected.children, options));
+            .unwrap_or_else(|| compare_fields(&self.children, &expected.children, child_options));
         self.name == expected.name
             && self.logical_type == expected.logical_type
             && Self::compare_nullability(expected.nullable, self.nullable, options)

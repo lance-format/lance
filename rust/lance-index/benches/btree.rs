@@ -51,10 +51,10 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::ScalarIndexPlugin;
 use lance_index::scalar::tuple::planner::plan_tuple_predicate;
 use lance_index::scalar::{AnyQuery, SargableQuery, ScalarIndex};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 #[cfg(target_os = "linux")]
 use lance_testing::pprof::{Output, PProfProfiler};
-use object_store::path::Path;
 use rand::{Rng, SeedableRng, rngs::SmallRng};
 
 /// Selectivity level for range queries
@@ -265,7 +265,7 @@ fn setup_int_many_fragment_index(
             rt.block_on(async {
                 let tempdir = tempfile::tempdir().unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     Path::from_filesystem_path(tempdir.path()).unwrap(),
                     get_cache(use_cache, "int_many_frag"),
                 ));
@@ -290,7 +290,7 @@ fn setup_int_unique_index(rt: &tokio::runtime::Runtime, use_cache: bool) -> Arc<
             rt.block_on(async {
                 let tempdir = tempfile::tempdir().unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     Path::from_filesystem_path(tempdir.path()).unwrap(),
                     get_cache(use_cache, "int_unique"),
                 ));
@@ -321,7 +321,7 @@ fn setup_int_low_card_index(rt: &tokio::runtime::Runtime, use_cache: bool) -> Ar
             rt.block_on(async {
                 let tempdir = tempfile::tempdir().unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     Path::from_filesystem_path(tempdir.path()).unwrap(),
                     get_cache(use_cache, "int_low_card"),
                 ));
@@ -349,7 +349,7 @@ fn setup_string_unique_index(
             rt.block_on(async {
                 let tempdir = tempfile::tempdir().unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     Path::from_filesystem_path(tempdir.path()).unwrap(),
                     get_cache(use_cache, "string_unique"),
                 ));
@@ -377,7 +377,7 @@ fn setup_string_low_card_index(
             rt.block_on(async {
                 let tempdir = tempfile::tempdir().unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     Path::from_filesystem_path(tempdir.path()).unwrap(),
                     get_cache(use_cache, "string_low_card"),
                 ));
@@ -936,7 +936,7 @@ async fn ordered_first_k(
 async fn create_int_unique_row_addr_index(tempdir: &tempfile::TempDir) -> Arc<dyn ScalarIndex> {
     let stream = common::generate_int_unique_stream();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         Path::from_filesystem_path(tempdir.path()).unwrap(),
         Arc::new(LanceCache::no_cache()),
     ));

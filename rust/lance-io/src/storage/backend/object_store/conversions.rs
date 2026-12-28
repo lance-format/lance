@@ -142,7 +142,20 @@ impl From<GetOptions> for native::GetOptions {
         Self {
             if_match: value.if_match,
             if_none_match: value.if_none_match,
-            range: value.range.map(native::GetRange::Bounded),
+            version: value.version,
+            range: match (value.range, value.suffix) {
+                (Some(range), _) => Some(
+                    if range.end == u64::MAX
+                        || range.end.saturating_sub(range.start) > usize::MAX as u64
+                    {
+                        native::GetRange::Offset(range.start)
+                    } else {
+                        native::GetRange::Bounded(range)
+                    },
+                ),
+                (None, Some(suffix)) => Some(native::GetRange::Suffix(suffix)),
+                (None, None) => None,
+            },
             head: value.head,
             extensions: value.extensions,
             ..Default::default()

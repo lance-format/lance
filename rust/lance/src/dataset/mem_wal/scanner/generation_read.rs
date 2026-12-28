@@ -29,6 +29,7 @@ use lance_datafusion::planner::Planner;
 
 use super::exec::ReconcileExec;
 use super::projection::{is_auto_managed, resolve_data_fields_or_drop, top_level_of};
+use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::reconcile::{Plan, field_id_of, without_field_id};
 use crate::dataset::mem_wal::{TOMBSTONE, arrow_schema_with_field_ids};
 
@@ -76,7 +77,7 @@ impl GenerationRead {
         projection: Vec<String>,
     ) -> Self {
         Self::from_stored(
-            arrow_schema_with_field_ids(dataset_schema),
+            unload_blob_v2_schema(&arrow_schema_with_field_ids(dataset_schema)),
             table_schema,
             pk_columns,
             projection,
@@ -94,7 +95,7 @@ impl GenerationRead {
         projection: Vec<String>,
     ) -> Self {
         Self::from_stored(
-            memtable_schema.clone(),
+            unload_blob_v2_schema(memtable_schema),
             table_schema,
             pk_columns,
             projection,
@@ -428,6 +429,7 @@ impl GenerationRead {
 ///
 /// Compared by position: same columns in the same order, then only `_tombstone`.
 pub(super) fn memtable_matches_table(memtable_schema: &Schema, table_schema: &Schema) -> bool {
+    let memtable_schema = unload_blob_v2_schema(memtable_schema);
     let stored = memtable_schema.fields();
     let declared = table_schema.fields();
     let extra = &stored[declared.len().min(stored.len())..];

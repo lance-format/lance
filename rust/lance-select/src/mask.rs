@@ -104,12 +104,12 @@ impl RowAddrMask {
 
     /// Return the indices of the input row ids that were valid
     ///
-    /// Rows are grouped into runs that share a fragment, so the fragment's
-    /// selection is looked up once per run instead of once per row, and an
-    /// ascending run of 64 or more rows is intersected with the fragment bitmap
-    /// in bulk instead of probed row by row. Vector search filters whole index
-    /// partitions through this, where per-row [`Self::selected`] dominated the
-    /// query.
+    /// Rows are grouped by fragment so the fragment's selection is looked up
+    /// once per run instead of once per row. `None` and `Full` runs emit
+    /// directly without buffering. Strictly ascending `Partial` runs of at
+    /// least 64 rows scan the bitmap range directly in lockstep when the
+    /// range cardinality is small relative to the run, avoiding temporary
+    /// `RoaringBitmap` allocations, and fall back to per-row probes otherwise.
     pub fn selected_indices<'a>(&self, row_ids: impl Iterator<Item = &'a u64> + 'a) -> Vec<u64> {
         let mut out = Vec::new();
         self.for_each_selected(row_ids, |offset| out.push(offset as u64));
@@ -137,80 +137,120 @@ impl RowAddrMask {
         row_ids: impl Iterator<Item = &'a u64> + 'a,
         mut emit: impl FnMut(usize),
     ) {
-        // Bulk intersection beats per-row probes only once a run amortizes
-        // building its own bitmap.
+        // Scanning a sparse bitmap range beats per-row probes only once a run
+        // is long enough and the matching range is sparse relative to the run.
         const BULK_RUN_MIN: usize = 64;
         let (tree, allow) = match self {
             Self::AllowList(tree) => (tree, true),
             Self::BlockList(tree) => (tree, false),
         };
-        let mut run: Vec<u32> = Vec::new();
-        let mut run_fragment = None;
-        let mut run_start = 0;
-        let mut ascending = true;
-        let mut flush = |fragment: Option<u32>, start: usize, run: &[u32], ascending: bool| {
-            let Some(fragment) = fragment else {
+        #[derive(Clone, Copy)]
+        enum RunState<'b> {
+            Uninit,
+            All,
+            Nothing,
+            PartialAsc(&'b RoaringBitmap),
+            PartialDirect(&'b RoaringBitmap),
+        }
+        fn flush_partial_asc(
+            bitmap: &RoaringBitmap,
+            allow: bool,
+            start: usize,
+            run: &mut Vec<u32>,
+            emit: &mut impl FnMut(usize),
+        ) {
+            if run.is_empty() {
                 return;
-            };
-            let all = start..start + run.len();
-            match tree.inner.get(&fragment) {
-                None => {
-                    if !allow {
-                        for offset in all {
-                            emit(offset);
+            }
+            if run.len() >= BULK_RUN_MIN {
+                let first = run[0];
+                let last = run[run.len() - 1];
+                // RoaringBitmap cardinality is at most 2^32, so `* 2` cannot overflow u64.
+                if bitmap.range_cardinality(first..=last) * 2 <= run.len() as u64 {
+                    let mut iter = bitmap.range(first..=last);
+                    let mut next = iter.next();
+                    for (offset, &row) in run.iter().enumerate() {
+                        while next.is_some_and(|hit| hit < row) {
+                            next = iter.next();
+                        }
+                        if (next == Some(row)) == allow {
+                            emit(start + offset);
                         }
                     }
-                }
-                Some(RowAddrSelection::Full) => {
-                    if allow {
-                        for offset in all {
-                            emit(offset);
-                        }
-                    }
-                }
-                Some(RowAddrSelection::Partial(bitmap)) => {
-                    if ascending && run.len() >= BULK_RUN_MIN {
-                        let run_set = RoaringBitmap::from_sorted_iter(run.iter().copied())
-                            .expect("run checked ascending");
-                        let hits = if allow {
-                            run_set & bitmap
-                        } else {
-                            run_set - bitmap
-                        };
-                        let mut hits = hits.iter();
-                        let mut next = hits.next();
-                        for (offset, &row) in run.iter().enumerate() {
-                            if next == Some(row) {
-                                emit(start + offset);
-                                next = hits.next();
-                            }
-                        }
-                    } else {
-                        for (offset, &row) in run.iter().enumerate() {
-                            if bitmap.contains(row) == allow {
-                                emit(start + offset);
-                            }
-                        }
-                    }
+                    run.clear();
+                    return;
                 }
             }
-        };
+            for (offset, &row) in run.iter().enumerate() {
+                if bitmap.contains(row) == allow {
+                    emit(start + offset);
+                }
+            }
+            run.clear();
+        }
+        let mut cur_fragment: u32 = 0;
+        let mut state = RunState::Uninit;
+        let mut run: Vec<u32> = Vec::new();
+        let mut run_start = 0usize;
         for (idx, &row_id) in row_ids.enumerate() {
             let fragment = (row_id >> 32) as u32;
-            if run_fragment != Some(fragment) {
-                flush(run_fragment, run_start, &run, ascending);
-                run.clear();
-                run_fragment = Some(fragment);
-                run_start = idx;
-                ascending = true;
+            if matches!(state, RunState::Uninit) || cur_fragment != fragment {
+                if let RunState::PartialAsc(bitmap) = state {
+                    flush_partial_asc(bitmap, allow, run_start, &mut run, &mut emit);
+                }
+                cur_fragment = fragment;
+                state = match tree.inner.get(&fragment) {
+                    None => {
+                        if allow {
+                            RunState::Nothing
+                        } else {
+                            RunState::All
+                        }
+                    }
+                    Some(RowAddrSelection::Full) => {
+                        if allow {
+                            RunState::All
+                        } else {
+                            RunState::Nothing
+                        }
+                    }
+                    Some(RowAddrSelection::Partial(bitmap)) => {
+                        run_start = idx;
+                        RunState::PartialAsc(bitmap)
+                    }
+                };
             }
-            let row = row_id as u32;
-            if ascending && run.last().is_some_and(|&last| last >= row) {
-                ascending = false;
+            match state {
+                RunState::All => emit(idx),
+                RunState::Nothing => {}
+                RunState::PartialDirect(bitmap) => {
+                    if bitmap.contains(row_id as u32) == allow {
+                        emit(idx);
+                    }
+                }
+                RunState::PartialAsc(bitmap) => {
+                    let row = row_id as u32;
+                    if run.last().is_some_and(|&last| last >= row) {
+                        for (offset, &prev) in run.iter().enumerate() {
+                            if bitmap.contains(prev) == allow {
+                                emit(run_start + offset);
+                            }
+                        }
+                        run.clear();
+                        if bitmap.contains(row) == allow {
+                            emit(idx);
+                        }
+                        state = RunState::PartialDirect(bitmap);
+                    } else {
+                        run.push(row);
+                    }
+                }
+                RunState::Uninit => unreachable!(),
             }
-            run.push(row);
         }
-        flush(run_fragment, run_start, &run, ascending);
+        if let RunState::PartialAsc(bitmap) = state {
+            flush_partial_asc(bitmap, allow, run_start, &mut run, &mut emit);
+        }
     }
 
     /// Also block the given addrs
@@ -1906,6 +1946,100 @@ mod tests {
                 .selected_indices([].iter())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn test_for_each_selected_differential() {
+        let addr = |frag: u32, off: u32| (u64::from(frag) << 32) | u64::from(off);
+
+        let mut allow_tree = RowAddrTreeMap::new();
+        allow_tree.insert_fragment(2); // Full
+        // Fragment 1: sparse (triggers range-scan fast path on ascending runs >= 64)
+        for row in (0..5_000u32).step_by(100) {
+            allow_tree.insert(addr(1, row));
+        }
+        allow_tree.insert(addr(1, u32::MAX));
+        // Fragment 3: dense (triggers per-row contains fallback)
+        for row in 0..2_000u32 {
+            if row % 5 != 0 {
+                allow_tree.insert(addr(3, row));
+            }
+        }
+        allow_tree.insert(addr(3, u32::MAX - 1));
+
+        let mut block_tree = RowAddrTreeMap::new();
+        block_tree.insert_fragment(4); // Full
+        for row in (0..2_000u32).step_by(3) {
+            block_tree.insert(addr(3, row));
+        }
+        block_tree.insert(addr(1, u32::MAX));
+
+        let combined = RowAddrMask::from_allowed(allow_tree.clone()).also_block(block_tree.clone());
+        let masks = [
+            RowAddrMask::from_allowed(allow_tree),
+            RowAddrMask::from_block(block_tree),
+            combined,
+        ];
+
+        // Diverse input shapes: empty, 1-elem, u32::MAX boundary, contiguous runs,
+        // strided ascending, duplicates inside ascending runs, unsorted/descending,
+        // and multi-fragment switching across None/Full/Partial (including revisiting).
+        let empty: Vec<u64> = vec![];
+        let single_max = vec![addr(1, u32::MAX)];
+        let single_none = vec![addr(9, 42)];
+        let contig_sparse: Vec<u64> = (0..512u32).map(|r| addr(1, r)).collect();
+        let contig_with_max: Vec<u64> = (0..70u32)
+            .map(|r| addr(1, r))
+            .chain(std::iter::once(addr(1, u32::MAX)))
+            .collect();
+        let strided_sparse: Vec<u64> = (0..256u32).map(|r| addr(1, r * 3)).collect();
+        let dups_asc: Vec<u64> = (0..160u32).map(|r| addr(1, r / 2)).collect();
+        let dups_after_prefix: Vec<u64> = (0..80u32)
+            .chain(std::iter::once(79))
+            .chain(80..120u32)
+            .map(|r| addr(3, r))
+            .collect();
+        let descending: Vec<u64> = (0..200u32).rev().map(|r| addr(3, r)).collect();
+        let mut mixed: Vec<u64> = Vec::new();
+        mixed.extend((0..100u32).map(|r| addr(0, r))); // None
+        mixed.extend((0..100u32).map(|r| addr(2, r))); // Full in allow
+        mixed.extend((0..100u32).map(|r| addr(4, r))); // Full in block
+        mixed.extend((0..200u32).map(|r| addr(1, r))); // Sparse Partial ascending
+        mixed.extend((0..100u32).map(|r| addr(1, r / 2))); // Sparse Partial dups (revisit)
+        mixed.extend((0..200u32).map(|r| addr(3, r))); // Dense Partial ascending
+        mixed.extend((0..100u32).rev().map(|r| addr(3, r))); // Dense Partial descending
+        mixed.push(addr(1, u32::MAX));
+        mixed.push(addr(3, u32::MAX - 1));
+        mixed.push(addr(3, u32::MAX));
+
+        for mask in &masks {
+            for ids in [
+                &empty,
+                &single_max,
+                &single_none,
+                &contig_sparse,
+                &contig_with_max,
+                &strided_sparse,
+                &dups_asc,
+                &dups_after_prefix,
+                &descending,
+                &mixed,
+            ] {
+                let expected: Vec<u64> = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, id)| mask.selected(**id))
+                    .map(|(idx, _)| idx as u64)
+                    .collect();
+                assert_eq!(mask.selected_indices(ids.iter()), expected);
+                let mut reused = vec![u32::MAX; 5];
+                mask.selected_offsets_into(ids.iter(), &mut reused);
+                assert_eq!(
+                    reused.iter().map(|&i| u64::from(i)).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

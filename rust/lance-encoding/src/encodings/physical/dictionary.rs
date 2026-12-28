@@ -3,7 +3,7 @@
 
 //! Dictionary encoding for bounded unsigned block sequences.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     buffer::LanceBuffer,
@@ -67,22 +67,35 @@ impl BlockCompressor for BlockDictionaryEncoder {
             )));
         }
 
-        let dictionary_index = self
-            .dictionary_items
-            .iter()
-            .enumerate()
-            .map(|(index, value)| (*value, index as u32))
-            .collect::<BTreeMap<_, _>>();
-        let values = read_unsigned_values(&data, "Dictionary input")?;
-        let mut encoded_indices =
-            try_vec_with_capacity::<u32>(data.num_values, "Dictionary indices")?;
-        for (position, value) in values.iter().enumerate() {
-            encoded_indices.push(*dictionary_index.get(value).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Dictionary does not contain input value {value} at position {position}"
-                ))
-            })?);
+        let mut dictionary_index = HashMap::with_capacity(self.dictionary_items.len());
+        for (index, &value) in self.dictionary_items.iter().enumerate() {
+            dictionary_index.insert(value, index as u32);
         }
+        let encoded_indices = match self.bits_per_value {
+            32 => {
+                let values = checked_fixed_values::<u32>(&data, "Dictionary input")?;
+                let mut encoded_indices =
+                    try_vec_with_capacity::<u32>(data.num_values, "Dictionary indices")?;
+                encode_indices(
+                    &mut encoded_indices,
+                    values.iter().copied().map(u64::from),
+                    &dictionary_index,
+                )?;
+                encoded_indices
+            }
+            64 => {
+                let values = checked_fixed_values::<u64>(&data, "Dictionary input")?;
+                let mut encoded_indices =
+                    try_vec_with_capacity::<u32>(data.num_values, "Dictionary indices")?;
+                encode_indices(
+                    &mut encoded_indices,
+                    values.iter().copied(),
+                    &dictionary_index,
+                )?;
+                encoded_indices
+            }
+            _ => unreachable!("dictionary width was validated at construction"),
+        };
 
         let indices_block = FixedWidthDataBlock {
             bits_per_value: 32,
@@ -183,28 +196,17 @@ impl BlockDecompressor for BlockDictionaryDecompressor {
         }
 
         let indices = checked_fixed_values::<u32>(&indices, "Dictionary indices")?;
-        let items = read_unsigned_values(&items, "Dictionary items")?;
         let output = match self.bits_per_value {
             32 => {
+                let items = checked_fixed_values::<u32>(&items, "Dictionary items")?;
                 let mut output = try_vec_with_capacity::<u32>(num_values, "Dictionary output")?;
-                append_items(
-                    &mut output,
-                    &indices,
-                    &items,
-                    self.num_dictionary_items,
-                    |value| value as u32,
-                )?;
+                append_items(&mut output, &indices, &items, self.num_dictionary_items)?;
                 LanceBuffer::reinterpret_vec(output)
             }
             64 => {
+                let items = checked_fixed_values::<u64>(&items, "Dictionary items")?;
                 let mut output = try_vec_with_capacity::<u64>(num_values, "Dictionary output")?;
-                append_items(
-                    &mut output,
-                    &indices,
-                    &items,
-                    self.num_dictionary_items,
-                    |value| value,
-                )?;
+                append_items(&mut output, &indices, &items, self.num_dictionary_items)?;
                 LanceBuffer::reinterpret_vec(output)
             }
             _ => unreachable!("dictionary width was validated at construction"),
@@ -295,12 +297,26 @@ fn split_payload(
     ))
 }
 
-fn append_items<T>(
+fn encode_indices(
+    encoded_indices: &mut Vec<u32>,
+    values: impl Iterator<Item = u64>,
+    dictionary_index: &HashMap<u64, u32>,
+) -> Result<()> {
+    for (position, value) in values.enumerate() {
+        encoded_indices.push(*dictionary_index.get(&value).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Dictionary does not contain input value {value} at position {position}"
+            ))
+        })?);
+    }
+    Ok(())
+}
+
+fn append_items<T: Copy>(
     output: &mut Vec<T>,
     indices: &[u32],
-    items: &[u64],
+    items: &[T],
     num_dictionary_items: u32,
-    convert: impl Fn(u64) -> T,
 ) -> Result<()> {
     for (position, index) in indices.iter().enumerate() {
         let value = *items.get(*index as usize).ok_or_else(|| {
@@ -308,22 +324,9 @@ fn append_items<T>(
                 "Dictionary index {index} at position {position} is out of bounds for {num_dictionary_items} items"
             ))
         })?;
-        output.push(convert(value));
+        output.push(value);
     }
     Ok(())
-}
-
-fn read_unsigned_values(data: &FixedWidthDataBlock, label: &str) -> Result<Vec<u64>> {
-    match data.bits_per_value {
-        32 => Ok(checked_fixed_values::<u32>(data, label)?
-            .iter()
-            .map(|value| u64::from(*value))
-            .collect()),
-        64 => Ok(checked_fixed_values::<u64>(data, label)?.to_vec()),
-        bits_per_value => Err(Error::invalid_input(format!(
-            "{label} uses unsupported {bits_per_value}-bit values"
-        ))),
-    }
 }
 
 fn fixed_from_u64_values(
@@ -513,5 +516,207 @@ mod tests {
             .decompress(Some(LanceBuffer::from(frame)), 1)
             .unwrap_err();
         assert!(error.to_string().contains("framing describes"));
+    }
+
+    fn input_u32(values: Vec<u32>) -> DataBlock {
+        DataBlock::FixedWidth(FixedWidthDataBlock {
+            num_values: values.len() as u64,
+            bits_per_value: 32,
+            data: LanceBuffer::reinterpret_vec(values),
+            block_info: BlockInfo::default(),
+        })
+    }
+
+    fn decoded_u32(block: DataBlock) -> Vec<u32> {
+        block
+            .as_fixed_width()
+            .unwrap()
+            .data
+            .borrow_to_typed_slice::<u32>()
+            .to_vec()
+    }
+
+    fn reference_encode_payload(
+        bits_per_value: u64,
+        dictionary_items: &[u64],
+        indices: &[u32],
+    ) -> Vec<u8> {
+        let indices_bytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let items_bytes: Vec<u8> = match bits_per_value {
+            32 => dictionary_items
+                .iter()
+                .flat_map(|v| (*v as u32).to_le_bytes())
+                .collect(),
+            64 => dictionary_items
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect(),
+            _ => unreachable!(),
+        };
+        let mut out =
+            Vec::with_capacity(BLOCK_FRAME_BYTES + indices_bytes.len() + items_bytes.len());
+        out.extend_from_slice(&(indices_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(items_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&indices_bytes);
+        out.extend_from_slice(&items_bytes);
+        out
+    }
+
+    #[test]
+    fn dictionary_u32_and_u64_match_reference_wire_format() {
+        // Unsorted dictionary items with duplicates: last index must win just like BTreeMap::collect.
+        let items_u32: Arc<[u64]> = Arc::from([300, 100, 200, 100, u32::MAX as u64]);
+        let vals_u32 = vec![100_u32, 300, u32::MAX, 200, 100, 300];
+        let expected_u32 = reference_encode_payload(32, &items_u32, &[3, 0, 4, 2, 3, 0]);
+        let encoder_u32 = BlockDictionaryEncoder::try_new(
+            32,
+            items_u32,
+            Box::new(ValueEncoder::default()),
+            Box::new(ValueEncoder::default()),
+        )
+        .unwrap();
+        let (payload_u32, _) = encoder_u32.compress(input_u32(vals_u32.clone())).unwrap();
+        let payload_u32 = payload_u32.unwrap();
+        assert_eq!(payload_u32.as_ref(), expected_u32.as_slice());
+
+        let decoder_u32 =
+            BlockDictionaryDecompressor::try_new(32, 5, flat_decoder(32), flat_decoder(32))
+                .unwrap();
+        assert_eq!(
+            decoded_u32(
+                decoder_u32
+                    .decompress(Some(payload_u32), vals_u32.len() as u64)
+                    .unwrap()
+            ),
+            vals_u32
+        );
+
+        let items_u64: Arc<[u64]> = Arc::from([u64::MAX, 42, 0, 42, 9_000_000_000]);
+        let vals_u64 = vec![42_u64, 0, u64::MAX, 9_000_000_000, 42];
+        let expected_u64 = reference_encode_payload(64, &items_u64, &[3, 2, 0, 4, 3]);
+        let encoder_u64 = BlockDictionaryEncoder::try_new(
+            64,
+            items_u64,
+            Box::new(ValueEncoder::default()),
+            Box::new(ValueEncoder::default()),
+        )
+        .unwrap();
+        let (payload_u64, _) = encoder_u64.compress(input_u64(vals_u64.clone())).unwrap();
+        let payload_u64 = payload_u64.unwrap();
+        assert_eq!(payload_u64.as_ref(), expected_u64.as_slice());
+
+        let decoder_u64 =
+            BlockDictionaryDecompressor::try_new(64, 5, flat_decoder(32), flat_decoder(64))
+                .unwrap();
+        assert_eq!(
+            decoded_u64(
+                decoder_u64
+                    .decompress(Some(payload_u64), vals_u64.len() as u64)
+                    .unwrap()
+            ),
+            vals_u64
+        );
+    }
+
+    #[test]
+    fn dictionary_max_items_and_edge_blocks() {
+        let items: Vec<u64> = (0..MAX_BLOCK_DICTIONARY_ITEMS as u64)
+            .rev()
+            .map(|v| v.wrapping_mul(17).wrapping_add(3))
+            .collect();
+        let items_arc: Arc<[u64]> = Arc::from(items.clone());
+        let encoder = BlockDictionaryEncoder::try_new(
+            64,
+            items_arc,
+            Box::new(ValueEncoder::default()),
+            Box::new(ValueEncoder::default()),
+        )
+        .unwrap();
+        let decoder = BlockDictionaryDecompressor::try_new(
+            64,
+            MAX_BLOCK_DICTIONARY_ITEMS as u32,
+            flat_decoder(32),
+            flat_decoder(64),
+        )
+        .unwrap();
+
+        // Empty block.
+        let (empty_payload, _) = encoder.compress(input_u64(vec![])).unwrap();
+        assert_eq!(
+            decoded_u64(decoder.decompress(empty_payload, 0).unwrap()),
+            Vec::<u64>::new()
+        );
+
+        // Single-element block.
+        let single = vec![items[MAX_BLOCK_DICTIONARY_ITEMS - 1]];
+        let (single_payload, _) = encoder.compress(input_u64(single.clone())).unwrap();
+        assert_eq!(
+            decoded_u64(decoder.decompress(single_payload, 1).unwrap()),
+            single
+        );
+
+        // Full dictionary coverage.
+        let (full_payload, _) = encoder.compress(input_u64(items.clone())).unwrap();
+        assert_eq!(
+            decoded_u64(
+                decoder
+                    .decompress(full_payload, items.len() as u64)
+                    .unwrap()
+            ),
+            items
+        );
+    }
+
+    #[test]
+    fn dictionary_handles_unaligned_slices_and_missing_key() {
+        let items: Arc<[u64]> = Arc::from([10, 20, 30]);
+        let encoder = BlockDictionaryEncoder::try_new(
+            32,
+            items,
+            Box::new(ValueEncoder::default()),
+            Box::new(ValueEncoder::default()),
+        )
+        .unwrap();
+
+        // Create a 1-byte shifted (unaligned) u32 byte slice.
+        let mut raw = vec![0xff_u8];
+        for v in [30_u32, 10, 20] {
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        let unaligned = LanceBuffer::from(raw).slice_with_length(1, 12);
+        let (payload, _) = encoder
+            .compress(DataBlock::FixedWidth(FixedWidthDataBlock {
+                num_values: 3,
+                bits_per_value: 32,
+                data: unaligned,
+                block_info: BlockInfo::default(),
+            }))
+            .unwrap();
+        let decoder =
+            BlockDictionaryDecompressor::try_new(32, 3, flat_decoder(32), flat_decoder(32))
+                .unwrap();
+        assert_eq!(
+            decoded_u32(decoder.decompress(payload, 3).unwrap()),
+            vec![30, 10, 20]
+        );
+
+        // Missing value reports position and value.
+        let error = encoder.compress(input_u32(vec![10, 99, 20])).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Dictionary does not contain input value 99 at position 1")
+        );
+
+        // Malformed declared cardinality fails length validation before reserving indices.
+        let error = encoder
+            .compress(DataBlock::FixedWidth(FixedWidthDataBlock {
+                num_values: 1 << 30,
+                bits_per_value: 32,
+                data: LanceBuffer::empty(),
+                block_info: BlockInfo::default(),
+            }))
+            .unwrap_err();
+        assert!(error.to_string().contains("Dictionary input has 0 bytes"));
     }
 }

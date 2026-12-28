@@ -927,7 +927,7 @@ async fn test_v11_0_0_packed_struct_metadata(
         .unwrap();
         let region = super::dataset_common::column_metadata_region(&file_bytes);
         let data_file_path = dataset.data_dir().join(data_file.path.as_str());
-        let stats = dataset.table_state.object_store.io_stats_incremental();
+        let stats = dataset.table_state.storage.io_stats_incremental();
         assert!(
             stats.requests.iter().any(|request| {
                 request.path == data_file_path

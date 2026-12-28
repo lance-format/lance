@@ -1019,6 +1019,36 @@ fn test_pairs(
     );
 }
 
+#[rstest]
+#[case::crossed(C, A, Lands)]
+#[case::first_assertion(A, A, Conflicts)]
+#[case::second_assertion(C, C, Conflicts)]
+fn test_read_assertions_keep_their_fragment_and_field_pairs(
+    #[case] first_field: i32,
+    #[case] second_field: i32,
+    #[case] expected: Outcome,
+) {
+    let reads = [(0, A), (1, C)].map(|(fragment_id, field)| {
+        Action::AssertCellsUnchanged(
+            AssertCellsUnchanged::try_new(
+                vec![FieldRef::Committed(field)],
+                vec![RowSelection {
+                    fragment_id,
+                    rows: SelectedRows::Offsets(RoaringBitmap::from_iter([0])),
+                }],
+            )
+            .unwrap(),
+        )
+    });
+    let writes = [(0, first_field), (1, second_field)].map(|(fragment, field)| {
+        Action::AddOverlays(AddOverlays::new_unchecked(
+            Ref::Committed(fragment),
+            vec![overlay_with_field(field, 0)],
+        ))
+    });
+    assert_eq!(outcome(&set(reads.into()), &set(writes.into())), expected);
+}
+
 /// A legacy V1 file places columns by field position, so it cannot be adapted
 /// to a drop and requires the fields it backs.
 #[test]
@@ -1430,27 +1460,27 @@ fn test_the_check_follows_what_is_touched_not_the_table(#[case] pending: Operati
     true
 )]
 #[case::one_segment_adjusted_twice(
-    vec![adjust(SEGMENT, "idx", &[1], &[])],
+    vec![adjust(SEGMENT, "idx", &[1], &[0])],
     vec![adjust(SEGMENT, "idx", &[], &[0])],
     true
 )]
 #[case::different_segments_adjusted(
-    vec![adjust(SEGMENT, "idx", &[1], &[])],
+    vec![adjust(SEGMENT, "idx", &[1], &[0])],
     vec![adjust(Uuid::nil(), "idx", &[], &[0])],
     false
 )]
 #[case::a_widening_onto_a_fragment_a_segment_covers(
-    vec![adjust(SEGMENT, "idx", &[0], &[])],
+    vec![adjust(SEGMENT, "idx", &[0], &[1])],
     index_actions(&[0]),
     true
 )]
 #[case::a_widening_onto_another_fragment(
-    vec![adjust(SEGMENT, "idx", &[0], &[])],
+    vec![adjust(SEGMENT, "idx", &[0], &[1])],
     index_actions(&[1]),
     false
 )]
 #[case::a_widening_of_another_index(
-    vec![adjust(SEGMENT, "other", &[0], &[])],
+    vec![adjust(SEGMENT, "other", &[0], &[1])],
     index_actions(&[0]),
     false
 )]
@@ -2143,7 +2173,7 @@ fn widening(fields: &[i32], covering_fields: &[i32], fragment: u64) -> Action {
             uuid: SEGMENT,
             name: "idx".into(),
             add_fragments: vec![Ref::Committed(fragment)],
-            remove_fragments: vec![],
+            remove_fragments: vec![1],
             fields: fields.iter().copied().map(FieldRef::Committed).collect(),
             covering_fields: covering_fields
                 .iter()

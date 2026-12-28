@@ -12,7 +12,7 @@
 //!   - **Path 2 (cached transposed slab)**: when the live cache capacity and max entry weight
 //!     admit the actual validated payload + handle reserve, streams `<= 8 MiB` batches into one
 //!     contiguous `[num_blocks][num_zones * 32]` transposed slab cached via `WeakLanceCache`
-//!     with lifetime-safe `Weak<ObjectStore>` ABA guards and graceful cross-batch fallback to
+//!     with lifetime-safe `Weak<Storage>` ABA guards and graceful cross-batch fallback to
 //!     row-major `Vec<BloomFilterStatistics>` for heterogeneous legacy files.
 
 use std::borrow::Cow;
@@ -27,7 +27,7 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLa
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_select::RowAddrTreeMap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -68,11 +68,11 @@ static NEXT_CUSTOM_STORE_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum BloomCacheScope {
-    /// Deterministic binding identity for `LanceIndexStore`, paired with a `Weak<ObjectStore>`
-    /// guard stored inside every cached value so the `ArcInner<ObjectStore>` address cannot be
+    /// Deterministic binding identity for `LanceIndexStore`, paired with a `Weak<Storage>`
+    /// guard stored inside every cached value so the `ArcInner<Storage>` address cannot be
     /// reused by the allocator while the cached entry remains resident (ABA-free).
     LanceStore {
-        object_store_ptr: usize,
+        storage_ptr: usize,
         index_dir: String,
     },
     /// Fallback unique scope for custom non-`LanceIndexStore` `dyn IndexStore` implementations.
@@ -82,10 +82,10 @@ enum BloomCacheScope {
 impl BloomCacheScope {
     fn from_store(store: &dyn IndexStore) -> (Self, StoreGuard) {
         if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
-            let (object_store_ptr, weak_os, index_dir) = lance_store.cache_binding_identity();
+            let (storage_ptr, weak_os, index_dir) = lance_store.cache_binding_identity();
             (
                 Self::LanceStore {
-                    object_store_ptr,
+                    storage_ptr,
                     index_dir,
                 },
                 StoreGuard(Some(weak_os)),
@@ -99,9 +99,9 @@ impl BloomCacheScope {
     fn key_string(&self, suffix: &str) -> String {
         match self {
             Self::LanceStore {
-                object_store_ptr,
+                storage_ptr,
                 index_dir,
-            } => format!("bf0_{object_store_ptr:x}_{index_dir}_{suffix}"),
+            } => format!("bf0_{storage_ptr:x}_{index_dir}_{suffix}"),
             Self::CustomInstance(id) => format!("bf0_inst_{id}_{suffix}"),
         }
     }
@@ -109,11 +109,11 @@ impl BloomCacheScope {
     fn write_to_builder(&self, builder: &mut KeyBuilder) {
         match self {
             Self::LanceStore {
-                object_store_ptr,
+                storage_ptr,
                 index_dir,
             } => {
                 builder.write_u8(1);
-                builder.write_u64(*object_store_ptr as u64);
+                builder.write_u64(*storage_ptr as u64);
                 builder.write_str(index_dir);
             }
             Self::CustomInstance(id) => {
@@ -133,11 +133,11 @@ impl BloomCacheScope {
 
 /// Non-owning allocation guard stored inside every independently cached BloomFilter value.
 ///
-/// Holding `Weak<ObjectStore>` does NOT retain OS/network resources after `ObjectStore` drops,
-/// yet Rust's `Arc` guarantees `ArcInner<ObjectStore>` is not deallocated while any `Weak` lives,
+/// Holding `Weak<Storage>` does NOT retain OS/network resources after `Storage` drops,
+/// yet Rust's `Arc` guarantees `ArcInner<Storage>` is not deallocated while any `Weak` lives,
 /// preventing allocator address reuse (ABA) across sequential store turnover on a shared cache.
 #[derive(Clone, Default)]
-struct StoreGuard(Option<Weak<ObjectStore>>);
+struct StoreGuard(Option<Weak<Storage>>);
 
 impl std::fmt::Debug for StoreGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -150,15 +150,9 @@ impl std::fmt::Debug for StoreGuard {
 impl StoreGuard {
     fn matches(&self, current: &Self) -> bool {
         match (&self.0, &current.0) {
-            (Some(cached), Some(cur)) => {
-                let Some(a) = cached.upgrade() else {
-                    return false;
-                };
-                let Some(b) = cur.upgrade() else {
-                    return false;
-                };
-                Arc::ptr_eq(&a, &b)
-            }
+            // Both sides reserve their allocation, so equal pointers name the
+            // same store even after it was dropped.
+            (Some(cached), Some(cur)) => cached.ptr_eq(cur),
             (None, None) => true,
             _ => false,
         }
@@ -452,10 +446,16 @@ impl LazyBloomFilterData {
         self.num_zones
     }
 
+    pub(super) fn io_parallelism(&self) -> usize {
+        self.store.io_parallelism()
+    }
+
+    /// Read through `store` from now on. The scope and guard stay those of the
+    /// store that loaded the index: they identify the cached filters, which
+    /// every request for this index shares.
     pub(super) fn rebind(&self, store: Arc<dyn IndexStore>, cache: Option<&LanceCache>) -> Self {
-        let (scope, store_guard) = BloomCacheScope::from_store(store.as_ref());
         let (weak_cache, admission) = match cache {
-            Some(c) if self.weak_cache.shares_backend_with(c) && scope == self.scope => {
+            Some(c) if self.weak_cache.shares_backend_with(c) => {
                 (WeakLanceCache::from(c), self.admission.clone())
             }
             Some(c) => (WeakLanceCache::from(c), Arc::new(AdmissionState::new(c))),
@@ -464,8 +464,8 @@ impl LazyBloomFilterData {
         Self {
             store,
             weak_cache,
-            scope,
-            store_guard,
+            scope: self.scope.clone(),
+            store_guard: self.store_guard.clone(),
             admission,
             null_bitmap_buf_idx: self.null_bitmap_buf_idx,
             num_zones: self.num_zones,
@@ -585,7 +585,7 @@ impl LazyBloomFilterData {
 
         let (entry, cache_hit) = if self.weak_cache.is_enabled() {
             // If an obsolete entry with a mismatched guard sat at this key (cannot happen while
-            // Weak<ObjectStore> reserves the address, checked defensively), overwrite via direct load.
+            // Weak<Storage> reserves the address, checked defensively), overwrite via direct load.
             let res = self
                 .weak_cache
                 .get_or_insert_with_key_hit(key.clone(), loader)

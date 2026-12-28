@@ -14,6 +14,7 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import copy
 import pickle
 import posixpath
 import shutil
@@ -34,6 +35,7 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    AlterTableAlterColumnsRequest,
     AlterTransactionRequest,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
@@ -100,7 +102,7 @@ from lance_namespace.errors import (
     TableNotFoundError,
     ThrottlingError,
 )
-from lance_namespace_urllib3_client import VersionRange
+from lance_namespace_urllib3_client import AlterColumnsEntry, VersionRange
 
 
 class CustomNamespace(LanceNamespace):
@@ -730,6 +732,35 @@ class _RaisingNamespace(LanceNamespace):
         raise self._exc
 
 
+def test_alter_columns_data_type(tmp_path):
+    """The type of a column is a JSON Arrow type object, as in a table schema."""
+    client = connect("dir", {"root": str(tmp_path)})
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int32()),
+            "vector": pa.array([[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32())),
+        }
+    )
+    client.create_table(CreateTableRequest(id=["t"]), table_to_ipc_bytes(data))
+
+    item = {"name": "item", "nullable": True, "type": {"type": "float32"}}
+    vector_type = {"type": "fixed_size_list", "length": 2, "fields": [item]}
+    client.alter_table_alter_columns(
+        AlterTableAlterColumnsRequest(
+            id=["t"],
+            alterations=[
+                AlterColumnsEntry(path="id", data_type={"type": "int64"}),
+                AlterColumnsEntry(path="vector", data_type=vector_type),
+            ],
+        )
+    )
+
+    actual = lance.dataset(namespace_client=client, table_id=["t"]).to_table()
+    assert actual.schema.field("id").type == pa.int64()
+    assert actual.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert actual.to_pylist() == data.to_pylist()
+
+
 class TestPythonNamespaceErrorMapping:
     """The Rust adapter must trust the `code` attribute only on the
     lance_namespace exception hierarchy."""
@@ -1227,6 +1258,81 @@ def test_external_manifest_store_invokes_namespace_apis(use_custom):
         ), "describe_table_version should be called once when opening version 1"
 
 
+@pytest.mark.parametrize("access", ["fields", "mapping"])
+def test_managed_namespace_reads_version_requests(tmp_path, access):
+    """A catalog can read version requests by field, as typed, or by key."""
+
+    class Catalog(CustomNamespace):
+        detached = []
+
+        def list_table_versions(self, request):
+            assert request["id"] == request.get("id") == ["t"]
+            for copied in (
+                copy.copy(request),
+                copy.deepcopy(request),
+                pickle.loads(pickle.dumps(request)),
+            ):
+                assert copied == request
+                assert copied.id == ["t"]
+            if access == "fields":
+                assert request.id == ["t"]
+                request = ListTableVersionsRequest(
+                    id=request.id,
+                    branch=request.branch,
+                    page_token=request.page_token,
+                    limit=request.limit,
+                    descending=request.descending,
+                )
+            response = super().list_table_versions(request)
+            # A catalog may list detached versions too.
+            response.versions = [*self.detached, *response.versions]
+            return response
+
+        def create_table_version(self, request):
+            if access == "fields":
+                request = CreateTableVersionRequest(
+                    id=request.id,
+                    version=request.version,
+                    branch=request.branch,
+                    manifest_path=request.manifest_path,
+                    manifest_size=request.manifest_size,
+                    e_tag=request.e_tag,
+                    naming_scheme=request.naming_scheme,
+                )
+            else:
+                request = dict(request)
+            response = super().create_table_version(request)
+            if response.version.version >= 2**63:
+                self.detached.append(response.version)
+            return response
+
+    client = Catalog(
+        lance.namespace.DirectoryNamespace(
+            root=str(tmp_path), table_version_tracking_enabled="true"
+        )
+    )
+    table = {"namespace_client": client, "table_id": ["t"]}
+    lance.write_dataset(pa.table({"a": [1]}), **table)
+    dataset = lance.write_dataset(pa.table({"a": [2]}), mode="append", **table)
+
+    fragments = lance.fragment.write_fragments(pa.table({"a": [3]}), dataset)
+    detached = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+        detached=True,
+    )
+    assert [record.version for record in client.detached] == [detached.version]
+    described = client.describe_table_version(
+        DescribeTableVersionRequest(id=["t"], version=detached.version)
+    )
+    assert described.version.version == detached.version
+
+    latest = lance.dataset(**table)
+    assert latest.version == 2
+    assert latest.to_table()["a"].to_pylist() == [1, 2]
+
+
 @pytest.fixture
 def managed_tag_history(tmp_path):
     namespace = CustomNamespace(
@@ -1449,6 +1555,30 @@ def test_managed_tag_retention_rebound_table(
     fresh = lance.dataset(**table)
     assert fresh.cleanup_old_versions(versions=[1]).old_versions == 0
     assert fresh.to_table()["id"].to_pylist() == [99]
+
+
+def test_managed_asof_current_branch(managed_tag_history, monkeypatch):
+    namespace, _, main = managed_tag_history
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [5]}), dev, mode="append")
+    requests = []
+
+    def list_versions(request):
+        requests.append(("list", request.model_dump().get("branch")))
+        return namespace._inner.list_table_versions(request)
+
+    def describe_version(request):
+        requests.append(("describe", request.model_dump().get("branch")))
+        return namespace._inner.describe_table_version(request)
+
+    monkeypatch.setattr(namespace, "list_table_versions", list_versions)
+    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+    snapshot = dev.checkout_asof(dev.get_version()["timestamp"])
+    assert snapshot.version == 4
+    assert snapshot.uri == dev.uri
+    assert snapshot.to_table()["id"].to_pylist() == [4]
+    assert ("list", "dev") in requests
+    assert ("describe", "dev") in requests
 
 
 def test_versions_before_managed_history(managed_tag_history, monkeypatch):

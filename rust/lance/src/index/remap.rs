@@ -30,7 +30,6 @@ use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::local_fragment_aliases::prepend_fragment_aliases;
 use crate::index::scalar::{
     IndexDetails, TrainingScanOptions, fetch_index_details, load_training_data,
@@ -144,6 +143,7 @@ pub(crate) async fn remap_index_with_budget(
     owned_fragments: Option<&RoaringBitmap>,
     shared_budget: Option<Arc<SharedDecodedBudget>>,
 ) -> Result<RemapResult> {
+    lance_index::resources::admission::check_unscoped_index_build("index remap")?;
     // A remap is maintenance: a segment the tagged reader excludes from the
     // listing is still reachable here (its caller decided whether to touch
     // it), so the metadata comes from the maintenance lookup.
@@ -273,11 +273,18 @@ pub(crate) async fn remap_index_with_budget(
             files,
         )
     } else {
-        let generic = match dataset
-            .open_generic_index(&field_path, index_id, &NoOpMetricsCollector)
-            .await
+        // Open once without admitting scalar partitions or dictionaries into
+        // foreground query caches, avoiding redundant double opens and keeping
+        // multi-segment remap bounded in memory.
+        let scalar_index = match super::scalar::open_scalar_index_without_cache_admission(
+            dataset,
+            &field_path,
+            matched,
+            &NoOpMetricsCollector,
+        )
+        .await
         {
-            Ok(g) => g,
+            Ok(index) => index,
             Err(e @ Error::NotSupported { .. }) => {
                 log::warn!(
                     "Cannot open index '{}' on '{}': {}, so it is not remapped. Rebuild the index.",
@@ -290,13 +297,10 @@ pub(crate) async fn remap_index_with_budget(
             Err(e) => return Err(e),
         };
 
-        match generic.index_type() {
+        match scalar_index.index_type() {
             it if it.is_scalar() => {
                 let new_store = LanceIndexStore::from_dataset_for_new(dataset, &new_id)?;
 
-                let scalar_index = dataset
-                    .open_scalar_index(&field_path, index_id, &NoOpMetricsCollector)
-                    .await?;
                 // Keep the deprecated instance-level check for external indexes
                 // written before ScalarIndexPlugin::can_remap existed. The plugin
                 // capability below covers built-ins and new implementations.
@@ -415,7 +419,7 @@ pub(crate) async fn remap_index_with_budget(
             _ => {
                 return Err(Error::index(format!(
                     "Index type {} is not supported",
-                    generic.index_type()
+                    scalar_index.index_type()
                 )));
             }
         }

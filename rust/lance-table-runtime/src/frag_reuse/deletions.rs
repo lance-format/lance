@@ -21,7 +21,7 @@ use crate::paths::FRAG_REUSE_DIR;
 use lance_core::utils::address::RowAddress;
 
 fn deletion_io_concurrency(dataset: &Table) -> usize {
-    dataset.state.object_store.io_parallelism()
+    dataset.state.storage.io_parallelism()
 }
 
 /// The source fragment's deleted row count as the manifest sees it right
@@ -258,7 +258,7 @@ async fn validate_folded_deletions_with_concurrency(
                     .extract_path(dataset.state.session.store_registry())?,
             };
             let directory = base.join(FRAG_REUSE_DIR).join(reference.map_id.as_str());
-            let store = dataset.object_store(reference.base_id).await?;
+            let store = dataset.storage(reference.base_id).await?;
             let metadata_cache = dataset.state.metadata_cache.file_metadata_cache(&directory);
             Arc::new(StablePartitionMapping::try_from_file(
                 store,
@@ -493,18 +493,17 @@ mod tests {
     use lance_core::datatypes::Schema;
     use lance_core::utils::deletion::DeletionVector;
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::{ObjectStore, WrappingObjectStore};
+    use lance_io::storage::Storage;
+    use lance_io::storage::{
+        BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
+        ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult, StorageBackend,
+    };
     use lance_table::format::pb::fragment_reuse_index_details as pb_fri;
     use lance_table::format::{
         DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest,
     };
     use lance_table::io::deletion::write_deletion_file;
-    use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-        RenameOptions,
-    };
 
     use super::*;
     use crate::TableBuilder;
@@ -580,7 +579,7 @@ mod tests {
 
     #[derive(Debug)]
     struct DelayedStore {
-        inner: Arc<dyn OSObjectStore>,
+        inner: Arc<dyn StorageBackend>,
         tracker: Arc<ConcurrencyTracker>,
         delay: Duration,
     }
@@ -592,13 +591,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl OSObjectStore for DelayedStore {
+    impl StorageBackend for DelayedStore {
         async fn put_opts(
             &self,
             location: &Path,
             payload: PutPayload,
             opts: PutOptions,
-        ) -> object_store::Result<PutResult> {
+        ) -> OSResult<PutResult> {
             self.inner.put_opts(location, payload, opts).await
         }
 
@@ -606,31 +605,34 @@ mod tests {
             &self,
             location: &Path,
             opts: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        ) -> OSResult<Box<dyn MultipartUpload>> {
             self.inner.put_multipart_opts(location, opts).await
         }
 
-        async fn get_opts(
-            &self,
-            location: &Path,
-            options: GetOptions,
-        ) -> object_store::Result<GetResult> {
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
             let _guard = self.tracker.enter(location);
             tokio::time::sleep(self.delay).await;
             self.inner.get_opts(location, options).await
         }
 
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> OSResult<Vec<bytes::Bytes>> {
+            let _guard = self.tracker.enter(location);
+            tokio::time::sleep(self.delay).await;
+            self.inner.get_ranges(location, ranges).await
+        }
+
         fn delete_stream(
             &self,
-            locations: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
+            locations: BoxStream<'static, OSResult<Path>>,
+        ) -> BoxStream<'static, OSResult<Path>> {
             self.inner.delete_stream(locations)
         }
 
-        fn list(
-            &self,
-            prefix: Option<&Path>,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
             self.inner.list(prefix)
         }
 
@@ -638,23 +640,23 @@ mod tests {
             &self,
             prefix: Option<&Path>,
             offset: &Path,
-        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
             self.inner.list_with_offset(prefix, offset)
         }
 
-        async fn list_with_delimiter(
+        async fn list_paginated(
             &self,
-            prefix: Option<&Path>,
-        ) -> object_store::Result<ListResult> {
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy_opts(
-            &self,
-            from: &Path,
-            to: &Path,
-            options: CopyOptions,
-        ) -> object_store::Result<()> {
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
             self.inner.copy_opts(from, to, options).await
         }
 
@@ -663,7 +665,7 @@ mod tests {
             from: &Path,
             to: &Path,
             options: RenameOptions,
-        ) -> object_store::Result<()> {
+        ) -> OSResult<()> {
             self.inner.rename_opts(from, to, options).await
         }
     }
@@ -674,25 +676,17 @@ mod tests {
         delay: Duration,
     }
 
-    impl WrappingObjectStore for DelayedWrapper {
+    impl BackendWrapper for DelayedWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn OSObjectStore>,
-        ) -> Arc<dyn OSObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             Arc::new(DelayedStore {
                 inner: original,
                 tracker: self.tracker.clone(),
                 delay: self.delay,
             })
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
         }
     }
 
@@ -726,7 +720,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let base = Path::from_absolute_path(dir.path()).unwrap();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let version = ConcreteFileVersion::V2_1;
 
         let values: Vec<i32> = (0..rows_per_frag as i32).collect();
@@ -768,10 +762,10 @@ mod tests {
             .load()
             .await
             .unwrap()
-            .with_object_store_wrappers([Arc::new(DelayedWrapper {
+            .with_backend_wrappers([Arc::new(DelayedWrapper {
                 tracker: tracker.clone(),
                 delay: Duration::from_millis(25),
-            }) as Arc<dyn WrappingObjectStore>]);
+            }) as Arc<dyn BackendWrapper>]);
         tracker.reset();
         (dir, table, fragments, tracker)
     }
