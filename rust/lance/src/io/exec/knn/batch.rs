@@ -24,7 +24,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_datafusion::utils::ExecutionPlanMetricsSetExt;
 use lance_index::prefilter::PreFilter;
-use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
+use lance_index::scalar::minhash_lsh::MinHashHit;
 use lance_index::vector::Query;
 use lance_table::format::IndexMetadata;
 
@@ -86,9 +86,10 @@ pub fn new_knn_batch_exec(
 /// and emits each group's completed top-k rows as they become available.
 ///
 /// Probing follows the single-query adaptive rules (initial budget from
-/// `AutoProbePolicy`, then late search up to `maximum_nprobes` for queries that
-/// found fewer than `k` rows) while sharing partition loads across queries; see
-/// the `batch_probe` module. With fixed nprobes the late search never runs.
+/// `AutoProbePolicy`, then late search up to `maximum_nprobes` for queries whose
+/// nearest partitions hold fewer than `k` rows) while sharing partition loads
+/// across queries; see the `batch_probe` module. With fixed nprobes the late
+/// search never runs.
 #[derive(Clone, Debug)]
 pub struct ANNIvfBatchExec {
     dataset: Arc<Dataset>,
@@ -436,8 +437,14 @@ impl ExecutionPlan for ANNIvfBatchExec {
             let dim = query.key.len() / query_count;
             // Each max-heap retains only the best k candidates across deltas.
             let mut candidates = (0..query_count)
-                .map(|_| TopHits::new(query.k))
+                .map(|_| batch_probe::QueryCandidates::new(query.k))
                 .collect::<Vec<_>>();
+            // Only `k` can end a query's search until the prefilter is ready.
+            let unfiltered_budget = LateSearchBudget {
+                k: query.k,
+                prefilter_rows: None,
+                has_distance_range: false,
+            };
             let mut first_contract = None;
             let mut deltas = Vec::with_capacity(indices.len());
             let open_concurrency = vector_open_concurrency(&ds, &indices).await?;
@@ -514,7 +521,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     )
                     .await?;
                     for (query_index, batch) in per_query.iter().enumerate() {
-                        batch_probe::append_candidates(batch, &mut candidates[query_index])?;
+                        let position = delta.plans[query_index].early_position();
+                        candidates[query_index].append(batch, position)?;
                     }
                     // As in the single-query path, a delta whose own prefilter selects
                     // nothing is counted once and kept out of late search.
@@ -523,7 +531,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         metrics.segments_skipped.add(1);
                         continue;
                     }
-                    if delta.retain_late_work(&candidates, query.k, query.k) {
+                    if delta.retain_late_work(&candidates, &unfiltered_budget) {
                         deltas.push(delta);
                     }
                 }
@@ -532,8 +540,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
             // retained for, and once the prefilter is ready a query that already
             // holds every row it can match needs no ranking either.
             pre_filter.wait_for_ready().await?;
-            let budget = LateSearchBudget::new(&pre_filter.mask(), query.k).stop_at();
-            deltas.retain_mut(|delta| delta.retain_late_work(&candidates, query.k, budget));
+            let budget = LateSearchBudget::new(&pre_filter.mask(), query.k);
+            deltas.retain_mut(|delta| delta.retain_late_work(&candidates, &budget));
             batch_probe::late_search(
                 &deltas,
                 dim,
@@ -549,12 +557,15 @@ impl ExecutionPlan for ANNIvfBatchExec {
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.
-            let capacity = candidates.iter().map(|hits| query.k - hits.missing()).sum();
+            let capacity = candidates
+                .iter()
+                .map(|query_candidates| query.k - query_candidates.hits.missing())
+                .sum();
             let mut query_index_builder = Int32Builder::with_capacity(capacity);
             let mut distance_builder = Float32Builder::with_capacity(capacity);
             let mut row_id_builder = UInt64Builder::with_capacity(capacity);
-            for (query_index, hits) in candidates.into_iter().enumerate() {
-                for MinHashHit { distance, row_id } in hits.into_sorted() {
+            for (query_index, query_candidates) in candidates.into_iter().enumerate() {
+                for MinHashHit { distance, row_id } in query_candidates.hits.into_sorted() {
                     query_index_builder.append_value(query_index as i32);
                     distance_builder.append_value(distance.0);
                     row_id_builder.append_value(row_id);

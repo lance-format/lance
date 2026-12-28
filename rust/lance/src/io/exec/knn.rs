@@ -117,6 +117,9 @@ mod direct_take_tests;
 #[cfg(test)]
 mod empty_prefilter_tests;
 mod flat;
+mod found_rows;
+#[cfg(test)]
+mod late_search_tests;
 mod refine;
 mod topk;
 pub use topk::AnnTopK;
@@ -128,6 +131,7 @@ pub use flat::{KNNVectorDistanceExec, KnnBatchParams};
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
+use found_rows::{FoundRows, ProbePosition};
 
 pub const QUERY_INDEX_COL: &str = "query_index";
 
@@ -753,9 +757,9 @@ impl ExecutionPlan for ANNIvfPartitionExec {
 /// results exist.  If the number is smaller than K then those additional results will be fetched directly
 /// and given maximum distance.
 ///
-/// If the number of results is larger then additional partitions will be searched in batches of
-/// `cpu_parallelism` until min(K, num_filtered_results) are found or `maximum_nprobes` partitions
-/// have been searched.
+/// If the number of results is larger then each segment will search additional partitions, nearest first
+/// and in batches of `cpu_parallelism`, until the partitions before its next one, of whichever segment,
+/// hold K results, all filtered results are found or `maximum_nprobes` partitions have been searched.
 ///
 /// For a task pool with a finite or unknown limit, this operator reserves IVF
 /// payload bytes per partition before preparing it. All segments of one search
@@ -968,7 +972,7 @@ struct ANNIvfEarlySearchResults {
     /// row's id, so its hits have to be counted by distinct row: `k` hits can be
     /// far fewer than `k` rows. `None` when each row has a single entry.
     distinct_rows: Option<Mutex<HashSet<u64>>>,
-    num_results_found: AtomicUsize,
+    found: Mutex<FoundRows>,
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
     took_no_rows_shortcut: AtomicBool,
@@ -983,7 +987,7 @@ impl ANNIvfEarlySearchResults {
             // k can exceed the number of indexed rows. Allocate as results arrive.
             initial_ids: Mutex::new(Vec::new()),
             distinct_rows: None,
-            num_results_found: AtomicUsize::new(0),
+            found: Mutex::new(FoundRows::new(k)),
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
             took_no_rows_shortcut: AtomicBool::new(false),
@@ -1014,27 +1018,39 @@ impl ANNIvfEarlySearchResults {
             .map(|(_, row_id)| *row_id)
     }
 
-    fn record_batch(&self, batch: &RecordBatch) {
+    /// Record the hits of a segment's initial search.
+    ///
+    /// A shared heap returns the hits of all initial partitions together, so they
+    /// all count at `farthest`, the position of the last of these partitions.
+    fn record_initial_batch(&self, batch: &RecordBatch, farthest: ProbePosition) {
         let mut initial_ids = self.initial_ids.lock().unwrap();
+        let mut num_rows = 0;
+        let mut record = |id| {
+            num_rows += 1;
+            if initial_ids.len() < self.k {
+                initial_ids.push(id);
+            }
+        };
         if let Some(distinct_rows) = &self.distinct_rows {
             let mut distinct_rows = distinct_rows.lock().unwrap();
-            for id in self.found_ids(batch) {
-                if initial_ids.len() == self.k {
-                    break;
-                }
-                if distinct_rows.insert(id) {
-                    initial_ids.push(id);
-                }
-            }
-            return;
+            self.found_ids(batch)
+                .filter(|&id| distinct_rows.insert(id))
+                .for_each(&mut record);
+        } else {
+            self.found_ids(batch).for_each(&mut record);
         }
-        let ids_to_record = self.k - initial_ids.len();
-        initial_ids.extend(self.found_ids(batch).take(ids_to_record));
+        self.found.lock().unwrap().add(farthest, num_rows);
     }
 
-    /// Count the hits of a late partition search, restricted to the rows
-    /// `seg_mask` selects when the batch still holds rows of other segments.
-    fn record_late_batch(&self, batch: &RecordBatch, seg_mask: Option<&RowAddrMask>) {
+    /// Count the hits of a late search of the partition at `position`, restricted
+    /// to the rows `seg_mask` selects when the batch still holds rows of other
+    /// segments.
+    fn record_late_batch(
+        &self,
+        batch: &RecordBatch,
+        seg_mask: Option<&RowAddrMask>,
+        position: ProbePosition,
+    ) {
         let selected = self
             .found_ids(batch)
             .filter(|&id| seg_mask.is_none_or(|mask| mask.selected(id)));
@@ -1044,22 +1060,18 @@ impl ANNIvfEarlySearchResults {
         } else {
             selected.count()
         };
-        self.num_results_found
-            .fetch_add(num_rows, Ordering::Relaxed);
+        self.found.lock().unwrap().add(position, num_rows);
     }
 
+    /// Wait until every delta finished its initial search and return how many
+    /// rows they found, at most `k`.
     async fn wait_for_minimum_to_finish(&self) -> usize {
         if self.deltas_remaining.fetch_sub(1, Ordering::Relaxed) == 1 {
-            {
-                let new_num_results_found = self.initial_ids.lock().unwrap().len();
-                self.num_results_found
-                    .store(new_num_results_found, Ordering::Relaxed);
-            }
             self.all_deltas_done.notify_waiters();
         } else {
             self.all_deltas_done.notified().await;
         }
-        self.num_results_found.load(Ordering::Relaxed)
+        self.initial_ids.lock().unwrap().len()
     }
 }
 
@@ -1155,8 +1167,9 @@ impl UnseenRowSource {
 
 /// When late search stops for one query, given how many rows the prefilter allows.
 ///
-/// Shared by the single-query and batch paths so both stop at the same row count
+/// Shared by the single-query and batch paths so both stop under the same rule
 /// and take the fewer-than-k shortcut under the same condition.
+#[derive(Clone, Copy)]
 struct LateSearchBudget {
     k: usize,
     /// Upper bound on the rows the prefilter allows, when the mask knows it.
@@ -1185,6 +1198,15 @@ impl LateSearchBudget {
     /// prefilter allows fewer.
     fn stop_at(&self) -> usize {
         self.prefilter_rows.unwrap_or(usize::MAX).min(self.k)
+    }
+
+    /// Whether a segment whose next partition is at `next` can stop: the
+    /// partitions before it, of whichever segment, hold `k` of the `found` rows,
+    /// or every row the prefilter allows was found.
+    fn is_met(&self, found: &FoundRows, next: ProbePosition) -> bool {
+        self.prefilter_rows
+            .is_some_and(|rows| rows <= found.num_rows())
+            || found.has_k_before(next)
     }
 
     /// An unbounded query can fit the entire mask, but probing hasn't found
@@ -1401,8 +1423,18 @@ fn segment_owns_rows(seg_mask: Option<&RowAddrMask>) -> bool {
 
 struct LatePartitionSearchControl {
     state: Arc<ANNIvfEarlySearchResults>,
-    max_results: usize,
+    budget: LateSearchBudget,
     seg_mask: Option<Arc<RowAddrMask>>,
+    q_c_dists: Arc<Float32Array>,
+    /// Rank of the partition to search next. The search visits the partitions in
+    /// rank order and records one batch for each.
+    next_rank: AtomicUsize,
+}
+
+impl LatePartitionSearchControl {
+    fn next_position(&self) -> ProbePosition {
+        ProbePosition::new(&self.q_c_dists, self.next_rank.load(Ordering::Relaxed))
+    }
 }
 
 /// A query prefilter restricted to the fragments owned by one physical index segment.
@@ -1825,7 +1857,8 @@ impl SegmentFilter {
 
 impl PartitionSearchControl for LatePartitionSearchControl {
     fn should_stop(&self) -> bool {
-        self.state.num_results_found.load(Ordering::Relaxed) >= self.max_results
+        self.budget
+            .is_met(&self.state.found.lock().unwrap(), self.next_position())
     }
 
     fn record_batch(&self, batch: &RecordBatch) {
@@ -1833,7 +1866,8 @@ impl PartitionSearchControl for LatePartitionSearchControl {
         // segment restriction afterwards, so only the rows that survive it may count
         // towards the shared budget.
         self.state
-            .record_late_batch(batch, self.seg_mask.as_deref());
+            .record_late_batch(batch, self.seg_mask.as_deref(), self.next_position());
+        self.next_rank.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -2645,7 +2679,7 @@ impl ANNIvfSubIndexExec {
         stream: stream::BoxStream<'static, DataFusionResult<RecordBatch>>,
         metrics: Arc<AnnIndexMetrics>,
         state: Arc<ANNIvfEarlySearchResults>,
-        record_initial: bool,
+        record_initial_at: Option<ProbePosition>,
         record_partition_per_batch: bool,
         mut initial_partitions_searched: Option<(
             usize,
@@ -2671,8 +2705,8 @@ impl ANNIvfSubIndexExec {
                     metrics.partitions_searched.add(1);
                 }
                 metrics.baseline_metrics.record_output(batch.num_rows());
-                if record_initial {
-                    state.record_batch(&batch);
+                if let Some(farthest) = record_initial_at {
+                    state.record_initial_batch(&batch, farthest);
                 }
                 Ok(batch)
             })
@@ -2761,8 +2795,9 @@ impl ANNIvfSubIndexExec {
                 return futures::stream::empty().boxed();
             }
 
-            if found_so_far >= query.k {
-                // We found enough results, no need for late search
+            let next = ProbePosition::new(&q_c_dists, min_nprobes);
+            if state.found.lock().unwrap().has_k_before(next) {
+                // We found enough results in nearer partitions, no need for late search
                 return futures::stream::empty().boxed();
             }
 
@@ -2872,10 +2907,8 @@ impl ANNIvfSubIndexExec {
                 }
             }
 
-            // Stop searching if we have k results or we've found all the results
-            // that could possible match the prefilter
-            let max_results = budget.stop_at();
-
+            // Stop searching if the partitions before the next one hold k results or
+            // we've found all the results that could possible match the prefilter
             let state_clone = state.clone();
 
             let query_parallelism =
@@ -2890,14 +2923,16 @@ impl ANNIvfSubIndexExec {
                         index.search_partitions(
                             query,
                             partitions,
-                            q_c_dists,
+                            q_c_dists.clone(),
                             min_nprobes,
                             max_nprobes,
                             prefilter,
                             Some(Arc::new(LatePartitionSearchControl {
                                 state: state.clone(),
-                                max_results,
+                                budget,
                                 seg_mask: seg_mask.clone(),
+                                q_c_dists,
+                                next_rank: AtomicUsize::new(min_nprobes),
                             })),
                             index_metrics,
                         ),
@@ -2911,7 +2946,7 @@ impl ANNIvfSubIndexExec {
                             stream.boxed(),
                             metrics,
                             state,
-                            false,
+                            None,
                             true,
                             None,
                             seg_mask,
@@ -2923,9 +2958,11 @@ impl ANNIvfSubIndexExec {
             }
 
             let shared_candidate_prefilter = wrap_candidate_prefilter(&prefilter, &seg_mask);
-            let probes = futures::stream::iter(min_nprobes..max_nprobes).take_while(move |_| {
-                let found_so_far = state_clone.num_results_found.load(Ordering::Relaxed);
-                std::future::ready(found_so_far < max_results)
+            let probe_dists = q_c_dists.clone();
+            let probes = futures::stream::iter(min_nprobes..max_nprobes).take_while(move |&idx| {
+                let next = ProbePosition::new(&probe_dists, idx);
+                let is_met = budget.is_met(&state_clone.found.lock().unwrap(), next);
+                std::future::ready(!is_met)
             });
             search_admitted_partitions(
                 probes,
@@ -2945,6 +2982,7 @@ impl ANNIvfSubIndexExec {
                     let quantized_refine_factor = quantized_refine_factor;
                     let result_cache = result_cache.clone();
                     let rq_query_context = rq_query_context.clone();
+                    let position = ProbePosition::new(&q_c_dists, idx);
                     async move {
                         metrics.partitions_searched.add(1);
                         let batch = Self::search_partition_with_rq_context(
@@ -2960,7 +2998,7 @@ impl ANNIvfSubIndexExec {
                             rq_query_context,
                         )
                         .await?;
-                        state.record_late_batch(&batch, None);
+                        state.record_late_batch(&batch, None, position);
                         Ok(batch)
                     }
                 },
@@ -3008,6 +3046,7 @@ impl ANNIvfSubIndexExec {
             )
             .await?;
             let additional = query.minimum_nprobes.min(partitions.len()) - searched;
+            let farthest = ProbePosition::farthest(&q_c_dists, query.minimum_nprobes);
             let additional_search = (additional > 0).then(|| {
                 let mut query = query.clone();
                 query.minimum_nprobes = additional;
@@ -3016,6 +3055,7 @@ impl ANNIvfSubIndexExec {
                     query,
                     Arc::new(partitions.slice(searched, additional)),
                     Arc::new(q_c_dists.slice(searched, additional)),
+                    farthest,
                     filter.clone(),
                     metrics.clone(),
                     state.clone(),
@@ -3061,11 +3101,13 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+        let farthest = ProbePosition::farthest(&q_c_dists, query.minimum_nprobes);
         Self::initial_search_with_rq_context(
             index,
             query,
             partitions,
             q_c_dists,
+            farthest,
             SegmentFilter {
                 prefilter,
                 result_mask: seg_mask,
@@ -3080,12 +3122,14 @@ impl ANNIvfSubIndexExec {
         )
     }
 
+    /// `farthest` is the position of the last partition this searches.
     #[allow(clippy::too_many_arguments)]
     fn initial_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
         query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
+        farthest: ProbePosition,
         filter: SegmentFilter,
         metrics: Arc<AnnIndexMetrics>,
         state: Arc<ANNIvfEarlySearchResults>,
@@ -3147,7 +3191,7 @@ impl ANNIvfSubIndexExec {
                         stream.boxed(),
                         metrics,
                         state,
-                        true,
+                        Some(farthest),
                         !is_shared_heap,
                         initial_partitions_searched,
                         seg_mask,
@@ -3191,7 +3235,7 @@ impl ANNIvfSubIndexExec {
                             rq_query_context,
                         )
                         .await?;
-                        state.record_batch(&batch);
+                        state.record_initial_batch(&batch, farthest);
                         Ok(batch)
                     }
                 })
@@ -3304,7 +3348,7 @@ impl ANNIvfSubIndexExec {
                                 Ok(QuantizedRefinementResult::from_owned(batch))
                             })
                             .await?;
-                        state.record_batch(&result.0);
+                        state.record_initial_batch(&result.0, farthest);
                         top_k.push_batch(&result.0);
                     }
                 } else {
@@ -3324,7 +3368,7 @@ impl ANNIvfSubIndexExec {
                             candidate_limit,
                             rq_query_context.as_ref(),
                             |batch| {
-                                state.record_batch(&batch);
+                                state.record_initial_batch(&batch, farthest);
                                 top_k.push_batch(&batch);
                             },
                         ),
@@ -3389,7 +3433,7 @@ impl ANNIvfSubIndexExec {
                         rq_query_context,
                     )
                     .await?;
-                    state.record_batch(&batch);
+                    state.record_initial_batch(&batch, farthest);
                     Ok(Some(batch))
                 }
             },
@@ -3892,6 +3936,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                             seg.query.clone(),
                                             seg.part_ids.clone(),
                                             seg.q_c_dists.clone(),
+                                            ProbePosition::farthest(
+                                                &seg.q_c_dists,
+                                                seg.query.minimum_nprobes,
+                                            ),
                                             seg.filter.clone(),
                                             metrics.clone(),
                                             state.clone(),
@@ -3918,13 +3966,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     // declines (preventing single- and multi-segment deadlocks).
                                     let found_so_far = state.initial_ids.lock().unwrap().len();
 
-                                    if found_so_far >= budget.stop_at() {
-                                        return DataFusionResult::Ok(
-                                            stream::iter(wave1_batches.into_iter().map(Ok)).boxed(),
-                                        );
-                                    }
-
-                                    if !budget.has_small_unbounded_remainder(found_so_far) {
+                                    if found_so_far < budget.stop_at()
+                                        && !budget.has_small_unbounded_remainder(found_so_far)
+                                    {
                                         let needed = budget.stop_at().saturating_sub(found_so_far);
                                         let rem_matching = m.saturating_sub(found_so_far).max(1);
                                         let mut exp_cold_probes = 0usize;
@@ -4104,6 +4148,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 query.clone(),
                                 part_ids.clone(),
                                 q_c_dists.clone(),
+                                ProbePosition::farthest(&q_c_dists, query.minimum_nprobes),
                                 filter.clone(),
                                 metrics.clone(),
                                 state.clone(),
@@ -4252,6 +4297,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             query.clone(),
                             part_ids.clone(),
                             q_c_dists.clone(),
+                            ProbePosition::farthest(&q_c_dists, query.minimum_nprobes),
                             filter.clone(),
                             metrics.clone(),
                             state.clone(),
@@ -6568,7 +6614,7 @@ mod tests {
             assert_eq!(query.maximum_nprobes, Some(3));
         }
         let state = Arc::new(ANNIvfEarlySearchResults::new(1, query.k));
-        state.record_batch(
+        state.record_initial_batch(
             &RecordBatch::try_new(
                 KNN_INDEX_SCHEMA.clone(),
                 vec![
@@ -6577,6 +6623,7 @@ mod tests {
                 ],
             )
             .unwrap(),
+            ProbePosition::farthest(&Float32Array::from(vec![0.0]), 1),
         );
 
         let prefilter = empty_prefilter().await;
@@ -6608,7 +6655,7 @@ mod tests {
             *searched_partitions.lock().unwrap(),
             vec![first_late_partition]
         );
-        assert_eq!(state.num_results_found.load(Ordering::Relaxed), 2);
+        assert_eq!(state.found.lock().unwrap().num_rows(), 2);
     }
 
     fn row_ids_of(batches: &[RecordBatch]) -> Vec<u64> {
@@ -6735,7 +6782,7 @@ mod tests {
             "the late search must emit only rows the segment owns"
         );
         assert_eq!(
-            state.num_results_found.load(Ordering::Relaxed),
+            state.found.lock().unwrap().num_rows(),
             4,
             "only rows that survive the segment restriction may be counted"
         );
@@ -6817,18 +6864,21 @@ mod tests {
 
     /// The partitions a selective filter adds are searched even when the first
     /// wave already found `k` rows, since those may not be the nearest matches.
-    /// Late search continues after them, and only while rows are missing.
+    /// Late search continues after them, and only while rows are missing. The rows
+    /// count at the last partition of the wave that found them.
     #[rstest]
-    #[case::first_wave_found_k(1, 19..31)]
-    #[case::first_wave_found_nothing(0, 19..41)]
+    #[case::first_wave_found_k(1, 40, 19..31, 18)]
+    #[case::added_partitions_found_k(0, 25, 19..31, 30)]
+    #[case::first_wave_found_nothing(0, 40, 19..41, 40)]
     #[tokio::test]
     async fn test_filtered_budget_precedes_late_search(
         #[case] rows_found: usize,
+        #[case] partition_with_rows: usize,
         #[case] expected_partitions: std::ops::Range<usize>,
+        #[case] expected_rank: usize,
     ) {
-        // All 64 rows are in partition 40.
         let mut row_ids = vec![vec![]; 64];
-        row_ids[40] = (0..64).collect();
+        row_ids[partition_with_rows] = (0..64).collect();
         let (index, _prepared, searched_partitions, _threads) = prepared_index_multi(row_ids);
         // 2 of 64 rows pass, so k = 1 gets the budget of an unfiltered k = 32. Equal
         // distances select the profile caps: 24 partitions for k = 10 and 38 for
@@ -6840,7 +6890,8 @@ mod tests {
         // The budget of the first wave, which did not wait for the prefilter.
         query.minimum_nprobes = 19;
         let state = Arc::new(ANNIvfEarlySearchResults::new(1, query.k));
-        state.record_batch(
+        let q_c_dists = Arc::new(Float32Array::from(vec![0.1; 64]));
+        state.record_initial_batch(
             &RecordBatch::try_new(
                 KNN_INDEX_SCHEMA.clone(),
                 vec![
@@ -6849,20 +6900,21 @@ mod tests {
                 ],
             )
             .unwrap(),
+            ProbePosition::farthest(&q_c_dists, query.minimum_nprobes),
         );
         ANNIvfSubIndexExec::filtered_search_with_rq_context(
             index,
             Some(64),
             query,
             Arc::new(UInt32Array::from_iter_values(0..64)),
-            Arc::new(Float32Array::from(vec![0.1; 64])),
+            q_c_dists.clone(),
             SegmentFilter {
                 prefilter: prefilter.clone(),
                 result_mask: None,
             },
             prefilter,
             prepared_metrics(),
-            state,
+            state.clone(),
             None,
             None,
             None,
@@ -6875,6 +6927,9 @@ mod tests {
         let mut searched_partitions = searched_partitions.lock().unwrap().clone();
         searched_partitions.sort_unstable();
         assert_eq!(searched_partitions, expected_partitions.collect::<Vec<_>>());
+        let found = state.found.lock().unwrap();
+        assert!(!found.has_k_before(ProbePosition::new(&q_c_dists, expected_rank)));
+        assert!(found.has_k_before(ProbePosition::new(&q_c_dists, expected_rank + 1)));
     }
 
     #[tokio::test]
@@ -8761,6 +8816,7 @@ mod tests {
             query.clone(),
             partitions.clone(),
             q_c_dists.clone(),
+            ProbePosition::farthest(&q_c_dists, 4),
             SegmentFilter {
                 prefilter: empty_filter,
                 result_mask: None,
@@ -8803,11 +8859,13 @@ mod tests {
         let metrics2 = Arc::new(AnnIndexMetrics::new(&metrics_set2, 0));
         let state2 = Arc::new(ANNIvfEarlySearchResults::new(1, query.k));
         let rq_ctx2 = Arc::new(PreparedRqQuantizedQuery::new());
+        let farthest = ProbePosition::farthest(&q_c_dists, 4);
         let batches2: Vec<RecordBatch> = ANNIvfSubIndexExec::initial_search_with_rq_context(
             index,
             query,
             partitions,
             q_c_dists,
+            farthest,
             SegmentFilter {
                 prefilter: non_empty_filter.clone(),
                 result_mask: Some(restriction),
