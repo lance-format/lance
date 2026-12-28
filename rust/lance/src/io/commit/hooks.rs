@@ -24,7 +24,9 @@ use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, validate_stable_row_id_user_indices,
 };
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::provenance::{unverified_coverage_at_commit, validate_srid_fri_staged_coverage};
+use crate::index::provenance::{
+    CoverageWalks, unverified_coverage_at_commit, validate_srid_fri_staged_coverage,
+};
 use crate::index::segment::index_is_usable;
 use crate::index::vector::details::{infer_missing_vector_details, needs_vector_details_inference};
 use crate::index::vector::ivf::validate_committed_vector_segments;
@@ -37,6 +39,9 @@ pub struct LanceCommitHook {
     transaction_read_version: Option<u64>,
     initial_history_lock: Option<InitialHistoryLock>,
     local_built_indices: Vec<IndexMetadata>,
+    /// Every attempt of a commit goes through one hook, so a retry continues
+    /// the coverage walks of the attempt before it.
+    coverage_walks: CoverageWalks,
 }
 
 impl LanceCommitHook {
@@ -47,6 +52,7 @@ impl LanceCommitHook {
             transaction_read_version: None,
             initial_history_lock: None,
             local_built_indices: Vec::new(),
+            coverage_walks: CoverageWalks::default(),
         }
     }
 
@@ -134,6 +140,9 @@ impl CommitIndexHook for LanceCommitHook {
     ) -> Result<()> {
         let dataset = self.dataset(table);
         if let Operation::CreateIndex { new_indices, .. } = operation {
+            // A hook can outlive one commit: keep only the walks of this one.
+            self.coverage_walks
+                .retain(|segment| new_indices.iter().any(|index| index.uuid == segment));
             let registered = if has_frag_reuse_with_stable_row_ids(candidate, indices)
                 && new_indices
                     .iter()
@@ -169,6 +178,7 @@ impl CommitIndexHook for LanceCommitHook {
                     self.read_dataset.as_deref(),
                     rebased_from,
                     &self.local_built_indices,
+                    Some(&self.coverage_walks),
                 )
                 .await?;
                 if !unverified.is_empty() {
@@ -189,6 +199,7 @@ impl CommitIndexHook for LanceCommitHook {
                             Some(read_dataset),
                             None,
                             &self.local_built_indices,
+                            None,
                         )
                         .await?
                         .is_empty()

@@ -7,12 +7,14 @@
 //! that leave its coverage stale withdraw that coverage instead. Every index
 //! that commits is checked by comparing its lookups with a scan.
 
+use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use arrow_array::StructArray;
 use arrow_schema::Fields;
 use futures::future::BoxFuture;
+use lance_index::optimize::OptimizeOptions;
 
 use super::*;
 use crate::dataset::builder::DatasetBuilder;
@@ -251,23 +253,24 @@ fn assert_retryable(result: Result<()>) {
 
 type Hook = BoxFuture<'static, ()>;
 
-/// Runs a hook during the first index commit attempt, so that attempt loses
-/// its race and the commit retries.
+/// Runs the next of `hooks` during each index commit attempt, so that attempt
+/// loses its race and the commit retries. Counts the reads under `_versions/`
+/// each attempt made.
 #[derive(Default)]
-struct BeforeFirstIndexCommit {
-    hook: Mutex<Option<Hook>>,
+struct RacingIndexCommits {
+    hooks: Mutex<VecDeque<Hook>>,
     attempts: AtomicUsize,
+    version_reads: Mutex<Vec<usize>>,
 }
 
-impl std::fmt::Debug for BeforeFirstIndexCommit {
+impl std::fmt::Debug for RacingIndexCommits {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BeforeFirstIndexCommit")
-            .finish_non_exhaustive()
+        f.debug_struct("RacingIndexCommits").finish_non_exhaustive()
     }
 }
 
 #[async_trait]
-impl CommitHandler for BeforeFirstIndexCommit {
+impl CommitHandler for RacingIndexCommits {
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -284,7 +287,14 @@ impl CommitHandler for BeforeFirstIndexCommit {
             .is_some_and(|operation| matches!(operation, PbOperation::CreateIndex(_)));
         if is_index {
             self.attempts.fetch_add(1, Ordering::SeqCst);
-            let hook = self.hook.lock().unwrap().take();
+            let reads = object_store
+                .io_stats_incremental()
+                .requests
+                .iter()
+                .filter(|request| request.path.as_ref().contains("_versions"))
+                .count();
+            self.version_reads.lock().unwrap().push(reads);
+            let hook = self.hooks.lock().unwrap().pop_front();
             if let Some(hook) = hook {
                 hook.await;
             }
@@ -304,9 +314,15 @@ impl CommitHandler for BeforeFirstIndexCommit {
 }
 
 /// An index builder in another process whose first commit attempt runs `hook`.
-async fn builder_racing(uri: &str, hook: Hook) -> (Dataset, Arc<BeforeFirstIndexCommit>) {
-    let race = Arc::new(BeforeFirstIndexCommit {
-        hook: Mutex::new(Some(hook)),
+async fn builder_racing(uri: &str, hook: Hook) -> (Dataset, Arc<RacingIndexCommits>) {
+    builder_racing_each(uri, vec![hook]).await
+}
+
+/// An index builder in another process whose index commit attempts run
+/// `hooks`, one each.
+async fn builder_racing_each(uri: &str, hooks: Vec<Hook>) -> (Dataset, Arc<RacingIndexCommits>) {
+    let race = Arc::new(RacingIndexCommits {
+        hooks: Mutex::new(hooks.into()),
         ..Default::default()
     });
     let builder = DatasetBuilder::from_uri(uri)
@@ -1461,4 +1477,183 @@ async fn test_staged_fts_commits_past_a_deferred_compaction_of_unindexed_fragmen
         .commit_existing_index_segments("text_idx", "text", segments)
         .await
         .unwrap();
+}
+
+const VEC_DIM: i32 = 4;
+
+/// Rows `ids` of a table of `id` and a 4-d `vec` that differs per id.
+fn vector_rows(ids: Range<i32>) -> RecordBatch {
+    let values: Vec<f32> = ids
+        .clone()
+        .flat_map(|id| {
+            let id = id as f32;
+            [id, (id * 7.0) % 13.0, (id * 3.0) % 5.0, 1.0]
+        })
+        .collect();
+    let vectors =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), VEC_DIM).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vec", vectors.data_type().clone(), true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values(ids)),
+            Arc::new(vectors),
+        ],
+    )
+    .unwrap()
+}
+
+/// Appends rows `ids`, in fragments of 8 rows, as one version from another
+/// process.
+async fn append_vectors(uri: String, ids: Range<i32>) {
+    let batch = vector_rows(ids);
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        max_rows_per_file: 8,
+        ..Default::default()
+    };
+    open_in_new_session(&uri)
+        .await
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            Some(params),
+        )
+        .await
+        .unwrap();
+}
+
+/// Four fragments that `vec_idx`, a one-partition IVF-flat index, covers, and
+/// two unindexed fragments, rows 32 to 47, for a catch-up to index.
+async fn vector_table(uri: &str) {
+    let batch = vector_rows(0..32);
+    let params = WriteParams {
+        max_rows_per_file: 8,
+        ..Default::default()
+    };
+    let mut table = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let centroids = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![0.0; VEC_DIM as usize]),
+        VEC_DIM,
+    )
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
+    );
+    table
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    append_vectors(uri.to_string(), 32..48).await;
+}
+
+/// The fragments some segment of `vec_idx` covers.
+async fn vector_coverage(uri: &str) -> RoaringBitmap {
+    let dataset = open_in_new_session(uri).await;
+    let mut covered = RoaringBitmap::new();
+    for segment in dataset.load_indices_by_name("vec_idx").await.unwrap() {
+        covered |= segment.fragment_bitmap.clone().unwrap();
+    }
+    covered
+}
+
+/// The ids of the 5 rows nearest `query`, through `vec_idx` or by a flat scan.
+async fn nearest_ids(dataset: &Dataset, query: [f32; 4], use_index: bool) -> Vec<i32> {
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(query.to_vec()), 5)
+        .unwrap()
+        .use_index(use_index)
+        .project(&["id"])
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    batch["id"].as_primitive::<Int32Type>().values().to_vec()
+}
+
+/// Queries through `vec_idx` find the rows a flat scan finds.
+async fn assert_vector_recall(uri: &str, queries: &[[f32; 4]]) {
+    let dataset = open_in_new_session(uri).await;
+    let (mut found, mut wanted) = (0, 0);
+    for query in queries {
+        let exact = nearest_ids(&dataset, *query, false).await;
+        let indexed = nearest_ids(&dataset, *query, true).await;
+        found += indexed.iter().filter(|id| exact.contains(id)).count();
+        wanted += exact.len();
+    }
+    let recall = found as f64 / wanted as f64;
+    assert!(recall >= 0.5, "recall {recall} over {queries:?}");
+}
+
+const VECTOR_QUERIES: [[f32; 4]; 3] = [
+    [3.0, 8.0, 4.0, 1.0],
+    [40.0, 2.0, 0.0, 1.0],
+    [1003.0, 5.0, 2.0, 1.0],
+];
+
+/// The commit of a catch-up's segment loses its race on each of several
+/// attempts. Only the first attempt reads every version committed since the
+/// build; each retry reads the versions committed since the attempt before.
+#[tokio::test]
+async fn test_index_commit_retries_read_only_new_versions() {
+    const LANDED_DURING_BUILD: i32 = 24;
+    const LANDED_PER_ATTEMPT: i32 = 2;
+    const LOSING_ATTEMPTS: i32 = 3;
+    let dir = TempStrDir::default();
+    let uri = dir.as_str().to_string();
+    vector_table(&uri).await;
+    let hooks = (0..LOSING_ATTEMPTS)
+        .map(|attempt| {
+            let uri = uri.clone();
+            Box::pin(async move {
+                for n in 0..LANDED_PER_ATTEMPT {
+                    let first = 1_000 + (attempt * LANDED_PER_ATTEMPT + n) * 8;
+                    append_vectors(uri.clone(), first..first + 8).await;
+                }
+            }) as Hook
+        })
+        .collect();
+    let (mut builder, race) = builder_racing_each(&uri, hooks).await;
+    for n in 0..LANDED_DURING_BUILD {
+        let first = 100 + n * 8;
+        append_vectors(uri.clone(), first..first + 8).await;
+    }
+    builder.table_state.object_store.io_stats_incremental();
+
+    builder
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let reads = race.version_reads.lock().unwrap().clone();
+    let context = format!(
+        "reads under _versions/ per attempt: {reads:?}; {LANDED_DURING_BUILD} versions landed \
+         during the build and {LANDED_PER_ATTEMPT} during each losing attempt"
+    );
+    assert_eq!(reads.len(), LOSING_ATTEMPTS as usize + 1, "{context}");
+    assert!(reads[0] >= LANDED_DURING_BUILD as usize, "{context}");
+    let per_attempt = LANDED_PER_ATTEMPT as usize;
+    for retry in &reads[1..] {
+        assert!(
+            *retry <= 6 * per_attempt + 6 && *retry < LANDED_DURING_BUILD as usize,
+            "{context}"
+        );
+    }
+    // The catch-up's segment covers the two fragments it was built for.
+    let backlog = RoaringBitmap::from_iter([4, 5]);
+    assert!(backlog.is_subset(&vector_coverage(&uri).await));
+    assert_vector_recall(&uri, &VECTOR_QUERIES).await;
 }

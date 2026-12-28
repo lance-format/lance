@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::datatypes::{Float32Type, Int32Type};
-use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{DataType, Field, Schema};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{array, gen_batch};
@@ -16,6 +16,7 @@ use lance_index::IndexType;
 use lance_index::frag_reuse::{FragDigest, FragReuseGroup, FragReuseIndexDetails};
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_index::vector::ivf::IvfBuildParams;
+use lance_io::object_store::ObjectStore;
 use lance_linalg::distance::MetricType;
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -3051,4 +3052,117 @@ async fn test_mixed_v0_merge_rejects_intermediate_merge_after_restore(
         );
         assert_eq!(indexed, expected, "unexpected rows for age={age}");
     }
+}
+
+/// Reads under `_versions/` since the last call.
+fn version_reads(store: &ObjectStore) -> usize {
+    store
+        .io_stats_incremental()
+        .requests
+        .iter()
+        .filter(|request| request.path.as_ref().contains("_versions"))
+        .count()
+}
+
+/// The attempts of one commit share a `CoverageWalks`. A later attempt
+/// continues the walk of the one before, so it reads only the versions
+/// committed since, and it withdraws a fragment one of them changed, as a
+/// fresh walk does.
+#[tokio::test]
+async fn test_a_continued_coverage_walk_matches_a_fresh_one() {
+    const VERSIONS_BEFORE_FIRST_WALK: i32 = 16;
+    let dir = TempStrDir::default();
+    let rows = |first: i32| {
+        gen_batch()
+            .col("id", array::step_custom::<Int32Type>(first, 1))
+            .col("other", array::step::<Int32Type>())
+            .col("vec", array::rand_vec::<Float32Type>(8.into()))
+    };
+    let mut dataset = rows(0)
+        .into_dataset(
+            dir.as_str(),
+            FragmentCount::from(4),
+            FragmentRowCount::from(4),
+        )
+        .await
+        .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(1));
+    let segment = dataset
+        .create_index_builder(&["vec"], IndexType::Vector, &params)
+        .name("vec_idx".to_string())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    for n in 0..VERSIONS_BEFORE_FIRST_WALK {
+        let reader = rows(100 + n * 4).into_reader_rows(
+            lance_datagen::RowCount::from(4),
+            lance_datagen::BatchCount::from(1),
+        );
+        dataset.append(reader, None).await.unwrap();
+    }
+    let store = dataset.table_state.object_store.clone();
+    let walks = CoverageWalks::default();
+    version_reads(&store);
+    let first = unverified_coverage_at_commit(&dataset, &segment, None, None, &[], Some(&walks))
+        .await
+        .unwrap();
+    let first_reads = version_reads(&store);
+    assert!(first.is_empty(), "{first:?}");
+
+    // Then the vector of row 5, in fragment 1, changes in place, and a row is
+    // appended.
+    let schema = Arc::new(Schema::from(
+        &dataset.schema().project(&["id", "vec"]).unwrap(),
+    ));
+    let DataType::FixedSizeList(item, dim) = schema.field_with_name("vec").unwrap().data_type()
+    else {
+        unreachable!("vec is a fixed-size list");
+    };
+    let moved = FixedSizeListArray::try_new(
+        item.clone(),
+        *dim,
+        Arc::new(Float32Array::from(vec![7.0; *dim as usize])),
+        None,
+    )
+    .unwrap();
+    let patch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![5])), Arc::new(moved)],
+    )
+    .unwrap();
+    let mut merge =
+        MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".into()]).unwrap();
+    merge
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns);
+    merge
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(patch)], schema))
+        .await
+        .unwrap();
+    dataset.checkout_latest().await.unwrap();
+    let reader = rows(1_000).into_reader_rows(
+        lance_datagen::RowCount::from(4),
+        lance_datagen::BatchCount::from(1),
+    );
+    dataset.append(reader, None).await.unwrap();
+
+    version_reads(&store);
+    let continued =
+        unverified_coverage_at_commit(&dataset, &segment, None, None, &[], Some(&walks))
+            .await
+            .unwrap();
+    let continued_reads = version_reads(&store);
+    let fresh = unverified_coverage_at_commit(&dataset, &segment, None, None, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(continued, RoaringBitmap::from_iter([1]));
+    assert_eq!(continued, fresh);
+    assert!(
+        continued_reads * 2 < first_reads,
+        "reads under _versions/: {first_reads} for the first walk over \
+         {VERSIONS_BEFORE_FIRST_WALK} versions, {continued_reads} for the continued walk over 2"
+    );
 }
