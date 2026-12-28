@@ -6,6 +6,7 @@ import os
 import time
 import uuid
 import weakref
+from collections import ChainMap, UserDict
 
 import lance
 import numpy as np
@@ -984,6 +985,18 @@ def test_shard_writer_rejects_fractional_dictionary_key(tmp_path, operation):
         assert writer.lsm_scanner().to_table().sort_by("id") == _lookup_table(
             [1, 2], "base"
         )
+
+
+@pytest.mark.parametrize("mapping_type", [UserDict, ChainMap])
+def test_shard_writer_indexed_mapping_delete_preserves_key(tmp_path, mapping_type):
+    ds = lance.write_dataset(_lookup_table([0, 4, 7], "base"), tmp_path / "base")
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.delete(
+            {"id": mapping_type({0: 4})}, schema=pa.schema([_LOOKUP_SCHEMA.field("id")])
+        )
+        writer.flush()
+    assert LsmScanner.latest(ds).to_table().sort_by("id")["id"].to_pylist() == [0, 7]
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
