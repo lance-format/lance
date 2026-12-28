@@ -21,9 +21,11 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 use tracing::instrument;
 
 use crate::dataset::Dataset;
+use crate::dataset::overlay::{collect_overlay_stale_frags, overlaid_fragments};
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::vector_index_distance_scales;
@@ -86,22 +88,30 @@ impl ProbeBounds {
 ///         … one per SSTable gen …
 ///         ProjectionExec (canonical output schema)
 ///           PkBlockFilterExec: block-list                     (base)
-///             ProjectionExec (_distance rescaled, flat unrefined only;
+///             ProjectionExec (_distance rescaled, exact unrefined only;
 ///                             never under a block-list, which refines)
-///               KNNExec: base table, k (fast_search|flat)[.refine()?]
+///               KNNExec: base table, k
+///                        (fast_search[.refine()?]
+///                         | ANN.refine() + flat tail + overlay correction | flat)
 /// ```
 ///
 /// # Index-Only Search (fast_search)
 ///
 /// The base table is searched with `fast_search()` — index-only — when its
-/// vector index is usable for the query (matching column and metric) and covers
-/// every fragment of the base; otherwise the arm forces the scanner's flat KNN,
-/// which reports exact distances, rescaled to the plan's scale. Each SSTable is
-/// searched without `fast_search()`, so its scanner plans the indexed fragments
-/// and the flat fallback together. `fast_search()` over a source without a
-/// usable, covering index returns nothing for the rows it cannot see, so gating
-/// it is what keeps an unindexed base or generation visible instead of silently
-/// dropping its rows.
+/// vector index is usable for the query (matching column and metric), covers
+/// every fragment of the base, and holds no row a later data overlay changed.
+/// Otherwise, while the index covers some fragments, as it does while an index
+/// catch-up trails appends or after an overlay, the arm searches like a plain
+/// scan: the index over the fragments it covers, flat over the rest, and the
+/// overlay-changed rows re-scored on their current vectors, with the index's
+/// candidates refined so all of them report exact distances. Without a usable
+/// index that covers any fragment, the arm forces the scanner's flat KNN. Exact
+/// distances are rescaled to the plan's scale. Each SSTable is searched without
+/// `fast_search()`, so its scanner plans the indexed fragments and the flat
+/// fallback together. `fast_search()` over a source without a usable, covering
+/// index returns nothing for the rows it cannot see, so gating it is what keeps
+/// an unindexed base or generation visible instead of silently dropping its
+/// rows.
 pub struct LsmVectorSearchPlanner {
     /// Data source collector.
     collector: LsmDataSourceCollector,
@@ -213,7 +223,18 @@ async fn usable_vector_index(
     Ok(None)
 }
 
-/// Whether the segments of index `name` cover every fragment of `dataset`.
+/// How much of the base an index's segments cover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IndexCoverage {
+    /// Every fragment: an index-only search sees every row.
+    Full,
+    /// Some fragments, not all: the rest need a flat search.
+    Partial,
+    /// No fragment: the index has nothing to search.
+    Empty,
+}
+
+/// How much of `dataset` the segments of index `name` cover.
 ///
 /// Coverage, not the mere existence of an index on the column, is what
 /// `fast_search` needs: it searches indexed data only, so a segment that covers
@@ -223,16 +244,43 @@ async fn usable_vector_index(
 /// nothing for those rows. A pre-0.8 segment carries no coverage bitmap, and the
 /// scanner reads unknown coverage as full coverage; this does the same, so those
 /// writers keep the index they always got.
-async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<bool> {
+async fn index_coverage(dataset: &Dataset, name: &str) -> Result<IndexCoverage> {
     let unknown_coverage = dataset
         .load_indices_by_name(name)
         .await?
         .iter()
         .any(|segment| segment.fragment_bitmap.is_none());
     if unknown_coverage {
-        return Ok(true);
+        return Ok(IndexCoverage::Full);
     }
-    Ok(dataset.unindexed_fragments(name).await?.is_empty())
+    let unindexed = dataset.unindexed_fragments(name).await?.len();
+    Ok(if unindexed == 0 {
+        IndexCoverage::Full
+    } else if unindexed < dataset.fragments().len() {
+        IndexCoverage::Partial
+    } else {
+        IndexCoverage::Empty
+    })
+}
+
+/// Whether a data overlay committed after a segment of index `name` changed
+/// a field that segment indexes.
+///
+/// `fast_search` skips such rows instead of re-scoring their current values,
+/// so a base with them must keep the scanner's overlay correction.
+pub(super) async fn index_has_overlay_stale_rows(dataset: &Dataset, name: &str) -> Result<bool> {
+    let overlaid = overlaid_fragments(dataset.manifest.fragments.as_ref());
+    if overlaid.is_empty() {
+        return Ok(false);
+    }
+    let mut stale = RoaringBitmap::new();
+    for segment in dataset.load_indices_by_name(name).await?.iter() {
+        collect_overlay_stale_frags(segment, &overlaid, &mut stale, dataset.schema())?;
+        if !stale.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the scanner converts this index's approximate cosine scores.
@@ -703,15 +751,24 @@ impl LsmVectorSearchPlanner {
                 let query_arr = single_query_array(query_vector);
                 scanner.nearest(&self.vector_column, query_arr.as_ref(), k)?;
                 // The base may have no vector index on the column, one whose
-                // metric differs from the query's, or one that misses part of the
-                // base: `fast_search` returns nothing for the rows it cannot see,
-                // so search the base flat instead. Translate normalized cosine
-                // and flat scans from their metric's units to the plan scale.
+                // metric differs from the query's, one that misses part of the
+                // base, or one holding vectors a later overlay replaced:
+                // `fast_search` returns nothing for the rows it cannot see and
+                // skips the replaced ones, so only an index covering every
+                // fragment with no replaced rows is searched index-only.
+                // Translate normalized cosine and exact distances from their
+                // metric's units to the plan scale.
                 let index_name =
                     usable_vector_index(dataset, &self.vector_column, self.distance_type).await?;
+                let coverage = match index_name.as_deref() {
+                    Some(name) => index_coverage(dataset, name).await?,
+                    None => IndexCoverage::Empty,
+                };
                 let indexed = match index_name.as_deref() {
-                    Some(name) => index_covers_all_fragments(dataset, name).await?,
-                    None => false,
+                    Some(name) if coverage == IndexCoverage::Full => {
+                        !index_has_overlay_stale_rows(dataset, name).await?
+                    }
+                    _ => false,
                 };
                 let normalized_cosine = if indexed
                     && refine_factor.is_none()
@@ -741,17 +798,26 @@ impl LsmVectorSearchPlanner {
                 if let Some(ef) = indexed_arm_ef(self.ef, requested_k, k, refine_factor) {
                     scanner.ef(ef);
                 }
-                if indexed {
-                    scanner.fast_search();
-                    if let Some(refine_factor) = refine_factor {
-                        scanner.refine(refine_factor);
+                match coverage {
+                    _ if indexed => {
+                        scanner.fast_search();
+                        if let Some(refine_factor) = refine_factor {
+                            scanner.refine(refine_factor);
+                        }
                     }
-                } else {
-                    // `nearest` would still pick that index and leave the gap to
-                    // the scanner's own flat fallback, so the arm's exact-distance
-                    // contract (and the scale it reports on) would depend on what
-                    // the scanner happens to reconcile.
-                    scanner.use_index(false);
+                    // The scanner searches the index over the fragments it
+                    // covers, the rest flat, and re-scores the rows an overlay
+                    // replaced. Refining puts the index's candidates on the exact
+                    // distances the others report, so the arm keeps one scale
+                    // whatever the index quantizes.
+                    IndexCoverage::Full | IndexCoverage::Partial => {
+                        scanner.refine(refine_factor.unwrap_or(1));
+                    }
+                    // A definition-only index would make the scanner return no
+                    // rows at all, so the base is searched flat.
+                    IndexCoverage::Empty => {
+                        scanner.use_index(false);
+                    }
                 }
                 scale_distance(scanner.create_plan().await?, scale)
             }
@@ -993,11 +1059,20 @@ fn single_query_array(query_vector: &FixedSizeListArray) -> arrow_array::ArrayRe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
     use crate::dataset::{Dataset, WriteParams};
+    use crate::index::vector::VectorIndexParams;
+    use crate::io::exec::LanceScanExec;
     use arrow_array::{
         BooleanArray, Int32Array, RecordBatch, RecordBatchIterator, builder::FixedSizeListBuilder,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_plan::displayable;
+    use datafusion::prelude::SessionContext;
+    use futures::TryStreamExt;
+    use lance_index::IndexType;
+    use lance_linalg::distance::DistanceType;
     use std::collections::HashMap;
 
     fn create_vector_schema() -> Arc<ArrowSchema> {
@@ -4435,6 +4510,140 @@ mod tests {
             on_2x_scale, native,
             "an indexed base must report the index's distances unchanged"
         );
+    }
+
+    /// The fragment ids each `LanceScan` of `plan` reads.
+    fn scanned_fragments(plan: &Arc<dyn ExecutionPlan>) -> Vec<Vec<u64>> {
+        let mut scans = Vec::new();
+        plan.apply(|node| {
+            if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
+                scans.push(
+                    scan.fragments()
+                        .iter()
+                        .map(|fragment| fragment.id)
+                        .collect(),
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        scans
+    }
+
+    /// While an index catch-up trails appends, the base arm searches the index
+    /// over the fragments it covers and only the uncovered tail flat, as a plain
+    /// scan does, and returns the same rows at the same distances. A newer
+    /// generation still hides a base row, and once the index covers every
+    /// fragment the arm searches the index alone.
+    #[tokio::test]
+    async fn test_vector_search_partly_indexed_base_searches_its_index() {
+        let schema = create_vector_schema();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp_dir.path().to_str().unwrap());
+        let ids: Vec<i32> = (1..=8).collect();
+        let mut base = create_dataset(&base_uri, vec![create_test_batch(&schema, &ids)]).await;
+        let ivf_flat = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        base.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+            .await
+            .unwrap();
+        let tail = batch_rows(
+            &schema,
+            &[(9, [0.11, 0.21, 0.31, 0.41]), (10, [5.0, 5.0, 5.0, 5.0])],
+        );
+        base.append(RecordBatchIterator::new([Ok(tail)], schema.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(base.fragments().len(), 2);
+        assert_eq!(
+            base.unindexed_fragments("vector_idx").await.unwrap().len(),
+            1
+        );
+
+        let query = create_query_vector();
+        let search = async |base: &Dataset, snapshots: Vec<ShardSnapshot>| {
+            let plan = LsmVectorSearchPlanner::new(
+                LsmDataSourceCollector::new(Arc::new(base.clone()), snapshots),
+                vec!["id".to_string()],
+                schema.clone(),
+                "vector".to_string(),
+                DistanceType::L2,
+            )
+            .plan_search(&query, 4, 1, None, false, 2.0)
+            .await
+            .unwrap();
+            let text = displayable(plan.as_ref()).indent(false).to_string();
+            let scans = scanned_fragments(&plan);
+            let batches: Vec<RecordBatch> = plan
+                .execute(0, SessionContext::new().task_ctx())
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            (text, scans, collect_id_dist(&batches))
+        };
+
+        // The index answers for fragment 0; only fragment 1 is scanned.
+        let (text, scans, rows) = search(&base, vec![]).await;
+        assert!(text.contains("ANNSubIndex:"), "{text}");
+        assert_eq!(scans, vec![vec![1]], "{text}");
+        // Every other read is a take of the candidates' rows.
+        assert!(
+            text.lines()
+                .filter(|line| line.contains("LanceRead:"))
+                .all(|line| line.contains("source=stream(")),
+            "{text}"
+        );
+        let plain = base
+            .scan()
+            .nearest("vector", single_query_array(&query).as_ref(), 4)
+            .unwrap()
+            .distance_metric(DistanceType::L2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let plain = collect_id_dist(&[plain]);
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 9, 2, 3], "{rows:?}");
+        assert_eq!(rows.len(), plain.len(), "{rows:?} vs {plain:?}");
+        for ((id, distance), (plain_id, plain_distance)) in rows.iter().zip(&plain) {
+            assert_eq!(id, plain_id, "{rows:?} vs {plain:?}");
+            assert!(
+                (distance - plain_distance).abs() < 1e-6,
+                "{rows:?} vs {plain:?}"
+            );
+        }
+
+        // A newer generation moves id 2 far away.
+        let shard_id = uuid::Uuid::new_v4();
+        let gen1_uri = format!("{}/_mem_wal/{}/gen_1", base_uri, shard_id);
+        let mut gen1 = create_dataset(&gen1_uri, vec![batch_rows(&schema, &[(2, [9.0; 4])])]).await;
+        gen1.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+            .await
+            .unwrap();
+        let snapshot = ShardSnapshot::new(shard_id)
+            .with_current_generation(2)
+            .with_sstable(1, "gen_1".to_string());
+        let (text, _, rows) = search(&base, vec![snapshot]).await;
+        assert!(text.contains("ANNSubIndex:"), "{text}");
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 9, 3, 4], "{rows:?}");
+
+        // Once the index covers both fragments, the arm is index-only.
+        base.create_index(&["vector"], IndexType::Vector, None, &ivf_flat, true)
+            .await
+            .unwrap();
+        assert!(
+            base.unindexed_fragments("vector_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (text, scans, rows) = search(&base, vec![]).await;
+        assert!(text.contains("ANNSubIndex:"), "{text}");
+        assert!(scans.is_empty(), "{text}");
+        assert!(!text.contains("KNNVectorDistance"), "{text}");
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec![1, 9, 2, 3], "{rows:?}");
     }
 
     #[tokio::test]
