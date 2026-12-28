@@ -10,17 +10,23 @@
 //! to a float first, and keeps the rounding of that cast.
 
 use std::collections::VecDeque;
+use std::ops::ControlFlow;
 
 use arrow_buffer::i256;
 use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result as DFResult;
+use datafusion::functions_nested::array_has::array_has_udf;
 use datafusion::logical_expr::expr::{InList, ScalarFunction};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{Between, BinaryExpr, ExprSchemable, Operator};
 use datafusion::prelude::{Expr, lit};
 use datafusion::scalar::ScalarValue;
+use datafusion::sql::sqlparser::ast::{
+    DataType as SQLDataType, ExactNumberInfo, Expr as SQLExpr, FunctionArg, FunctionArgExpr,
+    FunctionArguments, ObjectNamePart, TypedString, UnaryOperator, Value, visit_expressions_mut,
+};
 use lance_core::Result;
 
 use crate::expr::safe_coerce_scalar;
@@ -531,17 +537,90 @@ pub fn rewrite(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr> {
     }
 }
 
-/// Most significant digits of a decimal number that a double always keeps.
-const DOUBLE_DIGITS: usize = 15;
+/// Starts the text of a number marked by [`mark_array_has_numbers`]. No other
+/// string starts with this, as text in SQL never holds a NUL.
+const NUMBER_MARK: &str = "\u{0}lance-number\u{0}";
+
+/// Keeps the digits of the fractional `number` in every `array_has(list, number)`:
+/// DataFusion parses function arguments and would round it to a double. The number
+/// becomes `DOUBLE '<mark>number'`, which [`coerce_array_has_numbers`] resolves.
+pub fn mark_array_has_numbers(expr: &mut SQLExpr) {
+    let array_has = array_has_udf();
+    let _ = visit_expressions_mut(expr, |expr| {
+        if let SQLExpr::Function(function) = expr
+            && let [ObjectNamePart::Identifier(name)] = function.name.0.as_slice()
+            && (name.value == array_has.name() || array_has.aliases().contains(&name.value))
+            && let FunctionArguments::List(arguments) = &mut function.args
+            && let [_, FunctionArg::Unnamed(FunctionArgExpr::Expr(element))] =
+                arguments.args.as_mut_slice()
+        {
+            mark_number(element);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+fn mark_number(element: &mut SQLExpr) {
+    if let SQLExpr::Nested(inner) = element {
+        return mark_number(inner);
+    }
+    let (number, sign) = match &*element {
+        SQLExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => match expr.as_ref() {
+            SQLExpr::Value(number) => (number, "-"),
+            _ => return,
+        },
+        SQLExpr::Value(number) => (number, ""),
+        _ => return,
+    };
+    let Value::Number(digits, _) = &number.value else {
+        return;
+    };
+    let text = format!("{sign}{digits}");
+    // DataFusion keeps an integer that fits one of these types.
+    if text.parse::<i64>().is_ok() || text.parse::<u64>().is_ok() || text.parse::<f64>().is_err() {
+        return;
+    }
+    let mut value = number.clone();
+    value.value = Value::SingleQuotedString(format!("{NUMBER_MARK}{text}"));
+    *element = SQLExpr::TypedString(TypedString {
+        data_type: SQLDataType::Double(ExactNumberInfo::None),
+        value,
+        uses_odbc_syntax: false,
+    });
+}
+
+/// The text of a number that [`mark_array_has_numbers`] marked.
+fn marked_number(expr: &Expr) -> Option<&str> {
+    let Expr::Cast(cast) = expr else {
+        return None;
+    };
+    let Expr::Literal(ScalarValue::Utf8(Some(text)), _) = cast.expr.as_ref() else {
+        return None;
+    };
+    text.strip_prefix(NUMBER_MARK)
+}
 
 /// Converts the number in every `array_has(list, number)` to the item type of the
 /// list when DataFusion rejects a call with these types: `array_has(ids, 1)` compares
-/// `UInt64` items with an `Int64`.
+/// `UInt64` items with an `Int64`. Other numbers that [`mark_array_has_numbers`]
+/// marked become the double that DataFusion parses them as.
 pub fn coerce_array_has_numbers(expr: Expr, schema: &DFSchema) -> DFResult<Expr> {
-    Ok(expr
+    let expr = expr
         .transform_up(|node| {
             Ok(match array_has_in_item_type(&node, schema) {
                 Some(rewritten) => Transformed::yes(rewritten),
+                None => Transformed::no(node),
+            })
+        })?
+        .data;
+    Ok(expr
+        .transform_up(|node| {
+            let double = marked_number(&node).and_then(|text| text.parse::<f64>().ok());
+            Ok(match double {
+                Some(double) => Transformed::yes(lit(double)),
                 None => Transformed::no(node),
             })
         })?
@@ -558,8 +637,17 @@ fn array_has_in_item_type(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
     if func.name() != "array_has" {
         return None;
     }
-    let number = extract_literal(element)?;
-    if number.is_null() || !number.data_type().is_numeric() {
+    let number = match marked_number(element) {
+        // A number with more digits than a decimal holds is left to be rejected.
+        Some(text) => match text.strip_prefix('-') {
+            Some(digits) => parse_decimal(digits, true)?,
+            None => parse_decimal(text, false)?,
+        },
+        None => extract_literal(element)?,
+    };
+    // A float here was not written as a plain number, so the digits it stands for
+    // are not known. Leave it to be rejected rather than look for another number.
+    if number.is_null() || !number.data_type().is_numeric() || number.data_type().is_floating() {
         return None;
     }
     let list_field = list.to_field(schema).ok()?.1;
@@ -573,19 +661,7 @@ fn array_has_in_item_type(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
     if fields_with_udf(&[list_field, element_field], func.as_ref()).is_ok() {
         return None;
     }
-    // DataFusion parsed the number, so a longer one may have been rounded to this
-    // double. Leave it to be rejected rather than look for another number.
-    if let ScalarValue::Float64(Some(double)) = number {
-        let digits = format!("{double:e}")
-            .chars()
-            .take_while(|c| *c != 'e')
-            .filter(char::is_ascii_digit)
-            .count();
-        if digits > DOUBLE_DIGITS {
-            return None;
-        }
-    }
-    let lowered = lower_to_type(list, Operator::Eq, element, item_type)?;
+    let lowered = lower_to_type(list, Operator::Eq, &lit(number), item_type)?;
     Some(match lowered.comparison {
         Comparison::Literal(_, value) => Expr::ScalarFunction(ScalarFunction::new_udf(
             func.clone(),
@@ -901,8 +977,9 @@ mod tests {
     use super::*;
     use crate::planner::Planner;
     use arrow_array::{
-        ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
-        Float32Array, Int64Array, ListArray, RecordBatch, UInt64Array, cast::AsArray, record_batch,
+        Array, ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array,
+        Decimal256Array, Float32Array, Int64Array, ListArray, RecordBatch, UInt64Array,
+        cast::AsArray, record_batch,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_cast::display::array_value_to_string;
@@ -1622,6 +1699,78 @@ mod tests {
         let (_, result) = evaluate(&batch, sql);
         assert_eq!(result.value(0), expected, "{sql}");
         assert!(!result.value(1), "{sql}");
+    }
+
+    /// A number matches the item that has exactly its digits, as `=` does, and not
+    /// one that only rounds to the same double.
+    #[rstest]
+    #[case::tiny_fraction(10, 2, 100, "1.0000000000000001", false)]
+    #[case::large_integer(20, 0, 10_000_000_000_000_000, "10000000000000001.0", false)]
+    #[case::large_integer_same(20, 0, 10_000_000_000_000_001, "10000000000000001.0", true)]
+    #[case::many_digits(38, 18, 1_234_567_890_123_456_789, "1.234567890123456789", true)]
+    #[case::many_digits_other(38, 18, 1_234_567_890_123_456_788, "1.234567890123456789", false)]
+    #[case::negative(38, 18, -1_234_567_890_123_456_789, "-1.234567890123456789", true)]
+    #[case::parentheses(38, 18, 1_234_567_890_123_456_789, "(1.234567890123456789)", true)]
+    #[case::exponent(38, 18, 1_234_567_890_123_456_789, "1234567890.123456789e-9", true)]
+    #[case::past_u64(38, 0, 18_446_744_073_709_551_616, "18446744073709551616", true)]
+    #[case::past_u64_other(38, 0, 18_446_744_073_709_551_616, "18446744073709551617", false)]
+    fn array_has_number_keeps_its_digits(
+        #[case] precision: u8,
+        #[case] scale: i8,
+        #[case] item: i128,
+        #[case] number: &str,
+        #[case] expected: bool,
+        #[values("array_has", "array_contains", "list_has", "list_contains")] function: &str,
+    ) {
+        let items = Decimal128Array::from(vec![Some(item), None])
+            .with_precision_and_scale(precision, scale)
+            .unwrap();
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", items.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2].into()),
+            Arc::new(items.clone()),
+            Some(vec![true, false].into()),
+        );
+        let batch = RecordBatch::try_from_iter([
+            ("d", Arc::new(items) as ArrayRef),
+            ("l", Arc::new(lists) as ArrayRef),
+        ])
+        .unwrap();
+        let expected = BooleanArray::from(vec![Some(expected), None]);
+        for sql in [format!("d = {number}"), format!("{function}(l, {number})")] {
+            assert_eq!(evaluate(&batch, &sql).1, expected, "{sql}");
+        }
+    }
+
+    /// The call is still rejected when the digits of its number are not known.
+    #[rstest]
+    #[case::cast("CAST(1.0000000000000001 AS DOUBLE)")]
+    #[case::too_many_digits(&format!("1.{}1", "0".repeat(80)))]
+    fn array_has_number_of_unknown_digits(#[case] number: &str) {
+        let batch = list_batch(&DataType::Decimal128(10, 2), false);
+        let planner = Planner::new(batch.schema());
+        let planned = planner
+            .parse_filter(&format!("array_has(l, {number})"))
+            .and_then(|filter| planner.optimize_expr(filter));
+        let error = planned.unwrap_err().to_string();
+        assert!(error.contains("array_has"), "{error}");
+        assert!(!error.contains("lance-number"), "{error}");
+    }
+
+    /// Items that DataFusion compares with a double still get the same double.
+    #[rstest]
+    #[case("0.1", 0.1)]
+    #[case("(-1.5e3)", -1.5e3)]
+    #[case("1.0000000000000001", 1.0)]
+    fn array_has_number_in_doubles(#[case] number: &str, #[case] expected: f64) {
+        let batch = list_batch(&DataType::Float64, false);
+        let filter = Planner::new(batch.schema())
+            .parse_filter(&format!("array_has(l, {number})"))
+            .unwrap();
+        let Expr::ScalarFunction(call) = filter else {
+            panic!("{filter}");
+        };
+        assert_eq!(call.args[1], lit(expected));
     }
 
     fn list_batch(item_type: &DataType, is_large: bool) -> RecordBatch {
