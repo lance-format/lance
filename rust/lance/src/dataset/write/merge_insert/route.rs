@@ -171,7 +171,8 @@ pub(super) fn may_join_index(
     shape: &SourceShape,
     target: &TargetFacts,
 ) -> bool {
-    *shape == SourceShape::Full
+    params.use_index_join
+        && *shape == SourceShape::Full
         && params.on.len() == 1
         && may_probe_index(params)
         && target.indexed_keys.contains(&params.on[0])
@@ -798,6 +799,7 @@ mod tests {
             mem_wal_dir_id: None,
             skip_auto_cleanup: false,
             use_index: true,
+            use_index_join: true,
             write_mode: MergeInsertWriteMode::Auto,
             source_dedupe_behavior: SourceDedupeBehavior::Fail,
             commit_retries: None,

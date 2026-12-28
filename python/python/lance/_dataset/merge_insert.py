@@ -374,6 +374,14 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         return super(MergeInsertBuilder, self).use_index(use_index)
 
+    def use_index_join(self, use_index_join: bool) -> "MergeInsertBuilder":
+        """Allow eligible merges to use the streaming index join (default True).
+
+        Use ``.use_index_join(False)`` to keep the legacy scalar index probe.
+        Setting ``.use_index(False)`` disables both index paths.
+        """
+        return super(MergeInsertBuilder, self).use_index_join(use_index_join)
+
     def write_mode(
         self, mode: Literal["auto", "rewrite_rows", "rewrite_columns"]
     ) -> "MergeInsertBuilder":

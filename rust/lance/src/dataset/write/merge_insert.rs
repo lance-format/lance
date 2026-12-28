@@ -505,6 +505,8 @@ pub(in crate::dataset) struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
+    // Allow IndexJoin for eligible indexed merges. Independent of legacy index probes.
+    use_index_join: bool,
     // How the merged rows are written to disk. Default is `Auto`, which today
     // always rewrites whole rows.
     write_mode: MergeInsertWriteMode,

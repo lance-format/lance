@@ -1614,6 +1614,26 @@ async fn test_merge_insert_use_index() {
     assert!(plan_str.contains("IndexJoin"), "{plan_str}");
     assert!(!plan_str.contains("HashJoinExec"), "{plan_str}");
 
+    let legacy = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .use_index_join(false)
+        .try_build()
+        .unwrap();
+    let report = legacy
+        .analyze_plan_report_batches(vec![source_batch.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.index_used, Some(true));
+    assert!(
+        report
+            .subplans
+            .iter()
+            .any(|plan| plan.purpose == "index_probe")
+    );
+    assert!(legacy.key_lookup_index.get().is_none());
+
     // Test 3: Verify actual execution works without index
     let source = Box::new(RecordBatchIterator::new(
         vec![Ok(source_batch.clone())],

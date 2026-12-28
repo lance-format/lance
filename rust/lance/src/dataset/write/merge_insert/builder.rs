@@ -110,6 +110,7 @@ impl MergeInsertBuilder {
                 mem_wal_dir_id: None,
                 skip_auto_cleanup: false,
                 use_index: true,
+                use_index_join: true,
                 write_mode: MergeInsertWriteMode::default(),
                 source_dedupe_behavior: SourceDedupeBehavior::Fail,
                 commit_retries: None,
@@ -217,6 +218,15 @@ impl MergeInsertBuilder {
     /// Default is true (use index if available).
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.params.use_index = use_index;
+        self
+    }
+
+    /// Allow eligible merges to use the streaming index join (default: true).
+    ///
+    /// `builder.use_index_join(false)` keeps the legacy scalar index probe.
+    /// Setting [`Self::use_index`] to false disables both index paths.
+    pub fn use_index_join(&mut self, use_index_join: bool) -> &mut Self {
+        self.params.use_index_join = use_index_join;
         self
     }
 

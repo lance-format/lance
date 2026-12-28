@@ -12536,7 +12536,8 @@ def test_merge_insert_use_index():
     assert isinstance(plan, str)
     assert "MergeInsert" in plan
     # Should use hash join, not index scan
-    assert "HashJoinExec" in plan or "Join" in plan
+    assert "HashJoinExec" in plan
+    assert "IndexJoin" not in plan
 
     # Test 2: use_index=True (default)
     builder_with_index = (
@@ -12548,6 +12549,10 @@ def test_merge_insert_use_index():
     plan = builder_with_index.explain_plan()
     assert "IndexJoin" in plan
     assert "HashJoinExec" not in plan
+
+    legacy = builder_with_index.use_index_join(False).analyze_plan_report(source_data)
+    assert legacy["index_used"]
+    assert any(p["purpose"] == "index_probe" for p in legacy["subplans"])
 
     # Test 3: Verify actual execution works with no index
     result = builder_no_index.execute(source_data)
