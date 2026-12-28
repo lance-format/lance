@@ -488,7 +488,10 @@ pub(crate) fn build_scanner_with_options<'a>(
 
     let batch_size_opt = env.get_long_opt(&options.batch_size_obj)?;
     if let Some(batch_size) = batch_size_opt {
-        scanner.batch_size(batch_size as usize);
+        let batch_size = usize::try_from(batch_size).map_err(|_| {
+            Error::input_error(format!("batchSize must be non-negative, got {batch_size}"))
+        })?;
+        scanner.batch_size(batch_size);
     }
 
     let batch_size_bytes_opt = env.get_long_opt(&options.batch_size_bytes_obj)?;
@@ -664,7 +667,12 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     if let Some(batch_readahead) = env.get_int_opt(&options.batch_readahead_obj)? {
-        scanner.batch_readahead(batch_readahead as usize);
+        let batch_readahead = usize::try_from(batch_readahead).map_err(|_| {
+            Error::input_error(format!(
+                "batchReadahead must be non-negative, got {batch_readahead}"
+            ))
+        })?;
+        scanner.batch_readahead(batch_readahead);
     }
 
     let fragment_readahead_opt = env.get_int_opt(&options.fragment_readahead_obj)?;

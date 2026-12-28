@@ -30,7 +30,26 @@ use crate::rq_model::extract_rq_build_params;
 use crate::traits::FromJObjectWithEnv;
 use lance_index::vector::{ApproxMode, Query};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::str::FromStr;
+
+fn non_negative_usize<T>(value: T, field: &str) -> Result<usize>
+where
+    T: TryInto<usize> + Copy + Display,
+{
+    value
+        .try_into()
+        .map_err(|_| Error::input_error(format!("{field} must be non-negative, got {value}")))
+}
+
+fn non_negative_u64<T>(value: T, field: &str) -> Result<u64>
+where
+    T: TryInto<u64> + Copy + Display,
+{
+    value
+        .try_into()
+        .map_err(|_| Error::input_error(format!("{field} must be non-negative, got {value}")))
+}
 
 pub fn extract_storage_options(
     env: &mut JNIEnv,
@@ -131,13 +150,16 @@ pub fn extract_write_params(
     let mut write_params = WriteParams::default();
 
     if let Some(max_rows_per_file_val) = env.get_int_opt(max_rows_per_file)? {
-        write_params.max_rows_per_file = max_rows_per_file_val as usize;
+        write_params.max_rows_per_file =
+            non_negative_usize(max_rows_per_file_val, "max_rows_per_file")?;
     }
     if let Some(max_rows_per_group_val) = env.get_int_opt(max_rows_per_group)? {
-        write_params.max_rows_per_group = max_rows_per_group_val as usize;
+        write_params.max_rows_per_group =
+            non_negative_usize(max_rows_per_group_val, "max_rows_per_group")?;
     }
     if let Some(max_bytes_per_file_val) = env.get_long_opt(max_bytes_per_file)? {
-        write_params.max_bytes_per_file = max_bytes_per_file_val as usize;
+        write_params.max_bytes_per_file =
+            non_negative_usize(max_bytes_per_file_val, "max_bytes_per_file")?;
     }
     if let Some(mode_val) = env.get_string_opt(mode)? {
         write_params.mode = WriteMode::try_from(mode_val.as_str())?;
@@ -178,7 +200,10 @@ pub fn extract_write_params(
         write_params.allow_external_blob_outside_bases = allow;
     }
     if let Some(max_bytes) = env.get_long_opt(blob_pack_file_size_threshold)? {
-        write_params.blob_pack_file_size_threshold = Some(max_bytes as usize);
+        write_params.blob_pack_file_size_threshold = Some(non_negative_usize(
+            max_bytes,
+            "blob_pack_file_size_threshold",
+        )?);
     }
     write_params.file_writer_options = extract_file_writer_options(env, file_write_options)?;
 
@@ -242,13 +267,18 @@ pub fn build_compaction_options(
     }
 
     if let Some(target_rows_per_fragment_val) = env.get_long_opt(target_rows_per_fragment)? {
-        compaction_options.target_rows_per_fragment = target_rows_per_fragment_val as usize;
+        compaction_options.target_rows_per_fragment =
+            non_negative_usize(target_rows_per_fragment_val, "target_rows_per_fragment")?;
     }
     if let Some(max_rows_per_group_val) = env.get_long_opt(max_rows_per_group)? {
-        compaction_options.max_rows_per_group = max_rows_per_group_val as usize;
+        compaction_options.max_rows_per_group =
+            non_negative_usize(max_rows_per_group_val, "max_rows_per_group")?;
     }
     if let Some(max_bytes_per_file_val) = env.get_long_opt(max_bytes_per_file)? {
-        compaction_options.max_bytes_per_file = Some(max_bytes_per_file_val as usize);
+        compaction_options.max_bytes_per_file = Some(non_negative_usize(
+            max_bytes_per_file_val,
+            "max_bytes_per_file",
+        )?);
     }
     if let Some(bytes) = env.get_long_opt(min_bytes_per_file)? {
         compaction_options.min_bytes_per_file = Some(usize::try_from(bytes).map_err(|_| {
@@ -266,10 +296,10 @@ pub fn build_compaction_options(
         compaction_options.materialize_deletions_threshold = materialize_deletions_threshold_val;
     }
     if let Some(num_threads_val) = env.get_long_opt(num_threads)? {
-        compaction_options.num_threads = Some(num_threads_val as usize);
+        compaction_options.num_threads = Some(non_negative_usize(num_threads_val, "num_threads")?);
     }
     if let Some(batch_size_val) = env.get_long_opt(batch_size)? {
-        compaction_options.batch_size = Some(batch_size_val as usize);
+        compaction_options.batch_size = Some(non_negative_usize(batch_size_val, "batch_size")?);
     }
     if let Some(defer_index_remap_val) = env.get_boolean_opt(defer_index_remap)? {
         compaction_options.defer_index_remap = defer_index_remap_val;
@@ -281,17 +311,24 @@ pub fn build_compaction_options(
     if let Some(binary_copy_read_batch_bytes_val) =
         env.get_long_opt(binary_copy_read_batch_bytes)?
     {
-        compaction_options.binary_copy_read_batch_bytes =
-            Some(binary_copy_read_batch_bytes_val as usize);
+        compaction_options.binary_copy_read_batch_bytes = Some(non_negative_usize(
+            binary_copy_read_batch_bytes_val,
+            "binary_copy_read_batch_bytes",
+        )?);
     }
     if let Some(max_source_fragments_val) = env.get_long_opt(max_source_fragments)? {
-        compaction_options.max_source_fragments = Some(max_source_fragments_val as usize);
+        compaction_options.max_source_fragments = Some(non_negative_usize(
+            max_source_fragments_val,
+            "max_source_fragments",
+        )?);
     }
     if let Some(max_source_rows_val) = env.get_long_opt(max_source_rows)? {
-        compaction_options.max_source_rows = Some(max_source_rows_val as usize);
+        compaction_options.max_source_rows =
+            Some(non_negative_usize(max_source_rows_val, "max_source_rows")?);
     }
     if let Some(max_source_bytes_val) = env.get_long_opt(max_source_bytes)? {
-        compaction_options.max_source_bytes = Some(max_source_bytes_val as u64);
+        compaction_options.max_source_bytes =
+            Some(non_negative_u64(max_source_bytes_val, "max_source_bytes")?);
     }
     compaction_options.excluded_fragment_ids = env
         .get_longs(excluded_fragment_ids)?
@@ -512,8 +549,7 @@ pub fn get_vector_index_params(
                 &vector_index_params_obj,
                 "getHnswParams",
                 |env, hnsw_obj| {
-                    let max_level =
-                        env.call_method(&hnsw_obj, "getMaxLevel", "()S", &[])?.s()? as u16;
+                    let max_level = env.get_u16_from_method(&hnsw_obj, "getMaxLevel")?;
                     let m = env.get_int_as_usize_from_method(&hnsw_obj, "getM")?;
                     let ef_construction =
                         env.get_int_as_usize_from_method(&hnsw_obj, "getEfConstruction")?;

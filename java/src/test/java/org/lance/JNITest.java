@@ -13,6 +13,8 @@
  */
 package org.lance;
 
+import org.lance.compaction.Compaction;
+import org.lance.compaction.CompactionOptions;
 import org.lance.index.DistanceType;
 import org.lance.index.IndexParams;
 import org.lance.index.vector.HnswBuildParams;
@@ -28,13 +30,20 @@ import org.lance.ipc.Query;
 import org.lance.ipc.ScanOptions;
 import org.lance.test.JniTestHelper;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -509,5 +518,70 @@ public class JNITest {
                     .setSqParams(sq)
                     .build())
             .build());
+  }
+
+  @Test
+  public void testNegativeUnsignedParamsRejectedAcrossJni(@TempDir Path tempDir) {
+    // 1. Negative HnswBuildParams.maxLevel must not wrap short -1 to u16 65535.
+    IvfBuildParams ivf = new IvfBuildParams.Builder().setNumPartitions(4).build();
+    HnswBuildParams negativeLevelHnsw =
+        new HnswBuildParams.Builder().setMaxLevel((short) -1).build();
+    SQBuildParams sq = new SQBuildParams.Builder().build();
+    IndexParams badHnswIndexParams =
+        IndexParams.builder()
+            .setVectorIndexParams(
+                VectorIndexParams.withIvfHnswSqParams(DistanceType.L2, ivf, negativeLevelHnsw, sq))
+            .build();
+    IllegalArgumentException hnswErr =
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> JniTestHelper.parseIndexParams(badHnswIndexParams));
+    assertTrue(hnswErr.getMessage().contains("getMaxLevel returned -1"), hnswErr.getMessage());
+
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      // 2. Negative WriteParams sizes must not wrap to usize::MAX.
+      for (WriteParams badWriteParams :
+          Arrays.asList(
+              new WriteParams.Builder().withMaxRowsPerFile(-1).build(),
+              new WriteParams.Builder().withMaxRowsPerGroup(-1).build(),
+              new WriteParams.Builder().withMaxBytesPerFile(-1L).build(),
+              new WriteParams.Builder().withBlobPackFileSizeThreshold(-1L).build())) {
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                Dataset.create(
+                    allocator, tempDir.resolve("bad_write").toString(), schema, badWriteParams));
+      }
+
+      // 3. Negative CompactionOptions sizes must not wrap to usize::MAX.
+      try (Dataset ds =
+          Dataset.write()
+              .allocator(allocator)
+              .uri(tempDir.resolve("valid_ds").toString())
+              .schema(schema)
+              .execute()) {
+        for (CompactionOptions badCompaction :
+            Arrays.asList(
+                CompactionOptions.builder().withTargetRowsPerFragment(-1L).build(),
+                CompactionOptions.builder().withMaxRowsPerGroup(-1L).build(),
+                CompactionOptions.builder().withMaxBytesPerFile(-1L).build(),
+                CompactionOptions.builder().withNumThreads(-1L).build(),
+                CompactionOptions.builder().withBatchSize(-1L).build(),
+                CompactionOptions.builder().withBinaryCopyReadBatchBytes(-1L).build())) {
+          assertThrows(
+              IllegalArgumentException.class, () -> Compaction.planCompaction(ds, badCompaction));
+        }
+
+        // 4. Negative ScanOptions.batchSize / batchReadahead must not wrap to usize::MAX.
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ds.newScan(new ScanOptions.Builder().batchSize(-1L).build()).close());
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ds.newScan(new ScanOptions.Builder().batchReadahead(-1).build()).close());
+      }
+    }
   }
 }
