@@ -294,7 +294,9 @@ class KMeans:
             chunk: torch.Tensor = chunk
             chunk = _to_device(chunk, self.device)
             dtype = chunk.dtype
-            ids, dists = self._transform(chunk, y2=self.y2)
+            # Assignment IDs and the scalar convergence check need no backward pass.
+            with torch.no_grad():
+                ids, dists = self._transform(chunk, y2=self.y2)
 
             # Training is significantly faster w/o these checks. A row with an
             # infinite value has an infinite distance, but so can a finite row
