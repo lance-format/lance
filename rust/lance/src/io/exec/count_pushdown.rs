@@ -191,28 +191,27 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         return Ok(None);
     }
     let dataset = filtered_read.dataset().clone();
-    let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let view = dataset.table_view();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
-        let fragment_scope = fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect::<RoaringBitmap>();
-        // A bitmap cannot preserve duplicate fragments, and CountFromMaskExec
-        // resolves fragment IDs against the current manifest instead of using
-        // the descriptors supplied to FilteredReadExec.
-        let has_duplicate_fragments = fragment_scope.len() != fragments.len() as u64;
-        let descriptors_are_current = fragments.iter().all(|fragment| {
+        let mut fragment_scope = RoaringBitmap::new();
+        let mut ids = Vec::with_capacity(fragments.len());
+        for fragment in fragments.iter() {
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
-                return false;
+                return Ok(None);
             };
-            if !dataset.fragment_bitmap().contains(fragment_id) {
-                return false;
+            if !fragment_scope.insert(fragment_id) {
+                // A bitmap cannot preserve duplicate fragments, and CountFromMaskExec
+                // resolves fragment IDs against the current manifest instead of using
+                // the descriptors supplied to FilteredReadExec.
+                return Ok(None);
             }
-            let fragment_index = dataset.fragment_bitmap().rank(fragment_id) as usize - 1;
-            dataset.fragments().get(fragment_index) == Some(fragment)
-        });
-        if has_duplicate_fragments || !descriptors_are_current {
+            ids.push(fragment_id);
+        }
+        let descriptors_are_current = view
+            .find_fragments(&ids)
+            .zip(fragments.iter())
+            .all(|(resolved, fragment)| resolved == Some(fragment));
+        if !descriptors_are_current {
             return Ok(None);
         }
         Some(fragment_scope)
@@ -221,7 +220,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     };
     let target_fragments = fragment_scope
         .clone()
-        .unwrap_or_else(|| dataset_fragments.clone());
+        .unwrap_or_else(|| view.current_fragment_bitmap().into_owned());
     let prefilter_input = filtered_read.index_input().cloned();
 
     // If there is a prefilter, inspect its ScalarIndexExpr leaves:
@@ -687,6 +686,25 @@ mod tests {
         assert!(
             !plan_contains_union(&plan),
             "no union expected when the index covers the requested fragment, got: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_fires_for_out_of_order_fragments() {
+        let fixture = make_fixture().await;
+        let fragments = fixture.dataset.fragments();
+        let mut scanner = fixture.dataset.scan();
+        scanner.with_fragments(vec![fragments[2].clone(), fragments[0].clone()]);
+        scanner.filter("ordered < 25").unwrap();
+
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 15);
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(count, scanned_rows as i64);
+        assert!(
+            plan_contains_pushdown(&plan),
+            "expected CountFromMaskExec for fragments [2, 0]: {}",
             displayable(plan.as_ref()).indent(true)
         );
     }
