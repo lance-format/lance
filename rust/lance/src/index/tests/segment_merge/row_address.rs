@@ -424,3 +424,98 @@ async fn test_v4_fan_out_rejects_v0_fri_with_withdrawn_ownership() {
     assert_eq!(search(&dataset, true, 1).await, exhaustive);
     assert_parity(&dataset, &[]).await;
 }
+
+/// An in-place column rewrite drops the rewritten fragment from the source
+/// segment's advertised bitmap without removing its old vectors from the file,
+/// and without a deletion vector. Merging must keep the per-source ownership
+/// filter: otherwise the stale vector returns when the replacement segment
+/// restores the fragment, and a query ranks row 0 by its old zero vector.
+#[tokio::test]
+async fn test_withdrawn_ownership_is_filtered_without_fri() {
+    use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
+
+    let dir = TempStrDir::default();
+    let mut dataset = write_dataset(dir.as_str(), 0.0).await;
+    let original = shard(&mut dataset, INDEX_NAME, vec![0, 1, 2, 3]).await;
+    commit(&mut dataset, std::slice::from_ref(&original)).await;
+
+    let old = dataset
+        .scan()
+        .filter("id = 0")
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let row_addr = old[ROW_ADDR].as_primitive::<UInt64Type>().value(0);
+    let fragment_id = lance_core::utils::address::RowAddress::from(row_addr).fragment_id();
+    let mut fragment = dataset.get_fragment(fragment_id as usize).unwrap();
+    let replacement = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![1000.0; DIM as usize]),
+        DIM,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        (ROW_ID, old[ROW_ID].clone()),
+        ("vector", Arc::new(replacement) as ArrayRef),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    let reader: Box<dyn RecordBatchReader + Send> =
+        Box::new(RecordBatchIterator::new([Ok(batch)], schema));
+    let updated = fragment
+        .update_columns_with_offsets(reader, ROW_ID, ROW_ID)
+        .await
+        .unwrap();
+    let updated_id = updated.fragment.id;
+    let version = dataset.version_id();
+    dataset = Dataset::commit(
+        crate::dataset::WriteDestination::Dataset(Arc::new(dataset)),
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: vec![updated.fragment],
+            new_fragments: vec![],
+            fields_modified: updated.fields_modified,
+            mem_wal_dir_id: None,
+            compacted_sstables: vec![],
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            updated_fragment_offsets: Some(UpdatedFragmentOffsets(HashMap::from([(
+                updated_id,
+                updated.matched_offsets,
+            )]))),
+        },
+        Some(version),
+        None,
+        None,
+        Default::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let exhaustive = search(&dataset, false, 1).await;
+    assert_eq!(exhaustive[0].0, 1);
+    assert_eq!(search(&dataset, true, 1).await, exhaustive);
+
+    let plan = dataset
+        .plan_index_segment_merge(INDEX_NAME, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    let result = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
+    dataset
+        .commit_index_merge_results(&plan, vec![result])
+        .await
+        .unwrap();
+    assert_eq!(
+        search(&dataset, true, 1).await,
+        exhaustive,
+        "a withdrawn vector must not return after the merge"
+    );
+}

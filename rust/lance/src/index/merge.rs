@@ -311,6 +311,11 @@ pub(super) async fn vector_merge_row_filters(
     if has_frag_reuse && !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
+    // A source's advertised fragment bitmap is not proof that its files only
+    // hold those rows: an in-place column rewrite drops the rewritten fragment
+    // from the bitmap but leaves its old vectors in the file, with no deletion
+    // vector. Always build the ownership filter so those withdrawn rows cannot
+    // be copied into the merged index.
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
         let effective = segment
