@@ -5,7 +5,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::vec;
 
 use arrow_buffer::ScalarBuffer;
@@ -716,7 +716,7 @@ pub struct ComplexAllNullScheduler {
     // Set from protobuf
     buffer_offsets_and_sizes: Arc<[(u64, u64)]>,
     def_meaning: Arc<[DefinitionInterpretation]>,
-    repdef: Option<Arc<CachedComplexAllNullState>>,
+    repdef: Option<Weak<CachedComplexAllNullState>>,
     max_rep: u16,
     max_def: u16,
     max_visible_level: u16,
@@ -874,11 +874,13 @@ impl StructuralPageScheduler for ComplexAllNullScheduler {
     }
 
     fn try_load(&mut self, data: &Arc<dyn CachedPageData>) -> Result<()> {
-        self.repdef = Some(data.clone().as_arc_any().downcast().map_err(|_| {
-            Error::invalid_input_source(
-                "Cached complex all-null page data has an unexpected type".into(),
-            )
-        })?);
+        let repdef: Arc<CachedComplexAllNullState> =
+            data.clone().as_arc_any().downcast().map_err(|_| {
+                Error::invalid_input_source(
+                    "Cached complex all-null page data has an unexpected type".into(),
+                )
+            })?;
+        self.repdef = Some(Arc::downgrade(&repdef));
         Ok(())
     }
 
@@ -889,10 +891,19 @@ impl StructuralPageScheduler for ComplexAllNullScheduler {
     ) -> Result<Vec<PageLoadTask>> {
         let ranges = VecDeque::from_iter(ranges.iter().cloned());
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        let repdef = self
+            .repdef
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                Error::internal(
+                    "Complex all-null page was scheduled before its cached state was pinned",
+                )
+            })?;
         let decoder = Box::new(ComplexAllNullPageDecoder {
             ranges,
-            rep: self.repdef.as_ref().unwrap().rep.clone(),
-            def: self.repdef.as_ref().unwrap().def.clone(),
+            rep: repdef.rep.clone(),
+            def: repdef.def.clone(),
             num_rows,
             def_meaning: self.def_meaning.clone(),
             max_rep: self.max_rep,

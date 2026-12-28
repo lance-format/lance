@@ -5837,11 +5837,14 @@ pub async fn decode_batch(
 // test coalesce indices to ranges
 mod tests {
     use super::*;
-    use crate::encoder::{EncodingOptions, encode_batch};
+    use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers, encode_batch};
+    use crate::encodings::logical::primitive::{PageCacheView, PageDataCacheKey};
+    use crate::format::metadata::page_layout::Layout;
     use crate::repdef::DefinitionInterpretation;
-    use crate::testing::{TestEncoding, test_encoding_strategy};
-    use arrow_array::{StringArray, UInt32Array, types::UInt32Type};
+    use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+    use arrow_array::{LargeBinaryArray, StringArray, UInt32Array, types::UInt32Type};
     use futures::TryStreamExt;
+    use lance_core::cache::QuickCacheBackend;
     use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
     use tokio::sync::Barrier;
 
@@ -8962,6 +8965,388 @@ mod tests {
             inits_after_full,
             "overlapping projection should reuse initialized page schedulers without rebuilding"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::constant_large_binary(true, false)]
+    #[case::fullzip_cached_rep_index(false, true)]
+    #[tokio::test]
+    async fn test_page_scheduler_pool_single_counts_cached_page_data_and_releases_on_eviction(
+        #[case] is_constant_binary: bool,
+        #[case] cache_rep_index: bool,
+    ) {
+        #[derive(Debug)]
+        struct CountingBufferIo {
+            inner: crate::BufferScheduler,
+            requests: AtomicUsize,
+            ranges: AtomicUsize,
+        }
+
+        impl CountingBufferIo {
+            fn new(bytes: Bytes) -> Self {
+                Self {
+                    inner: crate::BufferScheduler::new(bytes),
+                    requests: AtomicUsize::new(0),
+                    ranges: AtomicUsize::new(0),
+                }
+            }
+
+            fn reset(&self) {
+                self.requests.store(0, std::sync::atomic::Ordering::SeqCst);
+                self.ranges.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            fn request_count(&self) -> usize {
+                self.requests.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn range_count(&self) -> usize {
+                self.ranges.load(std::sync::atomic::Ordering::SeqCst)
+            }
+        }
+
+        impl crate::EncodingsIo for CountingBufferIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                self.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.ranges
+                    .fetch_add(ranges.len(), std::sync::atomic::Ordering::SeqCst);
+                self.inner.submit_request(ranges, priority)
+            }
+        }
+
+        const PAYLOAD_BYTES: usize = 256 * 1024;
+        let constant_payload = vec![0x5A_u8; PAYLOAD_BYTES];
+
+        let (arrow_schema, batch, expected_row0, expected_min_data_bytes, max_single_counted_bytes) =
+            if is_constant_binary {
+                let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                    "bin",
+                    DataType::LargeBinary,
+                    false,
+                )]));
+                let arr = LargeBinaryArray::from_iter_values(std::iter::once(
+                    constant_payload.as_slice(),
+                ));
+                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
+                // 256 KiB payload: single-counted (~256 KiB + small scheduler/key overhead)
+                // must stay well below the old 2x double-counted weight (> 512 KiB).
+                (
+                    schema,
+                    batch,
+                    constant_payload.clone(),
+                    PAYLOAD_BYTES,
+                    PAYLOAD_BYTES + 32 * 1024,
+                )
+            } else {
+                // Variable-width values with many rows -> FullZip rep-index buffer
+                // (4 bytes * (rows + 1) ~= 64 KiB) cached under PageDataCacheKey.
+                let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+                    "bin",
+                    DataType::LargeBinary,
+                    false,
+                )]));
+                let rows = 16 * 1024usize;
+                let values: Vec<Vec<u8>> = (0..rows)
+                    .map(|i| {
+                        let mut v = vec![(i % 251) as u8; 512];
+                        v[0] = (i & 0xFF) as u8;
+                        v
+                    })
+                    .collect();
+                let expected_row0 = values[0].clone();
+                let arr = LargeBinaryArray::from_iter_values(values.iter().map(|v| v.as_slice()));
+                let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(arr)]).unwrap();
+                let rep_bytes = (rows + 1) * 4;
+                (
+                    schema,
+                    batch,
+                    expected_row0,
+                    rep_bytes,
+                    rep_bytes * 2 - 8 * 1024,
+                )
+            };
+
+        let lance_schema = Schema::try_from(arrow_schema.as_ref()).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let opts = EncodingOptions {
+            cache_bytes_per_column: 32 * 1024 * 1024,
+            max_page_bytes: 32 * 1024 * 1024,
+            keep_original_array: true,
+            buffer_alignment: 64,
+        };
+        let mut column_index = ColumnIndexSequence::default();
+        let mut encoder = create_test_field_encoder(
+            strategy.as_ref(),
+            &lance_schema.fields[0],
+            &mut column_index,
+            &opts,
+        )
+        .unwrap();
+        let mut file_bytes = Vec::new();
+        let mut out_of_line = OutOfLineBuffers::new(0, 64);
+        encoder.prepare_for_flush();
+        let mut tasks = encoder
+            .maybe_encode(
+                batch.column(0).clone(),
+                &mut out_of_line,
+                crate::repdef::RepDefBuilder::default(),
+                0,
+                batch.num_rows() as u64,
+            )
+            .unwrap();
+        tasks.extend(encoder.flush(&mut out_of_line).unwrap());
+        let mut page_infos = Vec::new();
+        for task in tasks {
+            let encoded = task.await.unwrap();
+            let mut offsets = Vec::new();
+            for buf in encoded.data {
+                let pos = file_bytes.len() as u64;
+                let len = buf.len() as u64;
+                file_bytes.extend_from_slice(&buf);
+                offsets.push((pos, len));
+            }
+            page_infos.push(super::PageInfo {
+                num_rows: encoded.num_rows,
+                priority: encoded.row_number,
+                encoding: encoded.description,
+                buffer_offsets_and_sizes: Arc::from(offsets),
+            });
+        }
+        assert_eq!(page_infos.len(), 1);
+        if is_constant_binary {
+            assert!(
+                matches!(
+                    page_infos[0].encoding.as_structural().layout,
+                    Some(Layout::ConstantLayout(_))
+                ),
+                "expected ConstantLayout for constant binary case, got {:?}",
+                page_infos[0].encoding
+            );
+        } else {
+            assert!(
+                matches!(
+                    page_infos[0].encoding.as_structural().layout,
+                    Some(Layout::FullZipLayout(_))
+                ),
+                "expected FullZipLayout for cached rep-index case, got {:?}",
+                page_infos[0].encoding
+            );
+        }
+        let column_infos = vec![Arc::new(super::ColumnInfo {
+            index: 0,
+            page_infos: Arc::from(page_infos),
+            buffer_offsets_and_sizes: Arc::from(Vec::<(u64, u64)>::new()),
+            encoding: crate::format::pb::ColumnEncoding {
+                column_encoding: Some(crate::format::pb::column_encoding::ColumnEncoding::Values(
+                    (),
+                )),
+            },
+        })];
+        let counting_io = Arc::new(CountingBufferIo::new(Bytes::from(file_bytes)));
+        let io: Arc<dyn crate::EncodingsIo> = counting_io.clone();
+
+        let decoder_config = super::DecoderConfig {
+            cache_repetition_index: cache_rep_index,
+            ..Default::default()
+        };
+
+        let assert_row0 = |batches: &[RecordBatch]| {
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].num_rows(), 1);
+            assert_eq!(
+                batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .unwrap()
+                    .value(0),
+                expected_row0.as_slice()
+            );
+        };
+
+        // 1) Bounded QuickCache (matching Session.metadata_cache): CachedPageData
+        //    must be weighted once (not 2x).
+        let cache = Arc::new(LanceCache::with_backend(Arc::new(
+            QuickCacheBackend::with_capacity(4 * 1024 * 1024),
+        )));
+        let pool = super::PageSchedulerPool::new_with_file_scoped_cache(cache.clone());
+        let sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &decoder_config,
+            &pool,
+        )
+        .unwrap();
+        let batches: Vec<RecordBatch> = sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_row0(&batches);
+        assert_eq!(pool.live_page_count(), 1);
+
+        let weighted_bytes = cache.size_bytes().await;
+        assert!(
+            weighted_bytes >= expected_min_data_bytes,
+            "expected cached page data >= {expected_min_data_bytes} B, got {weighted_bytes} B"
+        );
+        assert!(
+            weighted_bytes <= max_single_counted_bytes,
+            "CachedPageData must be counted once, not 2x (got {weighted_bytes} B, max {max_single_counted_bytes} B)"
+        );
+
+        // 2) Warm repeat read reuses the initialized page scheduler without
+        //    re-initializing and uses cached page state (0 I/O for Constant,
+        //    only the value slice—no rep-index read—for FullZip).
+        let inits_before_warm = pool.page_init_count();
+        counting_io.reset();
+        let warm_batches: Vec<RecordBatch> = sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_row0(&warm_batches);
+        assert_eq!(pool.page_init_count(), inits_before_warm);
+        if is_constant_binary {
+            assert_eq!(counting_io.request_count(), 0);
+        } else {
+            assert_eq!(
+                (counting_io.request_count(), counting_io.range_count()),
+                (1, 1),
+                "warm FullZip read must fetch only the value range using cached rep-index"
+            );
+        }
+
+        // 2b) A reopened pool sharing the same file cache rebuilds only the
+        //     lightweight scheduler shell and hits PageDataCacheKey with zero
+        //     metadata I/O while keeping total cache weight single-counted.
+        counting_io.reset();
+        let reopened_pool = super::PageSchedulerPool::new_with_file_scoped_cache(cache.clone());
+        let reopened_sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &decoder_config,
+            &reopened_pool,
+        )
+        .unwrap();
+        let reopened_batches: Vec<RecordBatch> = reopened_sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_row0(&reopened_batches);
+        if is_constant_binary {
+            assert_eq!(counting_io.request_count(), 0);
+        } else {
+            assert_eq!(
+                (counting_io.request_count(), counting_io.range_count()),
+                (1, 1),
+                "reopened pool must reuse PageDataCacheKey rep-index without extra metadata I/O"
+            );
+        }
+        assert!(
+            cache.size_bytes().await <= max_single_counted_bytes,
+            "reopened pool replacement must keep cache weight single-counted"
+        );
+
+        // 3) Evicting ONLY PageDataCacheKey while PooledPageSchedulerCacheKey
+        //    remains resident must release the heavy CachedPageData immediately
+        //    (zero strong-reference leak), and the next read must transparently reload.
+        let page_data_key = PageDataCacheKey {
+            column_index: 0,
+            page_index: 0,
+            view: PageCacheView::Native,
+            target_data_type_tag: Arc::from(format!("{:?}", DataType::LargeBinary)),
+        };
+        cache.invalidate_with_key(&page_data_key).await;
+        assert_eq!(
+            cache.size().await,
+            1,
+            "PooledPageSchedulerCacheKey must still remain in cache after PageDataCacheKey eviction"
+        );
+        assert!(
+            cache.size_bytes().await < 8 * 1024,
+            "remaining PooledPageSchedulerCacheKey must hold only lightweight shell weight, got {} B",
+            cache.size_bytes().await
+        );
+        assert_eq!(
+            reopened_pool.live_page_count(),
+            0,
+            "evicting PageDataCacheKey must drop the page's weak CachedPageData immediately"
+        );
+        let inits_before_reload = reopened_pool.page_init_count();
+        let reloaded_batches: Vec<RecordBatch> = reopened_sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_row0(&reloaded_batches);
+        assert_eq!(reopened_pool.page_init_count(), inits_before_reload + 1);
+
+        // 4) Disabled cache (no_cache) succeeds via PinnedPages and retains nothing afterward.
+        let no_cache_pool = super::PageSchedulerPool::new(Arc::new(LanceCache::no_cache()));
+        let no_cache_sched = super::ReusableStructuralScheduler::try_new(
+            &lance_schema,
+            &[0],
+            &column_infos,
+            &decoder_config,
+            &no_cache_pool,
+        )
+        .unwrap();
+        let uncached_batches: Vec<RecordBatch> = no_cache_sched
+            .schedule_and_decode_direct(
+                super::RequestedRows::Ranges(vec![0..1]),
+                super::FilterExpression::no_filter(),
+                16,
+                None,
+                io,
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_row0(&uncached_batches);
+        assert_eq!(no_cache_pool.live_page_count(), 0);
     }
 
     #[test]

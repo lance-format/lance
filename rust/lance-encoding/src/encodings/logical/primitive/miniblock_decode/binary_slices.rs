@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Weak},
+};
 
 use bytes::Bytes;
 use lance_core::{Error, Result};
@@ -228,13 +231,14 @@ impl MiniBlockScheduler {
             .init_from_buffers(initialization.with_buffers(buffers)?, io)
             .await?;
         scheduler.try_load(&state)?;
-        let index = &scheduler
+        let page_meta = scheduler
             .page_meta
             .as_ref()
+            .and_then(Weak::upgrade)
             .ok_or_else(|| {
                 Error::internal("binary mini-block initialization did not load its index")
-            })?
-            .chunk_index;
+            })?;
+        let index = &page_meta.chunk_index;
         let instructions = ChunkInstructions::schedule_instructions(index, &[row..row + 1]);
         if instructions.len() != 1 {
             return Err(Error::corrupt_file_named(

@@ -161,8 +161,14 @@ mod tests {
             );
         }
 
-        let scheduler = large_page();
-        let index = &scheduler.page_meta.as_ref().unwrap().chunk_index;
+        let (scheduler, _meta) = large_page();
+        let index = &scheduler
+            .page_meta
+            .as_ref()
+            .unwrap()
+            .upgrade()
+            .unwrap()
+            .chunk_index;
         let instructions =
             ChunkInstructions::schedule_instructions(index, std::slice::from_ref(&(0..24)));
         let groups = plan(index, instructions, CHUNK, 3 * CHUNK);
@@ -288,7 +294,7 @@ mod tests {
 
     const CHUNK: u64 = 16 * 1024 * 1024;
 
-    fn large_page() -> MiniBlockScheduler {
+    fn large_page() -> (MiniBlockScheduler, Arc<MiniBlockCacheableState>) {
         let index = MiniBlockChunkIndex::new(
             0,
             PrefixSums::from_deltas(std::iter::repeat_n(CHUNK, 6), 6, CHUNK * 6),
@@ -297,7 +303,11 @@ mod tests {
                 last_chunk_values: 4,
             },
         );
-        MiniBlockScheduler {
+        let meta = Arc::new(MiniBlockCacheableState {
+            chunk_index: index,
+            dictionary: None,
+        });
+        let sched = MiniBlockScheduler {
             allow_sharding: true,
             structural_projection: None,
             structural_cache: None,
@@ -319,18 +329,16 @@ mod tests {
             })),
             def_meaning: Arc::from([]),
             dictionary: None,
-            page_meta: Some(Arc::new(MiniBlockCacheableState {
-                chunk_index: index,
-                dictionary: None,
-            })),
+            page_meta: Some(Arc::downgrade(&meta)),
             has_large_chunk: true,
-        }
+        };
+        (sched, meta)
     }
 
     #[test]
     fn test_miniblock_keeps_variable_width_leaves_together() {
         let io: Arc<dyn EncodingsIo> = Arc::new(RecordingIo::default());
-        let mut page = large_page();
+        let (mut page, _meta) = large_page();
         let ranges = [0..3, 4..18, 19..24];
         for leaf in [
             DataType::new_fixed_size_list(DataType::Utf8, 3, true),
@@ -368,7 +376,7 @@ mod tests {
 
     #[test]
     fn test_miniblock_keeps_fixed_size_list_children_together() {
-        let mut page = large_page();
+        let (mut page, _meta) = large_page();
         let io: Arc<dyn EncodingsIo> = Arc::new(RecordingIo::default());
         // The first two chunks hold eight child rows, which would cut a
         // parent of dimension three in the middle. An intervening list
@@ -403,8 +411,10 @@ mod tests {
     #[case::multiple_pages(2)]
     fn test_struct_list_miniblock_shards_through_field_scheduler(#[case] pages: u64) {
         const PAGE_ROWS: u64 = 24;
+        let mut pinned_metas = Vec::new();
         let leaf = StructuralPrimitiveFieldScheduler::from_test_pages((0..pages).map(|i| {
-            let mut page = large_page();
+            let (mut page, meta) = large_page();
+            pinned_metas.push(meta);
             page.def_meaning = Arc::from([AllValidItem, AllValidList, NullableItem]);
             (i * PAGE_ROWS..(i + 1) * PAGE_ROWS, page)
         }));
@@ -446,7 +456,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_miniblock_loads_follow_demand() {
-        let scheduler = large_page();
+        let (scheduler, _meta) = large_page();
         let log = Arc::new(RecordingIo::default());
         let io: Arc<dyn EncodingsIo> = log.clone();
         let mut tasks = scheduler
@@ -504,7 +514,8 @@ mod tests {
 
         let buffer = Arc::new(FullBuffer::default());
         let io: Arc<dyn EncodingsIo> = buffer.clone();
-        let mut tasks = large_page()
+        let (page, _meta) = large_page();
+        let mut tasks = page
             .schedule_ranges(std::slice::from_ref(&(0..24)), &io)
             .unwrap()
             .into_iter();
@@ -760,6 +771,8 @@ mod tests {
             .page_meta
             .as_ref()
             .unwrap()
+            .upgrade()
+            .unwrap()
             .chunk_index
             .num_chunks();
         assert!(
@@ -856,7 +869,8 @@ mod tests {
         }
 
         // Confirm at least one load boundary shared a chunk (`shares_last == true`) on full scan.
-        let index = &scheduler.page_meta.as_ref().unwrap().chunk_index;
+        let meta = scheduler.page_meta.as_ref().unwrap().upgrade().unwrap();
+        let index = &meta.chunk_index;
         let full_inst = ChunkInstructions::schedule_instructions(
             index,
             std::slice::from_ref(&(0..input.len() as u64)),
@@ -1339,6 +1353,8 @@ mod tests {
         let num_chunks = scheduler
             .page_meta
             .as_ref()
+            .unwrap()
+            .upgrade()
             .unwrap()
             .chunk_index
             .num_chunks();

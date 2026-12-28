@@ -3,6 +3,8 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
+use std::sync::Weak;
+
 use super::super::field::{
     EmptyMaterialization, empty_materialization_bytes, fixed_width_decoded_bytes,
 };
@@ -1246,7 +1248,7 @@ pub(in crate::encodings::logical::primitive) struct PlanarSparseScheduler {
     row_scale: u64,
     leaf_slots: u64,
     data_type: DataType,
-    state: Option<Arc<CachedPlanarSparse>>,
+    state: Option<Weak<CachedPlanarSparse>>,
 }
 impl std::fmt::Debug for PlanarSparseScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1674,7 +1676,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                 _ => return Err(Error::invalid_input("Unexpected cached planar value state")),
             }
         }
-        self.state = Some(state);
+        self.state = Some(Arc::downgrade(&state));
         Ok(())
     }
     fn schedule_ranges(
@@ -1695,8 +1697,8 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         let state = self
             .state
             .as_ref()
-            .ok_or_else(|| Error::internal("Planar sparse page is not initialized"))?
-            .clone();
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Error::internal("Planar sparse page is not initialized"))?;
         let num_rows = validate_slice_ranges(
             ranges,
             self.rows
@@ -3031,7 +3033,7 @@ mod tests {
             ));
             let io: Arc<dyn EncodingsIo> = recorder.clone();
             let mut scheduler = scheduler(&page, &stored_field).unwrap();
-            initialize(&mut scheduler, &io).await.unwrap();
+            let _state = initialize(&mut scheduler, &io).await.unwrap();
             let ranges = [0..3, 7..12];
             for decoder in [&mut ordinary, &mut planned] {
                 for task in scheduler.schedule_ranges(&ranges, &io).unwrap() {
@@ -3122,7 +3124,7 @@ mod tests {
             let (page, field, io) = page(array.clone(), flat_plan(&array), array.len() as u64);
             let io: Arc<dyn EncodingsIo> = io;
             let mut scheduler = scheduler(&page, &field).unwrap();
-            initialize(&mut scheduler, &io).await.unwrap();
+            let _state = initialize(&mut scheduler, &io).await.unwrap();
             for task in scheduler.schedule_ranges(&ranges, &io).unwrap() {
                 decoder
                     .accept_page(LoadedPageShard {
@@ -3181,7 +3183,7 @@ mod tests {
         let (page, field, recorder) = page(array.clone(), plan, 4);
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut reader = scheduler(&page, &field).unwrap();
-        initialize(&mut reader, &io).await.unwrap();
+        let _state = initialize(&mut reader, &io).await.unwrap();
         recorder.requests.lock().unwrap().clear();
         let decoder = reader
             .schedule_ranges(&[0..2], &io)
@@ -3277,7 +3279,7 @@ mod tests {
             let (page, field, io) = page(array.clone(), plan, rows);
             let io: Arc<dyn EncodingsIo> = io;
             let mut scheduler = scheduler(&page, &field).unwrap();
-            initialize(&mut scheduler, &io).await.unwrap();
+            let _state = initialize(&mut scheduler, &io).await.unwrap();
             for task in scheduler.schedule_ranges(&[0..rows], &io).unwrap() {
                 let page_decoder = task.decoder_fut.await.unwrap();
                 assert_eq!(page_decoder.dictionary_len(), None);
@@ -3412,7 +3414,7 @@ mod tests {
             ));
             let io: Arc<dyn EncodingsIo> = recorder.clone();
             let mut scheduler = scheduler(&page, &field).unwrap();
-            initialize(&mut scheduler, &io).await.unwrap();
+            let _state = initialize(&mut scheduler, &io).await.unwrap();
             let ranges = [0..5, 21..24];
             for task in scheduler.schedule_ranges(&ranges, &io).unwrap() {
                 decoder
@@ -3615,7 +3617,7 @@ mod tests {
         assert!(page.buffer_offsets_and_sizes.is_empty());
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut s = scheduler(&page, &field).unwrap();
-        initialize(&mut s, &io).await.unwrap();
+        let _state = initialize(&mut s, &io).await.unwrap();
         recorder.requests.lock().unwrap().clear();
         read(&s, &io, 0..16).await.unwrap();
         assert!(recorder.requests.lock().unwrap().is_empty());
@@ -3636,7 +3638,7 @@ mod tests {
         let (mut page, field, recorder) = page(array.clone(), flat_plan(&array), 8);
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut reader = scheduler(&page, &field).unwrap();
-        initialize(&mut reader, &io).await.unwrap();
+        let _state = initialize(&mut reader, &io).await.unwrap();
         recorder.requests.lock().unwrap().clear();
         assert_eq!(read(&reader, &io, 2..4).await.unwrap().data.num_values(), 2);
         assert!(recorder.requests.lock().unwrap().is_empty());
@@ -3705,7 +3707,7 @@ mod tests {
                 },
             ));
         assert_eq!(reader.compact_chunk_items, Some(3));
-        initialize(&mut reader, &io).await.unwrap();
+        let _state = initialize(&mut reader, &io).await.unwrap();
         let (start, size) = page.buffer_offsets_and_sizes[1];
         let mut decoder = reader
             .schedule_ranges(&[0..1, 2..3], &io)
@@ -3751,7 +3753,7 @@ mod tests {
         let (page, field, recorder) = page(array, plan, 128);
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut s = scheduler(&page, &field).unwrap();
-        initialize(&mut s, &io).await.unwrap();
+        let _state = initialize(&mut s, &io).await.unwrap();
         recorder.requests.lock().unwrap().clear();
         let decoded = read(&s, &io, 0..127).await.unwrap();
         assert_eq!(decoded.data.num_values(), 0);
@@ -5125,7 +5127,7 @@ mod tests {
         }
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut scheduler = scheduler(&page, &field).unwrap();
-        initialize(&mut scheduler, &io).await.unwrap();
+        let _state = initialize(&mut scheduler, &io).await.unwrap();
         let ranges = [dimension..4 * dimension, 7 * dimension..10 * dimension];
         let mut decoder = scheduler
             .schedule_ranges(&ranges, &io)
@@ -5426,7 +5428,7 @@ mod tests {
             }
             let io: Arc<dyn EncodingsIo> = recorder;
             let mut s = scheduler(&p_info, &field).unwrap();
-            initialize(&mut s, &io).await.unwrap();
+            let _state = initialize(&mut s, &io).await.unwrap();
 
             // Verify single-page decode (`restore_variable_width_slots`) matches.
             let single = read(&s, &io, 0..len).await.unwrap();
