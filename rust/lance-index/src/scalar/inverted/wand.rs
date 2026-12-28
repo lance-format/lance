@@ -1255,9 +1255,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             self.candidate_memory,
         );
         for (doc_id, document_key) in documents {
-            self.raise_to_shared_floor(params.wand_factor);
-            if self.cursor_tie_prunes_remaining() {
-                break;
+            if self.search_after.is_some() {
+                self.raise_to_shared_floor(params.wand_factor);
+                if self.cursor_tie_prunes_remaining() {
+                    break;
+                }
             }
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);

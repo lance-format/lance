@@ -7309,56 +7309,297 @@ async fn test_bm25_search_prepared_after_cursor_pruning_multi_partition_parity_a
         "expected deterministic >95% comparison drop on deep plateau cursor (got {comparisons} of {TOTAL_DOCS})"
     );
 
-    // Explicitly verify Phase A -> Phase B spillover + bounded `<= limit` merge
-    // (cursor near end of Partition 1 plateau with limit=20 spills into Phase B
-    // lower-tier prefix rows) AND memory reservation refusal under a tiny pool.
-    let spillover_params = Arc::new(FtsSearchParams::new().with_limit(Some(20)));
-    let spillover_cursor = Some(FtsSearchAfter::new(
-        plateau_score,
-        PART_SIZE + PART_SIZE - 28,
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_isolated_phase_a_to_b_spillover_and_budget_refusal()
+-> lance_core::Result<()> {
+    // Isolated single-partition test proving:
+    // 1. When Phase A suffix returns fewer than `limit` plateau rows, Phase B
+    //    prefix supplies the exact lower-tier prefix winners (with no second
+    //    partition higher-tier rows able to conceal a broken Phase B merge).
+    // 2. A tight memory budget strictly above Phase A's peak but below Phase B /
+    //    spillover peak allows Phase A to run (`comparisons > 0`), rejects the
+    //    spillover reservation with `DataFusionError::ResourcesExhausted`, and
+    //    drains all memory pool reservations back to 0.
+    use crate::scalar::inverted::query::FtsSearchAfter;
+    use datafusion_common::DataFusionError;
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct PeakTrackingPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+    impl PeakTrackingPool {
+        fn new(limit: usize) -> Self {
+            Self {
+                inner: GreedyMemoryPool::new(limit),
+                peak: AtomicUsize::new(0),
+            }
+        }
+        fn record_peak(&self) {
+            self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
+        }
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::SeqCst)
+        }
+    }
+    impl std::fmt::Display for PeakTrackingPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.inner, f)
+        }
+    }
+    impl MemoryPool for PeakTrackingPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.record_peak();
+        }
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            let res = self.inner.try_grow(reservation, additional);
+            if res.is_ok() {
+                self.record_peak();
+            }
+            res
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+        fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+        fn register(&self, consumer: &MemoryConsumer) {
+            self.inner.register(consumer);
+        }
+        fn unregister(&self, consumer: &MemoryConsumer) {
+            self.inner.unregister(consumer);
+        }
+    }
+
+    struct CountingMetrics(AtomicUsize);
+    impl MetricsCollector for CountingMetrics {
+        fn record_comparisons(&self, comparisons: usize) {
+            self.0.fetch_add(comparisons, Ordering::Relaxed);
+        }
+        fn record_index_loads(&self, _loads: usize) {}
+        fn record_parts_loaded(&self, _parts: usize) {}
+    }
+
+    const PREFIX_COUNT: u64 = 490;
+    const SUFFIX_COUNT: u64 = 22;
+    const TOTAL_DOCS: u64 = PREFIX_COUNT + SUFFIX_COUNT;
+    const BASE_ADDR: u64 = 1000;
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_isolated_spillover_and_refusal");
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
+
+    let mut texts = Vec::with_capacity(TOTAL_DOCS as usize);
+    let mut addrs = Vec::with_capacity(TOTAL_DOCS as usize);
+    for i in 0..TOTAL_DOCS {
+        if i < PREFIX_COUNT {
+            // Strictly lower score tier in the prefix.
+            texts.push("alpha filler filler filler");
+        } else {
+            // Strictly higher plateau score tier in the suffix.
+            texts.push("alpha beta");
+        }
+        addrs.push(BASE_ADDR + i);
+    }
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false),
+        arrow_schema::Field::new("_rowaddr", arrow_schema::DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow_array::StringArray::from(texts)),
+            Arc::new(arrow_array::UInt64Array::from(addrs)),
+        ],
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        futures::stream::iter(vec![Ok(batch)]),
     ));
-    let spillover_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let mut builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .base_tokenizer("simple".to_string())
+            .lower_case(true),
+    );
+    builder.update(stream, store.as_ref(), None).await?;
+
+    let index = InvertedIndex::load(store, None, &cache).await?;
+    let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &FtsSearchParams::new(),
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+
+    // Unbounded oracle across the single partition.
+    let full_oracle = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            Arc::new(FtsSearchParams::new().with_limit(None)),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(full_oracle.len(), TOTAL_DOCS as usize);
+    let plateau_score = full_oracle[0].1;
+    let lower_score = full_oracle[SUFFIX_COUNT as usize].1;
+    assert!(
+        plateau_score > lower_score,
+        "suffix plateau score ({plateau_score}) must strictly exceed prefix score ({lower_score})"
+    );
+
+    // Cursor at 3rd-from-last suffix row (`BASE_ADDR + TOTAL_DOCS - 3`):
+    // Phase A suffix (> cursor) yields exactly 2 plateau rows, while limit = 64
+    // forces 62 rows to spill over from Phase B prefix (`BASE_ADDR..BASE_ADDR + 62`).
+    let cursor_addr = BASE_ADDR + TOTAL_DOCS - 3;
+    let cursor = Some(FtsSearchAfter::new(plateau_score, cursor_addr));
+
+    let expected_addrs: Vec<u64> = (cursor_addr + 1..BASE_ADDR + TOTAL_DOCS)
+        .chain(BASE_ADDR..BASE_ADDR + 62)
+        .collect();
+    assert_eq!(expected_addrs.len(), 64);
+
+    // Measure Phase-A-only peak (limit = 2 saturates inside Phase A and skips Phase B).
+    let phase_a_pool = Arc::new(PeakTrackingPool::new(16 << 20));
+    let phase_a_dyn: Arc<dyn MemoryPool> = phase_a_pool.clone();
+    let phase_a_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared.clone(),
+            Arc::new(FtsSearchParams::new().with_limit(Some(2))),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(phase_a_dyn.clone()),
+            FtsSearchMemory::for_pool(&phase_a_dyn),
+        )
+        .await?;
+    assert_eq!(
+        phase_a_page
+            .rows
+            .iter()
+            .map(|(a, _)| *a)
+            .collect::<Vec<_>>(),
+        vec![cursor_addr + 1, cursor_addr + 2]
+    );
+    drop(phase_a_page);
+    assert_eq!(phase_a_pool.reserved(), 0);
+    let phase_a_peak = phase_a_pool.peak();
+
+    // Measure full spillover run (limit = 64) and assert exact Phase A + Phase B winners.
+    let spillover_pool = Arc::new(PeakTrackingPool::new(16 << 20));
+    let spillover_dyn: Arc<dyn MemoryPool> = spillover_pool.clone();
     let spillover_page = index
         .bm25_search_prepared_after_with_memory(
             prepared.clone(),
-            spillover_params.clone(),
+            Arc::new(FtsSearchParams::new().with_limit(Some(64))),
             Operator::Or,
             Arc::new(NoFilter),
             Arc::new(NoOpMetricsCollector),
-            spillover_cursor,
+            cursor,
             1.0,
             None,
-            Some(spillover_pool.clone()),
-            FtsSearchMemory::for_pool(&spillover_pool),
+            Some(spillover_dyn.clone()),
+            FtsSearchMemory::for_pool(&spillover_dyn),
         )
         .await?;
-    assert_eq!(spillover_page.rows.len(), 20);
+    assert_eq!(
+        spillover_page
+            .rows
+            .iter()
+            .map(|(a, _)| *a)
+            .collect::<Vec<_>>(),
+        expected_addrs
+    );
+    assert!(
+        spillover_pool.reserved() > 0,
+        "live spillover results must hold pool reservation"
+    );
     drop(spillover_page);
     assert_eq!(spillover_pool.reserved(), 0);
+    let spillover_peak = spillover_pool.peak();
+    assert!(
+        spillover_peak > phase_a_peak,
+        "spillover peak ({spillover_peak}) must exceed Phase-A-only peak ({phase_a_peak})"
+    );
 
-    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+    // Run the exact spillover query with budget = spillover_peak - 1 (>= phase_a_peak):
+    // Phase A completes (comparisons > 0), then Phase B / bounded merge refuses
+    // with `DataFusionError::ResourcesExhausted` and drains all reservations to 0.
+    let tight_budget = spillover_peak - 1;
+    assert!(tight_budget >= phase_a_peak);
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(tight_budget));
+    let refusal_metrics = Arc::new(CountingMetrics(AtomicUsize::new(0)));
     let refused = index
         .bm25_search_prepared_after_with_memory(
             prepared,
-            spillover_params,
+            Arc::new(FtsSearchParams::new().with_limit(Some(64))),
             Operator::Or,
             Arc::new(NoFilter),
-            Arc::new(NoOpMetricsCollector),
-            spillover_cursor,
+            refusal_metrics.clone(),
+            cursor,
             1.0,
             None,
-            Some(tiny_pool.clone()),
-            FtsSearchMemory::for_pool(&tiny_pool),
+            Some(tight_pool.clone()),
+            FtsSearchMemory::for_pool(&tight_pool),
         )
         .await;
+    let err = refused.expect_err("tight post-Phase-A budget must fail spillover reservation");
     assert!(
-        refused.is_err(),
-        "tiny memory pool must reject split-phase cursor search cleanly"
+        refusal_metrics.0.load(Ordering::Relaxed) > 0,
+        "Phase A must execute before post-Phase-A reservation refusal"
     );
+    match err {
+        lance_core::Error::External { source } => {
+            let df_err = source
+                .downcast_ref::<DataFusionError>()
+                .expect("expected DataFusionError from memory pool refusal");
+            assert!(
+                matches!(df_err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {df_err:?}"
+            );
+        }
+        other => panic!("expected Error::External(ResourcesExhausted), got {other:?}"),
+    }
     assert_eq!(
-        tiny_pool.reserved(),
+        tight_pool.reserved(),
         0,
-        "memory pool must drain to 0 after reservation refusal"
+        "memory pool must drain completely to 0 after post-Phase-A reservation refusal"
     );
 
     Ok(())
