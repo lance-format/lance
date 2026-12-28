@@ -967,6 +967,26 @@ def test_shard_writer_delete_binding_masks_base_row(tmp_path):
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
+def test_shard_writer_rejects_fractional_dictionary_key(tmp_path, operation):
+    ds = lance.write_dataset(_lookup_table([1, 2], "base"), tmp_path / "base")
+    ds.initialize_mem_wal()
+    schema = (
+        _LOOKUP_SCHEMA
+        if operation == "put"
+        else pa.schema([_LOOKUP_SCHEMA.field("id")])
+    )
+    data = {b"id": [1.75]}
+    if operation == "put":
+        data[b"name"] = ["incorrect"]
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        with pytest.raises(ValueError, match="fractional value.*id"):
+            getattr(writer, operation)(data, schema=schema)
+        assert writer.lsm_scanner().to_table().sort_by("id") == _lookup_table(
+            [1, 2], "base"
+        )
+
+
+@pytest.mark.parametrize("operation", ["put", "delete"])
 @pytest.mark.parametrize("max_bytes", [1, 2 * 128 * 1024 + 16 * 1024])
 def test_shard_writer_reader_byte_limit(tmp_path, operation, max_bytes):
     ds = lance.write_dataset(_lookup_table([0], "base"), tmp_path / "base")

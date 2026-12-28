@@ -435,6 +435,18 @@ def test_dict_integer_schema_uses_arrow_sequence_items(tmp_path):
         )
 
 
+@pytest.mark.parametrize("method", ["execute", "execute_uncommitted"])
+def test_dict_integer_schema_merge_insert_byte_fields(tmp_path, method):
+    original = pa.table({"id": [1], "qty": [4]})
+    ds = lance.write_dataset(original, tmp_path)
+    merge = ds.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        getattr(merge, method)({b"id": [1], b"qty": [1.75]}, schema=original.schema)
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table() == original
+
+
 def test_dict_without_schema_infers_floating_values(tmp_path):
     ds = lance.write_dataset([{"qty": 1.75}], tmp_path)
     assert ds.to_table().to_pydict() == {"qty": [1.75]}
