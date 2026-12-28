@@ -22,6 +22,7 @@ use lance_core::Result;
 use lance_core::cache::{CacheKey, CacheKeySchema, DeepSizeOf, KeyBuilder, LanceCache};
 use lance_core::datatypes::Field;
 use lance_core::error::{Error, LanceOptionExt};
+use lance_core::memory::advise_huge_pages;
 use log::{debug, trace};
 
 use crate::EncodingsIo;
@@ -1866,6 +1867,11 @@ impl StructuralCompositeDecodeArrayTask {
             plan.decompressed_bytes
         );
         let mut data = reserve(plan.decompressed_bytes)?;
+        // This buffer is reserved fresh for every batch and, for a large
+        // column, is about to take as many first-touch page faults as it has
+        // 4 KiB pages. Advise the kernel to back those faults with huge
+        // pages instead, before anything writes into it.
+        advise_huge_pages(&data);
         let num_offsets = plan.num_values.checked_add(1).ok_or_else(|| {
             Error::invalid_input(format!(
                 "Offset count overflowed for {} values",

@@ -170,6 +170,84 @@ pub fn trim_glibc_heap() {
     }
 }
 
+/// Below this, advising huge pages is skipped: allocations this small don't
+/// reach even one 2 MiB huge page, so there's nothing to save, and advising
+/// them risks nudging unrelated heap metadata that shares their first page.
+const HUGE_PAGE_ADVISE_THRESHOLD_BYTES: usize = 2 * 1024 * 1024;
+
+/// Best-effort request that the kernel back a large, freshly reserved
+/// buffer's future page faults with transparent huge pages, on Linux.
+///
+/// A fresh allocation's first-touch page faults are a real cost: each 4 KiB
+/// page is its own fault, and decoding a large column into a buffer reserved
+/// just for that batch can spend as much CPU faulting pages as it spends
+/// decompressing. Advising `MADV_HUGEPAGE` over the allocation lets the
+/// kernel back those faults with 2 MiB pages instead, cutting the fault
+/// count by roughly three orders of magnitude when transparent huge pages
+/// are enabled in `madvise` mode, the Linux default.
+///
+/// This is advisory only. On kernels or configurations without transparent
+/// huge pages it costs one syscall and changes nothing; outside Linux, or
+/// below [`HUGE_PAGE_ADVISE_THRESHOLD_BYTES`], it does nothing at all.
+///
+/// Call this right after reserving capacity and before writing into it: the
+/// advice governs future page faults, not pages the caller already touched.
+#[doc(hidden)]
+pub fn advise_huge_pages(buf: &Vec<u8>) {
+    #[cfg(target_os = "linux")]
+    {
+        let len = buf.capacity();
+        if len < HUGE_PAGE_ADVISE_THRESHOLD_BYTES {
+            return;
+        }
+        // `madvise` rejects any address that isn't aligned to the system
+        // page size, but a `Vec`'s allocator only guarantees word alignment.
+        // Round the advised range's start up and its end down to a page
+        // boundary so it never reaches past the buffer into an adjacent
+        // allocation; an unaligned call would otherwise just fail with
+        // EINVAL and advise nothing.
+        let page_size = page_size_bytes();
+        let start = buf.as_ptr() as usize;
+        let end = start + len;
+        let aligned_start = start.next_multiple_of(page_size);
+        let aligned_end = end - (end % page_size);
+        if aligned_end <= aligned_start
+            || aligned_end - aligned_start < HUGE_PAGE_ADVISE_THRESHOLD_BYTES
+        {
+            return;
+        }
+        // SAFETY: `[aligned_start, aligned_end)` lies within `buf`'s
+        // allocation, which is live for the duration of this call.
+        // `madvise` is purely advisory: the kernel either marks the range
+        // for transparent huge pages or leaves it unchanged on failure, and
+        // never unmaps or frees memory as a result.
+        let _ = unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_end - aligned_start,
+                libc::MADV_HUGEPAGE,
+            )
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = buf;
+    }
+}
+
+/// The system page size in bytes, read once via `sysconf` and cached: this
+/// is called on every large decode buffer, so it avoids a syscall per call.
+#[cfg(target_os = "linux")]
+fn page_size_bytes() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf` takes no pointers; `_SC_PAGESIZE` is always
+        // queryable and returns a small positive value on Linux.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(size).unwrap_or(4096)
+    })
+}
+
 /// Taken by every test that emits memory events. Tracing caches a callsite's
 /// interest when it is first hit, and while only one scoped subscriber exists
 /// it asks just the thread that hits it: a test emitting without a subscriber
@@ -182,7 +260,10 @@ static EMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 mod tests {
     use rstest::rstest;
 
-    use super::{CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, constrained_cgroup_limit_bytes};
+    use super::{
+        CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, HUGE_PAGE_ADVISE_THRESHOLD_BYTES,
+        advise_huge_pages, constrained_cgroup_limit_bytes,
+    };
 
     #[rstest]
     #[case::uncapped(None, None)]
@@ -198,5 +279,83 @@ mod tests {
         #[case] expected: Option<u64>,
     ) {
         assert_eq!(constrained_cgroup_limit_bytes(memory_limit), expected);
+    }
+
+    /// Below the threshold, advising is skipped outright; this just confirms
+    /// that path doesn't panic or otherwise misbehave on a small buffer.
+    #[test]
+    fn test_advise_huge_pages_is_a_noop_below_threshold() {
+        let buf: Vec<u8> = Vec::with_capacity(4096);
+        advise_huge_pages(&buf);
+    }
+
+    /// Advising is purely a hint to the kernel about future page faults; it
+    /// must never change what a caller reads back from the buffer.
+    #[test]
+    fn test_advise_huge_pages_preserves_buffer_contents() {
+        let mut buf: Vec<u8> = Vec::with_capacity(HUGE_PAGE_ADVISE_THRESHOLD_BYTES * 2);
+        advise_huge_pages(&buf);
+        buf.extend(std::iter::repeat_n(
+            0xABu8,
+            HUGE_PAGE_ADVISE_THRESHOLD_BYTES * 2,
+        ));
+        assert!(buf.iter().all(|&byte| byte == 0xAB));
+    }
+
+    /// Advising an empty, zero-capacity buffer must not dereference a
+    /// dangling pointer.
+    #[test]
+    fn test_advise_huge_pages_handles_empty_buffer() {
+        let buf: Vec<u8> = Vec::new();
+        advise_huge_pages(&buf);
+    }
+
+    /// A `Vec`'s allocator only guarantees word alignment, not page
+    /// alignment, so an unaligned `madvise` call fails with `EINVAL` and
+    /// silently advises nothing. This is a regression test for exactly that:
+    /// it reads back from `/proc` whether the kernel actually backed the
+    /// buffer with a transparent huge page, which only happens if the call
+    /// was aligned correctly and actually took effect.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_advise_huge_pages_actually_backs_buffer_with_huge_pages() {
+        fn anon_huge_pages_kb() -> Option<u64> {
+            let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+            rollup.lines().find_map(|line| {
+                line.strip_prefix("AnonHugePages:")?
+                    .trim()
+                    .trim_end_matches(" kB")
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+        }
+        fn transparent_huge_pages_available() -> bool {
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+                .map(|contents| contents.contains("[madvise]") || contents.contains("[always]"))
+                .unwrap_or(false)
+        }
+
+        if !transparent_huge_pages_available() {
+            return;
+        }
+        let size = HUGE_PAGE_ADVISE_THRESHOLD_BYTES * 8;
+        let mut buf: Vec<u8> = Vec::with_capacity(size);
+        advise_huge_pages(&buf);
+        buf.resize(size, 0xAB);
+        // Touch every page: a huge page is only allocated on fault, not on
+        // the advice call itself.
+        let mut touched = 0u64;
+        for chunk in buf.chunks(4096) {
+            touched += chunk[0] as u64;
+        }
+        std::hint::black_box(touched);
+        let Some(anon_huge_kb) = anon_huge_pages_kb() else {
+            return;
+        };
+        assert!(
+            anon_huge_kb * 1024 >= HUGE_PAGE_ADVISE_THRESHOLD_BYTES as u64,
+            "expected at least one huge page backing the advised buffer, got {anon_huge_kb} kB"
+        );
     }
 }
