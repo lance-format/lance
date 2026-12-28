@@ -564,6 +564,13 @@ def _prepare_value(value, dtype, annotation, field, path, names_mode):
                 value.value, dtype, annotation, field, path, names_mode
             )
         if pa.types.is_temporal(value.type):
+            # A round trip preserves the epoch count even when the timezone changes.
+            if (
+                pa.types.is_timestamp(value.type)
+                and pa.types.is_timestamp(dtype)
+                and value.type.tz != dtype.tz
+            ):
+                raise ValueError(f"Cannot preserve {value.type} at {path} as {dtype}")
             converted = value.cast(dtype)
             if not converted.cast(value.type).equals(value):
                 raise ValueError(f"Cannot preserve {value.type} at {path} as {dtype}")
@@ -690,7 +697,8 @@ def _pydantic_table(model, data, schema, *, match_model_fields=False) -> pa.Tabl
         use_names = _use_declared_names(model, schema)
     names_mode = _DumpNames.DECLARED if use_names else _DumpNames.DEFAULT
     if _PYDANTIC_V2 and model.model_dump is not pydantic.BaseModel.model_dump:
-        # Request the same keys even when an override may ignore by_alias.
+        # An override may pass its own by_alias to super(). Bind the keys it emits.
+        use_names = False
         names_mode = _DumpNames.UNKNOWN
     rows = []
     for i, item in enumerate(data):

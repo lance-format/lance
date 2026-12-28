@@ -469,6 +469,16 @@ def test_pydantic_mutated_nested_list(tmp_path, entry_point, dtype):
         ),
         (pa.duration("us"), np.timedelta64(1000, "ns"), np.timedelta64(1, "ns")),
         (pa.timestamp("us"), pd.Timestamp(1000), pd.Timestamp(1)),
+        (
+            pa.timestamp("us"),
+            pa.scalar(1000, pa.timestamp("ns")),
+            pa.scalar(1000, pa.timestamp("us", "America/New_York")),
+        ),
+        (
+            pa.timestamp("us", "America/New_York"),
+            pa.scalar(1000, pa.timestamp("ns", "America/New_York")),
+            pa.scalar(1000, pa.timestamp("us", "UTC")),
+        ),
     ],
 )
 def test_pydantic_checked_append(tmp_path, write, dtype, good, bad):
@@ -578,19 +588,24 @@ def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
         assert lance.dataset(tmp_path).version == ds.version
 
 
-@pytest.mark.parametrize("dump", ["override", "pairs"])
+@pytest.mark.parametrize("dump", ["override", "forced_alias", "pairs"])
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
 def test_pydantic_emitted_alias(tmp_path, write, dump):
     from pydantic import Field, model_serializer
 
+    calls = []
+
     class Payment(BaseModel):
         amount: int | None = Field(serialization_alias="price")
 
-        if dump == "override":
+        if dump != "pairs":
 
             def model_dump(self, **kwargs):
+                calls.append(kwargs.copy())
+                if dump == "forced_alias":
+                    return super().model_dump(by_alias=True, **kwargs)
                 kwargs["by_alias"] = True
                 return super().model_dump(**kwargs)
         else:
@@ -604,6 +619,8 @@ def test_pydantic_emitted_alias(tmp_path, write, dump):
     ds = write(*args, [row], tmp_path)
     write(*args, [row], tmp_path, mode="append", schema=ds.schema)
     assert lance.dataset(tmp_path).to_table().to_pylist() == [{"amount": 42}] * 2
+    if dump != "pairs":
+        assert calls == [{}, {}]
     if write is lance.write_dataset:
         schema = pa.schema([("price", pa.int64())])
         explicit = write([row], tmp_path / "projected", schema=schema)
