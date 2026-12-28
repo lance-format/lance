@@ -693,7 +693,9 @@ mod tests {
         peak: AtomicUsize,
         input_used: Arc<AtomicUsize>,
         limit: usize,
-        denied_stage: Option<&'static str>,
+        // CPU task control and workspace reservations share the same stage.
+        denied_reservation: Option<(&'static str, usize)>,
+        matching_reservations: AtomicUsize,
     }
 
     struct Charge(Arc<AtomicUsize>, usize, Option<Arc<AtomicUsize>>);
@@ -711,7 +713,13 @@ mod tests {
     impl MemoryReserver for Pool {
         #[cfg_attr(coverage, coverage(off))]
         fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
-            if self.denied_stage == Some(stage) {
+            if self
+                .denied_reservation
+                .is_some_and(|(denied_stage, deny_at)| {
+                    stage == denied_stage
+                        && self.matching_reservations.fetch_add(1, Ordering::Relaxed) + 1 == deny_at
+                })
+            {
                 return Err(Error::execution(format!(
                     "{stage}: requested_bytes={bytes}, injected denial"
                 )));
@@ -737,13 +745,14 @@ mod tests {
     }
 
     #[cfg_attr(coverage, coverage(off))]
-    fn pool(denied_stage: Option<&'static str>) -> Arc<Pool> {
+    fn pool(denied_reservation: Option<(&'static str, usize)>) -> Arc<Pool> {
         Arc::new(Pool {
             used: Arc::default(),
             peak: AtomicUsize::new(0),
             input_used: Arc::default(),
             limit: 2 * 1024 * 1024,
-            denied_stage,
+            denied_reservation,
+            matching_reservations: AtomicUsize::new(0),
         })
     }
 
@@ -1052,20 +1061,24 @@ mod tests {
     }
 
     #[rstest]
-    #[case::queue("batch rechunk queue")]
-    #[case::parent("batch rechunk parent")]
-    #[case::output("batch rechunk copied output")]
-    #[case::cpu_control("CPU task control")]
-    #[case::cpu_workspace("batch rechunk copy")]
+    #[case::queue("batch rechunk queue", 1)]
+    #[case::parent("batch rechunk parent", 1)]
+    #[case::output("batch rechunk copied output", 1)]
+    #[case::cpu_control("batch rechunk copy", 1)]
+    #[case::cpu_workspace("batch rechunk copy", 2)]
     #[tokio::test]
-    async fn resource_batch_rechunk_denial_and_retry(#[case] stage: &'static str) {
-        let pool = pool(Some(stage));
+    async fn resource_batch_rechunk_denial_and_retry(
+        #[case] stage: &'static str,
+        #[case] deny_at: usize,
+    ) {
+        let pool = pool(Some((stage, deny_at)));
         let schema = schema(&pool);
         let source = source(pool.clone(), schema.clone(), 3, 1);
         let mut batches = ResourceBatchStream::try_new(source, schema, pool.clone(), 3).unwrap();
         let error = batches.next_batch().await.err().unwrap();
         assert!(matches!(error, Error::Execution { .. }));
         assert!(error.to_string().contains(stage));
+        assert!(error.to_string().contains("injected denial"));
         let error = batches.next_batch().await.err().unwrap();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("cannot resume"));
@@ -1240,12 +1253,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case::output("sorted batch output")]
-    #[case::control("CPU task control")]
-    #[case::workspace("sort batch")]
+    #[case::output("sorted batch output", 1)]
+    #[case::control("sort batch", 1)]
+    #[case::workspace("sort batch", 2)]
     #[tokio::test]
-    async fn resource_batch_sort_denies_before_kernel(#[case] stage: &'static str) {
-        let pool = pool(Some(stage));
+    async fn resource_batch_sort_denies_before_kernel(
+        #[case] stage: &'static str,
+        #[case] deny_at: usize,
+    ) {
+        let pool = pool(Some((stage, deny_at)));
         let schema = schema(&pool);
         let input = source(pool.clone(), schema.clone(), 3, 3)
             .next()
@@ -1265,6 +1281,7 @@ mod tests {
         let error = result.err().unwrap();
         assert!(matches!(error, Error::Execution { .. }));
         assert!(error.to_string().contains(stage));
+        assert!(error.to_string().contains("injected denial"));
         drop(schema);
         assert_eq!(pool.used.load(Ordering::Relaxed), 0);
     }
