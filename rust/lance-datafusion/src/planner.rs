@@ -80,6 +80,23 @@ fn encode_jsonb(json_str: &str) -> Result<Expr> {
     Ok(Expr::Literal(ScalarValue::LargeBinary(Some(bytes)), None))
 }
 
+/// The decimal that a SQL number spells, with or without signs and parentheses.
+/// `None` for any other expression, and where [`parse_decimal`] has none.
+fn decimal_literal(expr: &SQLExpr, negative: bool) -> Option<ScalarValue> {
+    match expr {
+        SQLExpr::Value(ValueWithSpan {
+            value: Value::Number(number, _),
+            ..
+        }) => parse_decimal(number, negative),
+        SQLExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => decimal_literal(expr, !negative),
+        SQLExpr::Nested(expr) => decimal_literal(expr, negative),
+        _ => None,
+    }
+}
+
 /// Parses the text of a SQL number, such as `0.05`, `.5` or `1.5e-3`, as a
 /// decimal holding exactly its digits. `None` when its digits, counting the
 /// zeros after the decimal point, are more than a 256-bit decimal holds, or
@@ -1589,23 +1606,7 @@ impl Planner {
         if !target.is_decimal() || matches!(parsed, Expr::Column(_)) {
             return Ok(parsed);
         }
-        let decimal = match parse_sql_expr(expr)? {
-            SQLExpr::Value(ValueWithSpan {
-                value: Value::Number(number, _),
-                ..
-            }) => parse_decimal(&number, false),
-            SQLExpr::UnaryOp {
-                op: UnaryOperator::Minus,
-                expr,
-            } => match *expr {
-                SQLExpr::Value(ValueWithSpan {
-                    value: Value::Number(number, _),
-                    ..
-                }) => parse_decimal(&number, true),
-                _ => None,
-            },
-            _ => None,
-        };
+        let decimal = decimal_literal(&parse_sql_expr(expr)?, false);
         Ok(decimal.map_or(parsed, |decimal| Expr::Literal(decimal, None)))
     }
 
@@ -1986,6 +1987,21 @@ mod tests {
     use lance_arrow::json::{JsonArray, json_field};
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::plain("1.234567890123456789", 1234567890123456789)]
+    #[case::parentheses("(1.234567890123456789)", 1234567890123456789)]
+    #[case::sign_inside("((-1.234567890123456789))", -1234567890123456789)]
+    #[case::sign_outside("-(1.234567890123456789)", -1234567890123456789)]
+    #[case::two_signs("-(-1.234567890123456789)", 1234567890123456789)]
+    fn test_assignment_to_decimal_keeps_digits(#[case] sql: &str, #[case] unscaled: i128) {
+        let target = DataType::Decimal128(38, 18);
+        let schema = Schema::new(vec![Field::new("amount", target.clone(), true)]);
+        let planner = Planner::new(Arc::new(schema));
+        let expr = planner.parse_assignment_expr(sql, &target).unwrap();
+        let expected = ScalarValue::Decimal128(Some(unscaled), 19, 18);
+        assert_eq!(expr, Expr::Literal(expected, None));
+    }
 
     /// Literal spellings the planner has no mapping for, such as placeholders
     /// and national strings, used to reach a `todo!()`.
