@@ -1266,14 +1266,20 @@ impl MergeInsertJob {
                 fallback_to_target: false,
             },
         );
-        // A paused one-shot source can hold the only read overdraft while
-        // the index join waits for an uncovered scan or a cold index read.
         let use_index_join = matches!(route.join_strategy, PlanJoinStrategy::Index { .. });
+        // External readers can hold the only read overdraft under another query
+        // while the join waits for a cold index read or the uncovered scan.
+        // Native scans share the join's task context. Preserve partition order
+        // for FirstSeen when draining other providers.
         let provider = if use_index_join
-            && source_mode == SourceProviderMode::OneShot
+            && !source_mode.has_stable_snapshot()
             && self.dataset.session.read_budget().is_some()
+            && !provider.is::<LanceTableProvider>()
         {
-            let source = self.scan_source(provider).await?;
+            let session = &source_budget.session_ctx;
+            let input = provider.scan(&session.state(), None, &[], None).await?;
+            let source = SequentialSourcePartitionStream::try_new(input, None, None)?
+                .execute(session.task_ctx());
             let memory_limit = if self.uses_caller_runtime {
                 0
             } else {

@@ -4738,8 +4738,11 @@ async fn test_index_join_reads_no_target_data() {
     assert!(report.join_duration.is_some());
 }
 
+#[rstest::rstest]
+#[case::stream(false)]
+#[case::provider(true)]
 #[tokio::test]
-async fn test_index_join_with_paused_source_sharing_read_budget() {
+async fn test_index_join_with_paused_source_sharing_read_budget(#[case] as_provider: bool) {
     let mut ds = lance_datagen::gen_batch()
         .col("id", array::step::<arrow_array::types::Int64Type>())
         .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4096))
@@ -4780,10 +4783,15 @@ async fn test_index_join_with_paused_source_sharing_read_budget() {
             .contains("IndexJoin")
     );
     let stream: SendableRecordBatchStream = source.into();
-    let result = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        job.execute_uncommitted(stream),
-    )
+    let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        if as_provider {
+            // Model a provider backed by an independently opened scanner.
+            job.execute_uncommitted_provider(one_shot_provider(stream).unwrap())
+                .await
+        } else {
+            job.execute_uncommitted(stream).await
+        }
+    })
     .await
     .expect("join blocked behind its own source")
     .unwrap();
