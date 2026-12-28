@@ -477,7 +477,7 @@ class _DumpNames(Enum):
 
 
 def _record_bindings(model, fields, row, target, names_mode):
-    """Map projected columns to emitted keys and their declared fields."""
+    """Map projected columns to emitted keys and declared field names."""
     if names_mode is _DumpNames.DECLARED or (
         names_mode is _DumpNames.DEFAULT
         and not model.model_config.get("serialize_by_alias")
@@ -504,7 +504,7 @@ def _record_bindings(model, fields, row, target, names_mode):
         owners = aliases[key]
         if len(owners) != 1 or (key in fields and key != owners[0]):
             raise ValueError(f"Ambiguous aliases in {model.__name__} for {key!r}")
-        bindings[name] = (key, fields[owners[0]])
+        bindings[name] = (key, owners[0])
     return bindings
 
 
@@ -520,15 +520,16 @@ def _prepare_record(value, target, model, path, names_mode):
     result = {}
     for column in target:
         name = column.name
-        key, field = bindings.get(name, (name, fields.get(name)))
+        key, field_name = bindings.get(name, (name, name))
         if key not in row:
             continue
+        field = fields.get(field_name)
         annotation = _field_annotation(field) if field is not None else None
         # A serializer can dump a child with its own by_alias setting.
         child_names = names_mode
         if model and _PYDANTIC_V2 and field is not None:
             if field.metadata or any(
-                name in serializer.info.fields or "*" in serializer.info.fields
+                field_name in serializer.info.fields or "*" in serializer.info.fields
                 for serializer in decorators.field_serializers.values()
             ):
                 child_names = _DumpNames.UNKNOWN
@@ -540,13 +541,24 @@ def _prepare_record(value, target, model, path, names_mode):
 
 def _check_float_range(values, dtype, path):
     # Arrow allows ordinary rounding but also turns finite numbers into infinity.
-    limit = float(np.finfo(dtype.to_pandas_dtype()).max)
+    # Use a NumPy double so comparison with float16/32 does not narrow the limit.
+    limit = np.float64(np.finfo(dtype.to_pandas_dtype()).max)
     # math.isfinite would narrow a finite longdouble to an infinite double.
     if any(limit < abs(x) < math.inf for x in values):
         raise ValueError(f"Floating-point overflow at {path} for {dtype}")
 
 
 def _prepare_value(value, dtype, annotation, field, path, names_mode):
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        # [()] preserves NumPy temporal units and extended floating-point range.
+        # Object arrays can contain another scalar array, including themselves.
+        seen = set()
+        while isinstance(value, np.ndarray) and value.ndim == 0:
+            if id(value) in seen:
+                raise ValueError(f"Cyclic scalar array at {path}")
+            seen.add(id(value))
+            value = value[()]
+
     # Arrow checks native integer bounds. Only converting other numbers to
     # integers can silently discard a fractional part.
     if value is None or type(value) in (int, bool):

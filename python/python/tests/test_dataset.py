@@ -471,6 +471,11 @@ def test_pydantic_mutated_nested_list(tmp_path, entry_point, dtype):
         (pa.timestamp("us"), pd.Timestamp(1000), pd.Timestamp(1)),
         (
             pa.timestamp("us"),
+            np.array(np.datetime64(1000, "ns")),
+            np.array(np.datetime64(1, "ns")),
+        ),
+        (
+            pa.timestamp("us"),
             pa.scalar(1000, pa.timestamp("ns")),
             pa.scalar(1000, pa.timestamp("us", "America/New_York")),
         ),
@@ -496,7 +501,8 @@ def test_pydantic_checked_append(tmp_path, write, dtype, good, bad):
     ds = write(*args, [Row(items=0)], tmp_path, schema=schema)
     before = ds.to_table()
     stored = before["items"].combine_chunks().values.field("value")
-    assert stored[0].equals(pa.scalar(good).cast(dtype))
+    expected = good[()] if isinstance(good, np.ndarray) else good
+    assert stored[0].equals(pa.scalar(expected).cast(dtype))
     with pytest.raises((ValueError, OverflowError)):
         write(*args, [Row(items=1)], tmp_path, mode="append", schema=schema)
     reopened = lance.dataset(tmp_path)
@@ -650,6 +656,91 @@ def test_pydantic_declared_schema_append_with_serializer(tmp_path):
     assert lance.dataset(tmp_path).to_table().to_pylist() == [
         row(score).model_dump(by_alias=False) for score in (7, 9)
     ]
+
+
+@pytest.mark.parametrize("as_list", [False, True])
+def test_pydantic_projected_field_serializer_aliases(tmp_path, as_list):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Pair(BaseModel):
+        amount: int | None = Field(serialization_alias="price")
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        pair: list[Pair] if as_list else Pair = Field(serialization_alias="p")
+
+        @field_serializer("pair")
+        def serialize_pair(self, value):
+            if as_list:
+                return [pair.model_dump(by_alias=True) for pair in value]
+            return value.model_dump(by_alias=True)
+
+    def schema(*names):
+        dtype = pa.struct([(name, pa.int64()) for name in names])
+        return pa.schema([("p", pa.list_(dtype) if as_list else dtype)])
+
+    pair = Pair(amount=42, left=1, right=2)
+    row = Row(pair=[pair] if as_list else pair)
+    ds = lance.write_dataset([row], tmp_path, schema=schema("amount"))
+    expected = {"amount": 42}
+    assert ds.to_table().to_pylist() == [{"p": [expected] if as_list else expected}]
+    with pytest.raises(ValueError, match="Ambiguous aliases.*Pair"):
+        lance.write_dataset(
+            [row], tmp_path / "ambiguous", schema=schema("left", "right")
+        )
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize("array_dtype", [float, object])
+def test_pydantic_zero_dimensional_array(tmp_path, write, array_dtype):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        amount: int
+
+        @field_serializer("amount")
+        def dollars(self, value):
+            return np.array(value / 100, dtype=array_dtype)
+
+    args = () if write is lance.write_dataset else (Row,)
+    row = Row(amount=175)
+    ds = write(*args, [Row(amount=200)], tmp_path)
+    for schema in (None, ds.schema):
+        with pytest.raises(ValueError, match=r"1\.75.*amount"):
+            write(*args, [row], tmp_path, schema=schema, mode="append")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table().to_pylist() == [{"amount": 2}]
+    schema = pa.schema([("amount", pa.float64())])
+    explicit = write(*args, [row], tmp_path / "double", schema=schema)
+    assert explicit.to_table().to_pylist() == [{"amount": 1.75}]
+
+
+def test_pydantic_nested_object_arrays(tmp_path):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        values: list[int]
+
+        @field_serializer("values")
+        def serialize_values(self, values):
+            result = np.empty(len(values), dtype=object)
+            for i, value in enumerate(values):
+                scalar = np.empty((), dtype=object)
+                scalar[()] = np.array(value / 100) if value else scalar
+                result[i] = scalar
+            return result
+
+    schema = pa.schema([("values", pa.list_(pa.float64()))])
+    ds = lance.write_dataset([Row(values=[175])], tmp_path, schema=schema)
+    assert ds.to_table().to_pylist() == [{"values": [1.75]}]
+    with pytest.raises(ValueError, match="Cyclic scalar array"):
+        lance.write_dataset([Row(values=[0])], tmp_path, schema=schema, mode="append")
+    assert lance.dataset(tmp_path).version == ds.version
 
 
 def test_pydantic_projected_aliases(tmp_path):
