@@ -355,7 +355,8 @@ fn inner_get_fragment<'local>(
     let fragment = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        // Java ints carry u32 fragment IDs by bit pattern; IDs >= 2^31 arrive as negative values.
+        dataset.inner.get_fragment((fragment_id as u32) as usize)
     };
     let obj = match fragment {
         Some(f) => f.metadata().into_java(env)?,

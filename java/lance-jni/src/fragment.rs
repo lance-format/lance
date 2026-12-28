@@ -82,13 +82,22 @@ pub extern "system" fn Java_org_lance_Fragment_countRowsNative(
     ) as jint
 }
 
+fn fragment_id_from_jlong(fragment_id: jlong) -> Result<usize> {
+    u32::try_from(fragment_id)
+        .map(|id| id as usize)
+        .map_err(|_| Error::input_error(format!("Invalid fragment ID: {fragment_id}")))
+}
+
 fn inner_count_rows_native(
     env: &mut JNIEnv,
     jdataset: JObject,
     fragment_id: jlong,
 ) -> Result<usize> {
     let dataset = clone_dataset(env, &jdataset)?;
-    let Some(fragment) = dataset.inner.get_fragment(fragment_id as usize) else {
+    let Some(fragment) = dataset
+        .inner
+        .get_fragment(fragment_id_from_jlong(fragment_id)?)
+    else {
         return Err(Error::input_error(format!(
             "Fragment not found: {fragment_id}"
         )));
@@ -426,7 +435,7 @@ fn inner_delete_rows<'local>(
     fragment_id: jint,
     row_indexes: JObject, // List<Integer>
 ) -> Result<JObject<'local>> {
-    let fragment_id = fragment_id as usize;
+    let fragment_id = (fragment_id as u32) as usize;
     let fragment = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
@@ -499,7 +508,9 @@ fn inner_merge_column<'local>(
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        dataset
+            .inner
+            .get_fragment(fragment_id_from_jlong(fragment_id)?)
     };
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
@@ -564,7 +575,9 @@ fn inner_update_column<'local>(
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        dataset
+            .inner
+            .get_fragment(fragment_id_from_jlong(fragment_id)?)
     };
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
@@ -769,7 +782,9 @@ fn inner_add_columns_by_reader<'local>(
     let fragment_opt = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
+        dataset
+            .inner
+            .get_fragment(fragment_id_from_jlong(fragment_id)?)
     };
     let fragment = match fragment_opt {
         Some(fragment) => fragment,

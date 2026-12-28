@@ -141,7 +141,7 @@ public class Fragment {
    */
   public int countRows() {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
-      return countRowsNative(dataset, fragmentMetadata.getId());
+      return countRowsNative(dataset, Integer.toUnsignedLong(fragmentMetadata.getId()));
     }
   }
 
@@ -183,7 +183,7 @@ public class Fragment {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
       return nativeMergeColumns(
           dataset,
-          fragmentMetadata.getId(),
+          Integer.toUnsignedLong(fragmentMetadata.getId()),
           stream.memoryAddress(),
           leftOn,
           rightOn,
@@ -241,7 +241,12 @@ public class Fragment {
       ArrowArrayStream stream, String leftOn, String rightOn, boolean skipNull) {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
       return nativeUpdateColumns(
-          dataset, fragmentMetadata.getId(), stream.memoryAddress(), leftOn, rightOn, skipNull);
+          dataset,
+          Integer.toUnsignedLong(fragmentMetadata.getId()),
+          stream.memoryAddress(),
+          leftOn,
+          rightOn,
+          skipNull);
     }
   }
 
@@ -306,7 +311,7 @@ public class Fragment {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
       return nativeAddColumnsByReader(
           dataset,
-          fragmentMetadata.getId(),
+          Integer.toUnsignedLong(fragmentMetadata.getId()),
           stream.memoryAddress(),
           batchSize,
           targetDecimalSchema);
