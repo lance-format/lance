@@ -70,6 +70,8 @@ pub struct BackendConfig {
     pub list_is_lexically_ordered: bool,
     pub(crate) local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     pub(crate) local_fsync: bool,
+    /// Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
+    pub(crate) local_writer_thread: bool,
     pub(crate) direct_local_io: bool,
     pub(crate) local_io: LocalIo,
     /// Whether this backend exposes local directory semantics.
@@ -111,6 +113,7 @@ impl BackendConfig {
             list_is_lexically_ordered: false,
             local_dir_operations: None,
             local_fsync: false,
+            local_writer_thread: false,
             direct_local_io: false,
             local_io: LocalIo::Backend,
             is_local: false,
@@ -917,6 +920,7 @@ impl StorageRegistry {
             local_dir_operations: config.local_dir_operations,
             directory_backend: config.directory_backend,
             local_fsync: config.local_fsync,
+            local_writer_thread: config.local_writer_thread,
             direct_local_io: config.direct_local_io,
             local_io: config.local_io,
             is_local: config.is_local,
