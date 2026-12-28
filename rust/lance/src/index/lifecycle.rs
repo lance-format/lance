@@ -50,7 +50,10 @@ use uuid::Uuid;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction, TransactionBuilder};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
-use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
+use crate::index::api::{
+    DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    MergeIndexSegmentsOptions,
+};
 use crate::index::append;
 use crate::index::create::{CreateIndexBuilder, IndexSegmentBuilder};
 use crate::index::frag_reuse;
@@ -317,7 +320,7 @@ impl Dataset {
         ))
     }
 
-    pub(super) async fn merge_existing_index_segments_with_fts_progress(
+    async fn merge_existing_index_segments_with_progress(
         &self,
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -2531,11 +2534,20 @@ impl DatasetIndexExt for Dataset {
         &self,
         source_segments: Vec<IndexMetadata>,
     ) -> Result<IndexMetadata> {
-        self.merge_existing_index_segments_with_fts_progress(
+        self.merge_existing_index_segments_with_progress(
             source_segments,
             lance_index::progress::noop_progress(),
         )
         .await
+    }
+
+    async fn merge_existing_index_segments_with_options(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        options: &MergeIndexSegmentsOptions,
+    ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_with_progress(source_segments, options.progress.clone())
+            .await
     }
 
     /// A decision that depends on derived coverage is made again on the latest
