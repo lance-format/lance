@@ -9,6 +9,7 @@ use datafusion::execution::{
 };
 use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
 use lance_derive::async_trait;
+use lance_index::optimize::OptimizeOptions;
 
 #[tokio::test]
 async fn test_indexed_merge_insert_spills_wide_source() {
@@ -4697,6 +4698,41 @@ async fn test_index_join_reports_uncovered_scan_io() -> Result<()> {
         (summary.bytes_read, summary.iops, summary.requests),
         *expected.get().unwrap()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_index_join_mixed_local_and_remote_segments() -> Result<()> {
+    let source_dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let mut original = indexed_key_table(source_dir.as_str()).await?;
+
+    // The clone inherits the local segment. Its own segment uses the remote
+    // storage path without requiring a cloud service.
+    let url = url::Url::from_directory_path(clone_dir.as_str()).unwrap();
+    let uri = format!("file-object-store://{}", url.path());
+    let mut ds = original
+        .shallow_clone(&uri, original.version_id(), None)
+        .await?;
+    assert!(!ds.table_state.storage.is_local());
+    ds.append(merge_keys(3, 2), None).await?;
+    ds.optimize_indices(&OptimizeOptions::append()).await?;
+    ds.append(merge_keys(5, 2), None).await?;
+    ds.delete("id IN (2, 4, 6)").await?;
+
+    // Each segment and the uncovered fragment supply one live key and one deletion.
+    let source = record_batch!(("id", UInt32, [1, 2, 3, 4, 5, 6]))?;
+    let report = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])?
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()?
+        .analyze_plan_report_batches(vec![source])
+        .await?;
+    assert_eq!(report.joins[0].strategy, MergeInsertJoinStrategy::Index);
+    assert_eq!(report.join_index_segments, Some(2));
+    assert_eq!(report.mapped_target_rows, Some(2));
+    let stats = report.stats.unwrap();
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (3, 3));
     Ok(())
 }
 
