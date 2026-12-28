@@ -1274,6 +1274,24 @@ def test_to_batches_forwards_scanner_options(tmp_path: Path):
     list(ds.to_batches(scan_stats_callback=stats.append))
     assert len(stats) == 1
 
+    with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_option'"):
+        ds.to_batches(unknown_option="a > 5")
+
+    forwarded = {}
+
+    def fake_scanner(**scanner_kwargs):
+        forwarded.update(scanner_kwargs)
+
+        class _StubScanner:
+            def to_batches(self):
+                return iter(())
+
+        return _StubScanner()
+
+    ds.scanner = fake_scanner
+    assert list(ds.to_batches(custom_option=123)) == []
+    assert forwarded["custom_option"] == 123
+
 
 def test_schema_metadata(tmp_path: Path):
     schema = pa.schema(

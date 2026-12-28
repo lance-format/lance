@@ -2863,6 +2863,7 @@ class LanceDataset(pa.dataset.Dataset):
             row_addr_blocklist=row_addr_blocklist,
             fragment_slices=fragment_slices,
             substrait_aggregate=substrait_aggregate,
+            **kwargs,
         ).to_batches()
 
     def sample(
