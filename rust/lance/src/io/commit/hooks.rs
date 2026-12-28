@@ -255,10 +255,11 @@ impl CommitIndexHook for LanceCommitHook {
         let rebased_from = self
             .transaction_read_version
             .filter(|version| *version < read.version_id());
-        for segment in new_indices
-            .iter()
-            .filter(|segment| !lance_table::system_index::is_system_index(segment))
-        {
+        // A segment built at the read version has no history to walk yet.
+        for segment in new_indices.iter().filter(|segment| {
+            !lance_table::system_index::is_system_index(segment)
+                && segment.dataset_version < read.version_id()
+        }) {
             // An attempt checks the segment again and reports any error in
             // its usual order.
             let _ = self.unverified_coverage(&read, segment, rebased_from).await;
