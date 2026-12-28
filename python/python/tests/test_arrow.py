@@ -747,6 +747,63 @@ def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, pre
     assert repr(images[selection]).endswith(preview)
 
 
+def test_encoded_image_repr_unrecognized_bytes_and_without_pil(monkeypatch):
+    from lance.arrow import EncodedImageArray, EncodedImageType
+
+    arr = EncodedImageArray.from_storage(
+        EncodedImageType(), pa.array([b"custom_non_pil_image_payload"])
+    )
+    rendered = repr(arr)
+    assert ">None\n" not in rendered
+    assert rendered.endswith("\nb'custom_non_pil_image_payload'")
+
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    rendered_no_pil = repr(arr)
+    assert ">None\n" not in rendered_no_pil
+    assert rendered_no_pil.endswith("\nb'custom_non_pil_image_payload'")
+
+
+def test_image_uri_array_read_uris_http_success_and_error():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from urllib.error import HTTPError, URLError
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok.bin":
+                payload = b"ok-image-bytes"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ok_arr = ImageURIArray.from_uris([f"http://127.0.0.1:{port}/ok.bin", None])
+        assert ok_arr.read_uris().storage.to_pylist() == [b"ok-image-bytes", None]
+
+        err_arr = ImageURIArray.from_uris([f"http://127.0.0.1:{port}/missing.bin"])
+        with pytest.raises(HTTPError):
+            err_arr.read_uris()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    dead_arr = ImageURIArray.from_uris([f"http://127.0.0.1:{port}/ok.bin"])
+    with pytest.raises(URLError):
+        dead_arr.read_uris()
+
+
 @pytest.mark.parametrize("as_tensor_array", [False, True])
 @pytest.mark.parametrize("transposed", [False, True])
 def test_image_to_tensor_keeps_decoded_pixels(png_uris, as_tensor_array, transposed):
