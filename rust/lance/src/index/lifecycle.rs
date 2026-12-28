@@ -103,16 +103,16 @@ use crate::{Dataset, Error, Result};
 tokio::task_local! {
     pub(crate) static QUERY_LISTING_DERIVED: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     pub(crate) static QUERY_LISTING_LOAD_PENDING: Arc<tokio::sync::Notify>;
-    pub(crate) static CHOSEN_ZONE_COVERAGE_RACE: Arc<ChosenZoneCoverageRace>;
+    pub(super) static CHOSEN_ZONE_COVERAGE_RACE: Arc<ChosenZoneCoverageRace>;
 }
 
 #[cfg(test)]
-pub(crate) struct ChosenZoneCoverageRace {
-    pub(crate) armed: std::sync::atomic::AtomicBool,
-    pub(crate) fail_read: bool,
-    pub(crate) completed: std::sync::atomic::AtomicU8,
-    pub(crate) reached_read: tokio::sync::Notify,
-    pub(crate) resume_read: tokio::sync::Notify,
+pub(super) struct ChosenZoneCoverageRace {
+    pub(super) armed: std::sync::atomic::AtomicBool,
+    pub(super) fail_read: bool,
+    pub(super) completed: std::sync::atomic::AtomicU8,
+    pub(super) reached_read: tokio::sync::Notify,
+    pub(super) resume_read: tokio::sync::Notify,
 }
 
 pub(super) async fn build_index_metadata_from_segments(
