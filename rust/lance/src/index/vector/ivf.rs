@@ -33,7 +33,6 @@ use crate::{
 };
 use crate::{dataset::builder::DatasetBuilder, index::vector::IndexFileVersion};
 use arrow::array::ArrayData;
-use arrow::compute::concat_batches;
 use arrow::datatypes::UInt8Type;
 use arrow_arith::numeric::sub;
 use arrow_array::Float32Array;
@@ -60,39 +59,21 @@ use lance_core::{
     utils::tracing::{IO_TYPE_LOAD_VECTOR_PART, TRACE_IO_EVENTS},
 };
 use lance_derive::async_trait;
-use lance_encoding::decoder::FilterExpression;
-use lance_file::{
-    format::MAGIC,
-    reader::{FileReader as V2Reader, FileReaderOptions as V2ReaderOptions},
-    versions as file_versions,
-    writer::{FileWriter as V2Writer, FileWriterOptions as V2WriterOptions},
-};
+use lance_file::format::MAGIC;
 use lance_index::metrics::MetricsCollector;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::prefilter::NoFilter;
 use lance_index::scalar::RowAddrTranslator;
-use lance_index::vector::DISTANCE_TYPE_KEY;
 use lance_index::vector::bq::builder::RabitQuantizer;
-use lance_index::vector::bq::storage::{
-    RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQuantizationStorage,
-};
-use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata, FlatQuantizer};
-use lance_index::vector::flat::storage::{FLAT_COLUMN, FlatBinStorage, FlatFloatStorage};
-use lance_index::vector::hnsw::HnswMetadata;
-use lance_index::vector::hnsw::builder::HNSW_METADATA_KEY;
-use lance_index::vector::ivf::storage::IVF_METADATA_KEY;
+use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatQuantizer};
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::kmeans::{KMeans, KMeansParams};
-use lance_index::vector::pq::storage::{
-    PQ_METADATA_KEY, ProductQuantizationMetadata, ProductQuantizationStorage, transpose,
-};
-use lance_index::vector::quantizer::{QuantizationType, QuantizerMetadata as _};
-use lance_index::vector::storage::{STORAGE_METADATA_KEY, VectorStore};
+use lance_index::vector::pq::storage::transpose;
+use lance_index::vector::quantizer::QuantizationType;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
-    INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index, IndexMetadata,
-    IndexType,
+    INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, Index, IndexType,
     optimize::OptimizeOptions,
     pb,
     vector::{
@@ -100,20 +81,14 @@ use lance_index::{
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
         ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
         pq::{PQBuildParams, ProductQuantizer},
-        quantizer::{Quantization, Quantizer, QuantizerStorage},
-        sq::{
-            ScalarQuantizer,
-            storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata, ScalarQuantizationStorage},
-        },
+        quantizer::{Quantization, Quantizer},
+        sq::ScalarQuantizer,
     },
 };
 #[cfg(test)]
 use lance_index::{MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT};
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
-use lance_io::utils::CachedFileSize;
 use lance_io::{
-    ReadBatchParams,
     local::to_local_path,
     storage::Storage,
     stream::RecordBatchStream,
@@ -126,7 +101,6 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{IndexFile, IndexMetadata as TableIndexMetadata};
 use log::{info, warn};
 use num_traits::{AsPrimitive, Float, FromPrimitive};
-use prost::Message;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -148,6 +122,7 @@ pub(crate) mod compatibility;
 mod coreset_algo;
 pub(crate) mod descriptor;
 pub mod io;
+mod merge_root;
 mod partition_serde;
 mod retention;
 pub(crate) use retention::{
@@ -174,6 +149,7 @@ pub(crate) use compaction_model::{CompactionModelSnapshot, CompactionQuantizer};
 pub use compatibility::VectorQueryContract;
 pub(crate) use compatibility::{PrevalidatedVectorContracts, validate_committed_vector_segments};
 use coreset_algo::{FloatCoresetAlgorithm, HammingCoresetAlgorithm, StreamingCoresetAlgorithm};
+use merge_root::write_root_vector_index_from_auxiliary;
 
 // Cache wrapper for vector index trait objects
 // Cache key for IVF partitions in the legacy IVF index
@@ -3148,525 +3124,6 @@ async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<
         Err(err) => return Err(err.into()),
     }
     Ok(())
-}
-
-async fn write_root_vector_index_from_auxiliary(
-    storage: &Storage,
-    index_dir: &Path,
-    requested_index_type: Option<IndexType>,
-    centroid_source_index_paths: &[Path],
-    progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<IndexFile> {
-    let aux_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-    let scheduler = ScanScheduler::new(
-        Arc::new(storage.clone()),
-        SchedulerConfig::max_bandwidth(storage),
-    );
-    let fh = scheduler
-        .open_file(&aux_path, &CachedFileSize::unknown())
-        .await?;
-    let aux_reader = V2Reader::try_open(
-        fh,
-        None,
-        Arc::default(),
-        &LanceCache::no_cache(),
-        V2ReaderOptions::default(),
-    )
-    .await?;
-
-    let meta = aux_reader.metadata();
-    // Inherit file format version from the unified auxiliary (which inherited it from shards)
-    let format_version = meta.version();
-    let ivf_buf_idx: u32 = meta
-        .file_schema
-        .metadata
-        .get(IVF_METADATA_KEY)
-        .ok_or_else(|| Error::index("IVF meta missing in unified auxiliary".to_string()))?
-        .parse()
-        .map_err(|_| Error::index("IVF index parse error".to_string()))?;
-
-    let raw_ivf_bytes = aux_reader.read_global_buffer(ivf_buf_idx).await?;
-    let mut pb_ivf: lance_index::pb::Ivf = Message::decode(raw_ivf_bytes.clone())?;
-
-    // If the unified IVF metadata does not contain centroids, try to source them
-    // from one of the shard index files that fed this merge.
-    if pb_ivf.centroids_tensor.is_none() {
-        for partial_index_path in centroid_source_index_paths {
-            if !storage.exists(partial_index_path).await? {
-                continue;
-            }
-            let fh = scheduler
-                .open_file(partial_index_path, &CachedFileSize::unknown())
-                .await?;
-            let partial_reader = V2Reader::try_open(
-                fh,
-                None,
-                Arc::default(),
-                &LanceCache::no_cache(),
-                V2ReaderOptions::default(),
-            )
-            .await?;
-            let partial_meta = partial_reader.metadata();
-            if let Some(ivf_idx_str) = partial_meta.file_schema.metadata.get(IVF_METADATA_KEY)
-                && let Ok(ivf_idx) = ivf_idx_str.parse::<u32>()
-            {
-                let partial_ivf_bytes = partial_reader.read_global_buffer(ivf_idx).await?;
-                let partial_pb_ivf: lance_index::pb::Ivf = Message::decode(partial_ivf_bytes)?;
-                if partial_pb_ivf.centroids_tensor.is_some() {
-                    pb_ivf.centroids_tensor = partial_pb_ivf.centroids_tensor;
-                    break;
-                }
-            }
-        }
-    }
-
-    let ivf_model: IvfModel = IvfModel::try_from(pb_ivf.clone())?;
-    let nlist = ivf_model.num_partitions();
-    let ivf_bytes = pb_ivf.encode_to_vec().into();
-
-    // Determine index metadata JSON from auxiliary or requested index type.
-    let mut idx_meta: IndexMetadata =
-        if let Some(idx_json) = meta.file_schema.metadata.get(INDEX_METADATA_SCHEMA_KEY) {
-            serde_json::from_str(idx_json)?
-        } else {
-            let dt = meta
-                .file_schema
-                .metadata
-                .get(DISTANCE_TYPE_KEY)
-                .cloned()
-                .unwrap_or_else(|| "l2".to_string());
-            let index_type = requested_index_type.ok_or_else(|| {
-                Error::index(
-                    "Index type must be provided when auxiliary metadata is missing index metadata"
-                        .to_string(),
-                )
-            })?;
-            IndexMetadata {
-                index_type: index_type.to_string(),
-                distance_type: dt,
-            }
-        };
-    if let Some(source_hnsw_index_metadata) =
-        read_hnsw_index_metadata_from_sources(storage, &scheduler, centroid_source_index_paths)
-            .await?
-    {
-        if idx_meta.index_type.starts_with("IVF_HNSW")
-            && !index_metadata_eq(&idx_meta, &source_hnsw_index_metadata)
-        {
-            return Err(Error::invalid_input(format!(
-                "HNSW index metadata mismatch while merging index segments: expected {:?}, got {:?}",
-                idx_meta, source_hnsw_index_metadata
-            )));
-        }
-        idx_meta = source_hnsw_index_metadata;
-    }
-
-    // Write root index.idx via V2 writer so downstream opens through v2 path.
-    let index_path = index_dir.clone().join(INDEX_FILE_NAME);
-    let obj_writer = storage.create(&index_path).await?;
-    progress
-        .stage_start("write_root_index", Some(1), "files")
-        .await?;
-
-    // Schema for HNSW sub-index: include neighbors/dist fields; empty batch is fine.
-    let arrow_schema = HNSW::schema();
-    let schema = lance_core::datatypes::Schema::try_from(arrow_schema.as_ref())?;
-    let mut v2_writer = file_versions::create_writer(
-        format_version,
-        obj_writer,
-        schema,
-        V2WriterOptions::default(),
-    )?;
-
-    // For HNSW variants, attach per-partition metadata list; for FLAT-based
-    // variants, attach minimal placeholder metadata.
-    let is_hnsw = idx_meta.index_type.starts_with("IVF_HNSW");
-    let is_flat_based = matches!(
-        idx_meta.index_type.as_str(),
-        "IVF_FLAT" | "IVF_PQ" | "IVF_SQ" | "IVF_RQ"
-    );
-
-    if is_hnsw {
-        let hnsw_params =
-            read_hnsw_build_params_from_sources(storage, &scheduler, centroid_source_index_paths)
-                .await?;
-        write_hnsw_root_index_from_auxiliary(
-            &mut v2_writer,
-            &aux_reader,
-            &ivf_model,
-            &hnsw_params,
-            &idx_meta,
-            progress.clone(),
-        )
-        .await?;
-    } else {
-        // Attach precise index metadata (type + distance).
-        let index_meta_json = serde_json::to_string(&idx_meta)?;
-        v2_writer.add_schema_metadata(INDEX_METADATA_SCHEMA_KEY, &index_meta_json);
-
-        // Add IVF protobuf as a global buffer and reference via IVF_METADATA_KEY.
-        let pos = v2_writer.add_global_buffer(ivf_bytes).await?;
-        v2_writer.add_schema_metadata(IVF_METADATA_KEY, pos.to_string());
-
-        if is_flat_based {
-            let meta_vec: Vec<String> = (0..nlist).map(|_| "{}".to_string()).collect();
-            let meta_vec_json = serde_json::to_string(&meta_vec)?;
-            v2_writer.add_schema_metadata("lance:flat", meta_vec_json);
-        }
-
-        let empty_batch = RecordBatch::new_empty(arrow_schema);
-        v2_writer.write_batch(&empty_batch).await?;
-    }
-
-    let result = v2_writer.finish_with_metadata_size().await?;
-    progress.stage_progress("write_root_index", 1).await?;
-    progress.stage_complete("write_root_index").await?;
-
-    Ok(IndexFile {
-        path: INDEX_FILE_NAME.to_string(),
-        size_bytes: result.summary().size_bytes,
-        file_metadata_size_bytes: Some(result.metadata_size_bytes()),
-    })
-}
-
-async fn read_hnsw_index_metadata_from_sources(
-    storage: &Storage,
-    scheduler: &Arc<ScanScheduler>,
-    source_index_paths: &[Path],
-) -> Result<Option<IndexMetadata>> {
-    let mut index_metadata: Option<IndexMetadata> = None;
-
-    for source_index_path in source_index_paths {
-        if !storage.exists(source_index_path).await? {
-            continue;
-        }
-
-        let fh = scheduler
-            .open_file(source_index_path, &CachedFileSize::unknown())
-            .await?;
-        let reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
-        let Some(metadata_json) = reader
-            .metadata()
-            .file_schema
-            .metadata
-            .get(INDEX_METADATA_SCHEMA_KEY)
-        else {
-            continue;
-        };
-        let metadata: IndexMetadata = serde_json::from_str(metadata_json)?;
-        if !metadata.index_type.starts_with("IVF_HNSW") {
-            continue;
-        }
-
-        if let Some(index_metadata) = index_metadata.as_ref() {
-            if !index_metadata_eq(index_metadata, &metadata) {
-                return Err(Error::invalid_input(format!(
-                    "HNSW index metadata mismatch while merging index segments: \
-                     expected {:?}, got {:?} in {}",
-                    index_metadata, metadata, source_index_path
-                )));
-            }
-        } else {
-            index_metadata = Some(metadata);
-        }
-    }
-
-    Ok(index_metadata)
-}
-
-fn index_metadata_eq(left: &IndexMetadata, right: &IndexMetadata) -> bool {
-    left.index_type == right.index_type && left.distance_type == right.distance_type
-}
-
-async fn read_hnsw_build_params_from_sources(
-    storage: &Storage,
-    scheduler: &Arc<ScanScheduler>,
-    source_index_paths: &[Path],
-) -> Result<HnswBuildParams> {
-    let mut build_params: Option<HnswBuildParams> = None;
-
-    for source_index_path in source_index_paths {
-        if !storage.exists(source_index_path).await? {
-            continue;
-        }
-
-        let fh = scheduler
-            .open_file(source_index_path, &CachedFileSize::unknown())
-            .await?;
-        let reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
-        let Some(metadata_json) = reader
-            .metadata()
-            .file_schema
-            .metadata
-            .get(HNSW_METADATA_KEY)
-        else {
-            continue;
-        };
-        let partition_metadata: Vec<String> = serde_json::from_str(metadata_json)?;
-        for metadata in partition_metadata {
-            if metadata.is_empty() {
-                continue;
-            }
-            let metadata: HnswMetadata = serde_json::from_str(&metadata)?;
-            if let Some(build_params) = build_params.as_ref() {
-                if !hnsw_build_params_eq(build_params, &metadata.params) {
-                    return Err(Error::invalid_input(format!(
-                        "HNSW build parameters mismatch while merging index segments: \
-                         expected {:?}, got {:?} in {}",
-                        build_params, metadata.params, source_index_path
-                    )));
-                }
-            } else {
-                build_params = Some(metadata.params);
-            }
-        }
-    }
-
-    Ok(build_params.unwrap_or_default())
-}
-
-fn hnsw_build_params_eq(left: &HnswBuildParams, right: &HnswBuildParams) -> bool {
-    left.max_level == right.max_level
-        && left.m == right.m
-        && left.ef_construction == right.ef_construction
-        && left.prefetch_distance == right.prefetch_distance
-}
-
-async fn write_hnsw_root_index_from_auxiliary(
-    writer: &mut V2Writer,
-    aux_reader: &V2Reader,
-    aux_ivf: &IvfModel,
-    hnsw_params: &HnswBuildParams,
-    index_metadata: &IndexMetadata,
-    progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<()> {
-    let mut index_ivf = if let Some(centroids) = aux_ivf.centroids.clone() {
-        IvfModel::new(centroids, aux_ivf.loss)
-    } else {
-        IvfModel::empty()
-    };
-    let distance_type = DistanceType::try_from(index_metadata.distance_type.as_str())?;
-    let mut partition_index_metadata = Vec::with_capacity(aux_ivf.num_partitions());
-    // Read once: a dense rotation is a large global buffer.
-    let rq_metadata = match index_metadata.index_type.as_str() {
-        "IVF_HNSW_RQ" => Some(read_rq_storage_metadata(aux_reader).await?),
-        _ => None,
-    };
-
-    progress
-        .stage_start(
-            "rebuild_hnsw_graph",
-            Some(aux_ivf.num_partitions() as u64),
-            "partitions",
-        )
-        .await?;
-
-    for partition_id in 0..aux_ivf.num_partitions() {
-        let row_range = aux_ivf.row_range(partition_id);
-        if row_range.is_empty() {
-            index_ivf.add_partition(0);
-            partition_index_metadata.push(String::new());
-            progress
-                .stage_progress("rebuild_hnsw_graph", partition_id as u64 + 1)
-                .await?;
-            continue;
-        }
-
-        let batch = read_v2_partition_batch(aux_reader, row_range).await?;
-        let hnsw = build_hnsw_from_storage_batch(
-            &index_metadata.index_type,
-            batch,
-            aux_reader,
-            distance_type,
-            hnsw_params,
-            rq_metadata.as_ref().zip(aux_ivf.centroid(partition_id)),
-        )
-        .await?;
-        let index_batch = hnsw.to_batch()?;
-
-        writer.write_batch(&index_batch).await?;
-        index_ivf.add_partition(index_batch.num_rows() as u32);
-        partition_index_metadata.push(serde_json::to_string(&hnsw.metadata())?);
-        progress
-            .stage_progress("rebuild_hnsw_graph", partition_id as u64 + 1)
-            .await?;
-    }
-
-    progress.stage_complete("rebuild_hnsw_graph").await?;
-
-    write_hnsw_index_metadata(writer, &index_ivf, distance_type, index_metadata).await?;
-    writer.add_schema_metadata(
-        HNSW_METADATA_KEY,
-        serde_json::to_string(&partition_index_metadata)?,
-    );
-
-    Ok(())
-}
-
-async fn read_v2_partition_batch(reader: &V2Reader, range: Range<usize>) -> Result<RecordBatch> {
-    let schema = Arc::new(reader.schema().as_ref().into());
-    let stream = reader
-        .read_stream(
-            ReadBatchParams::Range(range),
-            u32::MAX,
-            4,
-            FilterExpression::no_filter(),
-        )
-        .await?;
-    let batches = stream.try_collect::<Vec<_>>().await?;
-    if batches.is_empty() {
-        Ok(RecordBatch::new_empty(schema))
-    } else {
-        Ok(concat_batches(&schema, batches.iter())?)
-    }
-}
-
-async fn build_hnsw_from_storage_batch(
-    index_type: &str,
-    batch: RecordBatch,
-    aux_reader: &V2Reader,
-    distance_type: DistanceType,
-    hnsw_params: &HnswBuildParams,
-    rq: Option<(&RabitQuantizationMetadata, ArrayRef)>,
-) -> Result<HNSW> {
-    match index_type {
-        "IVF_HNSW_FLAT" => {
-            let metadata = read_storage_metadata::<FlatMetadata>(aux_reader, "")?;
-            let vector_type = batch
-                .column_by_name(FLAT_COLUMN)
-                .ok_or_else(|| {
-                    Error::index(format!(
-                        "{FLAT_COLUMN} column missing from HNSW_FLAT storage"
-                    ))
-                })?
-                .as_fixed_size_list()
-                .value_type();
-            if vector_type == DataType::UInt8 && distance_type == DistanceType::Hamming {
-                let storage =
-                    FlatBinStorage::try_from_batch(batch, &metadata, distance_type, None)?;
-                HNSW::index_vectors(&storage, hnsw_params.clone())
-            } else {
-                let storage =
-                    FlatFloatStorage::try_from_batch(batch, &metadata, distance_type, None)?
-                        .with_f32_l2(F32L2Kernel::FourAccumulators);
-                HNSW::index_vectors(&storage, hnsw_params.clone())
-            }
-        }
-        "IVF_HNSW_PQ" => {
-            let metadata = read_pq_storage_metadata(aux_reader).await?;
-            let storage =
-                ProductQuantizationStorage::try_from_batch(batch, &metadata, distance_type, None)?;
-            HNSW::index_vectors(&storage, hnsw_params.clone())
-        }
-        "IVF_HNSW_SQ" => {
-            let metadata =
-                read_storage_metadata::<ScalarQuantizationMetadata>(aux_reader, SQ_METADATA_KEY)?;
-            let storage =
-                ScalarQuantizationStorage::try_from_batch(batch, &metadata, distance_type, None)?;
-            HNSW::index_vectors(&storage, hnsw_params.clone())
-        }
-        "IVF_HNSW_RQ" => {
-            let (metadata, centroid) = rq
-                .ok_or_else(|| Error::index("IVF_HNSW_RQ graph rebuild needs the IVF centroids"))?;
-            let storage =
-                RabitQuantizationStorage::try_from_batch(batch, metadata, distance_type, None)?
-                    .with_centroid(centroid.as_ref())?;
-            HNSW::index_vectors(&storage, hnsw_params.clone())
-        }
-        other => Err(Error::index(format!(
-            "Cannot rebuild HNSW graph for unsupported index type {other}"
-        ))),
-    }
-}
-
-async fn write_hnsw_index_metadata(
-    writer: &mut V2Writer,
-    ivf: &IvfModel,
-    distance_type: DistanceType,
-    index_metadata: &IndexMetadata,
-) -> Result<()> {
-    let pb_ivf: lance_index::pb::Ivf = ivf.try_into()?;
-    let pos = writer
-        .add_global_buffer(pb_ivf.encode_to_vec().into())
-        .await?;
-    writer.add_schema_metadata(IVF_METADATA_KEY, pos.to_string());
-    writer.add_schema_metadata(
-        INDEX_METADATA_SCHEMA_KEY,
-        serde_json::to_string(&IndexMetadata {
-            index_type: index_metadata.index_type.clone(),
-            distance_type: distance_type.to_string(),
-        })?,
-    );
-    Ok(())
-}
-
-async fn read_pq_storage_metadata(reader: &V2Reader) -> Result<ProductQuantizationMetadata> {
-    let mut metadata =
-        read_storage_metadata::<ProductQuantizationMetadata>(reader, PQ_METADATA_KEY)?;
-    if metadata.codebook.is_none() {
-        let tensor_bytes = reader
-            .read_global_buffer(metadata.codebook_position as u32)
-            .await?;
-        let codebook_tensor: lance_index::pb::Tensor = Message::decode(tensor_bytes)?;
-        metadata.codebook = Some(FixedSizeListArray::try_from(&codebook_tensor)?);
-    }
-    Ok(metadata)
-}
-
-/// An `IVF_HNSW_RQ` auxiliary file's RQ metadata, with the dense rotation loaded.
-async fn read_rq_storage_metadata(reader: &V2Reader) -> Result<RabitQuantizationMetadata> {
-    let mut metadata =
-        read_storage_metadata::<RabitQuantizationMetadata>(reader, RABIT_METADATA_KEY)?;
-    // A dense rotation lives in a global buffer, not in the JSON.
-    if metadata.rotate_mat.is_none()
-        && let Some(position) = metadata.buffer_index()
-    {
-        metadata.parse_buffer(reader.read_global_buffer(position).await?)?;
-    }
-    Ok(metadata)
-}
-
-fn read_storage_metadata<T>(reader: &V2Reader, storage_metadata_key: &str) -> Result<T>
-where
-    T: serde::de::DeserializeOwned,
-{
-    if !storage_metadata_key.is_empty()
-        && let Some(metadata) = reader
-            .metadata()
-            .file_schema
-            .metadata
-            .get(storage_metadata_key)
-    {
-        return Ok(serde_json::from_str(metadata)?);
-    }
-
-    let storage_metadata = reader
-        .metadata()
-        .file_schema
-        .metadata
-        .get(STORAGE_METADATA_KEY)
-        .ok_or_else(|| Error::index(format!("{STORAGE_METADATA_KEY} missing from storage file")))?;
-    let metadata_entries: Vec<String> = serde_json::from_str(storage_metadata)?;
-    let metadata = metadata_entries.first().ok_or_else(|| {
-        Error::index(format!(
-            "{STORAGE_METADATA_KEY} did not contain any storage metadata entries"
-        ))
-    })?;
-    Ok(serde_json::from_str(metadata)?)
 }
 
 async fn do_train_ivf_model<T: ArrowPrimitiveType>(
