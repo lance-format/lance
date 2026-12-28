@@ -732,6 +732,18 @@ fn stale_row_addrs(spec: &IndexJoinSpec) -> RowAddrTreeMap {
 }
 
 impl UncoveredRows {
+    fn reserve(&self, bytes: usize) -> DFResult<()> {
+        self.reservation.try_grow(bytes).map_err(|err| match err {
+            DataFusionError::ResourcesExhausted(message) => {
+                DataFusionError::ResourcesExhausted(format!(
+                    "{message}. To reduce the IndexJoin uncovered map, run optimize_indices \
+                     or retry the merge with use_index_join(false) to use the legacy index probe."
+                ))
+            }
+            other => other,
+        })
+    }
+
     async fn load(
         spec: &IndexJoinSpec,
         memory_pool: &Arc<dyn MemoryPool>,
@@ -769,7 +781,7 @@ impl UncoveredRows {
             next: Vec::new(),
             reservation: MemoryConsumer::new("IndexJoinExec uncovered rows").register(memory_pool),
         };
-        uncovered.reservation.try_grow(fixed_bytes(rows))?;
+        uncovered.reserve(fixed_bytes(rows))?;
         uncovered.row_ids.reserve_exact(rows);
         uncovered.row_addrs.reserve_exact(rows);
         uncovered.next.reserve_exact(rows);
@@ -807,8 +819,7 @@ impl UncoveredRows {
             // More rows than the manifest recorded: reserve the growth of the
             // fixed-size buffers too.
             let rows = (first + row_ids.len()).max(self.row_ids.capacity() * 2);
-            self.reservation
-                .try_grow(fixed_bytes(rows).saturating_sub(fixed_bytes(self.row_ids.capacity())))?;
+            self.reserve(fixed_bytes(rows).saturating_sub(fixed_bytes(self.row_ids.capacity())))?;
             let additional = rows - first;
             self.row_ids.reserve_exact(additional);
             self.row_addrs.reserve_exact(additional);
@@ -818,13 +829,13 @@ impl UncoveredRows {
         // Reserve the encoded keys before encoding them, then settle the
         // reservation on their exact size.
         let estimate = encoded_batch_bytes(keys.as_ref());
-        self.reservation.try_grow(estimate.unwrap_or_default())?;
+        self.reserve(estimate.unwrap_or_default())?;
         let encoded = self
             .converter
             .convert_columns(std::slice::from_ref(&keys))?;
         let reserved = estimate.unwrap_or_default();
         if encoded.size() > reserved {
-            self.reservation.try_grow(encoded.size() - reserved)?;
+            self.reserve(encoded.size() - reserved)?;
         } else {
             self.reservation.shrink(reserved - encoded.size());
         }

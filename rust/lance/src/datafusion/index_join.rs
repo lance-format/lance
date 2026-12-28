@@ -43,8 +43,8 @@ use lance_table::format::Fragment;
 pub const MAX_UNCOVERED_MAP_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Bytes per value assumed for a variable-width key whose width no earlier
-/// scan has measured. Deliberately wide: the map cannot spill, so a table of
-/// long keys stays on the legacy path until a scan has measured them.
+/// scan has measured. This estimate can understate the memory needed for
+/// long keys. The uncovered map cannot spill if it outgrows the pool.
 const UNMEASURED_KEY_BYTES: u64 = 256;
 
 /// The rows an index join on `key` matches through its in-memory map.
@@ -743,7 +743,10 @@ mod tests {
         match expected_error {
             Some(expected) => {
                 let err = result.unwrap_err();
-                assert!(err.to_string().contains(expected), "{err}");
+                let message = err.to_string();
+                assert!(message.contains(expected), "{message}");
+                assert!(message.contains("optimize_indices"), "{message}");
+                assert!(message.contains("use_index_join(false)"), "{message}");
             }
             None => assert_eq!(
                 result
