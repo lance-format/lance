@@ -183,10 +183,10 @@ in-place change under the same UUID.
 
 Writers may omit `coarse_routing_identity` for any operation. If present,
 `segment_uuid` must match the output segment's UUID and `fingerprint`
-must describe the final coarse quantizer stored in that segment. Writers
-must recompute the fingerprint when the state used for partition selection
-changes. They may reuse a valid input fingerprint if they verify that
-this state is unchanged.
+must describe the final coarse quantizer stored in that segment. If the
+state used for partition selection changes, writers must recompute the
+fingerprint or omit the field. They may reuse a valid input fingerprint
+if they verify that this state is unchanged.
 
 | Operation | Fingerprint when present |
 | --- | --- |
