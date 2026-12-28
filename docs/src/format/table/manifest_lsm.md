@@ -2,39 +2,116 @@
 
 !!! note "Manifest LSM requires feature flag 4096, `FLAG_MANIFEST_LSM`"
 
-    Flat manifests remain the default. Manifest LSM is selected by setting
+    Flat manifests remain the default. Writers select Manifest LSM by setting
     `FLAG_MANIFEST_LSM` (`2^12`) in both `reader_feature_flags` and
     `writer_feature_flags`.
 
-In Lance's flat manifest format, every commit rewrites the full fragment list
-and index section into `_versions/<encoded-version>.manifest`. On tables with
-tens of thousands of fragments, appending one fragment rewrites megabytes of
-unchanged metadata, and opening the table downloads the full list even for a
-row count or a single-fragment lookup.
+In Lance's flat manifest format, each version contains the complete list of
+fragments and index metadata in `_versions/<encoded-version>.manifest`.
+Appending a single fragment requires rewriting this metadata, even when the rest
+of the table has not changed.
 
-Manifest LSM moves settled fragment and index metadata into immutable objects
-under `_meta/` and appends recent commits to small L0 tails inside the version
-manifest. Every version still opens directly from its manifest and referenced
-`_meta/` objects without walking older versions.
+Manifest LSM allows multiple versions of a table to share fragment and index
+metadata. Writers store existing metadata in immutable files under `_meta/`,
+record recent changes directly in the version manifest, and reference the
+shared metadata files. Readers can open any version of the table without
+reading previous versions.
 
-## Layout overview
+## Overview
 
-Manifest LSM keeps the table schema (`Manifest.fields`, `schema_metadata`) and
-exact table counts (`total_fragments`, `total_rows`, `visible_rows`) directly
-on the version manifest, so opening a table or running `count_rows` requires
-zero `_meta/` reads.
+A version manifest keeps the table schema (`Manifest.fields`,
+`schema_metadata`) and exact table counts (`total_fragments`, `total_rows`,
+`visible_rows`) directly in the manifest file. Opening a table or running an
+unfiltered `count_rows` therefore requires zero `_meta/` reads.
 
-Fragment metadata and index metadata live in two independent LSM domains under
-a single superblock and version manifest:
+### Superblock
 
-- **Fragment domain** (keyed by ascending `uint64` fragment ID): stores
-  `DataFragment` records, `l2_leaves` for O(log N) leaf/offset lookup, and
-  `live_fragment_ids` for O(1) index-coverage checks.
-- **Index domain** (keyed by `utf8(name) || 0x00 || uuid(16)`): stores
-  `IndexMetadata` segments.
+A superblock describes where the fragment and index metadata for a table is
+stored. It contains two roots: one for fragments and one for indices.
+
+Multiple versions of a table can reference the same superblock. For example,
+appending a fragment only requires adding an entry to the new version's
+manifest. The existing superblock and metadata files can be reused.
+
+A superblock can be stored inline in the manifest or in a separate file under
+`_meta/sb/`.
+
+```mermaid
+flowchart TD
+    M[Version Manifest]
+    M --> H[Schema and table counts]
+    M --> F0[Fragment L0]
+    M --> I0[Index L0]
+    M --> S[Superblock]
+    S --> F[Fragment Root]
+    S --> I[Index Root]
+    F --> F1[Fragment L1 runs]
+    F --> F2[Fragment L2 packs]
+    I --> I1[Index L1 runs]
+    I --> I2[Index L2 packs]
+```
+
+A version manifest references a single superblock shared by the fragment and
+index domains. Recent changes remain in the manifest's L0 tails until metadata
+compaction incorporates them into the superblock. Small tables can keep their
+base metadata inline instead of writing external `.sb` or `.sst` files.
+
+```mermaid
+flowchart TD
+    subgraph Flat["Flat Manifest"]
+        direction TB
+        A["Version 42<br/>Fragments 0–99,999"]
+        B["Version 43<br/>Fragments 0–100,000"]
+        A -->|"Rewrite full fragment list"| B
+    end
+
+    subgraph LSM["Manifest LSM"]
+        direction TB
+        C["Version 42<br/>Empty L0"]
+        D["Version 43<br/>L0 adds fragment 100,000"]
+        E["Shared superblock"]
+        F["Existing fragment packs<br/>Fragments 0–99,999"]
+        C --> E
+        D --> E
+        E --> F
+    end
+```
+
+### Domains and layers
+
+Fragment metadata and index metadata live in two independent domains:
+
+- **Fragment domain**: Stores `DataFragment` records ordered by ascending
+  `uint64` fragment ID. The superblock stores `l2_leaves` (a sorted leaf
+  directory for fragment and row-offset lookups) and `live_fragment_ids` (a
+  Roaring bitmap of live fragment IDs for index-coverage checks).
+- **Index domain**: Stores `IndexMetadata` segments ordered by
+  `utf8(name) || 0x00 || uuid(16)`.
 
 Transactions touching both domains commit atomically, while background
-compaction can flush or merge either domain independently.
+compaction can flush or merge either domain independently. Each domain
+organizes its records into three layers:
+
+| Level | What it contains | Where it is stored |
+|---|---|---|
+| L0 (`fragment_l0_tail` / `index_l0_tail`) | Recent changes to fragments or indices | In the version manifest, or a single `.sst` file for large changes |
+| L1 (`l1_runs`) | Changes combined from earlier L0 entries | Immutable sorted `.sst` files under `_meta/sst/` |
+| L2 (`l2_packs`, plus `l2_leaves` for fragments) | The base fragment or index records | Immutable sorted `.sst` files, or inline for small tables |
+
+To determine the current state of a fragment or index, a reader starts with its
+L2 base record and applies any matching changes in L1 and L0, in sequence order.
+Metadata compaction moves changes from L0 into L1 and combines L1 changes with
+the L2 base. Compaction does not change the logical contents of the table.
+
+Fragment delta packs in L1 may carry a Roaring bitmap filter so point lookups
+skip packs that do not contain a target fragment ID (this filter is required on
+spilled L0 packs). In the fragment domain, `l2_leaves` stores the sorted leaf
+directory in the superblock so readers locate the target pack and byte range
+with one binary search without reading intermediate nodes. Fragment packs can
+also carry a `LayoutDictionary` to deduplicate repeated column-mapping arrays
+across data files.
+
+### File layout
 
 ```text
 {dataset_root}/
@@ -55,68 +132,74 @@ _versions/<encoded-version>.manifest
   │           └── index_root
   │                 ├── inline_index_metadata[] OR l2_packs[]
   │                 └── l1_runs[]
-
-Cold point lookup (fragment_id = F or row offset = O):
-  .manifest ─▶ .sb ─▶ binary-search l2_leaves (by ID or prefix-sum of leaf_visible_rows)
-                         └─▶ 1 range read for leaf + 1 for footer ─▶ replay L1 ─▶ replay L0
 ```
-
-Each domain organizes its records into three layers:
-
-- **L0 (`fragment_l0_tail` / `index_l0_tail`)**: Fresh commits stored inline in
-  the version manifest, or spilled to a single `.sst` delta pack for large
-  commits, without rewriting the superblock or older packs.
-- **L1 (`l1_runs`)**: Flushed L0 intervals stored as sorted, key-partitioned
-  delta packs. Fragment delta packs may carry a Roaring bitmap filter so point
-  lookups skip untouched partitions (required on spilled L0 packs).
-- **L2 (`l2_packs`, plus `l2_leaves` for fragments)**: Settled base state in
-  immutable `.sst` packs (or inline on small tables). In the fragment domain,
-  `l2_leaves` promotes the flat sorted leaf directory into the superblock so
-  lookups locate the target pack and byte range with one binary search and zero
-  interior-node hops. Fragment packs can carry a `LayoutDictionary` to
-  deduplicate repeated column-mapping arrays across files.
 
 Protobuf definitions live in `protos/manifest_lsm.proto`,
 `protos/index_metadata.proto`, `protos/table.proto` (`Manifest.manifest_lsm =
 22`), and `protos/transaction/transaction.proto`
 (`Transaction.compact_metadata = 117`).
 
-## Conformance and error semantics
+### Example
 
-- **Unsupported vs. corrupt**: Unknown required feature flags or an unknown
-  `format_version` (`!= 1`) must be rejected as **unsupported**. Any other
-  violation of a structural, ordering, arithmetic, or wire rule on this page
-  must be rejected as **corrupt**.
+Consider a table with 100,000 fragments at version 42. All fragment metadata
+has been compacted into L2, and both L0 tails are empty.
+
+Appending a fragment creates version 43. The writer reuses the existing
+superblock and adds an `upsert_fragment` action for fragment 100,000 to
+`fragment_l0_tail`. The index domain remains unchanged.
+
+A subsequent delete against fragment 12 creates version 44 and adds a
+`replace_deletion_file` action to the same tail. Version 45 flushes the
+fragment L0 tail into L1 through `CompactMetadata` without changing the logical
+contents of the table.
+
+| Version | Fragment L0 | Fragment L1 | Fragment L2 |
+|---|---|---|---|
+| 42 | Empty | Empty | Fragments 0–99,999 |
+| 43 | Add 100,000 | Empty | Unchanged |
+| 44 | Add 100,000, update deletion file for 12 | Empty | Unchanged |
+| 45 | Empty | Changes from versions 43–44 | Unchanged |
+
+A reader opening version 44 still resolves that version directly from version
+44's manifest and referenced `_meta/` objects.
+
+## Validation
+
+- **Unsupported vs. corrupt**: Readers must reject unknown required feature
+  flags or an unknown `format_version` (`!= 1`) as **unsupported**. Readers must
+  reject any other violation of a structural, ordering, arithmetic, or wire rule
+  on this page as **corrupt** when the affected metadata is read or validated
+  (readers are not required to eagerly download and validate every referenced
+  `.sst` pack when opening a version).
 - **Feature-flag check first**: Readers must inspect feature words before
   reading `Manifest.fragments`, even for row counts, partial reads, or
-  historical versions, and must never interpret an empty outer
+  historical versions. A reader must never interpret an empty outer
   `Manifest.fragments` list as an empty table when `FLAG_MANIFEST_LSM` is set.
 - **Manifest pairing**: `Manifest.manifest_lsm` requires `FLAG_MANIFEST_LSM`
   (`2^12`) in both `reader_feature_flags` and `writer_feature_flags`, with
   `Manifest.fragments` empty and `Manifest.index_section` absent.
-- **Strict envelopes, forward-compatible payloads**: Manifest LSM wrapper
-  messages in `protos/manifest_lsm.proto` must have a recognized `oneof` arm and
-  no unrecognized unknown fields. Embedded `DataFragment`, `DeletionFile`,
-  `DataOverlayFile`, and `IndexMetadata` payloads remain exempt from
-  unknown-field rejection and follow standard `Manifest` feature-flag rules
-  (preserving writer-only flags such as `FLAG_OBJECT_METADATA` and
-  `FLAG_INDEX_MINOR_VERSIONS`).
+- **Unknown fields**: Manifest LSM wrapper messages in
+  `protos/manifest_lsm.proto` must have a recognized `oneof` arm and no
+  unknown fields. Embedded `DataFragment`, `DeletionFile`, `DataOverlayFile`,
+  and `IndexMetadata` payloads remain exempt from unknown-field rejection and
+  follow standard `Manifest` feature-flag rules (preserving writer-only flags
+  such as `FLAG_OBJECT_METADATA` and `FLAG_INDEX_MINOR_VERSIONS`).
 
-## Snapshot reconstruction and contracts
+## Reading a version
 
-### Layer ordering
+### Reading fragments and indices
 
-To reconstruct a domain's logical state, start from its L2 base (inline or
-external), apply `l1_runs` from oldest to newest, then apply its L0 tail
-(`fragment_l0_tail` or `index_l0_tail`) from oldest to newest. Unmentioned keys
-keep their prior state.
+To reconstruct a domain's logical state, a reader starts from its L2 base
+(inline or external), applies `l1_runs` from oldest to newest, and then applies
+its L0 tail (`fragment_l0_tail` or `index_l0_tail`) from oldest to newest.
+Records that are not updated remain unchanged.
 
 1. **`materialized_seq`**: For each domain, `materialized_seq <= Manifest.version`
    (`0` on an empty initial table; `Manifest.version` after `Overwrite`,
    `ResetTable`, or flat-to-LSM upgrade).
 2. **L2 base**: Either inline (`inline_fragments` / `inline_index_metadata`) or
    external (`l2_packs` + `l2_leaves` for fragments; `l2_packs` for indices),
-   never both; an absent domain root is equivalent to an empty root at
+   never both. An absent domain root is equivalent to an empty root at
    `materialized_seq = 0`. An external `.sb` may keep a small index catalog
    inline in `index_root.inline_index_metadata`. Keys are strictly increasing
    with disjoint pack ranges (`packs[i - 1].max < packs[i].min`).
@@ -129,20 +212,24 @@ keep their prior state.
    only touch the other domain). Each entry holds a nonempty action set with no
    duplicate keys.
 
-Point lookups read only packs/leaves whose inclusive key bounds cover the target
-(skipping fragment delta packs whose Roaring filter excludes the ID) and replay
-L2 -> L1 -> L0. Full scans merge sorted keys across L2, L1, and sorted L0
-actions. Because `replace_deletion_file` omits data files, resolving a fragment
-touched by it still reads the base `DataFragment` from an earlier layer.
+When looking up a fragment or index without cached metadata, a reader loads the
+superblock (if external) and binary searches `l2_leaves` (or `l2_packs` for
+indices) to fetch only the matching L2 leaf and pack footer. It then inspects
+covering L1 and L0 delta packs (skipping fragment delta packs whose Roaring
+filter excludes the target ID) and replays L2 -> L1 -> L0. Full scans merge
+sorted keys across L2, L1, and sorted L0 actions. Because `replace_deletion_file`
+omits data files, resolving a fragment touched by it still reads the base
+`DataFragment` from an earlier layer.
 
-### Row counts and visible-row offsets
+### Row counts and offsets
 
 Every live fragment must have known `physical_rows` (`0` means zero rows) and,
 when `deletion_file` is present, known `num_deleted_rows` (`<= physical_rows`).
-Visible rows equal `physical_rows - num_deleted_rows` (`0` deleted if absent),
-and `ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`, and
+Visible rows equal `physical_rows - num_deleted_rows` (`0` deleted if absent).
+`ManifestLsmMetadata` maintains exact `total_fragments`, `total_rows`, and
 `visible_rows` (`<= total_rows`) by subtracting each touched fragment's old
-contribution and adding its new contribution (with overflow/underflow rejected).
+contribution and adding its new contribution (with overflow and underflow
+rejected).
 
 On superblock load, readers compute exclusive visible-row prefix sums from
 `l2_leaves`:
@@ -152,57 +239,142 @@ prefix[0] = 0
 prefix[i] = prefix[i - 1] + l2_leaves[i - 1].leaf_visible_rows
 ```
 
-When no L1/L0 deltas apply, resolving logical row offset `offset` checks
-`offset < visible_rows` and binary-searches for the unique leaf `i` where
+When no L1 or L0 deltas apply, resolving logical row offset `offset` checks
+`offset < visible_rows` and binary searches for the unique leaf `i` where
 `prefix[i] <= offset < prefix[i] + l2_leaves[i].leaf_visible_rows` (skipping
 all-deleted `0`-row leaves), then reads that single leaf and skips deleted row
-positions within the matching fragment. When L1/L0 deltas are present, readers
-adjust region prefixes using `visible_rows_delta` on `FragmentDeltaPackRef`,
-`FragmentDeltaLeafEntry`, and `FragmentDeltaAction`.
+positions within the matching fragment. When L1 or L0 deltas are present,
+readers adjust region prefixes using `visible_rows_delta` on
+`FragmentDeltaPackRef`, `FragmentDeltaLeafEntry`, and `FragmentDeltaAction`.
 
 ### Live fragment IDs
 
 `FragmentDomainRoot.live_fragment_ids` stores an uncompressed 32-bit portable
-Roaring bitmap of every fragment live at `materialized_seq` so index coverage
-checks, membership tests, and fragment listings avoid reading fragment leaves.
-It must be set whenever `l2_packs` or `l1_runs` is nonempty, and empty otherwise
-(where the live set is `inline_fragments`).
+Roaring bitmap of every fragment live at `materialized_seq`. Without it,
+indexed queries and filtered counts that compare index coverage against the
+table's live fragments would have to read every fragment `.sst` leaf just to
+discover which fragment IDs exist. It must be set whenever `l2_packs` or
+`l1_runs` is nonempty, and empty otherwise (where the live set is
+`inline_fragments`).
 
-To compute the live set of a snapshot, start at `materialized_seq` and apply
-`fragment_l0_tail` oldest to newest:
+To compute the live set of a version, a reader starts at `materialized_seq`
+and applies `fragment_l0_tail` oldest to newest:
 
 - **Inline entries**: insert `upsert_fragment` IDs, remove `remove_fragment` IDs,
   and ignore `replace_deletion_file`.
 - **Spilled entries**: read the pack footer and compute
   `live = (live | filter) - removed_fragment_ids`.
 
-The resulting cardinality must equal `ManifestLsmMetadata.total_fragments`.
-L0-only commits leave `live_fragment_ids` unchanged; flushing L0 into L1 updates
-it using the consumed L0 entries without reading L2; merging L1 into L2 leaves
-it unchanged.
+The resulting cardinality must equal `ManifestLsmMetadata.total_fragments` (the
+version's post-L0 fragment count). L0-only commits leave `live_fragment_ids`
+unchanged. Flushing L0 into L1 updates it using the consumed L0 entries without
+reading L2. Merging L1 into L2 leaves it unchanged.
+
+## Writing a version
+
+Manifest LSM changes how table metadata is stored and retrieved. The same
+transaction applied to equivalent Flat and Manifest LSM versions must produce
+equivalent logical table state.
+
+### Committing changes
+
+Every [transaction](transaction.md) validates against the resolved parent
+version and uses the same conflict-detection and rebase rules on flat and
+Manifest LSM tables:
+
+1. Validate against the current parent version.
+2. Write new immutable `_meta/` objects first, reusing unchanged parent refs.
+3. Publish one version manifest atomically. After an ambiguous outcome, the
+   writer retains new `_meta/` objects until it determines whether its commit
+   succeeded via the transaction record.
+
+If two writers attempt to commit changes against the same table version, only
+one can succeed. The other writer must refresh the table and determine whether
+its changes are compatible with the new version. If the changes are compatible,
+the writer can retry the commit against the new version. For incremental
+commits, the writer reuses the latest superblock and adds its changes to the
+latest L0 entries. Any fields that depend on the committed version must be
+recomputed before retrying.
 
 ### Feature flags
 
 - **Index dynamic flags** (`FLAG_LOCAL_FRAGMENT_ALIASES`,
   `FLAG_INDEX_FEATURE_FLAGS`): retain exact [versioning](versioning.md) and
-  [Index Format](../index/index.md) rules — set both reader and writer bits while
+  [Index Format](../index/index.md) rules: set both reader and writer bits while
   any retained index segment uses the feature, clear both when none do, and
   recompute on clone, overwrite, and restore.
 - **Fragment dynamic flags** (`FLAG_DELETION_FILES`,
   `FLAG_UNSTABLE_DATA_OVERLAY_FILES`, `FLAG_SPILLED_ROW_LINEAGE`,
   `FLAG_INLINE_DELETIONS`, `FLAG_DELETION_FILE_PATHS` reader bit, and
-  fragment-driven `FLAG_OBJECT_METADATA`): set on commit when introduced, without
-  scanning all fragments on incremental removals. A writer may clear a dynamic
-  fragment flag only after confirming no live records require it across the
-  compacted state and all retained `seq > to_seq` L0 entries (or when
-  `fragment_l0_tail` is empty post-rebase). Paired bits clear together;
+  fragment-driven `FLAG_OBJECT_METADATA`): writers set these on commit when
+  introduced, without scanning all fragments on incremental removals. A writer
+  may clear a dynamic fragment flag only after confirming that no live records
+  require it across both the compacted state and any retained `seq > to_seq` L0
+  entries (an empty `fragment_l0_tail` after rebasing satisfies the L0 half,
+  not the compacted-state check). Paired bits clear together;
   `FLAG_DELETION_FILE_PATHS` keeps its sticky writer bit.
 
 Lance writers before 12.0.0 did not check writer flags on every commit path
 (including restore and compaction); upgrade all writers and maintenance jobs
 before enabling Manifest LSM.
 
-### Object references and shallow clones
+### Metadata compaction
+
+`CompactMetadata` (`Transaction.compact_metadata`, field 117) is a top-level
+layout-only `Transaction` operation (not a Transaction V2 `CompositeOperation`
+step) that reorganizes one domain (`LSM_DOMAIN_FRAGMENT` or `LSM_DOMAIN_INDEX`)
+without altering logical state or the other domain. Readers that do not
+recognize `CompactMetadata` must treat it as a conflict barrier.
+
+- `from_seq` must equal the target domain's current `materialized_seq`.
+- `from_seq <= to_seq <= read_version < committed_version`, ensuring a rebase
+  over a concurrent commit at `committed_version - 1` never advances
+  `materialized_seq` past that commit's L0 entry.
+- Flushing consumes L0 entries in `(from_seq, to_seq]`, advances
+  `materialized_seq = to_seq`, and keeps `seq > to_seq`. When `from_seq ==
+  to_seq`, compaction only merges L1 runs or combines L1 runs into L2.
+
+Conflict rules for `CompactMetadata`:
+
+- **Compatible (rebase both ways)**: Any normal data, index, config, MemWAL, or
+  V2 operation (excluding `ResetTable`), or a `CompactMetadata` on the *other*
+  domain. Normal operations treat `CompactMetadata` as a logical no-op.
+  `CompactMetadata` preserves the concurrent winner's non-compacted manifest
+  fields, the other domain, newer `seq > to_seq` L0 entries, and re-checks any
+  dynamic fragment flag clearing.
+- **Conflict (abort or replan)**: Concurrent `CompactMetadata` on the *same*
+  domain, `Overwrite`, `Restore`, or `CompositeOperation` containing
+  `ResetTable` (though `Overwrite`, `Restore`, and `ResetTable` themselves
+  rebase over an already-committed `CompactMetadata`).
+
+### Upgrade and restore
+
+- **Flat-to-LSM upgrade**: Writers must preserve fragment order, row IDs,
+  lineage, schema, indices, and `base_paths`, and resolve any legacy unknown
+  `physical_rows` or `num_deleted_rows` counts. Writers must reject inputs with
+  duplicate or out-of-order fragment IDs (since LSM orders by ascending
+  `fragment_id`). An upgrade commit must record a fresh `Transaction` (never
+  reusing the parent version's transaction UUID, operation, or transaction file
+  reference).
+- **Metadata preserved across versions**: Once a table uses Manifest LSM, all
+  subsequent commits (`Overwrite`, `Restore`, `ResetTable`) stay in Manifest LSM
+  and preserve `max_fragment_id`, `next_row_id`, `max_allocated_field_id`,
+  `max_clustering_id`, `table_uuid` (including
+  [table UUID](index.md#table-uuid) restore rejection rules), and all sticky
+  feature flags (`FLAG_MIXED_DATA_FILE_VERSIONS`, `FLAG_FRAGMENT_REUSE_INDEX`,
+  `FLAG_MANIFEST_LSM`, `FLAG_MANAGED_BLOBS`, `FLAG_NON_REUSABLE_FIELD_IDS`,
+  `FLAG_ZONE_WRITE_SEEDS`, `FLAG_DELETION_FILE_PATHS` writer bit,
+  `FLAG_DECIMAL32_AND_DECIMAL64`, `FLAG_INDEX_MINOR_VERSIONS`, `FLAG_TABLE_UUID`).
+- **Restore**: Restoring an earlier LSM version `V_old < V_new` on the same
+  monotonic timeline may reuse `V_old`'s superblock and L0 tails directly.
+  Restoring across a non-monotonic timeline (such as a detached version where
+  `V_old > V_new`), restoring a pre-upgrade flat version, `Overwrite`, or
+  `ResetTable` materializes a fresh base at `materialized_seq = V_new` with
+  empty L1 and L0.
+
+## Object lifecycle
+
+### File references and shallow clones
 
 External metadata objects are immutable, uniquely named (`_meta/sb/<id>.sb` or
 `_meta/sst/<id>.sst`), and never overwritten. Each `RelativeObjectRef` carries a
@@ -216,7 +388,7 @@ distinct from absent) and always resolved by ID, never array position:
   `is_dataset_root = true`. When absent, it inherits the resolved dataset root
   of its containing object (starting at the current table root for the manifest).
 - Fragment and index file references inside `.sst` packs or inline metadata
-  follow the same inheritance rule when `base_id` is absent; explicit `base_id`
+  follow the same inheritance rule when `base_id` is absent. Explicit `base_id`
   on `DataFile` or overlay `DataFile` follows
   [Storage Layout](layout.md#base-path-system) and continues to allow
   `is_dataset_root = false`.
@@ -240,82 +412,22 @@ Two `FragmentReuseIndexDetails` paths require explicit clone handling:
   inherited root, copy the `ExternalFile` into the target dataset and rewrite its
   path (or fail).
 
-## Committing, compaction, and lifecycle
+### Garbage collection
 
-Every [transaction](transaction.md) validates against the resolved snapshot and
-uses the same conflict-detection and rebase rules on flat and Manifest LSM
-tables:
-
-1. Validate against the current parent snapshot.
-2. Write new immutable `_meta/` objects first, reusing unchanged parent refs.
-3. Publish one version manifest atomically; after an ambiguous outcome, retain
-   new `_meta/` objects until ownership is resolved via the transaction record.
-
-On a CAS race, a non-conflicting loser refreshes, checks compatibility,
-recomputes version-dependent fields, and appends its L0 entries onto the
-winner's L0 tails while reusing the winner's superblock.
-
-### Metadata compaction
-
-`CompactMetadata` (`Transaction.compact_metadata`, field 117) is a top-level
-layout-only `Transaction` operation (not a Transaction V2 `CompositeOperation`
-step) that reorganizes one domain (`LSM_DOMAIN_FRAGMENT` or `LSM_DOMAIN_INDEX`)
-without altering logical state or the sibling domain. Readers that do not
-recognize `CompactMetadata` must treat it as a conflict barrier.
-
-- `from_seq` must equal the target domain's current `materialized_seq`.
-- `from_seq <= to_seq <= read_version < committed_version`, ensuring a rebase
-  over a concurrent commit at `committed_version - 1` never advances
-  `materialized_seq` past that commit's L0 entry.
-- Flushing consumes L0 entries in `(from_seq, to_seq]`, advances
-  `materialized_seq = to_seq`, and keeps `seq > to_seq`. When `from_seq ==
-  to_seq`, compaction only merges L1 runs or folds L1 into L2.
-
-Conflict rules for `CompactMetadata`:
-
-- **Compatible (rebase both ways)**: Any normal data/index/config/MemWAL/V2
-  operation (excluding `ResetTable`), or a `CompactMetadata` on the *other*
-  domain. Normal operations treat `CompactMetadata` as a logical no-op;
-  `CompactMetadata` preserves the concurrent winner's non-compacted manifest
-  fields, sibling domain, newer `seq > to_seq` L0 entries, and re-checks any
-  dynamic fragment flag clearing.
-- **Conflict (abort or replan)**: Concurrent `CompactMetadata` on the *same*
-  domain, `Overwrite`, `Restore`, or `CompositeOperation` containing
-  `ResetTable` (though `Overwrite`/`Restore`/`ResetTable` themselves rebase over
-  an already-committed `CompactMetadata`).
-
-### Upgrade, restore, and cleanup
-
-- **Flat-to-LSM upgrade**: Must preserve fragment order, row IDs, lineage,
-  schema, indices, and `base_paths`, and resolve any legacy unknown
-  `physical_rows` or `num_deleted_rows` counts. Reject inputs with duplicate or
-  out-of-order fragment IDs (since LSM orders by ascending `fragment_id`).
-- **One-way lineage & sticky metadata**: Once a table uses Manifest LSM, all
-  subsequent commits (`Overwrite`, `Restore`, `ResetTable`) stay in Manifest LSM
-  and preserve `max_fragment_id`, `next_row_id`, `max_allocated_field_id`,
-  `max_clustering_id`, `table_uuid` (including
-  [table UUID](index.md#table-uuid) restore rejection rules), and all sticky
-  feature flags (`FLAG_MIXED_DATA_FILE_VERSIONS`, `FLAG_FRAGMENT_REUSE_INDEX`,
-  `FLAG_MANIFEST_LSM`, `FLAG_MANAGED_BLOBS`, `FLAG_NON_REUSABLE_FIELD_IDS`,
-  `FLAG_ZONE_WRITE_SEEDS`, `FLAG_DELETION_FILE_PATHS` writer bit,
-  `FLAG_DECIMAL32_AND_DECIMAL64`, `FLAG_INDEX_MINOR_VERSIONS`, `FLAG_TABLE_UUID`).
-- **Restore**: Restoring an earlier LSM version `V_old < V_new` on the same
-  monotonic timeline may reuse `V_old`'s superblock and L0 tails directly.
-  Restoring across a non-monotonic timeline (such as a detached snapshot where
-  `V_old > V_new`), restoring a pre-upgrade flat snapshot, `Overwrite`, or
-  `ResetTable` materializes a fresh base at `materialized_seq = V_new` with
-  empty L1 and L0.
-- **Garbage collection**: Trace every retained version, branch, tag, detached
-  version, and shared clone base to mark all reachable `_meta/` objects and
-  standard table objects (`(effective_base, relative_path)`). Unreferenced
-  `_meta/` objects under the current root follow the standard `data/` grace
-  window; never delete objects with an external `effective_base`, abort cleanup
-  on any traversal error, and never delete inherited objects when rolling back a
-  failed commit.
+Garbage collection traces every retained version, branch, tag, detached
+version, and shared clone base to mark all reachable `_meta/` objects and
+standard table objects (`(resolved_base, relative_path)`). Unreferenced `_meta/`
+objects under the current root follow the standard `data/` grace window.
+Cleanup must never delete objects with an external `resolved_base`, must abort
+on any traversal error, and must never delete inherited objects when rolling back
+a failed commit.
 
 ---
 
-## Wire and validation reference
+## File format
+
+This section defines the normative wire layout and validation rules for parsers
+and validators.
 
 ### Key encoding and delta actions
 
@@ -339,13 +451,13 @@ Conflict rules for `CompactMetadata`:
 
 `FragmentDeltaAction.visible_rows_delta` records exact `after_visible_rows -
 before_visible_rows` (treating absent as `0`) and must match recomputation
-whenever prior state is available. When compaction folds deltas across an
+whenever prior state is available. When compaction combines changes across an
 interval: sum `visible_rows_delta` with overflow checking; keep the net action
 (`upsert` + `replace_deletion_file` -> `upsert` with new deletion file;
 `replace_deletion_file` + `replace_deletion_file` -> newer; `*` + `upsert` ->
 `upsert`); omit keys inserted and removed within the same interval when absent
 before the interval (and advance `materialized_seq = to_seq` without an empty
-L1 run if everything cancels); drop removal tombstones once folded into L2.
+L1 run if everything cancels); drop removal tombstones once combined into L2.
 
 ### Packed sorted tables (`.sst`)
 
@@ -378,8 +490,9 @@ Absent optional sections must have offset `0` and length `0`, and
 | Index delta (L0/L1) | `IndexPackRef` | `index_delta` | Forbidden (`0`) | Required (`IndexLeafDirectory`) | Forbidden (`0`) |
 
 Additional pack checks:
-- **Roaring filter & removed IDs**: When present, the filter must record the
-  exact set of `fragment_id`s in the pack's leaves (no false
+- **Roaring filter & removed IDs**: Spilled L0 fragment delta packs must carry
+  a Roaring filter (L1 packs may omit it). When present, the filter must record
+  the exact set of `fragment_id`s in the pack's leaves (no false
   positives/negatives). `FragmentDeltaLeafDirectory.removed_fragment_ids` must
   record exact `remove_fragment` IDs (empty bytes when none).
 - **Directory agreement**: On L2 fragment base packs, `leaf_count` must equal
@@ -387,9 +500,10 @@ Additional pack checks:
   `max_fragment_id`, `visible_rows`, and `num_entries`. On delta/index packs,
   `leaf_count == entries.len()`, directory bounds must match the pack ref, and
   delta `visible_rows_delta` sums must match `FragmentDeltaPackRef`.
-- **Range reads**: `footer_size_bytes` lets cold readers fetch the entire
-  footer suffix in 1 RTT (in parallel with the target leaf for L2 base packs,
-  or before selecting the matching leaf for delta/index packs).
+- **Range reads**: `footer_size_bytes` lets readers without cached metadata
+  fetch the entire footer suffix in one round trip (in parallel with the target
+  leaf for L2 base packs, or before selecting the matching leaf for delta/index
+  packs).
 
 ### Arrow IPC leaf schemas
 
@@ -466,16 +580,14 @@ wire-format messages with no length prefix or extra compression:
 - **`index_base` / `index_delta`**: `index_metadata_pb` / `action_pb` match
   `index_key`.
 
-## Non-goals and tradeoffs
+## Limitations
 
 - **Superblock scaling**: `l2_leaves` scales linearly with L2 fragment leaves
-  (~32 B/leaf, ~8 KB for 65,536 fragments at 256/leaf) so cold lookups avoid
-  interior-node hops, at the cost of rewriting the superblock on L2 compaction.
-- **Stable row ID lookups**: Leaves are sorted by fragment ID, so resolving a
-  stable row ID reads the fragment list as in flat manifests.
+  (~32 B/leaf, ~8 KB for 65,536 fragments at 256/leaf) so lookups avoid reading
+  intermediate nodes, at the cost of rewriting the superblock on L2 compaction.
 - **Minimal delta actions**: `FragmentDeltaAction` omits `add_data_file` /
   `replace_data_file` variants, writing a full `DataFragment` on column-append
-  or file-replacement commits to keep compaction folding simple.
+  or file-replacement commits to keep compaction simple.
 - **Deferred extensions & writer policies**: Wide-schema externalization,
   transaction receipt indexing, inline thresholds, pack sizes, and compaction
   schedules are outside Manifest LSM v1.
