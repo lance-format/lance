@@ -2253,13 +2253,80 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter. B-tree,
-Bitmap, and LabelList require a complete exact native index plan; ZoneMap and
-BloomFilter return conservative pruning bounds (and exact standalone `IS NULL`,
-plus ZoneMap `IS NOT NULL`, when a null bitmap is stored). Segment assignment
+families are B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, NGram, Fm, and
+RTree. B-tree, Bitmap, and LabelList require a complete exact native index plan;
+ZoneMap, BloomFilter, and NGram return conservative pruning bounds (and exact
+standalone `IS NULL`, plus ZoneMap `IS NOT NULL`, when a null bitmap is stored,
+and exact-empty for absent NGram trigrams). Fm supports exact positive
+`contains` for nonempty patterns without NUL or ASCII space and conservative
+candidates for space-containing patterns. RTree supports positive spatial
+relations as bounding-box candidates requiring residual evaluation and exact
+standalone `geometry IS NULL`. Segment assignment
 and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.
+
+RTree supports the positive relations `ST_Intersects`, `ST_Contains`, `ST_Within`,
+`ST_Touches`, `ST_Crosses`, `ST_Overlaps`, `ST_Covers` and `ST_CoveredBy` through
+bounding-box intersection candidates. All spatial bounds are conservative
+`AtMost`, even when empty: geometric residual evaluation is required. Standalone
+`geometry IS NULL` can be exact with complete evaluated coverage. Non-NULL empty
+geometries are not NULL matches. Spatial negation, `IS NOT NULL`, distance and
+KNN are not supported by this checked index path.
+
+```python
+import struct
+import tempfile
+import lance
+import pyarrow as pa
+
+with tempfile.TemporaryDirectory() as uri:
+    # Plain WKB: a diagonal line, a point, and SQL NULL.
+    ds = lance.write_dataset(pa.table({
+        "id": [0, 1, 2],
+        "geometry": pa.array([
+            struct.pack("<BII4d", 1, 2, 2, 0.0, 0.0, 2.0, 2.0),
+            struct.pack("<BIdd", 1, 1, 5.0, 5.0),
+            None,
+        ], type=pa.binary()),
+    }), uri, max_rows_per_file=2, enable_stable_row_ids=True)
+    ds.create_scalar_index("geometry", "RTREE", name="geometry_idx")
+    identity = ds.snapshot_identity
+    assert identity is not None
+    description = next(d for d in ds.describe_indices() if d.name == "geometry_idx")
+    request = dict(
+        index_name="geometry_idx", expected_snapshot_identity=identity,
+        scope_fragments=ds.fragment_ids(),
+        assigned_segments=[s.uuid for s in description.segments],
+    )
+    nulls = ds.evaluate_assigned_scalar_filter("geometry IS NULL", **request)
+    assert nulls.bounds_are_exact and not nulls.requires_residual
+    ids = []
+    for addresses in nulls.iter_row_addresses():
+        ids.extend(ds.take_row_addrs(addresses, columns=["id"])["id"].to_pylist())
+    assert ids == [2]
+
+    sql = "ST_Intersects(geometry, ST_GeomFromText('POINT (0 2)'))"
+    candidates = ds.evaluate_assigned_scalar_filter(sql, **request)
+    assert candidates.evaluated_fragments == candidates.scope_fragments
+    assert not candidates.bounds_are_exact and candidates.requires_residual
+    bounds = candidates.to_arrow()  # Compact TwoMask control records.
+    # The diagonal's bbox intersects the point; the diagonal itself does not.
+    # An external consumer must evaluate the original geometry predicate.
+```
+
+`iter_row_addresses` refuses conservative results; Python currently has no
+general upper-bound candidate iterator. Keep the original predicate and pinned
+snapshot with the masks for a compatible native consumer or residual reads.
+RTree retains existing planar XY semantics, without CRS reprojection or geographic
+distance guarantees. Native version-aware loading accepts supported v0 and v1
+segments and finalizes physical addresses, including authentic historical stable
+logical IDs; incompatible mixed domains are rejected. Historical Python handles
+without an immutable snapshot identity remain rejected. Address-compatible tagged
+fragment reuse remaps candidates and NULL maps; omitted overlapping contributors
+prevent complete evaluated coverage. Identity contributors remain usable, while
+unsupported history and incompatible stable-ID v0 fragment reuse retain existing
+safeguards.
 
 ```python
 import tempfile
@@ -2383,17 +2450,82 @@ Boolean combinations (`AND`, `OR`, `NOT`) over non-nested `List` or
 and unsupported expressions return conservative unknown bounds requiring
 residual evaluation. Partial contributor assignments likewise remain unknown.
 
-ZoneMap and BloomFilter use the same API and return pruned `AtMost` candidate
-bounds with `evaluated_fragments == scope_fragments` and
+ZoneMap, BloomFilter, and NGram use the same API and return pruned `AtMost`
+candidate bounds with `evaluated_fragments == scope_fragments` and
 `requires_residual == True` when contributor coverage and overlays are valid.
 When an index stores a null bitmap, standalone `IS NULL` (and ZoneMap
-`IS NOT NULL`) predicates return exact bounds; mixed conjuncts with unindexed
-filters clamp to `AtMost` so unverified rows are never returned as exact
-matches; external engines must recheck the full predicate against the candidate
-rows to filter out false positives. Unsupported predicates (such as ranges on
-BloomFilter, disjunctions with unindexed filters, and `NOT` over non-exact
-predicates) return conservative unknown bounds (`evaluated_fragments` empty).
-Other conservative scalar families remain unsupported by this operation.
+`IS NOT NULL`) predicates return exact bounds; absent NGram trigrams return
+exact-empty; mixed conjuncts with unindexed filters clamp to `AtMost` so
+unverified rows are never returned as exact matches; external engines must
+recheck the full predicate against the candidate rows to filter out false
+positives. Unsupported predicates (such as ranges on BloomFilter, needles
+shorter than three characters on NGram, disjunctions with unindexed filters, and
+`NOT` over non-exact predicates) return conservative unknown bounds
+(`evaluated_fragments` empty). Other conservative scalar families remain
+unsupported by this operation.
+
+NGram uses the existing trigram parser for `contains`, supported `regexp_like`
+patterns, and `LIKE` patterns with usable literal runs. Postings have no
+positions: independent grams and case/ASCII folding can admit false positives,
+so candidate rows require the original, case-sensitive predicate recheck.
+Empty or shorter-than-three-character needles, unusable regex patterns,
+`IS NULL`, equality, and negated approximate predicates remain unknown.
+A tokenless needle (for example `---` or non-ASCII text that produces no
+indexable grams) cannot prove absence and retains the full candidate scope.
+Only a required missing trigram can prove exact-empty; a residual conjunct
+still clamps that result to conservative bounds.
+
+Current writers use NGram v1 physical row addresses on stable-row-ID datasets;
+non-stable datasets retain the v0 label because row IDs equal addresses.
+The existing reader also accepts historical v0 logical-row-ID postings and
+converts their masks to physical addresses. This contribution does not extend
+legacy readers or qualify historical stable-row-ID v0 fixtures. Shared fragment
+reuse validation rejects incompatible logical-row-ID indices on stable-row-ID
+datasets, and mixed assigned coordinate domains remain invalid.
+
+Fm uses the same checked API for positive `contains` on text columns, including
+one-character and Unicode patterns. A nonempty pattern without NUL or ASCII space
+returns exact live matches when contributor coverage is complete. A pattern with
+spaces returns conservative candidates: indexing replaces NUL with space, so the
+original predicate must be rechecked. Empty/NUL patterns, negation, and unsupported
+predicate forms retain unknown bounds. An absent safe pattern can return exact
+empty; incomplete assignments cannot use that absence as a proof.
+
+Fm results use physical row addresses even on stable-row-ID datasets. Fm cannot
+translate postings through tagged fragment-reuse transitions. Translated segments
+are excluded by the existing query planner; insufficient requested coverage stays
+unknown, or the call fails if no named query-visible index remains. Untouched
+identity segments remain usable within their own fully covered scope.
+
+```python
+import tempfile
+import lance
+import pyarrow as pa
+
+with tempfile.TemporaryDirectory() as uri:
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3], "text": ["alpha", "xalpha", None, "a b"]}),
+        uri, max_rows_per_file=2,
+    )
+    ds.create_scalar_index("text", "FM", name="text_idx")
+    pinned = lance.dataset(uri, version=ds.version)
+    description = next(d for d in pinned.describe_indices() if d.name == "text_idx")
+    result = pinned.evaluate_assigned_scalar_filter(
+        "contains(text, 'alpha')", index_name="text_idx",
+        expected_snapshot_identity=pinned.snapshot_identity,
+        scope_fragments=pinned.fragment_ids(),
+        assigned_segments=[s.uuid for s in description.segments],
+    )
+    assert result.bounds_are_exact and not result.requires_residual
+    ids = [
+        row_id
+        for addresses in result.iter_row_addresses()
+        for row_id in pinned.take_row_addrs(
+            addresses, columns=["id"], missing_row_policy="error"
+        )["id"].to_pylist()
+    ]
+    assert ids == [0, 1]
+```
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW

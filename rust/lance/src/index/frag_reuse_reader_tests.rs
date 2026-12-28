@@ -31,6 +31,8 @@ use geoarrow_array::{GeoArrowArray, builder::LineStringBuilder};
 #[cfg(feature = "geo")]
 use geoarrow_schema::{Dimension, LineStringType};
 use lance_arrow::FixedSizeListArrayExt;
+#[cfg(feature = "geo")]
+use lance_arrow::RecordBatchExt;
 use lance_core::ROW_ADDR;
 use lance_datagen::ArrayGeneratorExt;
 use lance_index::IndexType;
@@ -1447,6 +1449,170 @@ async fn assigned_bloomfilter_tagged_overlapping_contributors(#[case] delete_mat
 }
 
 #[rstest::rstest]
+#[case::contains(false)]
+#[case::deleted_match(true)]
+#[tokio::test]
+async fn assigned_ngram_tagged_overlapping_contributors(#[case] delete_match: bool) {
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("i", arrow_schema::DataType::Int32, false),
+        arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(arrow_array::Int32Array::from((0..8).collect::<Vec<_>>())),
+            Arc::new(arrow_array::StringArray::from(vec![
+                Some("alpha one"),
+                Some("target keep"),
+                Some("gamma three"),
+                None,
+                Some("delta four"),
+                Some("epsilon five"),
+                Some("target match"),
+                Some("zeta seven"),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(original.len(), 2);
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::NGram, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    if delete_match {
+        dataset.delete("i = 6").await.unwrap();
+    }
+    let (transition, destinations) = prepare(&dataset).await;
+    let scope: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    assert!(!scope.is_empty() && scope.is_disjoint(&original));
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    let derived =
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap();
+    assert_eq!(derived.len(), 2);
+    assert!(
+        !derived[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(derived[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let dataset = Arc::new(dataset);
+    let sql = "contains(text, 'target')";
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(
+        dataset.schema(),
+    )));
+    let expr = planner
+        .optimize_expr(planner.parse_filter(sql).unwrap())
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut expected = oracle[lance_core::ROW_ADDR]
+        .as_primitive::<arrow_array::types::UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    assert_eq!(expected.len(), if delete_match { 1 } else { 2 });
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &lance_select::RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+        let (bounds, evaluated) = crate::dataset::retrieval::evaluate_assigned_scalar_filter(
+            &dataset,
+            "text_idx",
+            &expr,
+            &scope,
+            assignment,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounds.domain, lance_select::MaskDomain::RowAddress);
+        assert!(!bounds.is_exact());
+        assert!(membership(&bounds.lower).is_empty());
+        let candidates = membership(&bounds.upper);
+        if assignment.len() == 2 {
+            assert_eq!(evaluated, scope);
+            assert!(expected.iter().all(|addr| candidates.contains(addr)));
+            assert!(candidates.len() < universe.len());
+        } else {
+            assert!(evaluated.is_empty());
+            assert_eq!(candidates, universe);
+        }
+        let batch = bounds
+            .serialize(
+                &evaluated,
+                lance_select::result::IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let (decoded, coverage) = lance_select::IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(coverage, evaluated);
+    }
+}
+
+#[rstest::rstest]
 #[case::complete("complete")]
 #[case::missing_segment("missing")]
 #[case::unsupported_version("version")]
@@ -2100,6 +2266,421 @@ async fn rtree_queries_translate_partition_addresses() {
             .unwrap(),
         1
     );
+}
+
+#[cfg(feature = "geo")]
+#[rstest::rstest]
+#[tokio::test]
+async fn assigned_rtree_tagged_contributors(
+    #[values(false, true)] stable: bool,
+    #[values(false, true)] unsupported_history: bool,
+) {
+    let geometry_type = LineStringType::new(Dimension::XY, Default::default());
+    let mut geometry = LineStringBuilder::new(geometry_type.clone());
+    for i in 0..8 {
+        let line = line_string![(x: i as f64, y: 0.0), (x: i as f64, y: 1.0)];
+        geometry
+            .push_line_string((i != 3 && i != 6).then_some(&line))
+            .unwrap();
+    }
+    let batch = arrow_array::record_batch!(("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7]))
+        .unwrap()
+        .try_with_column(
+            geometry_type.to_field("geometry", true),
+            geometry.finish().to_array_ref(),
+        )
+        .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::RTree);
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["geometry"], IndexType::RTree, &params)
+                .name("geometry_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("geometry_idx", "geometry", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("geometry_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(stored[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (mut transition, mut destinations) = prepare(&dataset).await;
+    if stable {
+        // The shared partition writer fixture writes new data files. Preserve
+        // the actual source stable identities when assembling this reader snapshot.
+        let mut scan = dataset.scan();
+        scan.with_row_id().project(&["i"]).unwrap();
+        let source = scan.try_into_batch().await.unwrap();
+        let values = source["i"].as_primitive::<Int32Type>();
+        let ids = source[lance_core::ROW_ID].as_primitive::<UInt64Type>();
+        for (label, destination) in destinations.iter_mut().enumerate() {
+            let retained = values
+                .values()
+                .iter()
+                .zip(ids.values().iter())
+                .filter_map(|(i, id)| ((*i % 2) as usize == label).then_some(*id))
+                .collect::<Vec<_>>();
+            assert_eq!(retained.len(), destination.physical_rows.unwrap());
+            destination.row_id_meta = Some(lance_table::format::RowIdMeta::Inline(
+                lance_table::rowids::write_row_ids(&lance_table::rowids::RowIdSequence::from(
+                    retained.as_slice(),
+                ))
+                .into(),
+            ));
+        }
+    }
+    let rewritten: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    let mut identity_geometry = LineStringBuilder::new(geometry_type.clone());
+    identity_geometry
+        .push_line_string(Some(&line_string![(x: 8.0, y: 0.0), (x: 8.0, y: 1.0)]))
+        .unwrap();
+    let appended = arrow_array::record_batch!(("i", Int32, [8]))
+        .unwrap()
+        .try_with_column(
+            geometry_type.to_field("geometry", true),
+            identity_geometry.finish().to_array_ref(),
+        )
+        .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let untouched = dataset
+        .fragments()
+        .iter()
+        .max_by_key(|f| f.id)
+        .unwrap()
+        .clone();
+    let identity = CreateIndexBuilder::new(&mut dataset, &["geometry"], IndexType::RTree, &params)
+        .name("geometry_idx".into())
+        .replace(true)
+        .fragments(vec![untouched.id as u32])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    destinations.push(untouched.clone());
+    let content = if unsupported_history {
+        transition.mapping = None;
+        let mut raw = transition.encode_to_vec();
+        raw.extend(field(17, b"future mapping"));
+        field(2, &raw)
+    } else {
+        InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec()
+    };
+    install(&mut dataset, content, destinations, false).await;
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices.push(identity.clone());
+    if stable {
+        let mut manifest = dataset.manifest.as_ref().clone();
+        lance_table_runtime::frag_reuse::apply_frag_reuse_with_stable_row_ids_flag(
+            &mut manifest,
+            &indices,
+        );
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
+    }
+    persist_fixture(&mut dataset, indices).await;
+    let dataset = Arc::new(dataset);
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(
+        dataset.schema(),
+    )));
+    if unsupported_history {
+        // An unknown transition prevents proving identity too; the shared
+        // reader must exclude every contributor rather than guess its age.
+        assert!(
+            dataset
+                .load_indices_by_name("geometry_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for sql in [
+            "geometry IS NULL",
+            "ST_Intersects(geometry, ST_GeomFromText('POINT (100 100)'))",
+        ] {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(sql).unwrap())
+                .unwrap();
+            let error = evaluate_assigned_scalar_filter(
+                &dataset,
+                "geometry_idx",
+                &expr,
+                dataset.fragment_bitmap(),
+                &uuids,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("not committed"));
+        }
+        return;
+    }
+    let derived = dataset.load_indices_by_name("geometry_idx").await.unwrap();
+    for uuid in &uuids {
+        assert_eq!(
+            derived
+                .iter()
+                .find(|s| s.uuid == *uuid)
+                .unwrap()
+                .fragment_bitmap
+                .as_ref()
+                .unwrap(),
+            &rewritten
+        );
+    }
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    for fragment in dataset
+        .fragments()
+        .iter()
+        .filter(|f| rewritten.contains(f.id as u32))
+    {
+        let mut scan = dataset.scan();
+        scan.with_fragments(vec![fragment.clone()])
+            .project(&["i"])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        let sources: RoaringBitmap = batch["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .map(|i| (*i / 4) as u32)
+            .collect();
+        assert_eq!(sources.len(), 2);
+    }
+    for (sql, exact, expected_ids) in [
+        ("geometry IS NULL", true, vec![3, 6]),
+        (
+            "ST_Intersects(geometry, ST_GeomFromText('LINESTRING (0 0.5, 7 0.5)'))",
+            false,
+            vec![0, 1, 2, 4, 5, 7],
+        ),
+        (
+            "ST_Intersects(geometry, ST_GeomFromText('POINT (100 100)'))",
+            false,
+            vec![],
+        ),
+    ] {
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        let mut scan = dataset.scan();
+        scan.filter(sql)
+            .unwrap()
+            .project(&["i"])
+            .unwrap()
+            .with_row_address()
+            .use_scalar_index(false);
+        let truth = scan.try_into_batch().await.unwrap();
+        let mut ids = truth["i"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_ids);
+        let mut expected = truth[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .to_vec();
+        expected.sort_unstable();
+        for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+            let (bounds, covered) = evaluate_assigned_scalar_filter(
+                &dataset,
+                "geometry_idx",
+                &expr,
+                &rewritten,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(bounds.domain, MaskDomain::RowAddress);
+            if assignment.len() == 2 {
+                assert_eq!(covered, rewritten);
+                assert_eq!(bounds.is_exact(), exact);
+                assert_eq!(membership(&bounds.upper), expected);
+                if exact {
+                    assert_eq!(membership(&bounds.lower), expected);
+                } else {
+                    assert!(membership(&bounds.lower).is_empty());
+                }
+            } else {
+                assert!(!bounds.is_exact());
+                assert!(covered.is_empty());
+                assert!(membership(&bounds.lower).is_empty());
+                assert_eq!(
+                    membership(&bounds.upper),
+                    universe
+                        .iter()
+                        .copied()
+                        .filter(|a| rewritten.contains(
+                            lance_core::utils::address::RowAddress::from(*a).fragment_id()
+                        ))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let batch = bounds
+                .serialize(&covered, IndexExprResultWireFormat::TwoMask)
+                .unwrap();
+            let (decoded, coverage) = IndexExprResult::deserialize(&batch).unwrap();
+            assert_eq!(decoded.is_exact(), bounds.is_exact());
+            assert_eq!(decoded.lower, bounds.lower);
+            assert_eq!(decoded.upper, bounds.upper);
+            assert_eq!(coverage, covered);
+        }
+    }
+    let own = RoaringBitmap::from_iter([untouched.id as u32]);
+    for (sql, exact) in [
+        ("geometry IS NULL", true),
+        (
+            "ST_Intersects(geometry, ST_GeomFromText('POINT (8 0.5)'))",
+            false,
+        ),
+        (
+            "ST_Intersects(geometry, ST_GeomFromText('POINT (100 100)'))",
+            false,
+        ),
+    ] {
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        let (bounds, covered) = evaluate_assigned_scalar_filter(
+            &dataset,
+            "geometry_idx",
+            &expr,
+            &own,
+            &[identity.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(covered, own);
+        assert_eq!(bounds.is_exact(), exact);
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        let mut scan = dataset.scan();
+        scan.with_fragments(vec![untouched.clone()])
+            .filter(sql)
+            .unwrap()
+            .project(&["i"])
+            .unwrap()
+            .with_row_address()
+            .use_scalar_index(false);
+        let truth = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            membership(&bounds.upper),
+            truth[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec()
+        );
+        let (unknown, covered) = evaluate_assigned_scalar_filter(
+            &dataset,
+            "geometry_idx",
+            &expr,
+            dataset.fragment_bitmap(),
+            &[identity.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!unknown.is_exact());
+        assert!(covered.is_empty());
+        assert!(membership(&unknown.lower).is_empty());
+        assert_eq!(membership(&unknown.upper), universe);
+    }
+}
+
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn assigned_rtree_legacy_v0_fri_is_excluded() {
+    let dir = crate::utils::test::copy_test_data_to_tmp(
+        "v14.0.2/rtree_row_id_domain/rtree_row_id_domain.lance",
+    )
+    .unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let stored = dataset.load_indices_by_name("geometry_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(dataset.manifest.uses_stable_row_ids() && stored.iter().all(|s| s.index_version == 0));
+    let fragments = dataset.fragments().as_ref().clone();
+    install(
+        &mut dataset,
+        InlineContent::default().encode_to_vec(),
+        fragments,
+        false,
+    )
+    .await;
+    assert!(
+        dataset
+            .load_indices_by_name("geometry_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let dataset = Arc::new(dataset);
+    let error = evaluate_assigned_scalar_filter(
+        &dataset,
+        "geometry_idx",
+        &datafusion_expr::col("geometry").is_null(),
+        dataset.fragment_bitmap(),
+        &stored.iter().map(|s| s.uuid).collect::<Vec<_>>(),
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("not committed"));
 }
 
 // v0: a compaction re-keys every older segment; a segment remapped after it
@@ -3811,6 +4392,255 @@ async fn resolver_dispatch_v0_uses_the_compact_handle() {
     // assert_legacy_metadata asserts every segment resolves to V0 with a
     // handle equivalent to the compact legacy index.
     assert!(assert_legacy_metadata(&dataset).await.is_some());
+}
+
+#[tokio::test]
+async fn assigned_fm_tagged_translation_is_excluded() {
+    let batch = arrow_array::record_batch!(
+        ("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (
+            "text",
+            Utf8,
+            [
+                "row0", "row1", "row2", "row3", "row4", "row5", "row6", "row7"
+            ]
+        )
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let source_scope = dataset.fragment_bitmap().as_ref().clone();
+    assert_eq!(source_scope.len(), 2);
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let mut staged = Vec::new();
+    for fragment in source_scope.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(
+        stored[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(stored[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (transition, mut destinations) = prepare(&dataset).await;
+    let rewritten: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    let appended =
+        arrow_array::record_batch!(("i", Int32, [8]), ("text", Utf8, ["extra8"])).unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(appended.clone())], appended.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let untouched = dataset
+        .fragments()
+        .iter()
+        .max_by_key(|f| f.id)
+        .unwrap()
+        .clone();
+    let identity = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Fm, &params)
+        .name("text_idx".into())
+        .replace(true)
+        .fragments(vec![untouched.id as u32])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    destinations.push(untouched.clone());
+    install(
+        &mut dataset,
+        InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec(),
+        destinations,
+        false,
+    )
+    .await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    // Each destination really contains rows from both original segment scopes.
+    for fragment in dataset
+        .fragments()
+        .iter()
+        .filter(|f| rewritten.contains(f.id as u32))
+    {
+        let mut scan = dataset.scan();
+        scan.with_fragments(vec![fragment.clone()])
+            .project(&["i"])
+            .unwrap();
+        let rows = scan.try_into_batch().await.unwrap();
+        let sources: RoaringBitmap = rows["i"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .map(|i| (*i / 4) as u32)
+            .collect();
+        assert_eq!(sources.len(), 2);
+    }
+    let planner = lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(
+        dataset.schema(),
+    )));
+    assert!(
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let dataset = Arc::new(dataset);
+    for sql in ["contains(text, 'row')", "contains(text, 'missing')"] {
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+            // Unsupported translated segments are absent from the query-visible
+            // roster. Even all original UUIDs cannot establish an exact empty answer.
+            let error = evaluate_assigned_scalar_filter(
+                &dataset,
+                "text_idx",
+                &expr,
+                &rewritten,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("not committed"), "{error}");
+        }
+    }
+    let mut dataset = dataset.as_ref().clone();
+    let mut indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices.push(identity.clone());
+    persist_fixture(&mut dataset, indices).await;
+    let dataset = Arc::new(dataset);
+    let usable =
+        crate::index::scalar_logical::load_named_scalar_segments(&dataset, "text", "text_idx")
+            .await
+            .unwrap();
+    assert_eq!(usable.len(), 1);
+    assert_eq!(usable[0].uuid, identity.uuid);
+    let scope = RoaringBitmap::from_iter([untouched.id as u32]);
+    let expr = planner
+        .optimize_expr(planner.parse_filter("contains(text, 'extra')").unwrap())
+        .unwrap();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&dataset, "text_idx", &expr, &scope, &[identity.uuid], &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope);
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    let address = u64::from(RowAddress::new_from_parts(untouched.id as u32, 0));
+    assert!(bounds.lower.selected(address) && bounds.upper.selected(address));
+    let mut scan = dataset.scan();
+    scan.filter("contains(text, 'extra')")
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        oracle["i"].as_primitive::<Int32Type>().values().as_ref(),
+        &[8]
+    );
+    assert_eq!(
+        oracle[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .as_ref(),
+        &[address]
+    );
+    for fragment in dataset.fragments().iter() {
+        for offset in 0..fragment.physical_rows.unwrap() as u32 {
+            let candidate = u64::from(RowAddress::new_from_parts(fragment.id as u32, offset));
+            assert_eq!(bounds.lower.selected(candidate), candidate == address);
+            assert_eq!(bounds.upper.selected(candidate), candidate == address);
+        }
+    }
+    let absent_sql = "contains(text, 'missing')";
+    let absent_expr = planner
+        .optimize_expr(planner.parse_filter(absent_sql).unwrap())
+        .unwrap();
+    let mut absent_scan = dataset.scan();
+    absent_scan
+        .with_fragments(vec![untouched.clone()])
+        .filter(absent_sql)
+        .unwrap()
+        .use_scalar_index(false);
+    assert_eq!(absent_scan.try_into_batch().await.unwrap().num_rows(), 0);
+    let (empty, covered) = evaluate_assigned_scalar_filter(
+        &dataset,
+        "text_idx",
+        &absent_expr,
+        &scope,
+        &[identity.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    // Exact bounds and complete evaluation coverage require no residual.
+    assert!(empty.is_exact());
+    assert_eq!(covered, scope);
+    assert_eq!(empty.domain, MaskDomain::RowAddress);
+    assert_eq!(empty.lower, RowAddrMask::allow_nothing());
+    assert_eq!(empty.upper, RowAddrMask::allow_nothing());
+    for expr in [&expr, &absent_expr] {
+        let (unknown, covered) = evaluate_assigned_scalar_filter(
+            &dataset,
+            "text_idx",
+            expr,
+            dataset.fragment_bitmap(),
+            &[identity.uuid],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(!unknown.is_exact());
+        assert!(covered.is_empty());
+        assert_eq!(unknown.domain, MaskDomain::RowAddress);
+        assert_eq!(unknown.lower, RowAddrMask::allow_nothing());
+        for fragment in dataset.fragments().iter() {
+            for offset in 0..fragment.physical_rows.unwrap() as u32 {
+                let address = u64::from(RowAddress::new_from_parts(fragment.id as u32, offset));
+                assert!(!unknown.lower.selected(address));
+                assert!(unknown.upper.selected(address));
+            }
+        }
+    }
 }
 
 #[tokio::test]

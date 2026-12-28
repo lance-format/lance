@@ -136,12 +136,22 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// LabelList indices are supported when the complete predicate has an exact
 /// native index plan. LabelList requires format version 1 or newer (with
 /// list-null metadata) and supports exact list-membership predicates rather
-/// than whole-list equality. ZoneMap and BloomFilter indices are also
+/// than whole-list equality. ZoneMap, BloomFilter, and NGram indices are also
 /// supported with conservative bounds: supported pruning predicates and mixed
 /// conjuncts return `AtMost` live candidates with `evaluated_fragments == scope`
 /// (requiring residual evaluation), while standalone `IS NULL` (and ZoneMap
 /// `IS NOT NULL`) without residual conjuncts stay exact when the index stores
-/// a null bitmap.
+/// a null bitmap, and absent NGram trigrams return exact-empty.
+/// Fm supports exact positive `contains` for nonempty patterns without NUL or
+/// ASCII space. Space-containing patterns return conservative candidates because
+/// indexing replaces NUL with space. Empty/NUL patterns and negation require
+/// residual evaluation. Segments needing unsupported tagged fragment-reuse
+/// translation are excluded by the existing query-visible segment planner.
+/// RTree supports the native positive spatial relations as bbox candidates
+/// requiring residual evaluation, and standalone `IS NULL` as exact membership
+/// when coverage is complete. Negation remains unsupported. Version-aware
+/// loading and existing FRI remapping finalize both legacy IDs and current
+/// addresses to physical row addresses; spatial empty candidates stay nonexact.
 /// Floating-point key and list-item predicates use the shared planner's
 /// normalization before index planning, including comparisons involving signed
 /// zeros and NaNs.
@@ -304,12 +314,15 @@ pub async fn evaluate_assigned_scalar_filter(
             BuiltinIndexType::LabelList,
             BuiltinIndexType::ZoneMap,
             BuiltinIndexType::BloomFilter,
+            BuiltinIndexType::NGram,
+            BuiltinIndexType::Fm,
+            BuiltinIndexType::RTree,
         ]
         .iter()
         .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, NGram, Fm, and RTree",
                 plugin.name()
             )));
         }
@@ -326,6 +339,9 @@ pub async fn evaluate_assigned_scalar_filter(
         }
         if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str())
             || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::BloomFilter.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::NGram.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::Fm.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::RTree.as_str())
         {
             allow_conservative = true;
         }

@@ -15,6 +15,14 @@ use arrow_array::{
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use datafusion_expr::{Expr, Operator as ComparisonOperator, col, expr::BinaryExpr, lit};
 use futures::FutureExt;
+#[cfg(feature = "geo")]
+use geo_types::{Geometry, LineString, Polygon, wkt};
+#[cfg(feature = "geo")]
+use geoarrow_array::{GeoArrowArray, builder::WkbBuilder};
+#[cfg(feature = "geo")]
+use geoarrow_schema::WkbType;
+#[cfg(feature = "geo")]
+use lance_arrow::RecordBatchExt;
 use lance_core::datatypes::OnMissing;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID};
@@ -337,7 +345,7 @@ async fn assigned_scalar_empty_states(
 }
 
 #[rstest]
-#[case::ngram(IndexType::NGram, lance_index::scalar::BuiltinIndexType::NGram)]
+#[case::inverted(IndexType::Inverted, lance_index::scalar::BuiltinIndexType::Inverted)]
 #[tokio::test]
 async fn assigned_scalar_rejects_other_families(
     #[case] index_type: IndexType,
@@ -377,7 +385,7 @@ async fn assigned_scalar_rejects_other_families(
     assert!(
         error
             .to_string()
-            .contains("only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter"),
+            .contains("only B-tree, Bitmap, LabelList, ZoneMap, BloomFilter, NGram, Fm, and RTree"),
         "{error}"
     );
 }
@@ -2597,6 +2605,1434 @@ async fn assigned_bloomfilter_legacy_no_null_bitmap() {
     assert_eq!(oracle.len(), 1);
     assert!(oracle.iter().all(|a| candidates.contains(a)));
     assert!(candidates.len() < 4);
+}
+
+async fn write_segmented_ngram(
+    batch: RecordBatch,
+    max_rows_per_file: usize,
+    stable_row_ids: bool,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::NGram, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_ngram_contains_regex_and_exact_empty(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Utf8,
+            [
+                Some("alpha one"),
+                Some("beta two"),
+                None,
+                Some("delta four"),
+                Some("epsilon five"),
+                Some("zeta six")
+            ]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, stable_row_ids).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    for sql in [
+        "contains(value, 'alpha')",
+        "regexp_like(value, '.*delta.*')",
+        "contains(value, 'alpha') AND id > 0",
+    ] {
+        let expr = parse_assigned_expr(&ds, sql);
+        let (bounds, covered) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert!(!bounds.is_exact(), "{sql}");
+        assert_eq!(bounds.domain, MaskDomain::RowAddress, "{sql}");
+        assert_eq!(covered, scope, "{sql}");
+        assert!(
+            assigned_mask_addresses(&ds, &bounds.lower).is_empty(),
+            "{sql}"
+        );
+        let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+        assert!(candidates.len() < 6, "{sql}: candidates={candidates:?}");
+        let oracle = oracle_addresses(&ds, sql).await;
+        assert!(
+            oracle.iter().all(|addr| candidates.contains(addr)),
+            "{sql}: oracle={oracle:?} candidates={candidates:?}"
+        );
+        assigned_transport_round_trip(&bounds, &covered);
+    }
+
+    // Absent trigram returns exact-empty over the full evaluated scope.
+    let absent_expr = parse_assigned_expr(&ds, "contains(value, 'zzz')");
+    let (absent_bounds, absent_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &absent_expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(absent_bounds.is_exact());
+    assert_eq!(absent_bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(absent_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &absent_bounds.lower).is_empty());
+    assert!(assigned_mask_addresses(&ds, &absent_bounds.upper).is_empty());
+    assigned_transport_round_trip(&absent_bounds, &absent_covered);
+
+    // Mixed conjunct with absent trigram clamps exact-empty to AtMost(empty).
+    let mixed_absent = parse_assigned_expr(&ds, "contains(value, 'zzz') AND id > 0");
+    let (mixed_bounds, mixed_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed_absent, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!mixed_bounds.is_exact());
+    assert_eq!(mixed_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &mixed_bounds.lower).is_empty());
+    assert!(assigned_mask_addresses(&ds, &mixed_bounds.upper).is_empty());
+}
+
+#[tokio::test]
+async fn assigned_ngram_unsupported_and_partial() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        (
+            "value",
+            Utf8,
+            [Some("alpha"), Some("beta"), None, Some("gamma")]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    for sql in [
+        "contains(value, 'a')",
+        "contains(value, 'ab')",
+        "contains(value, '日本')",
+        "contains(value, '')",
+        "regexp_like(value, 'a.b')",
+        "NOT contains(value, 'alpha')",
+        "value = 'alpha'",
+        "value IS NULL",
+        "contains(value, 'alpha') OR id > 1",
+    ] {
+        let expr = parse_assigned_expr(&ds, sql);
+        let result =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert_assigned_unknown(&ds, &scope, &result);
+    }
+
+    // 3-char punctuation needle passes parser width check, yields zero tokens
+    // under AlphaNumOnlyFilter, and returns AtLeast(empty) -> full live scope.
+    let punct_expr = parse_assigned_expr(&ds, "contains(value, '---')");
+    let (punct_bounds, punct_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &punct_expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!punct_bounds.is_exact());
+    assert_eq!(punct_bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(punct_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &punct_bounds.lower).is_empty());
+    assert_eq!(assigned_mask_addresses(&ds, &punct_bounds.upper).len(), 4);
+
+    let partial = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, "contains(value, 'alpha')"),
+        &scope,
+        &assigned[..1],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &partial);
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_ngram_adversarial_bounds(#[values(false, true)] stable_row_ids: bool) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        (
+            "value",
+            Utf8,
+            [
+                Some("abc---bcd"),
+                Some("abcd"),
+                Some("ABCD"),
+                None,
+                Some(""),
+                Some("éxyz"),
+                Some("日本語"),
+                Some("aaaa")
+            ]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, stable_row_ids).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    for sql in [
+        "contains(value, 'abcd')",
+        "contains(value, 'abc') AND contains(value, 'bcd')",
+        "contains(value, 'abcd') OR contains(value, 'aaaa')",
+        "contains(value, 'abcd') AND (id = 1 OR id = 2)",
+        "regexp_like(value, '^abcd[0-9]?$')",
+        "value LIKE '%abcd%'",
+        "contains(value, 'éxy')",
+        "contains(value, 'éxy')",
+        "contains(value, '日本語')",
+        "contains(value, 'aaaa')",
+    ] {
+        let (bounds, covered) = evaluate_assigned_scalar_filter(
+            &ds,
+            "value_idx",
+            &parse_assigned_expr(&ds, sql),
+            &scope,
+            &assigned,
+            &[],
+        )
+        .await
+        .unwrap();
+        let oracle = oracle_addresses(&ds, sql).await;
+        let lower = assigned_mask_addresses(&ds, &bounds.lower);
+        let upper = assigned_mask_addresses(&ds, &bounds.upper);
+        assert_eq!(covered, scope, "{sql}");
+        assert!(!bounds.is_exact(), "{sql}");
+        assert!(
+            lower.iter().all(|a| oracle.contains(a)),
+            "{sql}: lower={lower:?}"
+        );
+        assert!(
+            oracle.iter().all(|a| upper.contains(a)),
+            "{sql}: oracle={oracle:?} upper={upper:?}"
+        );
+        if sql == "regexp_like(value, '^abcd[0-9]?$')" {
+            assert_eq!(oracle.len(), 1);
+        }
+        if sql == "contains(value, 'abcd')" {
+            // No positions are stored: these independent grams are a real false positive.
+            let false_positive = u64::from(RowAddress::new_from_parts(scope.min().unwrap(), 0));
+            assert!(upper.contains(&false_positive));
+            assert!(!oracle.contains(&false_positive));
+            assert_eq!(oracle.len(), 1);
+        }
+        assigned_transport_round_trip(&bounds, &covered);
+    }
+    // The optimizer rewrites an anchored literal regex to equality. NGram
+    // cannot evaluate that predicate, so it must retain unknown bounds.
+    let anchored_literal = parse_assigned_expr(&ds, "regexp_like(value, '^abcd$')");
+    assert!(matches!(
+        &anchored_literal,
+        Expr::BinaryExpr(BinaryExpr {
+            op: ComparisonOperator::Eq,
+            ..
+        })
+    ));
+    let fallback = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &anchored_literal,
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &fallback);
+    let oracle = oracle_addresses(&ds, "regexp_like(value, '^abcd$')").await;
+    assert_eq!(oracle.len(), 1);
+    assert!(oracle.iter().all(|addr| fallback.0.upper.selected(*addr)));
+
+    let deleted_address = oracle_addresses(&ds, "id = 1").await;
+    assert_eq!(deleted_address.len(), 1);
+    let mut ds = Arc::try_unwrap(ds).unwrap();
+    ds.delete("id = 1").await.unwrap();
+    let ds = Arc::new(ds);
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, "contains(value, 'abcd')"),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(covered, scope);
+    assert!(!bounds.is_exact());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(!candidates.contains(&deleted_address[0]));
+    assert!(
+        oracle_addresses(&ds, "contains(value, 'abcd')")
+            .await
+            .is_empty()
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_ngram_rejects_future_v2(#[values(false, true)] empty_scope: bool) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Utf8, ["alpha", "beta", "gamma", "delta"])
+    )
+    .unwrap();
+    let ds = write_segmented_ngram(batch, 2, false).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = 2;
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let expr = parse_assigned_expr(&mutated, "contains(value, 'alpha')");
+    let err = evaluate_assigned_scalar_filter(&mutated, "value_idx", &expr, &scope, &[], &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+}
+
+async fn assigned_fm_fixture(stable_row_ids: bool, large_utf8: bool) -> Arc<Dataset> {
+    let values = vec![
+        Some("alpha"),
+        Some("xalpha"),
+        None,
+        Some(""),
+        Some("a b"),
+        Some("a\0b"),
+        Some("日本語"),
+        Some("aaaa"),
+    ];
+    let batch = if large_utf8 {
+        record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("value", LargeUtf8, values)
+        )
+    } else {
+        record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+            ("value", Utf8, values)
+        )
+    }
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::Fm, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[rstest]
+#[case::substring("contains(value, 'alpha')", &[0, 1])]
+#[case::short("contains(value, 'al')", &[0, 1])]
+#[case::single_character("contains(value, 'a')", &[0, 1, 4, 5, 7])]
+#[case::unicode("contains(value, '日本')", &[6])]
+#[case::case_sensitive("contains(value, 'ALPHA')", &[])]
+#[case::absent("contains(value, 'zzz')", &[])]
+#[case::repeated("contains(value, 'aaa')", &[7])]
+#[case::or("contains(value, 'alpha') OR contains(value, 'aaa')", &[0, 1, 7])]
+#[tokio::test]
+async fn assigned_fm_exact_predicates(
+    #[case] sql: &str,
+    #[case] expected_ids: &[i32],
+    #[values(false, true)] stable_row_ids: bool,
+    #[values(false, true)] large_utf8: bool,
+) {
+    let ds = assigned_fm_fixture(stable_row_ids, large_utf8).await;
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    assert_eq!(segments.len(), 4);
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), oracle, "{sql}");
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), oracle, "{sql}");
+    let mut scan = ds.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .use_scalar_index(false);
+    let expected = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        expected["id"].as_primitive::<Int32Type>().values().as_ref(),
+        expected_ids
+    );
+    if !oracle.is_empty() {
+        let projection = ds
+            .empty_projection()
+            .union_column("id", OnMissing::Error)
+            .unwrap();
+        let materialized = take_physical(
+            &ds,
+            TakeSelection::RowAddresses(&oracle),
+            &projection,
+            false,
+            TakeOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&materialized["id"], &expected["id"]);
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[case::space("contains(value, 'a b')")]
+#[case::absent_space("contains(value, 'z z')")]
+#[case::residual("contains(value, 'alpha') AND id = 1")]
+#[case::mixed_or("contains(value, 'alpha') OR contains(value, 'a b')")]
+#[tokio::test]
+async fn assigned_fm_conservative_bounds(
+    #[case] sql: &str,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let ds = assigned_fm_fixture(stable_row_ids, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(covered, scope);
+    assert!(!bounds.is_exact(), "{sql}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    let lower = assigned_mask_addresses(&ds, &bounds.lower);
+    let upper = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(lower.iter().all(|a| oracle.contains(a)), "{sql}");
+    assert!(oracle.iter().all(|a| upper.contains(a)), "{sql}");
+    if sql == "contains(value, 'a b')" {
+        let false_positive = oracle_addresses(&ds, "id = 5").await;
+        assert_eq!(oracle.len(), 1);
+        assert_eq!(upper.len(), 2);
+        assert!(upper.contains(&false_positive[0]));
+        assert!(!oracle.contains(&false_positive[0]));
+    }
+    if sql == "contains(value, 'z z')" {
+        assert!(oracle.is_empty());
+        assert!(lower.is_empty());
+        assert!(upper.is_empty());
+        // Empty candidates still require a residual; the round trip below
+        // must preserve the nonexact classification asserted above.
+    }
+    if sql == "contains(value, 'alpha') OR contains(value, 'a b')" {
+        let guaranteed = oracle_addresses(&ds, "contains(value, 'alpha')").await;
+        assert!(!guaranteed.is_empty());
+        assert!(guaranteed.iter().all(|address| lower.contains(address)));
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[case::empty("contains(value, '')")]
+#[case::nul("contains(value, 'a\0b')")]
+#[case::null_pattern("contains(value, NULL)")]
+#[case::not("NOT contains(value, 'alpha')")]
+#[case::equality("value = 'alpha'")]
+#[case::is_null("value IS NULL")]
+#[case::is_not_null("value IS NOT NULL")]
+#[case::regex("regexp_like(value, '^alpha[0-9]?$')")]
+#[case::unindexed_or("contains(value, 'alpha') OR id = 6")]
+#[tokio::test]
+async fn assigned_fm_unsupported_predicates(#[case] sql: &str) {
+    let ds = assigned_fm_fixture(false, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &parse_assigned_expr(&ds, sql),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(oracle.iter().all(|a| result.0.upper.selected(*a)), "{sql}");
+    if sql.starts_with("NOT ") {
+        let null = oracle_addresses(&ds, "id = 2").await;
+        assert!(!oracle.contains(&null[0]));
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_fm_scope_deletion_and_assignment(#[values(false, true)] stable_row_ids: bool) {
+    let pinned = assigned_fm_fixture(stable_row_ids, false).await;
+    let segments = pinned.load_indices_by_name("value_idx").await.unwrap();
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let scope = pinned.fragment_bitmap().as_ref().clone();
+    for sql in ["contains(value, 'alpha')", "contains(value, 'zzz')"] {
+        let expr = parse_assigned_expr(&pinned, sql);
+        for assignment in [&assigned[..1], &assigned[1..]] {
+            let result = evaluate_assigned_scalar_filter(
+                &pinned,
+                "value_idx",
+                &expr,
+                &scope,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_assigned_unknown(&pinned, &scope, &result);
+        }
+        // Segment ownership and output scope are independent. A worker can
+        // evaluate exactly only where its complete contributor set covers scope.
+        for segment in segments.iter() {
+            let worker_scope = segment.fragment_bitmap.as_ref().unwrap();
+            let (bounds, covered) = evaluate_assigned_scalar_filter(
+                &pinned,
+                "value_idx",
+                &expr,
+                worker_scope,
+                &[segment.uuid],
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(bounds.is_exact());
+            assert_eq!(&covered, worker_scope);
+            let oracle = oracle_addresses(&pinned, sql)
+                .await
+                .into_iter()
+                .filter(|a| worker_scope.contains(RowAddress::from(*a).fragment_id()))
+                .collect::<Vec<_>>();
+            assert_eq!(assigned_mask_addresses(&pinned, &bounds.upper), oracle);
+        }
+    }
+    let expr = parse_assigned_expr(&pinned, "contains(value, 'alpha')");
+    for invalid in [vec![assigned[0], assigned[0]], vec![Uuid::new_v4()]] {
+        let error = evaluate_assigned_scalar_filter(
+            &pinned,
+            "value_idx",
+            &expr,
+            &RoaringBitmap::new(),
+            &invalid,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("duplicate UUID")
+                || error.to_string().contains("not committed under"),
+            "{error}"
+        );
+    }
+    let error = evaluate_assigned_scalar_filter(
+        &pinned,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([u32::MAX]),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("unknown fragment ID"), "{error}");
+
+    let deleted = oracle_addresses(&pinned, "id = 1").await;
+    let mut ds = pinned.as_ref().clone();
+    ds.delete("id = 1").await.unwrap();
+    let ds = Arc::new(ds);
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, scope);
+    let oracle = oracle_addresses(&ds, "contains(value, 'alpha')").await;
+    assert_eq!(oracle.len(), 1);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), oracle);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), oracle);
+    assert!(!bounds.upper.selected(deleted[0]));
+    let pinned_result =
+        evaluate_assigned_scalar_filter(&pinned, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert_eq!(
+        assigned_mask_addresses(&pinned, &pinned_result.0.lower).len(),
+        2
+    );
+
+    let mut replacement = ds.as_ref().clone();
+    replacement
+        .create_index(
+            &["value"],
+            IndexType::Fm,
+            Some("value_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+            true,
+        )
+        .await
+        .unwrap();
+    let replacement = Arc::new(replacement);
+    let error = evaluate_assigned_scalar_filter(
+        &replacement,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::new(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("not committed under"), "{error}");
+}
+
+#[tokio::test]
+async fn assigned_fm_does_not_read_unassigned_payload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let batch = record_batch!(("value", Utf8, ["alpha", "beta"])).unwrap();
+    let mut ds = Dataset::write(batch_reader(batch.clone()), uri, None)
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    ds.create_index(
+        &["value"],
+        IndexType::Fm,
+        Some("value_idx".into()),
+        &params,
+        true,
+    )
+    .await
+    .unwrap();
+    ds.append(batch_reader(batch), None).await.unwrap();
+    let uncommitted = ds
+        .create_index_builder(&["value"], IndexType::Fm, &params)
+        .name("value_idx".into())
+        .replace(true)
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let first = ds.load_indices_by_name("value_idx").await.unwrap()[0].clone();
+    // Commit both contributors explicitly, keeping their independent files.
+    let new_uuid = uncommitted.uuid;
+    ds.commit_existing_index_segments("value_idx", "value", vec![first.clone(), uncommitted])
+        .await
+        .unwrap();
+    let indices = ds.load_indices_by_name("value_idx").await.unwrap();
+    assert!(indices.iter().any(|s| s.uuid == first.uuid));
+    assert_eq!(indices.len(), 2);
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(new_uuid.to_string()))
+        .await
+        .unwrap();
+    let ds = Arc::new(Dataset::open(uri).await.unwrap());
+    let expr = parse_assigned_expr(&ds, "contains(value, 'alpha')");
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([0]),
+        &[first.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, RoaringBitmap::from_iter([0]));
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), vec![0]);
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), vec![0]);
+    let error = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &expr,
+        &RoaringBitmap::from_iter([1]),
+        &[new_uuid],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    // FM discovers partitions by listing the segment directory. Removing the
+    // whole directory yields an empty listing, which its loader rejects.
+    assert!(
+        matches!(error.find_root(), Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("no FM-Index partition files found"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::negative(-1)]
+#[case::future(11)]
+#[tokio::test]
+async fn assigned_fm_rejects_unsupported_versions(
+    #[case] version: i32,
+    #[values(false, true)] empty_scope: bool,
+) {
+    let ds = assigned_fm_fixture(false, false).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = version;
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let error = evaluate_assigned_scalar_filter(
+        &mutated,
+        "value_idx",
+        &parse_assigned_expr(&mutated, "contains(value, 'alpha')"),
+        &scope,
+        &[],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("unsupported format version"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "geo")]
+async fn assigned_rtree_fixture(uri: &str, stable: bool) -> Arc<Dataset> {
+    let geometries: Vec<Option<Geometry>> = vec![
+        Some(wkt!(POINT(1.0 1.0)).into()),
+        Some(wkt!(POINT(0.0 1.0)).into()),
+        Some(wkt!(POINT(5.0 5.0)).into()),
+        Some(wkt!(LINESTRING(0.0 0.0, 2.0 2.0)).into()),
+        None,
+        None,
+        Some(LineString::new(vec![]).into()),
+        Some(Polygon::new(LineString::new(vec![]), vec![]).into()),
+        Some(wkt!(LINESTRING(-1.0 1.0, 3.0 1.0)).into()),
+        Some(wkt!(POLYGON((1.0 1.0, 3.0 1.0, 3.0 3.0, 1.0 3.0, 1.0 1.0))).into()),
+    ];
+    let geometry = WkbBuilder::<i32>::from_nullable_geometries(&geometries, WkbType::default())
+        .unwrap()
+        .finish();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+        .unwrap()
+        .try_with_column(
+            geometry.data_type().to_field("geometry", true),
+            geometry.to_array_ref(),
+        )
+        .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::RTree);
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["geometry"], IndexType::RTree, &params)
+                .name("geometry_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("geometry_idx", "geometry", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[tokio::test]
+async fn assigned_rtree_relations(
+    #[values(false, true)] stable: bool,
+    #[values(false, true)] literal_first: bool,
+    #[values(
+        "ST_Intersects",
+        "ST_Contains",
+        "ST_Within",
+        "ST_Touches",
+        "ST_Crosses",
+        "ST_Overlaps",
+        "ST_Covers",
+        "ST_CoveredBy"
+    )]
+    relation: &str,
+) {
+    let ds = assigned_rtree_fixture("memory://", stable).await;
+    let segments = ds.load_indices_by_name("geometry_idx").await.unwrap();
+    assert_eq!(segments.len(), 5);
+    assert!(
+        segments
+            .iter()
+            .all(|s| s.index_version == i32::from(stable))
+    );
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let region = "ST_GeomFromText('POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))')";
+    let sql = if literal_first {
+        format!("{relation}({region}, geometry)")
+    } else {
+        format!("{relation}(geometry, {region})")
+    };
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "geometry_idx",
+        &parse_assigned_expr(&ds, &sql),
+        ds.fragment_bitmap(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(&covered, ds.fragment_bitmap().as_ref());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert!(!bounds.is_exact());
+    assert_eq!(bounds.lower, RowAddrMask::allow_nothing());
+    let truth = oracle_addresses(&ds, &sql).await;
+    let upper = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(truth.iter().all(|a| upper.contains(a)), "{sql}");
+    // Both NULL-only and empty-only fragments are covered, but not spatial hits.
+    for address in oracle_addresses(&ds, "id IN (4, 5, 6, 7)").await {
+        assert!(!bounds.upper.selected(address));
+    }
+    if relation == "ST_Contains" && literal_first {
+        assert!(truth.contains(&oracle_addresses(&ds, "id = 0").await[0]));
+        assert!(!truth.contains(&oracle_addresses(&ds, "id = 1").await[0]));
+    }
+    if relation == "ST_Covers" && literal_first {
+        assert!(truth.contains(&oracle_addresses(&ds, "id = 1").await[0]));
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[case::false_positive("POINT (0 2)", true)]
+#[case::absent("POINT (100 100)", false)]
+#[tokio::test]
+async fn assigned_rtree_empty_and_false_positive(
+    #[case] wkt: &str,
+    #[case] has_candidate: bool,
+    #[values(false, true)] stable: bool,
+) {
+    let ds = assigned_rtree_fixture("memory://", stable).await;
+    let assigned = ds
+        .load_indices_by_name("geometry_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let sql = format!("ST_Intersects(geometry, ST_GeomFromText('{wkt}'))");
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "geometry_idx",
+        &parse_assigned_expr(&ds, &sql),
+        ds.fragment_bitmap(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(&covered, ds.fragment_bitmap().as_ref());
+    assert!(!bounds.is_exact());
+    assert!(oracle_addresses(&ds, &sql).await.is_empty());
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let upper = assigned_mask_addresses(&ds, &bounds.upper);
+    if has_candidate {
+        // The diagonal's bbox contains (0, 2); the line itself does not.
+        assert_eq!(upper, oracle_addresses(&ds, "id = 3").await);
+    } else {
+        assert!(upper.is_empty());
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[case::null("geometry IS NULL", true)]
+#[case::null_or(
+    "geometry IS NULL OR ST_Intersects(geometry, ST_GeomFromText('POINT (0 2)'))",
+    false
+)]
+#[case::and(
+    "ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)')) AND ST_Covers(ST_GeomFromText('POLYGON ((0 0, 2 0, 2 2, 0 2, 0 0))'), geometry)",
+    false
+)]
+#[case::or(
+    "ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)')) OR ST_Intersects(geometry, ST_GeomFromText('POINT (5 5)'))",
+    false
+)]
+#[case::residual(
+    "ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)')) AND id = 0",
+    false
+)]
+#[case::null_residual("geometry IS NULL AND id = 4", false)]
+#[tokio::test]
+async fn assigned_rtree_boolean_bounds(
+    #[case] sql: &str,
+    #[case] exact: bool,
+    #[values(false, true)] stable: bool,
+) {
+    let ds = assigned_rtree_fixture("memory://", stable).await;
+    let assigned = ds
+        .load_indices_by_name("geometry_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "geometry_idx",
+        &parse_assigned_expr(&ds, sql),
+        ds.fragment_bitmap(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(&covered, ds.fragment_bitmap().as_ref());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(bounds.is_exact(), exact);
+    let truth = oracle_addresses(&ds, sql).await;
+    let lower = assigned_mask_addresses(&ds, &bounds.lower);
+    let upper = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(lower.iter().all(|a| truth.contains(a)));
+    assert!(truth.iter().all(|a| upper.contains(a)));
+    if exact {
+        assert_eq!(truth, oracle_addresses(&ds, "id IN (4, 5)").await);
+        assert_eq!(lower, truth);
+        assert_eq!(upper, truth);
+    }
+    if sql.starts_with("geometry IS NULL OR") {
+        let nulls = oracle_addresses(&ds, "id IN (4, 5)").await;
+        assert_eq!(lower, nulls);
+    }
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[case::not("NOT ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)'))")]
+#[case::not_null("geometry IS NOT NULL")]
+#[case::disjoint("ST_Disjoint(geometry, ST_GeomFromText('POINT (1 1)'))")]
+#[case::equals("ST_Equals(geometry, ST_GeomFromText('POINT (1 1)'))")]
+#[case::distance("ST_Distance(geometry, ST_GeomFromText('POINT (1 1)')) < 2")]
+#[case::or("ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)')) OR id = 2")]
+#[tokio::test]
+async fn assigned_rtree_unsupported(#[case] sql: &str) {
+    let ds = assigned_rtree_fixture("memory://", false).await;
+    let assigned = ds
+        .load_indices_by_name("geometry_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let result = evaluate_assigned_scalar_filter(
+        &ds,
+        "geometry_idx",
+        &parse_assigned_expr(&ds, sql),
+        ds.fragment_bitmap(),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, ds.fragment_bitmap(), &result);
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[tokio::test]
+async fn assigned_rtree_scope_snapshot_and_assignment(#[values(false, true)] stable: bool) {
+    let pinned = assigned_rtree_fixture("memory://", stable).await;
+    let segments = pinned.load_indices_by_name("geometry_idx").await.unwrap();
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let scope = pinned.fragment_bitmap().as_ref().clone();
+    for sql in [
+        "geometry IS NULL",
+        "ST_Intersects(geometry, ST_GeomFromText('POINT (100 100)'))",
+    ] {
+        let expr = parse_assigned_expr(&pinned, sql);
+        for assignment in [&assigned[..1], &assigned[1..], &[]] {
+            let result = evaluate_assigned_scalar_filter(
+                &pinned,
+                "geometry_idx",
+                &expr,
+                &scope,
+                assignment,
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_assigned_unknown(&pinned, &scope, &result);
+        }
+        for segment in &segments {
+            let own = segment.fragment_bitmap.as_ref().unwrap();
+            let (bounds, covered) = evaluate_assigned_scalar_filter(
+                &pinned,
+                "geometry_idx",
+                &expr,
+                own,
+                &[segment.uuid],
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(&covered, own);
+            assert_eq!(bounds.is_exact(), sql == "geometry IS NULL");
+            let expected = oracle_addresses(&pinned, sql)
+                .await
+                .into_iter()
+                .filter(|a| own.contains(RowAddress::from(*a).fragment_id()))
+                .collect::<Vec<_>>();
+            assert_eq!(assigned_mask_addresses(&pinned, &bounds.upper), expected);
+        }
+    }
+    let expr = parse_assigned_expr(&pinned, "geometry IS NULL");
+    let empty = RoaringBitmap::new();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&pinned, "geometry_idx", &expr, &empty, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(bounds.is_exact() && covered.is_empty());
+    for assignment in [vec![assigned[0], assigned[0]], vec![Uuid::new_v4()]] {
+        let error = evaluate_assigned_scalar_filter(
+            &pinned,
+            "geometry_idx",
+            &expr,
+            &empty,
+            &assignment,
+            &[],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("duplicate UUID")
+                || error.to_string().contains("not committed under"),
+            "{error}"
+        );
+    }
+    let error = evaluate_assigned_scalar_filter(
+        &pinned,
+        "geometry_idx",
+        &expr,
+        &RoaringBitmap::from_iter([u32::MAX]),
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("unknown fragment ID"));
+
+    let mut current = pinned.as_ref().clone();
+    let deleted = oracle_addresses(&pinned, "id IN (0, 4)").await;
+    current.delete("id IN (0, 4)").await.unwrap();
+    let current = Arc::new(current);
+    assert_ne!(current.snapshot_identity(), pinned.snapshot_identity());
+    for sql in [
+        "geometry IS NULL",
+        "ST_Intersects(geometry, ST_GeomFromText('POINT (1 1)'))",
+    ] {
+        let (bounds, covered) = evaluate_assigned_scalar_filter(
+            &current,
+            "geometry_idx",
+            &parse_assigned_expr(&current, sql),
+            &scope,
+            &assigned,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(covered, scope);
+        for address in &deleted {
+            assert!(!bounds.lower.selected(*address) && !bounds.upper.selected(*address));
+        }
+        assert!(
+            oracle_addresses(&current, sql)
+                .await
+                .iter()
+                .all(|a| bounds.upper.selected(*a))
+        );
+    }
+    assert_eq!(oracle_addresses(&pinned, "geometry IS NULL").await.len(), 2);
+    assert_eq!(
+        oracle_addresses(&current, "geometry IS NULL").await.len(),
+        1
+    );
+    let mut replaced = current.as_ref().clone();
+    replaced
+        .create_index(
+            &["geometry"],
+            IndexType::RTree,
+            Some("geometry_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::RTree),
+            true,
+        )
+        .await
+        .unwrap();
+    let error = evaluate_assigned_scalar_filter(
+        &Arc::new(replaced),
+        "geometry_idx",
+        &expr,
+        &empty,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("not committed under"));
+}
+
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn assigned_rtree_payload_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let ds = assigned_rtree_fixture(uri, false).await;
+    let segments = ds.load_indices_by_name("geometry_idx").await.unwrap();
+    let own = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap();
+    let missing = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(4))
+        .unwrap();
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(missing.uuid.to_string()))
+        .await
+        .unwrap();
+    let cold = Arc::new(Dataset::open(uri).await.unwrap());
+    let expr = parse_assigned_expr(&cold, "geometry IS NULL");
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &cold,
+        "geometry_idx",
+        &expr,
+        own.fragment_bitmap.as_ref().unwrap(),
+        &[own.uuid],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(&covered, own.fragment_bitmap.as_ref().unwrap());
+    let error = evaluate_assigned_scalar_filter(
+        &cold,
+        "geometry_idx",
+        &expr,
+        missing.fragment_bitmap.as_ref().unwrap(),
+        &[missing.uuid],
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        "{error}"
+    );
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("not found")
+            || message.contains("notfound")
+            || message.contains("no such file"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "geo")]
+#[tokio::test]
+async fn assigned_rtree_historical_v0_materialization() {
+    let dir = crate::utils::test::copy_test_data_to_tmp(
+        "v14.0.2/rtree_row_id_domain/rtree_row_id_domain.lance",
+    )
+    .unwrap();
+    let ds = Arc::new(Dataset::open(&dir.path_str()).await.unwrap());
+    assert!(ds.manifest.uses_stable_row_ids());
+    let segments = ds.load_indices_by_name("geometry_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert!(segments.iter().all(|s| s.index_version == 0));
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for (sql, ids, exact) in [
+        ("geometry IS NULL", vec![3, 8, 13], true),
+        (
+            "ST_Intersects(geometry, ST_GeomFromText('POINT (12 12)'))",
+            vec![12],
+            false,
+        ),
+    ] {
+        let (bounds, covered) = evaluate_assigned_scalar_filter(
+            &ds,
+            "geometry_idx",
+            &parse_assigned_expr(&ds, sql),
+            ds.fragment_bitmap(),
+            &assigned,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounds.domain, MaskDomain::RowAddress);
+        assert_eq!(bounds.is_exact(), exact);
+        assert_eq!(&covered, ds.fragment_bitmap().as_ref());
+        let addresses = assigned_mask_addresses(&ds, &bounds.upper);
+        assert_eq!(addresses, oracle_addresses(&ds, sql).await);
+        assert!(addresses.iter().any(|a| *a > u32::MAX as u64));
+        let projection = ds
+            .empty_projection()
+            .union_column("id", OnMissing::Error)
+            .unwrap();
+        let materialized = take_physical(
+            &ds,
+            TakeSelection::RowAddresses(&addresses),
+            &projection,
+            false,
+            TakeOptions::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            materialized["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .as_ref(),
+            ids.as_slice()
+        );
+        assigned_transport_round_trip(&bounds, &covered);
+    }
+}
+
+#[cfg(feature = "geo")]
+#[rstest]
+#[case::negative(-1)]
+#[case::future(2)]
+#[case::mixed_domain(0)]
+#[tokio::test]
+async fn assigned_rtree_version_validation(
+    #[case] version: i32,
+    #[values(false, true)] empty_scope: bool,
+    #[values(false, true)] empty_assignment: bool,
+) {
+    let ds = assigned_rtree_fixture("memory://", true).await;
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    indices[0].index_version = version;
+    let assigned = if empty_assignment {
+        vec![]
+    } else {
+        indices.iter().map(|s| s.uuid).collect::<Vec<_>>()
+    };
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = if empty_scope {
+        RoaringBitmap::new()
+    } else {
+        mutated.fragment_bitmap().as_ref().clone()
+    };
+    let result = evaluate_assigned_scalar_filter(
+        &mutated,
+        "geometry_idx",
+        &parse_assigned_expr(&mutated, "geometry IS NULL"),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await;
+    if version == 0 && empty_assignment {
+        // Domain consistency concerns selected segments, not an empty assignment.
+        let result = result.unwrap();
+        if empty_scope {
+            assert!(result.0.is_exact());
+        } else {
+            assert_assigned_unknown(&mutated, &scope, &result);
+        }
+    } else {
+        let error = result.unwrap_err();
+        if version == 0 {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("mixes row-ID and row-address"));
+        } else {
+            assert!(matches!(error, Error::NotSupported { .. }));
+            assert!(error.to_string().contains("unsupported format version"));
+        }
+    }
 }
 
 #[tokio::test]

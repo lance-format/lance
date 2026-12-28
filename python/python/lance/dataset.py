@@ -1567,16 +1567,31 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, or BloomFilter
-            index. B-tree, Bitmap, and LabelList require a complete exact native
-            index plan; LabelList requires format version 1 or newer and
-            supports exact membership predicates (such as ``array_has``,
-            ``array_has_any``, and ``array_has_all``), not whole-list equality.
-            ZoneMap and BloomFilter return conservative ``AtMost`` candidate
-            bounds (requiring residual evaluation) for pruning predicates and
-            mixed conjuncts, and exact bounds for standalone ``IS NULL`` (plus
-            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Other
-            families remain unsupported.
+            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, BloomFilter,
+            NGram, Fm, or RTree index. B-tree, Bitmap, and LabelList require a
+            complete exact native index plan; LabelList requires format version 1
+            or newer and supports exact membership predicates (such as
+            ``array_has``, ``array_has_any``, and ``array_has_all``), not
+            whole-list equality. ZoneMap, BloomFilter, and NGram return
+            conservative ``AtMost`` candidate bounds (requiring residual
+            evaluation) for pruning predicates and mixed conjuncts; standalone
+            ``IS NULL`` (plus ZoneMap ``IS NOT NULL``) stays exact when a null
+            bitmap is stored, and absent NGram trigrams return exact-empty. Fm
+            can return exact positive ``contains`` bounds with complete
+            contributor coverage and a nonempty pattern without NUL or ASCII
+            space. Patterns with spaces return candidates requiring residual
+            evaluation. Empty/NUL patterns and negation remain unknown. Fm
+            stores physical addresses even with stable row IDs. Segments needing
+            tagged fragment-reuse translation are excluded; insufficient
+            query-visible coverage stays unknown, or the call fails if no named
+            query-visible index remains. RTree supports positive
+            ``ST_Intersects``, ``ST_Contains``, ``ST_Within``, ``ST_Touches``,
+            ``ST_Crosses``, ``ST_Overlaps``, ``ST_Covers`` and ``ST_CoveredBy``
+            as bounding-box candidates requiring residual geometric evaluation,
+            even with no candidates. Standalone geometry ``IS NULL`` is exact
+            with complete evaluated coverage; non-NULL empty geometries are not
+            NULL matches. Spatial negation and geometry ``IS NOT NULL`` are
+            unsupported. Other families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity
@@ -1610,6 +1625,15 @@ class LanceDataset(pa.dataset.Dataset):
         It yields physical ``_rowaddr`` even with stable row IDs enabled. Use
         :meth:`take_row_addrs` on the same immutable snapshot, not logical-ID
         take or the Scanner's logical row-ID mask parameters.
+
+        RTree uses existing planar XY geometry semantics. Supported v0 and v1
+        segments pass through native version-aware loading to physical addresses;
+        incompatible mixed identity domains are rejected. Address-compatible
+        tagged fragment-reuse contributors remap both candidates and NULL maps,
+        and still require complete relevant assignment. Stable-ID legacy v0
+        with incompatible fragment reuse remains excluded. There is no public
+        Python iterator over conservative upper bounds; use compatible native
+        TwoMask readers or external residual reads.
 
         For unresolved membership, preserve the original predicate and evaluate
         it with existing fragment-scoped reads, disabling scalar index reuse if
