@@ -49,7 +49,6 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
-use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
@@ -81,7 +80,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::{DomainMask, LiveRowIdLookup};
+use crate::dataset::rowids::DomainMask;
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -116,6 +115,7 @@ mod direct_take_tests;
 mod empty_prefilter_tests;
 mod flat;
 mod refine;
+mod row_ids;
 mod topk;
 pub use topk::AnnTopK;
 pub mod warp;
@@ -126,6 +126,7 @@ pub use flat::{KNNVectorDistanceExec, KnnBatchParams};
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
+use row_ids::{translate_hit_stream, translate_top_k_to_row_ids};
 
 pub const QUERY_INDEX_COL: &str = "query_index";
 
@@ -1543,88 +1544,6 @@ impl PreFilter for SegmentPreFilter {
             None => self.mask().selected_offsets_into(row_ids.iter(), out),
         }
     }
-}
-
-/// Batch IVF and WARP have already merged the top-k across all segments.
-/// Only load row ID sequences and deletion vectors for fragments in those hits.
-async fn translate_top_k_to_row_ids(
-    dataset: &Dataset,
-    segments: &[IndexMetadata],
-    address_domain: bool,
-    batch: RecordBatch,
-) -> DataFusionResult<RecordBatch> {
-    if !address_domain || !dataset.manifest.uses_stable_row_ids() {
-        return Ok(batch);
-    }
-
-    translate_hit_batch(dataset, segments, batch, &mut LiveRowIdLookup::default()).await
-}
-
-/// Single-query IVF emits candidates as partitions finish. Keep the lookup
-/// across batches, but never share it across segments: another segment's
-/// coverage must not make a stale hit live. The direct-take path already
-/// combines all selected segments before translation.
-fn translate_hit_stream(
-    dataset: Arc<Dataset>,
-    indices: Arc<Vec<IndexMetadata>>,
-    segment: Option<usize>,
-    address_domain: bool,
-    hits: impl Stream<Item = DataFusionResult<RecordBatch>> + Send + 'static,
-) -> stream::BoxStream<'static, DataFusionResult<RecordBatch>> {
-    if !address_domain || !dataset.manifest.uses_stable_row_ids() {
-        return hits.boxed();
-    }
-    stream::try_unfold(
-        (hits.boxed(), LiveRowIdLookup::default()),
-        move |(mut hits, mut lookup)| {
-            let dataset = dataset.clone();
-            let indices = indices.clone();
-            async move {
-                let Some(batch) = hits.try_next().await? else {
-                    return Ok(None);
-                };
-                let segments = match segment {
-                    Some(i) => std::slice::from_ref(&indices[i]),
-                    None => indices.as_slice(),
-                };
-                let batch = translate_hit_batch(&dataset, segments, batch, &mut lookup).await?;
-                Ok(Some((batch, (hits, lookup))))
-            }
-        },
-    )
-    .boxed()
-}
-
-async fn translate_hit_batch(
-    dataset: &Dataset,
-    segments: &[IndexMetadata],
-    batch: RecordBatch,
-    lookup: &mut LiveRowIdLookup,
-) -> DataFusionResult<RecordBatch> {
-    if batch.num_rows() == 0 {
-        return Ok(batch);
-    }
-    let addresses = batch
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
-        .as_primitive::<UInt64Type>();
-    let fragments: RoaringBitmap = addresses
-        .values()
-        .iter()
-        .map(|&addr| RowAddress::from(addr).fragment_id())
-        .collect();
-    // Preserve the coverage restriction of vector_segments_row_addr_to_row_id.
-    // A segment without a bitmap may cover any live fragment.
-    let covered = fragments.iter().filter(|id| {
-        segments.iter().any(|segment| {
-            segment
-                .fragment_bitmap
-                .as_ref()
-                .is_none_or(|bitmap| bitmap.contains(*id))
-        })
-    });
-    lookup.extend(dataset, covered).await?;
-    translate_hits_to_row_ids(batch, |addr| lookup.get(RowAddress::from(addr)))
 }
 
 /// Replace a search result's stored row addresses with row ids.
@@ -4627,6 +4546,7 @@ mod tests {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::prelude::SessionContext;
     use lance_core::deepsize::DeepSizeOf;
+    use lance_core::utils::address::RowAddress;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
     use lance_datafusion::utils::FIND_PARTITIONS_ELAPSED_METRIC;
