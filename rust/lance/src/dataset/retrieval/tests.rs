@@ -3012,15 +3012,16 @@ async fn assigned_fm_does_not_read_unassigned_payload() {
     )
     .await
     .unwrap_err();
+    // FM discovers partitions by listing the segment directory. Removing the
+    // whole directory yields an empty listing, which its loader rejects.
     assert!(
-        matches!(error.find_root(), Error::IO { .. } | Error::NotFound { .. }),
+        matches!(error.find_root(), Error::InvalidInput { .. }),
         "{error}"
     );
-    let message = error.to_string().to_lowercase();
     assert!(
-        message.contains("not found")
-            || message.contains("notfound")
-            || message.contains("no such file"),
+        error
+            .to_string()
+            .contains("no FM-Index partition files found"),
         "{error}"
     );
 }
