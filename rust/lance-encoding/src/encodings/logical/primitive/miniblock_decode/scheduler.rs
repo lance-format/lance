@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use arrow_buffer::ScalarBuffer;
 use bytes::Bytes;
@@ -220,7 +220,7 @@ pub struct MiniBlockScheduler {
     pub(super) def_meaning: Arc<[DefinitionInterpretation]>,
     pub(super) dictionary: Option<MiniBlockSchedulerDictionary>,
     // This is set after initialization
-    pub(super) page_meta: Option<Arc<MiniBlockCacheableState>>,
+    pub(super) page_meta: Option<Weak<MiniBlockCacheableState>>,
     pub(super) has_large_chunk: bool,
 }
 
@@ -1114,9 +1114,13 @@ impl StructuralPageScheduler for MiniBlockScheduler {
     }
 
     fn try_load(&mut self, data: &Arc<dyn CachedPageData>) -> Result<()> {
-        self.page_meta = Some(data.clone().as_arc_any().downcast().map_err(|_| {
-            Error::invalid_input_source("Cached mini-block page data has an unexpected type".into())
-        })?);
+        let page_meta: Arc<MiniBlockCacheableState> =
+            data.clone().as_arc_any().downcast().map_err(|_| {
+                Error::invalid_input_source(
+                    "Cached mini-block page data has an unexpected type".into(),
+                )
+            })?;
+        self.page_meta = Some(Arc::downgrade(&page_meta));
         Ok(())
     }
 
@@ -1191,9 +1195,13 @@ impl MiniBlockScheduler {
                 })
         })?;
 
-        let page_meta = self.page_meta.as_ref().ok_or_else(|| {
-            Error::internal("Mini-block page was scheduled before its metadata was loaded")
-        })?;
+        let page_meta = self
+            .page_meta
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                Error::internal("Mini-block page was scheduled before its metadata was loaded")
+            })?;
 
         let chunk_instructions =
             ChunkInstructions::schedule_instructions(&page_meta.chunk_index, ranges);
@@ -1218,7 +1226,7 @@ impl MiniBlockScheduler {
             return Ok(loads
                 .into_iter()
                 .enumerate()
-                .map(|(i, load)| self.schedule_load(page_meta, load, io, i == 0, &mut boundary))
+                .map(|(i, load)| self.schedule_load(&page_meta, load, io, i == 0, &mut boundary))
                 .collect());
         }
 
@@ -1228,7 +1236,7 @@ impl MiniBlockScheduler {
             shares_last: false,
         };
         Ok(vec![self.schedule_load(
-            page_meta,
+            &page_meta,
             load,
             io,
             true,

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{any::Any, collections::VecDeque, ops::Range, sync::Arc};
+use std::{
+    any::Any,
+    collections::VecDeque,
+    ops::Range,
+    sync::{Arc, Weak},
+};
 
 use arrow_array::{
     Array, ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeBinaryArray, GenericByteArray,
@@ -92,10 +97,10 @@ struct CachedConstantState {
 }
 
 impl DeepSizeOf for CachedConstantState {
-    fn deep_size_of_children(&self, _ctx: &mut Context) -> usize {
-        self.scalar.get_buffer_memory_size()
-            + self.rep.as_ref().map(|buf| buf.len() * 2).unwrap_or(0)
-            + self.def.as_ref().map(|buf| buf.len() * 2).unwrap_or(0)
+    fn deep_size_of_children(&self, ctx: &mut Context) -> usize {
+        self.scalar.deep_size_of_children(ctx)
+            + self.rep.deep_size_of_children(ctx)
+            + self.def.deep_size_of_children(ctx)
     }
 }
 
@@ -131,7 +136,7 @@ pub struct ConstantPageScheduler {
     max_rep: u16,
     max_visible_def: u16,
     layout: ConstantBufferLayout,
-    repdef: Option<Arc<CachedConstantState>>,
+    repdef: Option<Weak<CachedConstantState>>,
 }
 
 impl ConstantPageScheduler {
@@ -300,7 +305,7 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
                 .into(),
             ));
         }
-        self.repdef = Some(cached);
+        self.repdef = Some(Arc::downgrade(&cached));
         Ok(())
     }
 
@@ -310,12 +315,19 @@ impl crate::encodings::logical::primitive::StructuralPageScheduler for ConstantP
         _io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        let repdef = self
+            .repdef
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| {
+                Error::internal("Constant page was scheduled before its cached state was pinned")
+            })?;
         let decoder = Box::new(ConstantPageDecoder {
             structural_projection: self.structural_projection.clone(),
             ranges: VecDeque::from_iter(ranges.iter().cloned()),
-            scalar: self.repdef.as_ref().unwrap().scalar.clone(),
-            rep: self.repdef.as_ref().unwrap().rep.clone(),
-            def: self.repdef.as_ref().unwrap().def.clone(),
+            scalar: repdef.scalar.clone(),
+            rep: repdef.rep.clone(),
+            def: repdef.def.clone(),
             def_meaning: self.def_meaning.clone(),
             max_rep: self.max_rep,
             max_visible_def: self.max_visible_def,
@@ -1291,5 +1303,53 @@ mod tests {
         // `i32::MAX as usize + 1` bytes must fall back instead of wrapping offsets.
         let half = vec![b'a'; 1 << 20]; // 1 MiB
         assert!(DecodeConstantTask::fill_variable_width::<Utf8Type>(&half, 2048).is_none());
+    }
+
+    #[test]
+    fn cached_constant_state_deep_size_deduplicates_shared_buffers() {
+        let payload = vec![0xAB_u8; 64 * 1024];
+        let backing = Buffer::from_vec(payload);
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(vec![0_i64, 32 * 1024, 64 * 1024]));
+        let array = LargeBinaryArray::new(offsets, backing, None);
+
+        let left = CachedConstantState {
+            scalar: Arc::new(array.slice(0, 1)),
+            rep: None,
+            def: None,
+        };
+        let left_same_arc = CachedConstantState {
+            scalar: left.scalar.clone(),
+            rep: None,
+            def: None,
+        };
+        let right = CachedConstantState {
+            scalar: Arc::new(array.slice(1, 1)),
+            rep: None,
+            def: None,
+        };
+
+        let mut single_ctx = Context::new();
+        let single = left.deep_size_of_children(&mut single_ctx);
+        assert!(
+            single >= 64 * 1024,
+            "expected backing buffer capacity >= 64 KiB, got {single}"
+        );
+
+        let mut same_arc_ctx = Context::new();
+        let combined_same_arc = left.deep_size_of_children(&mut same_arc_ctx)
+            + left_same_arc.deep_size_of_children(&mut same_arc_ctx);
+        assert_eq!(
+            combined_same_arc, single,
+            "cloned Arc<dyn Array> must deduplicate completely across CachedConstantState entries"
+        );
+
+        let mut shared_buf_ctx = Context::new();
+        let combined_slices = left.deep_size_of_children(&mut shared_buf_ctx)
+            + right.deep_size_of_children(&mut shared_buf_ctx);
+        assert_eq!(
+            combined_slices,
+            single + std::mem::size_of_val(right.scalar.as_ref()),
+            "shared Arrow backing buffer must be counted once across sliced CachedConstantState entries"
+        );
     }
 }

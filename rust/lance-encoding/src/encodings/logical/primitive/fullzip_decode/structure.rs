@@ -89,7 +89,7 @@ impl FullZipScheduler {
         // Keep reads exact outside the bounded fixed-width control spans below.
         let io = io.with_coalesce_gap(0).unwrap_or_else(|| io.clone());
         let structural_cache = self.structural_cache.clone();
-        let cached = self.cached_state.clone();
+        let cached = self.cached_state.as_ref().and_then(Weak::upgrade);
         let decoder_fut = async move {
             let mut row_ranges = Vec::new();
             for range in ranges.iter().filter(|r| !r.is_empty()) {

@@ -271,14 +271,22 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
 
     /// Returns initialized state from the bytes declared by [`Self::init_layout`].
     ///
-    /// The caller attaches the returned state with [`Self::try_load`].
+    /// The caller attaches the returned state with [`Self::try_load`] and must
+    /// keep the returned `Arc` alive (for example, in `PageDataCacheKey` while
+    /// idle and in `PinnedPages` or `StructuralPrimitiveFieldScheduler` during a
+    /// read) for as long as [`Self::schedule_ranges`] may run.
     fn init_from_buffers<'a>(
         &'a mut self,
         buffers: PageInitializationBuffers,
         io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>>;
 
-    /// Tries to attach metadata from a previous initialization.
+    /// Attaches metadata from a previous initialization.
+    ///
+    /// Implementations must retain only a [`std::sync::Weak`] handle to `data`
+    /// (never a strong `Arc`) so `PageDataCacheKey` remains the sole long-lived
+    /// owner and cache-weight holder when idle, and evicting `PageDataCacheKey`
+    /// releases the cached state immediately once active reads drop their pins.
     fn try_load(&mut self, data: &Arc<dyn CachedPageData>) -> Result<()>;
 
     // Identifies the requested decode shape (e.g. blob descriptor struct vs
@@ -290,7 +298,11 @@ trait StructuralPageScheduler: std::fmt::Debug + Send + Sync {
         PageCacheView::Native
     }
 
-    /// Schedules the read of the given ranges in the page
+    /// Schedules the read of the given ranges in the page.
+    ///
+    /// Callers must keep the [`CachedPageData`] attached via [`Self::try_load`]
+    /// pinned until this call returns. Any async `decoder_fut` returned in
+    /// [`PageLoadTask`] must upgrade weak handles synchronously before returning.
     ///
     /// The read may be split into multiple "shards" if the page is extremely large.
     /// Each shard maps to one or more rows and can be decoded independently.

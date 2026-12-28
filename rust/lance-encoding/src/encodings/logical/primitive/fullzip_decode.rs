@@ -5,8 +5,8 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::vec;
 
 use arrow_buffer::ScalarBuffer;
@@ -195,8 +195,9 @@ pub struct FullZipScheduler {
     rows_in_page: u64,
     bits_per_offset: u8,
     details: Arc<FullZipDecodeDetails>,
-    /// Cached state containing the decoded repetition index
-    cached_state: Option<Arc<FullZipCacheableState>>,
+    /// Weak reference to cached state containing the decoded repetition index.
+    /// Strong ownership lives in `PageDataCacheKey` and active `PinnedPages`.
+    cached_state: Option<Weak<FullZipCacheableState>>,
     /// Caching policy for repetition index and Buffer 0 value tiles.
     pub(super) cache_policy: ZippedCachePolicy,
     /// Whether simple fixed-width full-zip pages may split large scans into
@@ -914,7 +915,7 @@ impl FullZipScheduler {
             });
         }
 
-        if let Some(cached_state) = &self.cached_state {
+        if let Some(cached_state) = self.cached_state.as_ref().and_then(Weak::upgrade) {
             let byte_ranges = Self::extract_byte_ranges_from_cached(
                 &cached_state.rep_index_buffer,
                 ranges,
@@ -989,7 +990,7 @@ impl FullZipScheduler {
         let stats = io.scoped_io_stats();
         let shard_io = io.with_bypass_backpressure().unwrap_or_else(|| io.clone());
 
-        if let Some(cached_state) = &self.cached_state {
+        if let Some(cached_state) = self.cached_state.as_ref().and_then(Weak::upgrade) {
             let byte_ranges = Self::extract_byte_ranges_from_cached(
                 &cached_state.rep_index_buffer,
                 ranges,
@@ -1453,8 +1454,14 @@ impl FullZipCacheableState {
 }
 
 impl DeepSizeOf for FullZipCacheableState {
-    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
-        self.rep_index_buffer.len()
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        if !self.rep_index_buffer.is_empty()
+            && context.mark_seen(self.rep_index_buffer.as_ptr() as usize)
+        {
+            self.rep_index_buffer.len()
+        } else {
+            0
+        }
     }
 }
 
@@ -1535,7 +1542,7 @@ impl StructuralPageScheduler for FullZipScheduler {
         if !state.validated.load(Ordering::Relaxed) {
             state.validate(self)?;
         }
-        self.cached_state = Some(state);
+        self.cached_state = Some(Arc::downgrade(&state));
         Ok(())
     }
 
@@ -4427,14 +4434,19 @@ pub(super) mod tests {
         assert_eq!(io.requests(), vec![vec![rep_start..rep_start + rep_size]]);
         drop(io_dyn);
         drop(io);
-        drop(cached_data);
         assert!(
             backing.upgrade().is_none(),
             "the reader still has a usable index but must release the coalesced allocation"
         );
-        let cached = scheduler.cached_state.as_ref().unwrap();
+        let cached = scheduler.cached_state.as_ref().unwrap().upgrade().unwrap();
         let terminal_offset = &cached.rep_index_buffer[rep_size as usize - 4..];
         assert_eq!(terminal_offset, (data_buf_size as u32).to_le_bytes());
+        drop(cached);
+        drop(cached_data);
+        assert!(
+            scheduler.cached_state.as_ref().unwrap().upgrade().is_none(),
+            "dropping cached_data must release FullZipCacheableState immediately"
+        );
     }
 
     #[derive(Debug, Clone)]
@@ -5838,6 +5850,7 @@ pub(super) mod tests {
         });
         let io_dyn: Arc<dyn crate::EncodingsIo> = io.clone();
 
+        let default_cached_state = Arc::new(FullZipCacheableState::unvalidated(rep_bytes.clone()));
         let make_scheduler = |cached: bool| {
             let mut s = FullZipScheduler {
                 data_buf_position: REP_PAGE_DATA_START,
@@ -5865,9 +5878,7 @@ pub(super) mod tests {
                 in_flight_tiles: Default::default(),
             };
             if cached {
-                s.cached_state = Some(Arc::new(FullZipCacheableState::unvalidated(
-                    rep_bytes.clone(),
-                )));
+                s.cached_state = Some(Arc::downgrade(&default_cached_state));
             }
             s
         };
@@ -5934,7 +5945,8 @@ pub(super) mod tests {
         let single_rep = bytes::Bytes::from(
             [0_u64.to_le_bytes(), (12 * 1024 * 1024_u64).to_le_bytes()].concat(),
         );
-        single.cached_state = Some(Arc::new(FullZipCacheableState::unvalidated(single_rep)));
+        let single_cached_state = Arc::new(FullZipCacheableState::unvalidated(single_rep));
+        single.cached_state = Some(Arc::downgrade(&single_cached_state));
         let tasks = single
             .schedule_ranges_rep_with_memory_limit(
                 &[0..1],
@@ -5958,9 +5970,8 @@ pub(super) mod tests {
             bad_raw.extend_from_slice(&(data_size + 100).to_le_bytes());
         }
         let bad_rep = bytes::Bytes::from(bad_raw);
-        corrupt_cached.cached_state = Some(Arc::new(FullZipCacheableState::unvalidated(
-            bad_rep.clone(),
-        )));
+        let bad_cached_state = Arc::new(FullZipCacheableState::unvalidated(bad_rep.clone()));
+        corrupt_cached.cached_state = Some(Arc::downgrade(&bad_cached_state));
         assert!(
             corrupt_cached
                 .schedule_ranges_rep_with_memory_limit(
@@ -6213,6 +6224,7 @@ pub(super) mod tests {
         let io: Arc<dyn crate::EncodingsIo> = Arc::new(SkewRecordingIo {
             value_bytes_per_request: recorded.clone(),
         });
+        let rep_cached_state = Arc::new(FullZipCacheableState::unvalidated(rep_bytes));
         let scheduler = FullZipScheduler {
             data_buf_position: REP_PAGE_DATA_START,
             data_buf_size: data_size,
@@ -6228,7 +6240,7 @@ pub(super) mod tests {
                 max_rep: 0,
                 max_visible_def: 0,
             }),
-            cached_state: Some(Arc::new(FullZipCacheableState::unvalidated(rep_bytes))),
+            cached_state: Some(Arc::downgrade(&rep_cached_state)),
             cache_policy: super::ZippedCachePolicy::None,
             allow_simple_sharding: false,
             structural_projection: None,
