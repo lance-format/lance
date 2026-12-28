@@ -2069,7 +2069,7 @@ mod test {
         let make_idx = |frags: RoaringBitmap| IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: "vec_idx".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: Some(frags),

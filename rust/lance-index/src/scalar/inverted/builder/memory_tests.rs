@@ -5536,11 +5536,12 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     let tight_budget = fixed_bytes
         .saturating_add(tier0_cap)
         .saturating_add(33 << 20);
+    let covered = [FieldId::from(1)];
     let probe = remap::RemappedColumns::new_for_test(
         cov_reader,
         cloud_dest_unbounded.as_ref(),
         cov_doc_path,
-        &[FieldId::from(1)],
+        &covered,
         &[],
         Some(1 << 20),
     );
