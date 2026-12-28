@@ -1461,7 +1461,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
             write_params_obj,
             use_stable_row_ids_obj,
             storage_format_obj,
-            max_retries as u32,
+            max_retries,
             skip_auto_cleanup != 0,
             namespace_obj,
             table_id_obj,
@@ -1474,6 +1474,18 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToDataset<'local
     )
 }
 
+fn parse_max_retries(max_retries: jint) -> Result<Option<u32>> {
+    if max_retries == -1 {
+        Ok(None)
+    } else if max_retries >= 0 {
+        Ok(Some(max_retries as u32))
+    } else {
+        Err(Error::input_error(format!(
+            "maxRetries must be non-negative, got {max_retries}"
+        )))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inner_commit_to_dataset<'local>(
     env: &mut JNIEnv<'local>,
@@ -1484,7 +1496,7 @@ fn inner_commit_to_dataset<'local>(
     write_params_obj: JObject,
     use_stable_row_ids_obj: JObject,
     storage_format_obj: JObject,
-    max_retries: u32,
+    max_retries: jint,
     skip_auto_cleanup: bool,
     namespace_obj: JObject,
     table_id_obj: JObject,
@@ -1494,6 +1506,7 @@ fn inner_commit_to_dataset<'local>(
     append_idempotency_property_obj: JObject,
     read_snapshot_json_obj: JObject,
 ) -> Result<JObject<'local>> {
+    let max_retries = parse_max_retries(max_retries)?;
     let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
     let read_snapshot = import_read_snapshot(env, &read_snapshot_json_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
@@ -2611,7 +2624,7 @@ pub extern "system" fn Java_org_lance_CommitBuilder_nativeCommitToUri<'local>(
             write_params_obj,
             use_stable_row_ids_obj,
             storage_format_obj,
-            max_retries as u32,
+            max_retries,
             skip_auto_cleanup != 0,
             namespace_client_managed_versioning != 0,
             commit_timeout_nanos,
@@ -2635,7 +2648,7 @@ fn inner_commit_to_uri<'local>(
     write_params_obj: JObject,
     use_stable_row_ids_obj: JObject,
     storage_format_obj: JObject,
-    max_retries: u32,
+    max_retries: jint,
     skip_auto_cleanup: bool,
     namespace_client_managed_versioning: bool,
     commit_timeout_nanos: jlong,
@@ -2643,6 +2656,7 @@ fn inner_commit_to_uri<'local>(
     append_idempotency_property_obj: JObject,
     read_snapshot_json_obj: JObject,
 ) -> Result<JObject<'local>> {
+    let max_retries = parse_max_retries(max_retries)?;
     let append_idempotency_property = env.get_string_opt(&append_idempotency_property_obj)?;
     let read_snapshot = import_read_snapshot(env, &read_snapshot_json_obj)?;
     let commit_timeout = parse_commit_timeout(commit_timeout_nanos);
@@ -2759,8 +2773,8 @@ fn inner_commit_to_uri<'local>(
     if let Some(format) = storage_format {
         builder = builder.with_storage_format(format);
     }
-    if max_retries > 0 {
-        builder = builder.with_max_retries(max_retries);
+    if let Some(retries) = max_retries {
+        builder = builder.with_max_retries(retries);
     }
     if skip_auto_cleanup {
         builder = builder.with_skip_auto_cleanup(true);
