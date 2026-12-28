@@ -293,3 +293,36 @@ def test_sql_preserves_nested_blob_annotations(annotated_blob_dataset):
     assert item.metadata[b"fixture"] == b"nested-blob"
     assert b"ARROW:extension:name" not in item.metadata
     assert result["nested"][0].as_py()["items"][0]["size"] == 3
+
+
+@pytest.mark.parametrize("branch", [None, "dev"])
+def test_ffi_branch_scan(tmp_path, branch):
+    df = pytest.importorskip("datafusion")
+    main = lance.write_dataset(
+        pa.table({"id": range(24)}), tmp_path, max_rows_per_file=4
+    )
+    dev = lance.write_dataset(
+        pa.table({"id": [24]}), main.create_branch("dev"), mode="append"
+    )
+    assert sorted(dev.to_table(columns=["id"])["id"].to_pylist()) == list(range(25))
+
+    ctx = df.SessionContext()
+    ctx.register_table("snap", FFILanceTableProvider(main if branch is None else dev))
+    result = pa.Table.from_batches(
+        ctx.sql("SELECT id FROM snap WHERE id > 21 ORDER BY id").collect()
+    )
+    assert result["id"].to_pylist() == ([22, 23] if branch is None else [22, 23, 24])
+
+
+def test_ffi_deleted_branch_error(tmp_path):
+    df = pytest.importorskip("datafusion")
+    main = lance.write_dataset(
+        pa.table({"id": range(24)}), tmp_path, max_rows_per_file=4
+    )
+    dev = main.create_branch("dev")
+    main.branches.delete("dev")
+
+    ctx = df.SessionContext()
+    ctx.register_table("snap", FFILanceTableProvider(dev))
+    with pytest.raises(Exception, match="branch dev does not exist"):
+        ctx.sql("SELECT id FROM snap WHERE id > 21").collect()
