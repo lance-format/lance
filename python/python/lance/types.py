@@ -7,8 +7,10 @@ import datetime
 import decimal
 import itertools
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import singledispatch
+from numbers import Number
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,11 +28,13 @@ from pyarrow import RecordBatch
 
 from .dependencies import (
     _check_for_hugging_face,
+    _check_for_numpy,
     _check_for_pandas,
     _check_for_polars,
     _is_pydantic_base_model,
     _validate_pydantic_list,
 )
+from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .dependencies import polars as pl
 
@@ -346,13 +350,197 @@ def _arrow_scanner_source(data_obj: pa.dataset.Scanner, schema=None) -> _WriteSo
     return _cast_source(_WriteSource.from_reader(data_obj.to_reader()), schema)
 
 
+def _integer_input_validator(
+    dtype: pa.DataType, path: str
+) -> Optional[Callable[[Iterable[Any]], None]]:
+    """Build a validator for Python values destined for integer fields.
+
+    Arrow's Python-sequence builders can truncate fractions even with an
+    explicit type. Check only integer leaves, without inferring a second
+    schema (which can itself lose precision or reject valid inputs).
+    """
+    if isinstance(dtype, pa.BaseExtensionType):
+        return _integer_input_validator(dtype.storage_type, path)
+    if pa.types.is_dictionary(dtype):
+        return _integer_input_validator(dtype.value_type, path)
+    if pa.types.is_integer(dtype):
+
+        def check(values):
+            for value in values:
+                if value is None or type(value) is int:
+                    continue
+                if not isinstance(value, Number):
+                    if not _check_for_numpy(value):
+                        continue
+                    if isinstance(value, np.ndarray):
+                        if value.ndim != 0:
+                            continue
+                        value = value[()]
+                    if not isinstance(value, Number) and not (
+                        isinstance(value, np.generic)
+                        and value.dtype.kind not in "mMOSU"
+                    ):
+                        continue
+                try:
+                    integer = int(value)
+                except (TypeError, ValueError, OverflowError):
+                    # Arrow handles unsupported types and non-finite values.
+                    continue
+                if value != integer:
+                    raise ValueError(
+                        f"Cannot write fractional value {value!r} at {path} as {dtype}"
+                    )
+
+        return check
+    if (
+        pa.types.is_list(dtype)
+        or pa.types.is_large_list(dtype)
+        or pa.types.is_fixed_size_list(dtype)
+        or (_PA_IS_LIST_VIEW is not None and _PA_IS_LIST_VIEW(dtype))
+        or (_PA_IS_LARGE_LIST_VIEW is not None and _PA_IS_LARGE_LIST_VIEW(dtype))
+    ):
+        child = _integer_input_validator(dtype.value_type, f"{path}[]")
+        if child is None:
+            return None
+
+        def check_lists(values):
+            for value in values:
+                if value is None or isinstance(value, Mapping):
+                    continue
+                try:
+                    items = iter(value)
+                except TypeError:
+                    continue
+                # Nested one-shot iterators are not Arrow sequences.
+                if items is not value:
+                    child(items)
+
+        return check_lists
+    if pa.types.is_struct(dtype):
+        fields = {}
+        for index, field in enumerate(dtype):
+            child = _integer_input_validator(field.type, f"{path}.{field.name}")
+            if child is not None:
+                fields[field.name] = (index, child)
+        if not fields:
+            return None
+
+        def check_structs(values):
+            for value in values:
+                if isinstance(value, Mapping):
+                    for name, (_, child) in fields.items():
+                        child((_dict_field(value, name),))
+                elif isinstance(value, tuple):
+                    for index, child in fields.values():
+                        if index < len(value):
+                            child((value[index],))
+                elif isinstance(value, list):
+                    # Arrow also accepts a list of (field name, value) pairs.
+                    for pair in value:
+                        if isinstance(pair, tuple) and len(pair) == 2:
+                            name, item = pair
+                            if isinstance(name, str) and name in fields:
+                                fields[name][1]((item,))
+
+        return check_structs
+    if pa.types.is_map(dtype):
+        key = _integer_input_validator(dtype.key_type, f"{path}.key")
+        item = _integer_input_validator(dtype.item_type, f"{path}.value")
+        if key is None and item is None:
+            return None
+
+        def check_maps(values):
+            for value in values:
+                if isinstance(value, Mapping):
+                    pairs = value.items()
+                elif isinstance(value, (list, tuple)):
+                    pairs = value
+                else:
+                    continue
+                for pair in pairs:
+                    if isinstance(pair, tuple) and len(pair) == 2:
+                        if key is not None:
+                            key((pair[0],))
+                        if item is not None:
+                            item((pair[1],))
+
+        return check_maps
+    return None
+
+
+def _validate_dict_columns(data_obj, schema):
+    if schema is None:
+        return data_obj
+    columns = data_obj
+    for field in schema:
+        check = _integer_input_validator(field.type, field.name)
+        if check is None or field.name not in columns:
+            continue
+        values = columns[field.name]
+        # Typed Arrow / NumPy columns use Arrow's checked cast, not the
+        # Python sequence builder. Object arrays still need the check.
+        if isinstance(values, (pa.Array, pa.ChunkedArray, range)):
+            continue
+        if (
+            _check_for_numpy(values)
+            and isinstance(values, np.ndarray)
+            and values.ndim == 1
+            and values.dtype.kind in "biuf"
+            and pa.types.is_integer(field.type)
+        ):
+            continue
+        try:
+            iterator = iter(values)
+        except TypeError:
+            continue
+        if iterator is values:
+            # A column can be a generator. Materialize it once so validation
+            # cannot consume values before Arrow builds the table.
+            if columns is data_obj:
+                columns = data_obj.copy()
+            values = columns[field.name] = list(iterator)
+        check(values)
+    return columns
+
+
+def _record_batch_from_dict_rows(rows, schema: pa.Schema) -> pa.RecordBatch:
+    checks = [_integer_input_validator(field.type, field.name) for field in schema]
+    if not any(checks):
+        return pa.RecordBatch.from_pylist(rows, schema=schema)
+
+    # Like Arrow's from_pylist, collect each declared column by name. Reuse
+    # those values for validation and conversion instead of traversing the
+    # rows twice, and preserve missing values and custom mapping semantics.
+    plain_dicts = all(type(row) is dict for row in rows)
+    columns = []
+    for field, check in zip(schema, checks):
+        name = field.name
+        if plain_dicts:
+            values = list(map(dict.get, rows, itertools.repeat(name)))
+        else:
+            values = [row[name] if name in row else None for row in rows]
+        if check is not None:
+            check(values)
+        columns.append(values)
+    return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+
+def _dict_field(row, name):
+    try:
+        return row[name]
+    except KeyError:
+        return None
+
+
 @_coerce_source.register(dict)
 def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     # DatasetDict subclasses dict, so singledispatch reaches this handler first.
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
-    return _coerce_source(pa.Table.from_pydict(data_obj, schema=schema))
+    return _coerce_source(
+        pa.Table.from_pydict(_validate_dict_columns(data_obj, schema), schema=schema)
+    )
 
 
 def _fill_missing_keys(rows: list[object]) -> list[object]:
@@ -378,7 +566,10 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and isinstance(data_obj[0], dict):
         if schema is None:
             data_obj = _fill_missing_keys(data_obj)
-        batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
+        if isinstance(schema, pa.Schema):
+            batch = _record_batch_from_dict_rows(data_obj, schema)
+        else:
+            batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
         return _coerce_source(batch)
     if data_obj and _is_pydantic_base_model(data_obj[0]):
         model_class = type(data_obj[0])

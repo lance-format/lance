@@ -8538,7 +8538,10 @@ def write_dataset(
     schema: Schema, optional
         If specified, the input is converted or cast to this schema. For a
         pandas DataFrame it is used instead of the default pandas to arrow
-        conversion. Input that cannot be cast to it raises an error.
+        conversion. Input that cannot be cast to it raises an error. When
+        writing Python dictionaries with an integer destination field, fractional
+        numbers raise ``ValueError`` instead of being truncated. Use a compatible
+        floating-point field to preserve fractions.
     mode: str
         **create** - create a new dataset (raises if uri already exists).
         **overwrite** - create a new snapshot version
