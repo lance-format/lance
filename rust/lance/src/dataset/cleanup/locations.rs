@@ -192,6 +192,7 @@ impl<'a> CleanupTask<'a> {
         &self,
         manifest: &Arc<Manifest>,
         retained: bool,
+        branch_snapshot: Option<&lance_table_runtime::Table>,
     ) -> Result<BaseDataReferences> {
         let registry = self.dataset.session.store_registry();
         let store = &self.dataset.table_state.storage;
@@ -216,10 +217,17 @@ impl<'a> CleanupTask<'a> {
             .filter(|file| file.path.contains('/'))
             .filter_map(|file| file.base_id)
             .collect();
-        let snapshot = self
-            .dataset
-            .table_view()
-            .with_manifest_view(Arc::clone(manifest));
+        let owned;
+        let snapshot = match branch_snapshot {
+            Some(branch) => branch,
+            None => {
+                owned = self
+                    .dataset
+                    .table_view()
+                    .with_manifest_view(Arc::clone(manifest));
+                &owned
+            }
+        };
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
             if local_owner && !used_bases.contains(id) {
@@ -274,10 +282,7 @@ impl<'a> CleanupTask<'a> {
                     );
                 }
             } else {
-                let params = self
-                    .dataset
-                    .table_state
-                    .try_store_params_for_base(Some(base))?;
+                let params = snapshot.try_store_params_for_base(Some(base))?;
                 let prefix = registry
                     .calculate_storage_prefix(&base.path, params.storage_options())
                     .ok();

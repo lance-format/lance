@@ -3816,6 +3816,7 @@ impl Dataset {
                 params
             }
         };
+        self.validate_clone_commit_binding(target_path, &store_params)?;
         let mut base_store_params = source
             .manifest
             .base_paths
@@ -3941,6 +3942,7 @@ impl Dataset {
             })
             .collect::<Result<HashMap<_, _>>>()?;
         let store_params = store_params.unwrap_or_default();
+        self.validate_clone_commit_binding(target_path, &store_params)?;
         let (target_store, target_base) =
             Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
                 .await?;
@@ -4086,6 +4088,51 @@ impl Dataset {
         new_ds.table_state.allow_external_blob_outside_bases =
             self.table_state.allow_external_blob_outside_bases;
         Ok(new_ds)
+    }
+
+    /// Both clone paths intentionally reuse the source commit handler, which
+    /// can be custom. A DynamoDB coordinator holds its own credentials and
+    /// endpoint, so it cannot follow a new target binding implicitly.
+    fn validate_clone_commit_binding(
+        &self,
+        target_path: &str,
+        target_params: &StorageParams,
+    ) -> Result<()> {
+        use lance_io::storage::uri_to_url;
+
+        let source_params = self.table_state.store_params.as_deref();
+        if !target_params.has_local_aws_credentials()
+            && !source_params.is_some_and(StorageParams::has_local_aws_credentials)
+        {
+            return Ok(());
+        }
+        let source_url = uri_to_url(self.uri())?;
+        let target_url = uri_to_url(target_path)?;
+        if source_url.scheme() != "s3+ddb" && target_url.scheme() != "s3+ddb" {
+            return Ok(());
+        }
+        let same_params = source_params.is_some_and(|source| {
+            source == target_params
+                && match (
+                    &source.storage_options_accessor,
+                    &target_params.storage_options_accessor,
+                ) {
+                    (Some(left), Some(right)) if left.has_provider() || right.has_provider() => {
+                        Arc::ptr_eq(left, right)
+                    }
+                    _ => source.storage_options() == target_params.storage_options(),
+                }
+        });
+        if source_url.scheme() == target_url.scheme()
+            && source_url.authority() == target_url.authority()
+            && source_url.query() == target_url.query()
+            && same_params
+        {
+            return Ok(());
+        }
+        Err(Error::invalid_input(
+            "Cloning with a process-local AWS provider must retain the source DynamoDB commit binding",
+        ))
     }
 
     async fn plan_deep_clone(&self, target_store: &Storage) -> Result<DeepClonePlan> {

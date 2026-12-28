@@ -457,7 +457,8 @@ fn default_params_for_base(
 /// Every base is matched against the bindings the commit gives the returned
 /// table: the table's own, overlaid by the caller's. Explicit `store_params`
 /// keep applying to every base that neither binds.
-pub(super) fn inherit_table_bindings(params: &mut WriteParams, table: &Table) -> Result<()> {
+#[doc(hidden)]
+pub fn inherit_table_bindings(params: &mut WriteParams, table: &Table) -> Result<()> {
     if params.session.is_none() {
         params.session = Some(table.session());
     }

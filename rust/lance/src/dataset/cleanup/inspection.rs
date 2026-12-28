@@ -798,7 +798,9 @@ impl<'a> CleanupTask<'a> {
                     .await?;
             }
         }
-        let mut base_data = self.base_data_references(&manifest, in_working_set).await?;
+        let mut base_data = self
+            .base_data_references(&manifest, in_working_set, None)
+            .await?;
         let skip_local_data_gc = base_data.skip_local_data_gc;
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;

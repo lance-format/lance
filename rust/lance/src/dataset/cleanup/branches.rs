@@ -193,7 +193,7 @@ impl<'a> CleanupTask<'a> {
     async fn branch_frag_reuse_parent_map_ids(
         &self,
         branch_root: &Path,
-        snapshot: &Dataset,
+        snapshot: &lance_table_runtime::Table,
         parent_base_ids: &BTreeSet<Option<u32>>,
         entry: &IndexMetadata,
     ) -> Result<Vec<String>> {
@@ -210,7 +210,7 @@ impl<'a> CleanupTask<'a> {
                     Error::corrupt_file_named("FRI details", "external FRI range overflow")
                 })?;
                 let directory = if entry.base_id.is_some() {
-                    snapshot.indice_files_dir(entry)?
+                    lance_table_runtime::TableView::from(snapshot).indice_files_dir(entry)?
                 } else {
                     branch_root.clone().join(crate::dataset::INDICES_DIR)
                 };
@@ -282,6 +282,18 @@ impl<'a> CleanupTask<'a> {
         };
         let _permit = permit;
         let manifest = Arc::new(manifest);
+        let view = self.dataset.table_view();
+        let snapshot = if self
+            .dataset
+            .table_state
+            .store_params
+            .as_deref()
+            .is_some_and(lance_io::storage::StorageParams::has_local_aws_credentials)
+        {
+            view.with_listed_branch_manifest(manifest.clone(), branch_root)?
+        } else {
+            view.with_manifest_view(manifest.clone())
+        };
         // Even an untagged branch can register a new base inside the parent's
         // _blobs directory after the fork, independently of source expiry.
         let managed_referenced = if manifest.has_managed_blobs() {
@@ -301,7 +313,6 @@ impl<'a> CleanupTask<'a> {
         } else {
             false
         };
-        let snapshot = self.dataset.with_manifest_view(manifest.clone());
         let parent_base_ids = self.parent_base_ids(&manifest);
 
         // Resolve tagged FRI references into the parent before taking the
@@ -350,7 +361,9 @@ impl<'a> CleanupTask<'a> {
         }
 
         let primary_data_dir = Path::from("data");
-        let mut base_data = self.base_data_references(&manifest, true).await?;
+        let mut base_data = self
+            .base_data_references(&manifest, true, Some(&snapshot))
+            .await?;
         let external_local_bases: RoaringBitmap = base_data
             .local_external_data
             .iter()

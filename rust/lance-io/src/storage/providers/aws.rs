@@ -1506,7 +1506,7 @@ mod tests {
 
         let message = error.to_string();
         assert!(message.contains("Failed to get AWS credentials"));
-        assert!(message.contains("synthetic HTTP connect timeout"));
+        assert!(!format!("{error:?}").contains("synthetic HTTP connect timeout"));
         assert!(!message.contains("Encountered internal error"));
     }
 
@@ -1639,7 +1639,8 @@ mod tests {
         } else {
             let error = result.unwrap_err();
             assert!(matches!(error, object_store::Error::Generic { .. }));
-            assert!(error.to_string().contains("STS unavailable"));
+            assert!(error.to_string().contains("Failed to get AWS credentials"));
+            assert!(!format!("{error:?}").contains("STS unavailable"));
         }
         assert_eq!(inner.calls.load(Ordering::Relaxed), expected_calls);
     }

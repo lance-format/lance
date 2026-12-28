@@ -404,7 +404,7 @@ impl CredentialProvider for BaseCredentials {
             return checked_grant(&self.initial_grant);
         };
         let options = accessor
-            .get_storage_options()
+            .get_local_aws_base_snapshot()
             .await
             .map_err(|_| provider_error())?;
         let grant = scoped_options(&options.0, self.base_id, options.0.get(SOURCE_EXPIRY));
@@ -440,14 +440,16 @@ mod tests {
     use super::*;
     use crate::storage::{Storage, StorageRegistry};
     use mock_instant::thread_local::MockClock;
+    use std::sync::atomic::AtomicUsize;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
     #[derive(Debug)]
-    struct NamespaceOptions(Mutex<Option<HashMap<String, String>>>);
+    struct NamespaceOptions(Mutex<Option<HashMap<String, String>>>, AtomicUsize);
 
     #[lance_derive::async_trait]
     impl StorageOptionsProvider for NamespaceOptions {
         async fn fetch_storage_options(&self) -> Result<Option<HashMap<String, String>>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             Ok(self.0.lock().unwrap().clone())
         }
 
@@ -494,7 +496,10 @@ mod tests {
             ("aws_region".into(), "us-east-1".into()),
             ("base_7.region".into(), "us-east-1".into()),
         ]);
-        let namespace = Arc::new(NamespaceOptions(Mutex::new(Some(route.clone()))));
+        let namespace = Arc::new(NamespaceOptions(
+            Mutex::new(Some(route.clone())),
+            AtomicUsize::new(0),
+        ));
         let primary = StorageParams {
             aws_credentials: Some(credentials("ROOT")),
             storage_options_accessor: Some(Arc::new(
@@ -593,6 +598,47 @@ mod tests {
         {
             assert!(authorization.contains(&format!("Credential={key}/")));
         }
+    }
+
+    #[tokio::test]
+    async fn an_expired_sibling_does_not_invalidate_the_shared_snapshot() {
+        MockClock::set_system_time(Duration::from_secs(100_000));
+        let route = HashMap::from([("aws_region".into(), "us-east-1".into())]);
+        let mut options = scoped_grant(&route, "CURRENT");
+        options.extend([
+            ("base_8.access_key_id".into(), "EXPIRED".into()),
+            ("base_8.secret_access_key".into(), "fixture-secret".into()),
+            ("base_8.expires_at_millis".into(), "1".into()),
+        ]);
+        let namespace = Arc::new(NamespaceOptions(
+            Mutex::new(Some(options)),
+            AtomicUsize::new(0),
+        ));
+        let primary = StorageParams {
+            aws_credentials: Some(credentials("ROOT")),
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_initial_and_provider(route, namespace.clone()),
+            )),
+            ..Default::default()
+        };
+        let main = "s3://bucket/orders";
+        let current = primary
+            .for_inherited_base(Some(main), main, 7, true)
+            .unwrap()
+            .aws_credentials
+            .unwrap();
+        let expired = primary
+            .for_inherited_base(Some(main), main, 8, true)
+            .unwrap()
+            .aws_credentials
+            .unwrap();
+        assert_eq!(current.get_credential().await.unwrap().key_id, "CURRENT");
+        assert!(expired.get_credential().await.is_err());
+        assert_eq!(current.get_credential().await.unwrap().key_id, "CURRENT");
+        assert_eq!(namespace.1.load(Ordering::Relaxed), 1);
+        MockClock::advance_system_time(Duration::from_secs(2));
+        assert_eq!(current.get_credential().await.unwrap().key_id, "CURRENT");
+        assert_eq!(namespace.1.load(Ordering::Relaxed), 2);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::Arc;
+
 use lance_table::transaction::{Operation as TransactionOperation, Transaction};
 
 use super::{BranchReservation, Branches, Error, Path, REFS_DIR, Refs, Result, Storage, Uuid};
@@ -128,6 +130,8 @@ impl Branches<'_> {
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<Table> {
         let branch = reservation.branch();
+        let root = self.refs.base_location.find_main()?;
+        let expected_target = root.find_branch(Some(branch))?;
         let source = self
             .refs
             .base_location
@@ -161,7 +165,17 @@ impl Branches<'_> {
                     reservation.checkout.as_deref(),
                 )
                 .await
-                .map(|(table, _)| table)
+                .map(|(mut table, _)| {
+                    // The guarded reservation authorizes its own destination,
+                    // even when the commit starts with a fresh URI binding.
+                    if table.state.base == expected_target.path
+                        && table.state.uri == expected_target.uri
+                        && Arc::ptr_eq(&table.state.storage, &self.refs.storage)
+                    {
+                        table.state.native_branch_root = Some(root);
+                    }
+                    table
+                })
         }
         .await;
         // An ordinary I/O error or timeout can leave a manifest PUT in flight

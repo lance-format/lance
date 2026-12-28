@@ -705,16 +705,20 @@ async fn resolve_target_bases(
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
     // and per-base credential handling) through a parameter shim.
-    let mut write_params = WriteParams {
+    let mut write_params = lance_table_runtime::write::WriteParams {
         mode: WriteMode::Append,
         target_bases: params.target_bases.clone(),
         target_base_names_or_paths: params.target_base_names_or_paths.clone(),
         target_all_bases: params.target_all_bases,
-        session: Some(dataset.session.clone()),
+        session: Some(dataset.session.table_session.clone()),
         store_params: dataset.table_state.store_params.as_deref().cloned(),
         base_store_params: dataset.table_state.base_store_params.as_deref().cloned(),
         ..Default::default()
     };
+    lance_table_runtime::write::inherit_table_bindings(
+        &mut write_params,
+        &dataset.table_view().to_table(),
+    )?;
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),

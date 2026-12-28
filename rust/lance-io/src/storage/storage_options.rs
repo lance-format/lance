@@ -414,12 +414,16 @@ impl fmt::Debug for StorageOptionsAccessor {
 enum StorageOptionsScope {
     Raw,
     Base(Option<u32>),
+    #[cfg(feature = "aws")]
+    LocalAwsSnapshot,
 }
 
 impl StorageOptionsScope {
     fn resolve(self, options: &HashMap<String, String>) -> Cow<'_, HashMap<String, String>> {
         match self {
             Self::Raw => Cow::Borrowed(options),
+            #[cfg(feature = "aws")]
+            Self::LocalAwsSnapshot => Cow::Borrowed(options),
             Self::Base(base_id) => Cow::Owned(resolve_base_scoped_options(options, base_id)),
         }
     }
@@ -470,6 +474,10 @@ impl StorageOptionsSnapshot {
         let options = scope.resolve(&self.options);
         let expiry = match scope {
             StorageOptionsScope::Raw => self.raw_expires_at_millis,
+            #[cfg(feature = "aws")]
+            StorageOptionsScope::LocalAwsSnapshot => options
+                .get(EXPIRES_AT_MILLIS_KEY)
+                .and_then(|value| value.parse().ok()),
             StorageOptionsScope::Base(_) => options
                 .get(EXPIRES_AT_MILLIS_KEY)
                 .and_then(|value| value.parse().ok()),
@@ -603,6 +611,14 @@ impl StorageOptionsAccessor {
             .await
     }
 
+    /// Read a bounded internal snapshot. Its refresh deadline is independent
+    /// of individual grants, whose expiry is checked when they are used.
+    #[cfg(feature = "aws")]
+    pub(crate) async fn get_local_aws_base_snapshot(&self) -> Result<super::StorageOptions> {
+        self.read_cached_options(StorageOptionsScope::LocalAwsSnapshot, false)
+            .await
+    }
+
     #[cfg(feature = "aws")]
     pub(crate) fn for_local_aws_base(
         options: HashMap<String, String>,
@@ -629,6 +645,8 @@ impl StorageOptionsAccessor {
                 .await?;
             return Ok(match scope {
                 StorageOptionsScope::Raw => options,
+                #[cfg(feature = "aws")]
+                StorageOptionsScope::LocalAwsSnapshot => options,
                 StorageOptionsScope::Base(base_id) => {
                     super::StorageOptions(resolve_base_scoped_options(&options.0, base_id))
                 }

@@ -20,6 +20,8 @@ mod schema_adapter;
 mod seeds;
 
 #[doc(hidden)]
+pub use bases::inherit_table_bindings;
+#[doc(hidden)]
 pub use bases::{
     PRIMARY_BASE_ID, TargetBaseInfo, validate_and_resolve_target_bases,
     validate_and_resolve_target_bases_with_primary,

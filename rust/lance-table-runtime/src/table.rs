@@ -487,6 +487,40 @@ impl<'a> TableView<'a> {
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
+    /// Read files from a manifest already listed under a verified branch path.
+    /// This view does not resolve a version, repair staging, or publish changes.
+    #[doc(hidden)]
+    pub fn with_listed_branch_manifest(
+        &self,
+        manifest: Arc<Manifest>,
+        listed_branch_path: &Path,
+    ) -> Result<Table> {
+        let branch_name = manifest
+            .branch
+            .as_deref()
+            .ok_or_else(|| Error::invalid_input("A branch manifest must name its branch"))?;
+        refs::check_valid_branch(branch_name)?;
+        let root = self.branch_location().find_main()?;
+        let branch = root.find_branch(Some(branch_name))?;
+        if &branch.path != listed_branch_path {
+            return Err(Error::invalid_input(
+                "The listed manifest is outside its branch path",
+            ));
+        }
+        let mut table = self.with_manifest_view(manifest);
+        table.state.uri = branch.uri.clone();
+        table.state.base = branch.path.clone();
+        table.state.native_branch_root = Some(root);
+        table.state.clear_base_stores();
+        table.state.set_session(self.state.session.clone());
+        table.refs = Refs::new(
+            table.state.storage.clone(),
+            table.state.commit_handler.clone(),
+            branch,
+        );
+        Ok(table)
+    }
+
     /// Return the stable comparison key when this stored snapshot matches the object.
     /// Supplied manifests and derived views cannot inherit a location's ETag.
     pub fn manifest_generation(&self, location: &ManifestLocation) -> Option<&'a str> {
