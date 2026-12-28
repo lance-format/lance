@@ -263,6 +263,8 @@ pub(super) struct MergeLedger {
     on: Vec<String>,
     dedupe: SourceDedupeBehavior,
     stable_row_ids: bool,
+    /// Local staged rows need fresh lineage when committed, even after an update.
+    pub(super) preserve_row_lineage_below: Option<u64>,
     /// Target rows updated or deleted so far, by address or row id per
     /// `policy`. Only duplicate source keys reach the same target row twice.
     affected_targets: RoaringTreemap,
@@ -287,6 +289,7 @@ impl MergeLedger {
             on,
             dedupe,
             stable_row_ids,
+            preserve_row_lineage_below: None,
             affected_targets: RoaringTreemap::new(),
             captured_row_ids: CapturedRowIds::new(stable_row_ids),
             inserted_keys: InsertedKeyTracker::default(),
@@ -439,7 +442,21 @@ impl MergeLedger {
                             continue;
                         }
                         if let Some(row_ids) = row_ids {
-                            self.captured_row_ids.capture(&[row_ids.value(row_idx)])?;
+                            if row_ids.is_null(row_idx) {
+                                return Err(DataFusionError::Internal(
+                                    "Updated row has a null _rowid".to_string(),
+                                ));
+                            }
+                            let id = row_ids.value(row_idx);
+                            if self
+                                .preserve_row_lineage_below
+                                .is_some_and(|limit| id >= limit)
+                            {
+                                self.metrics.num_updated_rows.add(1);
+                                selection.inserts.push(row_idx as u32);
+                                continue;
+                            }
+                            self.captured_row_ids.capture(&[id])?;
                         }
                     }
                     self.metrics.num_updated_rows.add(1);

@@ -973,6 +973,27 @@ def test_write_conflict_after_overwrite(tmp_path: Path, operation):
     assert exc_info.value.retryable is False
 
 
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_write_contention_raises_commit_conflict(tmp_path: Path, operation):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path)
+    stale = lance.dataset(tmp_path)
+    ds.update({"v": "v + 100"}, where="id < 4")
+
+    def write(dataset, retries):
+        if operation == "delete":
+            dataset.delete("id < 4", conflict_retries=retries)
+        else:
+            dataset.update({"v": "v + 1"}, where="id < 4", conflict_retries=retries)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        write(stale, 0)
+    assert exc_info.value.retryable is True
+
+    write(stale, 10)
+    assert stale.version == ds.version + 1
+
+
 def test_write_dataset_conflict_after_overwrite(tmp_path: Path):
     data = pa.table({"id": range(8)})
     ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
@@ -20133,3 +20154,96 @@ def test_index_progress_callback_can_read_dataset(tmp_path):
 
     ds.create_scalar_index("a", "BTREE", progress_callback=progress)
     assert events
+
+
+def _run_with_udf(ds, path, read):
+    def udf(batch):
+        read("udf")
+        return batch.rename_columns(["copy"])
+
+    ds.add_columns(
+        lance.batch_udf(output_schema=pa.schema([("copy", pa.int64())]))(udf)
+    )
+
+
+def _run_with_udf_checkpoint(ds, path, read):
+    udf = lance.batch_udf(
+        output_schema=pa.schema([("copy", pa.int64())]), checkpoint_file=path / "cache"
+    )(lambda batch: batch.rename_columns(["copy"]))
+    for name in ["get_batch", "get_fragment", "insert_batch", "insert_fragment"]:
+        original = getattr(udf.cache, name)
+        setattr(
+            udf.cache, name, lambda *args, n=name, f=original: (read(n), f(*args))[1]
+        )
+    ds.add_columns(udf)
+
+
+def _run_with_write_progress(ds, path, read):
+    class Progress(NoopFragmentWriteProgress):
+        def begin(self, fragment, **kwargs):
+            read("begin")
+
+        def complete(self, fragment, **kwargs):
+            read("complete")
+
+    lance.write_dataset(ds.to_table(), path / "out", progress=Progress())
+
+
+def _run_with_commit_lock(ds, path, read):
+    @contextlib.contextmanager
+    def lock(version):
+        read("lock")
+        yield
+        read("release")
+
+    lance.write_dataset(ds.to_table(), ds.uri, mode="append", commit_lock=lock)
+    # This commit runs on a worker thread of the Lance runtime.
+    lance.dataset(ds.uri, commit_lock=lock).add_columns({"copy": "a"})
+
+
+def _run_with_row_slices(ds, path, read):
+    def slices():
+        read("slices")
+        yield (0, 2)
+
+    assert ds._ds.take_scan(slices(), ["a"], 1).read_all().num_rows == 2
+
+
+def _run_with_scan_stats(ds, path, read):
+    ds.scanner(scan_stats_callback=lambda _: read("stats")).to_table()
+
+
+def _run_with_tracked_files(ds, path, read):
+    ds.tracked_files(progress=lambda *args: read("progress")).read_all()
+
+
+@pytest.mark.parametrize(
+    ("run", "calls"),
+    [
+        (_run_with_udf, {"udf"}),
+        (
+            _run_with_udf_checkpoint,
+            {"get_batch", "get_fragment", "insert_batch", "insert_fragment"},
+        ),
+        (_run_with_write_progress, {"begin", "complete"}),
+        (_run_with_commit_lock, {"lock", "release"}),
+        (_run_with_row_slices, {"slices"}),
+        (_run_with_scan_stats, {"stats"}),
+        (_run_with_tracked_files, {"progress"}),
+    ],
+)
+def test_callback_can_read_dataset(tmp_path, run, calls):
+    # Lance runs these callbacks on a thread that also drives its tasks. A blocking
+    # call inside one used to panic or hang.
+    ds = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    other = lance.write_dataset(pa.table({"b": range(10)}), tmp_path / "other")
+    seen = set()
+
+    def read(call):
+        _read_dataset_in_callback(other)
+        seen.add(call)
+
+    run(ds, tmp_path, read)
+    assert seen == calls

@@ -874,7 +874,7 @@ impl RTreeIndex {
             BBOX_ROWADDR_SCHEMA.clone(),
             stream::select_all(data_streams),
         ));
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -984,7 +984,7 @@ impl RTreeIndex {
 
         // The translator is borrowed, so the remapped entries are spilled and
         // read back as the owned stream the tree builder consumes.
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -1684,7 +1684,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         validate_page_size(page_size)?;
 
         let bbox_data = Self::convert_bbox_stream(data)?;
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),

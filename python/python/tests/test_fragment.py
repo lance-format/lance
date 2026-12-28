@@ -426,11 +426,12 @@ def test_fragment_session(tmp_path: Path):
 
 def test_write_fragments(tmp_path: Path):
     # Should result in two files since each batch is 8MB and max_bytes_per_file is small
+    batch_values = [f"{i:08x}" + "0" * 1016 for i in range(1024 * 8)]
     batches = pa.RecordBatchReader.from_batches(
         pa.schema([pa.field("a", pa.string())]),
         [
-            pa.record_batch([pa.array(["0" * 1024] * 1024 * 8)], names=["a"]),
-            pa.record_batch([pa.array(["0" * 1024] * 1024 * 8)], names=["a"]),
+            pa.record_batch([pa.array(batch_values)], names=["a"]),
+            pa.record_batch([pa.array(batch_values)], names=["a"]),
         ],
     )
 

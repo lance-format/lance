@@ -6,6 +6,7 @@ mod data_file_part;
 #[cfg(feature = "substrait")]
 mod dataset_aggregate;
 mod dataset_blob;
+mod dataset_blob_older_nulls;
 mod dataset_clustering_metadata;
 mod dataset_common;
 mod dataset_concurrency_store;

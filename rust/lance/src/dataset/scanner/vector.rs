@@ -2190,13 +2190,12 @@ impl Scanner {
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
-                let all_fragments = self.dataset.fragment_bitmap();
-                let selected: HashSet<u32> = fragments
-                    .iter()
-                    .filter_map(|fragment| u32::try_from(fragment.id).ok())
-                    .collect();
-                selected.len() as u64 == all_fragments.len()
-                    && all_fragments.iter().all(|id| selected.contains(&id))
+                let all_fragments = self.dataset.fragments();
+                let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
+                selected.len() == all_fragments.len()
+                    && all_fragments
+                        .iter()
+                        .all(|fragment| selected.contains(&fragment.id))
             });
             // A full-snapshot scope cannot reject any live row. Avoid materializing its row IDs,
             // but retain self.fragments for unindexed fallback and leave deletion/overlay masks
@@ -2524,6 +2523,116 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_search_with_old_fragments_excludes_appended_fragment_after_manifest_replacement()
+     {
+        use arrow_array::{
+            ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+            RecordBatchIterator,
+        };
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::vector::ivf::IvfBuildParams;
+        use lance_linalg::distance::MetricType;
+
+        use crate::Dataset;
+        use crate::dataset::{WriteMode, WriteParams};
+        use crate::index::vector::VectorIndexParams;
+
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+            .await
+            .unwrap();
+        let mut old_ds = test_ds.dataset.clone();
+        let old_frags = old_ds.fragments().as_ref().clone();
+        assert_eq!(old_frags.len(), 2);
+
+        // Append a new fragment whose vectors are an exact match for the query
+        // vector (all -10_000.0, far from existing positive vectors) and whose `i`
+        // IDs are >= 10_000 so any leaked row is immediately distinguishable.
+        let dim = 32usize;
+        let appended_rows = 20usize;
+        let query_values = vec![-10_000.0_f32; dim];
+        let vec_values = Float32Array::from(vec![-10_000.0_f32; appended_rows * dim]);
+        let vec_col: ArrayRef =
+            Arc::new(FixedSizeListArray::try_new_from_values(vec_values, dim as i32).unwrap());
+        let i_col: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            10_000..(10_000 + appended_rows as i32),
+        ));
+        let s_col: ArrayRef = Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..appended_rows).map(|n| format!("appended-{n}")),
+        ));
+        let batch =
+            RecordBatch::try_new(test_ds.schema.clone(), vec![i_col, s_col, vec_col]).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut new_ds = Dataset::write(
+            reader,
+            old_ds.uri(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_ds.fragments().len(), 3);
+
+        let params =
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(2));
+        new_ds
+            .create_index(
+                &["vec"],
+                lance_index::IndexType::Vector,
+                None,
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Replacing the pub manifest field directly leaves old_ds.table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let query = Float32Array::from(query_values);
+        let mut scanner = old_ds.scan();
+        scanner
+            .with_fragments(old_frags.clone())
+            .project(&["i"])
+            .unwrap()
+            .nearest("vec", &query, 10)
+            .unwrap();
+        let result = scanner.try_into_batch().await.unwrap();
+        let returned_ids = result
+            .column_by_name("i")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(returned_ids.len(), 10);
+        for idx in 0..returned_ids.len() {
+            assert!(
+                returned_ids.value(idx) < 10_000,
+                "row {} from appended fragment leaked despite with_fragments(old_frags)",
+                returned_ids.value(idx)
+            );
+        }
+
+        // Also check prefilter_source directly: with_fragments(old_frags) is a strict
+        // subset of old_ds.manifest.fragments, so it must not return PreFilterSource::None.
+        let mut prefilter_scanner = old_ds.scan();
+        prefilter_scanner.with_fragments(old_frags);
+        let source = prefilter_scanner
+            .prefilter_source(
+                &ExprFilterPlan::default(),
+                [0, 1, 2].into_iter().collect(),
+                MaskDomain::RowId,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(source, PreFilterSource::None),
+            "prefilter_source must not treat stale fragment_bitmap as full coverage"
         );
     }
 }

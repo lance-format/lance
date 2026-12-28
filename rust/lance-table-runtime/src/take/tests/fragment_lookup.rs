@@ -369,6 +369,88 @@ async fn test_take_row_addresses_out_of_bounds_offset_errors(#[case] pairs: &[(u
 }
 
 #[tokio::test]
+async fn test_fragment_lookup_sorted_walk_and_unsorted_fallback_shapes() {
+    // 1. Sorted with gaps: dense sorted, sparse sorted, duplicates, missing, single-ID, unsorted.
+    let (_dir, gapped) =
+        custom_fragment_table(&[(2, &[20]), (5, &[50]), (11, &[110]), (25, &[250])]).await;
+    let view = gapped.view();
+    assert_lookup_parity(
+        view,
+        &[2, 2, 5, 7, 11, 11, 25, 99],
+        &[
+            Some(0),
+            Some(0),
+            Some(1),
+            None,
+            Some(2),
+            Some(2),
+            Some(3),
+            None,
+        ],
+    )
+    .await;
+    assert_lookup_parity(
+        view,
+        &[25, 2, 99, 11, 2, 5],
+        &[Some(3), Some(0), None, Some(2), Some(0), Some(1)],
+    )
+    .await;
+    assert_lookup_parity(view, &[11], &[Some(2)]).await;
+    assert_lookup_parity(view, &[12], &[None]).await;
+
+    // 2. Unsorted + duplicate legacy manifest: preserve Manifest::find_present_fragment
+    //    selection semantics consistently across single and batch lookups (attached and detached).
+    let (_legacy_dir, legacy) =
+        custom_fragment_table(&[(10, &[100]), (5, &[50]), (10, &[999]), (20, &[200])]).await;
+    let detached_manifest = Arc::new((*legacy.manifest).clone());
+    for legacy_view in [
+        legacy.view(),
+        TableView::new(&legacy.state, &detached_manifest, &legacy.refs),
+    ] {
+        assert_lookup_parity(
+            legacy_view,
+            &[5, 10, 10, 15, 20],
+            &[Some(1), Some(2), Some(2), None, Some(3)],
+        )
+        .await;
+        assert_lookup_parity(
+            legacy_view,
+            &[20, 10, 5, 10, 99],
+            &[Some(3), Some(2), Some(1), Some(2), None],
+        )
+        .await;
+        assert_lookup_parity(legacy_view, &[10], &[Some(2)]).await;
+        assert_lookup_parity(legacy_view, &[99], &[None]).await;
+    }
+}
+
+#[tokio::test]
+async fn gate_review_detached_legacy_take_consistency() {
+    let (_dir, table) =
+        custom_fragment_table(&[(10, &[100]), (5, &[50]), (10, &[999]), (20, &[200])]).await;
+    let manifest = Arc::new((*table.manifest).clone());
+    let view = TableView::new(&table.state, &manifest, &table.refs);
+    let projection = TakeProjection::try_new(Arc::new(table.clone()), table.schema()).unwrap();
+    let single = take_addrs(view, &projection, &[(10, 0)], TakeOptions::default())
+        .await
+        .unwrap();
+    let batch = take_addrs(
+        view,
+        &projection,
+        &[(10, 0), (20, 0)],
+        TakeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(values(&single), vec![999]);
+    assert_eq!(
+        values(&batch),
+        vec![999, 200],
+        "adding another fragment must not change fragment 10's row"
+    );
+}
+
+#[tokio::test]
 async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_advance() {
     let (_dir, v1) = number_table(None, &[&[], &[]]).await;
     let store = &v1.state.storage;
@@ -502,6 +584,8 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
     // 4. Detached `TableView::new` where `state.fragment_bitmap` diverges from `manifest`:
     // (a) `v1.state` has bitmap {0, 1} while `v2.manifest` has {0, 1, 2}
     let detached_view = TableView::new(&v1.state, &v2.manifest, &v1.refs);
+    let detached_all = detached_view.load_all_fragments().await.unwrap();
+    assert!(Arc::ptr_eq(&detached_all, &v2.manifest.fragments));
     assert_lookup_parity(detached_view, &[0, 2, 99], &[Some(0), Some(2), None]).await;
     assert_eq!(
         values(
@@ -519,6 +603,8 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
 
     // (b) `v2.state` has bitmap {0, 1, 2} while `v1.manifest` has {0, 1}
     let stale_bitmap_view = TableView::new(&v2.state, &v1.manifest, &v2.refs);
+    let stale_all = stale_bitmap_view.load_all_fragments().await.unwrap();
+    assert!(Arc::ptr_eq(&stale_all, &v1.manifest.fragments));
     assert_lookup_parity(stale_bitmap_view, &[0, 1, 2], &[Some(0), Some(1), None]).await;
     let err = take_addrs(
         stale_bitmap_view,
@@ -534,4 +620,110 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
             .contains("belongs to non-existent fragment: 2"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn test_current_fragment_bitmap_swaps_clones_and_in_place_edits() {
+    use roaring::RoaringBitmap;
+
+    let (_dir, v1) = number_table(None, &[&[], &[]]).await;
+    let store = &v1.state.storage;
+    let base = &v1.state.base;
+
+    // 1. Normal open borrows TableState.fragment_bitmap directly without allocating.
+    assert!(matches!(
+        v1.view().current_fragment_bitmap(),
+        Cow::Borrowed(bm) if std::ptr::eq(bm, v1.state.fragment_bitmap.as_ref())
+    ));
+    assert_eq!(
+        *v1.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+
+    let v2_frag = write_fragment_batch(store, base, "bm_v2.lance", 0, &[10, 11]).await;
+    let v2 = CommitBuilder::new(v1.clone())
+        .execute(Transaction::new(
+            v1.version_id(),
+            Operation::Append {
+                fragments: vec![v2_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let v3_frag = write_fragment_batch(store, base, "bm_v3.lance", 0, &[20, 21]).await;
+    let v3 = CommitBuilder::new(v2.clone())
+        .execute(Transaction::new(
+            v2.version_id(),
+            Operation::Append {
+                fragments: vec![v3_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // 2. Direct manifest swaps reflect the active manifest without mutating state.
+    let mut handle = v1.clone();
+    handle.manifest = v2.manifest.clone();
+    assert_eq!(
+        *handle.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2])
+    );
+    handle.manifest = v3.manifest.clone();
+    assert_eq!(
+        *handle.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2, 3])
+    );
+    assert_eq!(
+        *v1.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+
+    // 3. Unique-owner Arc::make_mut twice with a read before each edit stays accurate.
+    let (_mut_dir, mut mutated) = number_table(None, &[&[], &[]]).await;
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+    let mut frag_a = mutated.manifest.fragments[0].clone();
+    frag_a.id = 10;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_a);
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 10])
+    );
+    let mut frag_b = mutated.manifest.fragments[0].clone();
+    frag_b.id = 20;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_b);
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 10, 20])
+    );
+
+    // 4. Detached TableView reflects its manifest.
+    let detached = TableView::new(&v1.state, &v2.manifest, &v1.refs);
+    assert_eq!(
+        *detached.current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2])
+    );
+
+    // 5. Stress repeated swaps and verify swapped-out manifests and the handle drop cleanly.
+    let mut weak_swapped = Vec::new();
+    let mut swap_handle = v1.clone();
+    for i in 0..128_u64 {
+        let mut next = (*v1.manifest).clone();
+        let mut extra = next.fragments[0].clone();
+        extra.id = 100 + i;
+        Arc::make_mut(&mut next.fragments).push(extra);
+        let next = Arc::new(next);
+        weak_swapped.push(Arc::downgrade(&next));
+        swap_handle.manifest = next;
+        assert_eq!(
+            *swap_handle.view().current_fragment_bitmap(),
+            RoaringBitmap::from_iter([0_u32, 1, (100 + i) as u32])
+        );
+    }
+    drop(swap_handle);
+    assert!(weak_swapped.iter().all(|w| w.strong_count() == 0));
 }

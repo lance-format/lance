@@ -77,7 +77,8 @@ public class LsmVectorSearchPlanner implements AutoCloseable {
    * @param distanceType distance metric, one of {@code "l2"}, {@code "cosine"}, {@code "dot"},
    *     {@code "hamming"}; defaults to {@code "l2"} when {@code null}
    * @param filter SQL predicate applied as a prefilter to every LSM source before vector candidate
-   *     selection; pass {@code null} for no predicate
+   *     selection; pass {@code null} for no predicate. Column names resolve as in {@link
+   *     LsmScanner#filter}
    */
   public LsmVectorSearchPlanner(
       Dataset dataset,

@@ -929,12 +929,12 @@ fn resolve_pq_transposed(
     }
 }
 
-/// Digest a segment's row ids together with its logical payload values.
+/// Digest a segment's stored row identities together with its logical payload values.
 ///
 /// Codes are restored per IVF partition to their row-major representation, so
 /// packed RaBitQ and transposed PQ outputs compare equal to the row-major
-/// sources they were built from. Every auxiliary column except `ROW_ID` is
-/// payload, serialized through Arrow's row format so nested types are covered.
+/// sources they were built from. The identity column is excluded from the
+/// payload, which is serialized through Arrow's row format so nested types are covered.
 pub async fn read_segment_content_digest(
     storage: &lance_io::storage::Storage,
     segment_dir: &lance_io::storage::Path,
@@ -955,13 +955,14 @@ pub async fn read_segment_content_digest_with_filter(
 ) -> Result<SegmentContentDigest> {
     let reader = open_aux_reader(storage, segment_dir).await?;
     let file_schema = reader.schema().clone();
+    let identity_column = crate::vector::storage::file_identity_column(&file_schema);
     let row_id_index = file_schema
         .fields
         .iter()
-        .position(|field| field.name == ROW_ID)
+        .position(|field| field.name == identity_column)
         .ok_or_else(|| {
             Error::index(format!(
-                "segment {segment_dir} stores no {ROW_ID} column, so its content provenance \
+                "segment {segment_dir} stores no {identity_column} column, so its content provenance \
                  cannot be proven"
             ))
         })?;
@@ -977,7 +978,7 @@ pub async fn read_segment_content_digest_with_filter(
     });
     if payload_indices.is_empty() {
         return Err(Error::index(format!(
-            "segment {segment_dir} stores no payload columns next to {ROW_ID}"
+            "segment {segment_dir} stores no payload columns next to {identity_column}"
         )));
     }
     let payload_fields = payload_indices
@@ -1085,7 +1086,7 @@ pub async fn read_segment_content_digest_with_filter(
                     .as_primitive_opt::<UInt64Type>()
                     .ok_or_else(|| {
                         Error::index(format!(
-                            "segment {segment_dir} stores a non u64 {ROW_ID} column ({})",
+                            "segment {segment_dir} stores a non u64 {identity_column} column ({})",
                             batch.column(row_id_index).data_type()
                         ))
                     })?;

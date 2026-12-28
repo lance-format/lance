@@ -186,7 +186,7 @@ fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
     let simplifier = ExprSimplifier::new(context.build());
     let folded = simplifier
         .coerce(expr, &schema)
-        .and_then(fold_decimal_casts)
+        .and_then(|expr| fold_decimal_casts(expr, &schema, &|part| simplifier.simplify(part)))
         .and_then(|expr| simplifier.simplify(expr))
         .ok()?;
     match folded {

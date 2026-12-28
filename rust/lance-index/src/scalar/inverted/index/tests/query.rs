@@ -23,6 +23,10 @@ impl BackendWrapper for RequestWrapper {
     ) -> Arc<dyn StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -414,7 +418,7 @@ async fn test_request_wrappers_preserve_prewarmed_index_state() {
             .await
             .unwrap();
         let inverted = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
-        assert!(request_store.is_same_storage_binding(inverted.store.as_ref()));
+        assert!(request_store.is_same_storage_binding(inverted.live_store().unwrap().as_ref()));
         if request == 0 {
             inverted.prewarm().await.unwrap();
             first = Some(index.clone());
@@ -4356,11 +4360,17 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .resident_address_projection()
         .expect("remapped projection stays resident");
     let vis1 = docs
-        .visibility_with_projection(proj.clone(), Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(
+            proj.clone(),
+            Arc::new(RowAddrMask::all_rows()),
+            false,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let vis2 = docs
-        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None, None)
         .await
         .unwrap();
     match (vis1, vis2) {
@@ -4388,6 +4398,391 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .await
         .unwrap();
     assert_eq!(hits2.len(), 4);
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memory_admission() {
+    // Synchronous remapping builds `live_docs: RoaringBitmap` directly without
+    // allocating an unreserved `Vec<u32>` scratch buffer when rows are deleted,
+    // so a pool sized exactly to `address_projection_decode_bytes()` suffices
+    // across all deletion patterns (first-dead, interior-dead, all-dead).
+    use crate::scalar::RowIdRemapper;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    #[derive(Debug, Clone, Copy)]
+    enum DeletePattern {
+        InteriorMod3,
+        FirstAndMod3,
+        AllDead,
+        AlternatingAfter3Live,
+        SecondContainerAlternatingAfter3Live,
+    }
+
+    impl DeletePattern {
+        fn is_deleted(self, row_id: u64) -> bool {
+            match self {
+                Self::InteriorMod3 => row_id % 3 == 1,
+                Self::FirstAndMod3 => row_id == 0 || row_id % 3 == 1,
+                Self::AllDead => true,
+                Self::AlternatingAfter3Live => row_id >= 3 && (row_id & 1) == 1,
+                Self::SecondContainerAlternatingAfter3Live => row_id >= 65_539 && (row_id & 1) == 1,
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct DeletingOffsetRemapper {
+        pattern: DeletePattern,
+    }
+
+    impl RowIdRemapper for DeletingOffsetRemapper {
+        fn remap_row_id(&self, row_id: u64) -> Option<u64> {
+            if self.pattern.is_deleted(row_id) {
+                None
+            } else {
+                Some(row_id + 100_000)
+            }
+        }
+
+        fn remap_row_addrs_tree_map(
+            &self,
+            _: &lance_select::RowAddrTreeMap,
+        ) -> lance_select::RowAddrTreeMap {
+            unimplemented!()
+        }
+
+        fn remap_row_ids_roaring_tree_map(
+            &self,
+            _: &roaring::RoaringTreemap,
+        ) -> roaring::RoaringTreemap {
+            unimplemented!()
+        }
+
+        fn remap_row_ids_record_batch(
+            &self,
+            _: arrow_array::RecordBatch,
+            _: usize,
+        ) -> std::result::Result<arrow_array::RecordBatch, lance_core::Error> {
+            unimplemented!()
+        }
+    }
+
+    for (label, num_docs, pattern) in [
+        ("interior_dead", 16_384usize, DeletePattern::InteriorMod3),
+        ("first_dead", 16_384, DeletePattern::FirstAndMod3),
+        ("all_dead", 16_384, DeletePattern::AllDead),
+        (
+            "alternating_after_3_live",
+            65_536,
+            DeletePattern::AlternatingAfter3Live,
+        ),
+        (
+            "second_container_alternating_after_3_live",
+            65_536 + 16_384,
+            DeletePattern::SecondContainerAlternatingAfter3Live,
+        ),
+    ] {
+        let containers = num_docs.div_ceil(65_536);
+        let live_docs_upper = (num_docs * std::mem::size_of::<u16>())
+            .min(containers * 8 * 1024)
+            .saturating_add(containers * 64);
+        let expected_budget = 2 * num_docs * std::mem::size_of::<u64>() + live_docs_upper;
+
+        let storage = Arc::new(Storage::memory());
+        let directory = lance_io::storage::Path::from(format!("cold_sync_remap_{label}"));
+        let store = Arc::new(LanceIndexStore::new(
+            storage,
+            directory,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let rows: Vec<(&str, &str, u64)> =
+            (0..num_docs as u64).map(|r| ("alpha", "beta", r)).collect();
+        write_pair_partition(&store, 0, &rows).await;
+        write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+        let remapper: Arc<dyn RowIdRemapper> = Arc::new(DeletingOffsetRemapper { pattern });
+        let index = InvertedIndex::load(store, Some(remapper), &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let docs = index.partitions[0].docs.modern().unwrap();
+        assert_eq!(
+            docs.address_projection_decode_bytes(),
+            expected_budget,
+            "sync remap decode budget ({label}) must equal 16N + live_docs_upper with no 4N Vec<u32>"
+        );
+
+        let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(8)));
+        let prepared = Arc::new(
+            crate::scalar::inverted::prepare_bm25_query(
+                std::slice::from_ref(&index),
+                tokens,
+                &params,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pool_too_small: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(expected_budget - 1));
+        let err = index
+            .bm25_search_prepared_after(
+                prepared.clone(),
+                params.clone(),
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_too_small),
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("resources exhausted") || msg.contains("memory"),
+            "pool 1 byte below decode budget must fail ({label}), got: {err}"
+        );
+        assert!(docs.resident_address_projection().is_none());
+
+        let ok_pool = Arc::new(GreedyMemoryPool::new(expected_budget));
+        let hits = index
+            .bm25_search_prepared_after(
+                prepared,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(ok_pool.clone()),
+            )
+            .await
+            .unwrap();
+        if matches!(pattern, DeletePattern::AllDead) {
+            assert!(hits.is_empty(), "all-dead remap must return 0 hits");
+        } else {
+            assert_eq!(hits.len(), 8, "live remap ({label}) must return 8 hits");
+            for (addr, _) in &hits {
+                let orig = addr.checked_sub(100_000).expect("remapped offset");
+                assert!(
+                    !pattern.is_deleted(orig),
+                    "deleted row {orig} leaked ({label})"
+                );
+            }
+        }
+        assert_eq!(
+            ok_pool.reserved(),
+            0,
+            "reservation must drain to 0 ({label})"
+        );
+
+        let proj = docs
+            .resident_address_projection()
+            .expect("sync remapped projection must stay resident");
+        let expected_live = (0..num_docs as u64)
+            .filter(|&r| !pattern.is_deleted(r))
+            .count();
+        assert_eq!(
+            proj.live_len(),
+            expected_live,
+            "live_docs cardinality mismatch ({label})"
+        );
+        let live_bytes = proj
+            .live_docs_serialized_size()
+            .expect("sync remapped projection must own live_docs bitmap");
+        assert!(
+            live_bytes <= live_docs_upper,
+            "live_docs representation size {live_bytes} exceeded reserved upper bound {live_docs_upper} ({label})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cancellation_holds_sync_remap_reservation() {
+    // Cancelling a query while `VersionAddressProjection::try_new_async` is
+    // offloaded to `spawn_cpu` must keep the decode `MemoryReservation` charged
+    // until the blocking remapping closure exits, across both uncached OnceCell
+    // and cache-backed paths.
+    use crate::scalar::RowIdRemapper;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    #[derive(Debug)]
+    struct PausingRemapper {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl RowIdRemapper for PausingRemapper {
+        fn remap_row_id(&self, row_id: u64) -> Option<u64> {
+            if let Some(tx) = self.started.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            if row_id.is_multiple_of(5) {
+                None
+            } else {
+                Some(row_id + 50_000)
+            }
+        }
+
+        fn remap_row_addrs_tree_map(
+            &self,
+            _: &lance_select::RowAddrTreeMap,
+        ) -> lance_select::RowAddrTreeMap {
+            unimplemented!()
+        }
+
+        fn remap_row_ids_roaring_tree_map(
+            &self,
+            _: &roaring::RoaringTreemap,
+        ) -> roaring::RoaringTreemap {
+            unimplemented!()
+        }
+
+        fn remap_row_ids_record_batch(
+            &self,
+            _: arrow_array::RecordBatch,
+            _: usize,
+        ) -> std::result::Result<arrow_array::RecordBatch, lance_core::Error> {
+            unimplemented!()
+        }
+    }
+
+    const N: usize = 16_384;
+    for (label, use_physical_cache, cache) in [
+        ("no_cache", false, LanceCache::no_cache()),
+        (
+            "with_physical_cache",
+            true,
+            LanceCache::with_capacity(64 * 1024 * 1024),
+        ),
+    ] {
+        let _tmp = tempfile::tempdir().unwrap();
+        let (storage, directory) = if use_physical_cache {
+            let dir = lance_io::storage::Path::from_filesystem_path(_tmp.path()).unwrap();
+            (Arc::new(Storage::local()), dir)
+        } else {
+            (
+                Arc::new(Storage::memory()),
+                lance_io::storage::Path::from(format!("cancel_sync_remap_{label}")),
+            )
+        };
+        let store = Arc::new(LanceIndexStore::new(
+            storage,
+            directory,
+            Arc::new(cache.clone()),
+        ));
+        let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+        write_pair_partition(&store, 0, &rows).await;
+        write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let remapper: Arc<dyn RowIdRemapper> = Arc::new(PausingRemapper {
+            started: std::sync::Mutex::new(Some(started_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+        });
+
+        let load = InvertedIndex::load(store, Some(remapper), &cache);
+        let index = if use_physical_cache {
+            load.with_physical_cache().await.unwrap()
+        } else {
+            load.await.unwrap()
+        };
+        let docs = index.partitions[0].docs.modern().unwrap();
+        let total_budget = docs.address_projection_decode_bytes();
+
+        let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+        let prepared = Arc::new(
+            crate::scalar::inverted::prepare_bm25_query(
+                std::slice::from_ref(&index),
+                tokens,
+                &params,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let pool = Arc::new(GreedyMemoryPool::new(total_budget));
+        let index_task = index.clone();
+        let prepared_task = prepared.clone();
+        let params_task = params.clone();
+        let pool_task = pool.clone();
+        let handle = tokio::spawn(async move {
+            index_task
+                .bm25_search_prepared_after(
+                    prepared_task,
+                    params_task,
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                    1.0,
+                    None,
+                    Some(pool_task),
+                )
+                .await
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+            .await
+            .expect("sync remap worker did not start")
+            .expect("sync remap worker dropped started_tx");
+        assert_eq!(
+            pool.reserved(),
+            total_budget,
+            "worker must hold full budget ({label})"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert_eq!(
+            pool.reserved(),
+            total_budget,
+            "cancellation must not release memory while sync remap spawn_cpu worker is alive ({label})"
+        );
+        let retry_err = index
+            .bm25_search_prepared_after(
+                prepared,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool.clone()),
+            )
+            .await
+            .unwrap_err();
+        let msg = retry_err.to_string().to_lowercase();
+        assert!(
+            msg.contains("resources exhausted") || msg.contains("memory"),
+            "retry while paused sync remap worker runs must hit memory limit ({label}), got: {retry_err}"
+        );
+
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pool.reserved() != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "reservation must release cleanly once paused sync remap worker exits ({label})"
+        );
+    }
 }
 
 #[tokio::test]

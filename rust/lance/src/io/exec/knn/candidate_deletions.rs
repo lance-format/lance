@@ -3,7 +3,6 @@
 
 //! Unfiltered IVF search that reads the deletion files of its nearest rows only.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::datatypes::{Float32Type, UInt64Type};
@@ -25,7 +24,7 @@ use uuid::Uuid;
 use super::adaptive_probe::{AutoProbePrefilterContext, compute_auto_probe_nprobes};
 use super::{
     ANNIvfEarlySearchResults, ANNIvfSubIndexExec, AnnIndexMetrics, KNN_INDEX_SCHEMA,
-    OpenedIndicesMap, SegmentFilter, SegmentPreFilter, covered_segment_rows,
+    OpenedIndicesMap, SegmentFilter, SegmentPreFilter, covered_segment_rows, delta_segment_efs,
     normalize_query_for_index, segment_ownership_mask_key, translate_top_k_to_row_ids,
 };
 use crate::index::prefilter::DatasetPreFilter;
@@ -50,7 +49,6 @@ pub(super) struct CandidateSearch {
     pub segments: Arc<Vec<IndexMetadata>>,
     pub address_domain: bool,
     pub query: Query,
-    pub segment_efs: Arc<HashMap<Uuid, usize>>,
     /// See [`ANNIvfEarlySearchResults::deferred_upper_bound`].
     pub deferred_upper_bound: Option<f32>,
     pub opened_indices: Option<OpenedIndicesMap>,
@@ -132,7 +130,7 @@ impl CandidateSearch {
         &self,
         probes: &[SegmentProbes],
     ) -> DataFusionResult<Option<Vec<PreparedSegment>>> {
-        let Some(segment_rows) = covered_segment_rows(&self.dataset, &self.segments) else {
+        let Some(segment_rows) = covered_segment_rows(&self.dataset, &self.segments).await? else {
             return Ok(None);
         };
         let num_live = |segment: &SegmentRows| (segment.rows - segment.dead_rows) as u64;
@@ -141,6 +139,7 @@ impl CandidateSearch {
             return Ok(None);
         }
 
+        let segment_efs = delta_segment_efs(&self.dataset, &self.segments, &self.query).await?;
         let mut prepared = Vec::with_capacity(probes.len());
         for (partitions, centroid_distances, uuid) in probes {
             let Some(position) = self.segments.iter().position(|index| index.uuid == *uuid) else {
@@ -151,7 +150,7 @@ impl CandidateSearch {
             };
             let index = self.open_index(uuid).await?;
             let mut query = normalize_query_for_index(index.as_ref(), self.query.clone())?;
-            if let Some(ef) = self.segment_efs.get(uuid) {
+            if let Some(ef) = segment_efs.get(uuid) {
                 query.ef = Some(*ef);
             }
             query.minimum_nprobes = compute_auto_probe_nprobes(

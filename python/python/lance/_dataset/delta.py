@@ -8,9 +8,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, List, TypedDict
 
+from ..util import sanitize_ts
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from ..util import ts_types
     from .transaction import Transaction
 
 
@@ -143,13 +146,13 @@ class _DatasetDeltaBuilder:
         self._builder = self._builder.with_expected_end_version(version)
         return self
 
-    def with_begin_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+    def with_begin_date(self, timestamp: ts_types) -> "_DatasetDeltaBuilder":
         # `_as_utc` yields a microsecond datetime. The extension then covers
         # that whole microsecond before the full-precision Rust comparison.
         self._builder = self._builder.with_begin_date(_as_utc(timestamp))
         return self
 
-    def with_end_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+    def with_end_date(self, timestamp: ts_types) -> "_DatasetDeltaBuilder":
         self._builder = self._builder.with_end_date(_as_utc(timestamp))
         return self
 
@@ -157,10 +160,13 @@ class _DatasetDeltaBuilder:
         return DatasetDelta(self._builder.build())
 
 
-def _as_utc(timestamp: datetime) -> datetime:
+def _as_utc(timestamp: ts_types) -> datetime:
     # versions() reports a naive local wall time. A tzinfo whose utcoffset()
     # is None is still naive, matching asof: interpret it as local wall time.
     # Aware values convert as instants. Rust still receives DateTime<Utc>.
+    # `sanitize_ts` gives a plain datetime: a pandas Timestamp is a datetime too,
+    # but `astimezone` fails on one without a time zone.
+    timestamp = sanitize_ts(timestamp)
     if timestamp.utcoffset() is None:
         timestamp = timestamp.replace(tzinfo=None)
     return timestamp.astimezone(timezone.utc)

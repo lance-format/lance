@@ -86,18 +86,41 @@ fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
     ScalarValue::Utf8(Some(text)).cast_to(data_type).ok()
 }
 
-/// Folds the casts of literals to a decimal with `extract_literal`. Coercion adds
-/// one to the default in `coalesce(price, 8.05)`.
-pub fn fold_decimal_casts(expr: Expr) -> DFResult<Expr> {
+/// Folds the casts of constants to a decimal with `cast_literal`. Coercion adds
+/// one to the default in `coalesce(price, 8.05)`. `simplify` evaluates a constant
+/// that is not a literal yet, such as `round(8.05, 2)`.
+///
+/// Works from the inside out, so that the input of each cast is evaluated once.
+pub fn fold_decimal_casts(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> DFResult<Expr>,
+) -> DFResult<Expr> {
+    let constant_double = |expr: &Expr| {
+        if expr.any_column_refs()
+            || expr.is_volatile()
+            || expr.get_type(schema).ok()? != DataType::Float64
+        {
+            return None;
+        }
+        match simplify(expr.clone()).ok()? {
+            Expr::Literal(value, _) => Some(value),
+            _ => None,
+        }
+    };
     Ok(expr
-        .transform_down(|expr| {
-            let is_decimal_cast = match &expr {
-                Expr::Cast(cast) => cast.field.data_type().is_decimal(),
-                Expr::TryCast(cast) => cast.field.data_type().is_decimal(),
-                _ => false,
+        .transform_up(|expr| {
+            let (input, data_type) = match &expr {
+                Expr::Cast(cast) => (&cast.expr, cast.field.data_type()),
+                Expr::TryCast(cast) => (&cast.expr, cast.field.data_type()),
+                _ => return Ok(Transformed::no(expr)),
             };
+            if !data_type.is_decimal() {
+                return Ok(Transformed::no(expr));
+            }
             // A cast that fails is left to report its error.
-            let value = is_decimal_cast.then(|| extract_literal(&expr)).flatten();
+            let value = extract_literal(&expr)
+                .or_else(|| cast_literal(&constant_double(input)?, data_type).ok());
             Ok(match value {
                 Some(value) => Transformed::yes(lit(value)),
                 None => Transformed::no(expr),
@@ -807,9 +830,11 @@ mod tests {
         Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
     };
     use arrow_cast::display::array_value_to_string;
+    use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use rstest::rstest;
+    use std::cell::Cell;
     use std::sync::Arc;
 
     #[rstest]
@@ -1246,7 +1271,7 @@ mod tests {
         assert_eq!(result.as_boolean(), &expected, "{sql}");
     }
 
-    /// A double literal keeps its digits as a decimal, as the default of a
+    /// A constant double keeps its digits as a decimal, as the default of a
     /// decimal expression or under a cast. `d` holds 8.05 and a NULL.
     #[rstest]
     #[case::coalesce("coalesce(d, 8.05) = 8.05", [true, true])]
@@ -1257,6 +1282,8 @@ mod tests {
     #[case::explicit_cast("coalesce(d, CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
     #[case::try_cast("coalesce(d, TRY_CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
     #[case::cast_operand("d = CAST(8.05 AS DECIMAL(30, 15))", [true, false])]
+    #[case::computed("coalesce(d, abs(-8.05)) = 8.05", [true, true])]
+    #[case::computed_operand("d = round(8.05, 2)", [true, false])]
     fn double_literal_as_decimal(#[case] sql: &str, #[case] expected: [bool; 2]) {
         let batch = decimal_batch(&PRICE, 805);
         let planner = Planner::new(batch.schema());
@@ -1265,6 +1292,26 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let matches = result.as_boolean().iter().map(|value| value == Some(true));
         assert_eq!(matches.collect::<Vec<_>>(), expected, "{sql}");
+    }
+
+    #[test]
+    fn nested_decimal_casts_evaluate_each_constant_once() {
+        let mut sql = "8.05".to_string();
+        for _ in 0..5 {
+            sql = format!("CAST(abs(CAST({sql} AS DOUBLE)) AS DECIMAL(30, 15))");
+        }
+        let planner = Planner::new(Arc::new(arrow_schema::Schema::empty()));
+        let expr = planner.parse_expr(&sql).unwrap();
+        let schema = DFSchema::empty();
+        let simplifier = ExprSimplifier::new(SimplifyContext::default());
+        let evaluated = Cell::new(0);
+        let simplify = |part| {
+            evaluated.set(evaluated.get() + 1);
+            simplifier.simplify(part)
+        };
+        let folded = fold_decimal_casts(expr, &schema, &simplify).unwrap();
+        assert!(matches!(folded, Expr::Literal(..)), "{folded}");
+        assert_eq!(evaluated.get(), 5);
     }
 
     /// A filter compares with the value that a projection of the same cast

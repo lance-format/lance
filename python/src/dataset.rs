@@ -98,6 +98,7 @@ use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
 use crate::error::{PythonErrorExt, io_or_commit_conflict};
+use crate::executor::attach_callback;
 use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
@@ -2311,7 +2312,7 @@ impl Dataset {
         // Call into the Python iterable, only holding the GIL as necessary.
         let py_iter = row_slices.call_method0(py, "__iter__")?;
         let slice_iter = std::iter::from_fn(move || {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 match py_iter
                     .call_method0(py, "__next__")
                     .and_then(|range| range.extract::<(u64, u64)>(py))
@@ -2617,13 +2618,11 @@ impl Dataset {
     ) -> PyResult<Option<Self>> {
         let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
-            tokio::task::block_in_place(|| {
-                Python::attach(|py| {
-                    matches_timestamp
-                        .bind(py)
-                        .call1((timestamp.timestamp_nanos_opt().unwrap_or_default(),))?
-                        .is_truthy()
-                })
+            attach_callback(|py| {
+                matches_timestamp
+                    .bind(py)
+                    .call1((timestamp.timestamp_nanos_opt().unwrap_or_default(),))?
+                    .is_truthy()
             })
         });
         let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
@@ -4588,7 +4587,7 @@ impl Dataset {
                 }
                 let cb = cb.clone().unbind();
                 Some(Box::new(move |p: TrackedFilesProgress| {
-                    Python::attach(|py| {
+                    attach_callback(|py| {
                         let total: Option<usize> = p.manifests_total;
                         match cb.call1(py, (p.manifests_processed, total)) {
                             Ok(_) => (),
@@ -5785,7 +5784,7 @@ impl Dataset {
         let callback = callback.unbind();
 
         Ok(Arc::new(move |stats| {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 let stats = ScanStatistics::from_lance(stats);
                 match callback.call1(py, (stats,)) {
                     Ok(_) => (),
@@ -6000,11 +5999,19 @@ fn prepare_vector_index_params(
             };
 
             // It's important that the centroids are the same data type
-            // as the vectors that will be indexed.
+            // as the vectors that will be indexed. Int8 vectors are the
+            // exception: their centroids are Float32.
+            let centroid_type = match centroid_type {
+                DataType::FixedSizeList(field, dim) if field.data_type() == &DataType::Int8 => {
+                    let field = field.as_ref().clone().with_data_type(DataType::Float32);
+                    DataType::FixedSizeList(Arc::new(field), *dim)
+                }
+                centroid_type => centroid_type.clone(),
+            };
             let mut centroids: Arc<dyn Array> = batch.column(0).clone();
-            if centroids.data_type() != centroid_type {
+            if centroids.data_type() != &centroid_type {
                 centroids =
-                    cast_with_options(centroids.as_ref(), centroid_type, &Default::default())
+                    cast_with_options(centroids.as_ref(), &centroid_type, &Default::default())
                         .map_err(|e| {
                             PyValueError::new_err(format!(
                                 "Failed to cast centroids to vector type: {}",

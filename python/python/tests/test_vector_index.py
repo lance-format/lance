@@ -1478,12 +1478,17 @@ def test_validate_vector_index_multiple_metrics(tmp_path):
     validate_vector_index(dataset, "vector")
 
 
-def test_validate_vector_index_null_vectors(tmp_path):
-    # Null vectors are not indexed, so they are skipped like NaN vectors.
-    tbl = create_table(nvec=256, ndim=16, nullify=True)
-    dataset = lance.write_dataset(tbl, tmp_path)
-    dataset = dataset.create_index("vector", index_type="IVF_FLAT", num_partitions=1)
-    validate_vector_index(dataset, "vector")
+@pytest.mark.parametrize("metric", ["l2", "dot", "cosine"])
+def test_validate_vector_index_unsearchable_vectors(tmp_path, metric):
+    vectors = pa.array(
+        [[1, 0], [0, 0], None, [0, 1], [-1, 0], [np.nan, 1]],
+        type=pa.list_(pa.float32(), 2),
+    )
+    dataset = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path, max_rows_per_file=3
+    )
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1, metric=metric)
+    validate_vector_index(dataset, "vector", pass_threshold=1.0)
 
 
 @pytest.mark.parametrize("sample_size", [None, 31])
@@ -1516,6 +1521,30 @@ def test_validate_vector_index_nested_column(tmp_path, sample_size):
     validate_vector_index(dataset, "top.v", sample_size=sample_size)
     validate_vector_index(dataset, "top.mid.`v-1`", sample_size=sample_size)
     validate_vector_index(dataset, "`top`.`mid`.`v-1`", sample_size=sample_size)
+
+
+@pytest.mark.parametrize(
+    "default_scan_options",
+    [
+        {"offset": 1},
+        {"limit": 0},
+        {"filter": "id = 0"},
+        {"columns": ["id"]},
+    ],
+)
+def test_validate_vector_index_ignores_default_scan_options(
+    tmp_path, default_scan_options
+):
+    rng = np.random.default_rng(13964)
+    vecs = pa.FixedSizeListArray.from_arrays(
+        pa.array(rng.standard_normal(64 * 8).astype(np.float32)), 8
+    )
+    ds = lance.write_dataset(pa.table({"id": range(64), "vec": vecs}), tmp_path)
+    ds.create_index("vec", index_type="IVF_FLAT", num_partitions=2)
+    view = lance.dataset(tmp_path, default_scan_options=default_scan_options)
+    expected_options = dict(view._default_scan_options)
+    validate_vector_index(view, "vec", sample_size=5)
+    assert view._default_scan_options == expected_options
 
 
 @pytest.mark.parametrize("precision", ["highest", "medium"])
@@ -6938,3 +6967,31 @@ def test_vector_search_query_reads_one_shot_iterables(tmp_path: Path):
     query = VectorSearchQuery("vector", iter([2.0, 3.0]), k=1)
     assert query.inner()["q"].to_pylist() == [2.0, 3.0]
     assert query._inner_for_dataset(ds)["q"].to_pylist() == [2.0, 3.0]
+
+
+@pytest.mark.parametrize("index_type", ["IVF_PQ", "IVF_RQ"])
+def test_create_int8_index_from_trained_centroids(tmp_path, index_type):
+    # Four groups of vectors whose centers are not integers.
+    centers = np.array([-90, -30, 30, 90])[np.arange(256) % 4]
+    noise = np.random.default_rng(7).integers(-20, 21, (256, 16))
+    vectors = (centers[:, None] + noise).astype(np.int8)
+    column = pa.FixedSizeListArray.from_arrays(vectors.reshape(-1), 16)
+    ds = lance.write_dataset(pa.table({"id": range(256), "vector": column}), tmp_path)
+    models = IndicesBuilder(ds, "vector").prepare_global_ivf_pq(
+        4, 4, sample_rate=16, max_iters=2, num_bits=4
+    )
+    kwargs = {"ivf_centroids": models["ivf_centroids"]}
+    if index_type == "IVF_PQ":
+        kwargs.update(pq_codebook=models["pq_codebook"], num_sub_vectors=4, num_bits=4)
+    ds = ds.create_index("vector", index_type, num_partitions=4, **kwargs)
+
+    # The index keeps the centroids as they are, not rounded to int8.
+    stats = ds.stats.index_stats(ds.describe_indices()[0].name)["indices"][0]
+    np.testing.assert_allclose(
+        np.array(stats["centroids"]),
+        np.stack(models["ivf_centroids"].to_numpy(zero_copy_only=False)),
+        rtol=1e-6,
+    )
+    nearest = {"column": "vector", "q": vectors[42], "k": 1}
+    nearest.update(nprobes=4, refine_factor=256)
+    assert ds.to_table(columns=["id"], nearest=nearest)["id"].to_pylist() == [42]

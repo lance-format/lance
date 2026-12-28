@@ -6,7 +6,7 @@ use std::{collections::HashMap, env, hash::RandomState, sync::Arc};
 use arrow_array::{
     Array, ArrayRef, GenericListArray, OffsetSizeTrait, UInt8Array, cast::AsArray, make_array,
 };
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_buffer::{BooleanBuffer, MutableBuffer, NullBuffer, bit_util};
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 use hyperloglogplus::{HyperLogLog, HyperLogLogPlus};
@@ -189,20 +189,43 @@ impl ArrayFieldEncodingStrategy {
                 .any(|child| Self::field_requires_v2_0_validation(child, enforce_field_nullability))
     }
 
-    fn is_reachable(reachable: Option<&BooleanBuffer>, index: usize) -> bool {
-        reachable.map(|mask| mask.value(index)).unwrap_or(true)
+    fn set_bit_range(bytes: &mut [u8], bit_len: usize, start: usize, end: usize) {
+        let start = start.min(bit_len);
+        let end = end.min(bit_len);
+        if start >= end {
+            return;
+        }
+        let first_byte = start / 8;
+        let last_byte = (end - 1) / 8;
+        let start_bit = start % 8;
+        let end_bit = (end - 1) % 8;
+
+        let first_mask = 0xFFu8 << start_bit;
+        let last_mask = 0xFFu8 >> (7 - end_bit);
+
+        if first_byte == last_byte {
+            bytes[first_byte] |= first_mask & last_mask;
+        } else {
+            bytes[first_byte] |= first_mask;
+            bytes[first_byte + 1..last_byte].fill(0xFF);
+            bytes[last_byte] |= last_mask;
+        }
     }
 
     fn positional_child_reachability(
         array: &dyn Array,
         reachable: Option<&BooleanBuffer>,
     ) -> Option<BooleanBuffer> {
-        if reachable.is_none() && array.null_count() == 0 {
-            return None;
+        let valid = array
+            .nulls()
+            .filter(|nulls| nulls.null_count() > 0)
+            .map(NullBuffer::inner);
+        match (reachable, valid) {
+            (None, None) => None,
+            (Some(reachable), None) => Some(reachable.clone()),
+            (None, Some(valid)) => Some(valid.clone()),
+            (Some(reachable), Some(valid)) => Some(reachable & valid),
         }
-        Some(BooleanBuffer::from_iter((0..array.len()).map(|index| {
-            Self::is_reachable(reachable, index) && array.is_valid(index)
-        })))
     }
 
     fn list_child_reachability<O: OffsetSizeTrait>(
@@ -219,17 +242,25 @@ impl ArrayFieldEncodingStrategy {
             return None;
         }
 
-        let mut child_reachable = vec![false; values_len];
-        for index in 0..array.len() {
-            if Self::is_reachable(reachable, index) && array.is_valid(index) {
-                let start = offsets[index].as_usize();
-                let end = offsets[index + 1].as_usize();
-                for is_reachable in child_reachable.iter_mut().take(end).skip(start) {
-                    *is_reachable = true;
+        let mut child_reachable = MutableBuffer::from_len_zeroed(bit_util::ceil(values_len, 8));
+        let bytes = child_reachable.as_slice_mut();
+        match Self::positional_child_reachability(array, reachable) {
+            None => {
+                for index in 0..array.len() {
+                    let start = offsets[index].as_usize();
+                    let end = offsets[index + 1].as_usize();
+                    Self::set_bit_range(bytes, values_len, start, end);
+                }
+            }
+            Some(row_reachable) => {
+                for index in row_reachable.set_indices() {
+                    let start = offsets[index].as_usize();
+                    let end = offsets[index + 1].as_usize();
+                    Self::set_bit_range(bytes, values_len, start, end);
                 }
             }
         }
-        Some(BooleanBuffer::from_iter(child_reachable))
+        Some(BooleanBuffer::new(child_reachable.into(), 0, values_len))
     }
 
     fn map_child_reachability(
@@ -246,17 +277,25 @@ impl ArrayFieldEncodingStrategy {
             return None;
         }
 
-        let mut child_reachable = vec![false; values_len];
-        for index in 0..array.len() {
-            if Self::is_reachable(reachable, index) && array.is_valid(index) {
-                let start = offsets[index] as usize;
-                let end = offsets[index + 1] as usize;
-                for is_reachable in child_reachable.iter_mut().take(end).skip(start) {
-                    *is_reachable = true;
+        let mut child_reachable = MutableBuffer::from_len_zeroed(bit_util::ceil(values_len, 8));
+        let bytes = child_reachable.as_slice_mut();
+        match Self::positional_child_reachability(array, reachable) {
+            None => {
+                for index in 0..array.len() {
+                    let start = offsets[index] as usize;
+                    let end = offsets[index + 1] as usize;
+                    Self::set_bit_range(bytes, values_len, start, end);
+                }
+            }
+            Some(row_reachable) => {
+                for index in row_reachable.set_indices() {
+                    let start = offsets[index] as usize;
+                    let end = offsets[index + 1] as usize;
+                    Self::set_bit_range(bytes, values_len, start, end);
                 }
             }
         }
-        Some(BooleanBuffer::from_iter(child_reachable))
+        Some(BooleanBuffer::new(child_reachable.into(), 0, values_len))
     }
 
     fn fixed_size_list_child_reachability(
@@ -281,16 +320,35 @@ impl ArrayFieldEncodingStrategy {
             return None;
         }
 
-        let mut child_reachable = vec![false; values_len];
-        for index in 0..array.len() {
-            if Self::is_reachable(reachable, index) && array.is_valid(index) {
-                let start = array.value_offset(index) as usize;
-                for is_reachable in child_reachable.iter_mut().skip(start).take(dimension) {
-                    *is_reachable = true;
+        let mut child_reachable = MutableBuffer::from_len_zeroed(bit_util::ceil(values_len, 8));
+        if dimension > 0 {
+            let bytes = child_reachable.as_slice_mut();
+            match Self::positional_child_reachability(array, reachable) {
+                None => {
+                    for index in 0..array.len() {
+                        let start = array.value_offset(index) as usize;
+                        Self::set_bit_range(
+                            bytes,
+                            values_len,
+                            start,
+                            start.saturating_add(dimension),
+                        );
+                    }
+                }
+                Some(row_reachable) => {
+                    for index in row_reachable.set_indices() {
+                        let start = array.value_offset(index) as usize;
+                        Self::set_bit_range(
+                            bytes,
+                            values_len,
+                            start,
+                            start.saturating_add(dimension),
+                        );
+                    }
                 }
             }
         }
-        Some(BooleanBuffer::from_iter(child_reachable))
+        Some(BooleanBuffer::new(child_reachable.into(), 0, values_len))
     }
 
     fn validate_v2_0_array_reachability(
@@ -417,16 +475,16 @@ impl ArrayFieldEncodingStrategy {
             let Some(child_nulls) = data.nulls() else {
                 return Ok(data);
             };
-            if !(0..data.len())
-                .any(|index| struct_nulls.is_null(index) && child_nulls.is_null(index))
-            {
+            if child_nulls.null_count() == 0 {
+                return Ok(data);
+            }
+            let struct_invalid = !struct_nulls.inner();
+            let child_invalid = !child_nulls.inner();
+            if (&struct_invalid & &child_invalid).count_set_bits() == 0 {
                 return Ok(data);
             }
 
-            let nulls =
-                NullBuffer::new(BooleanBuffer::from_iter((0..data.len()).map(|index| {
-                    struct_nulls.is_null(index) || child_nulls.is_valid(index)
-                })));
+            let nulls = NullBuffer::new(&struct_invalid | child_nulls.inner());
             let nulls = (nulls.null_count() > 0).then_some(nulls);
             Ok(data.into_builder().nulls(nulls).build()?)
         }
@@ -937,7 +995,7 @@ mod tests {
     use crate::constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY};
     use crate::encoder::{BatchEncoder, EncodingOptions};
     use crate::testing::{TestCases, TestEncoding, check_round_trip_encoding_of_data};
-    use arrow_array::{ArrayRef, LargeBinaryArray, LargeStringArray, StringArray};
+    use arrow_array::{Array, ArrayRef, LargeBinaryArray, LargeStringArray, StringArray};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
     use lance_core::{Error, datatypes::Schema};
     use std::collections::HashMap;
@@ -1137,5 +1195,476 @@ mod tests {
         let test_cases = TestCases::default().with_encoding(TestEncoding::Array);
         let metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".to_string())]);
         check_round_trip_encoding_of_data(vec![array], &test_cases, metadata).await;
+    }
+
+    fn oracle_positional_child_reachability(
+        array: &dyn arrow_array::Array,
+        reachable: Option<&arrow_buffer::BooleanBuffer>,
+    ) -> Option<arrow_buffer::BooleanBuffer> {
+        if reachable.is_none() && array.null_count() == 0 {
+            return None;
+        }
+        Some(arrow_buffer::BooleanBuffer::from_iter(
+            (0..array.len()).map(|index| {
+                reachable.map(|m| m.value(index)).unwrap_or(true) && array.is_valid(index)
+            }),
+        ))
+    }
+
+    fn oracle_list_child_reachability<O: arrow_array::OffsetSizeTrait>(
+        array: &arrow_array::GenericListArray<O>,
+        reachable: Option<&arrow_buffer::BooleanBuffer>,
+    ) -> Option<arrow_buffer::BooleanBuffer> {
+        let values_len = array.values().len();
+        let offsets = array.offsets();
+        if reachable.is_none()
+            && array.null_count() == 0
+            && offsets.first().map(|offset| offset.as_usize()) == Some(0)
+            && offsets.last().map(|offset| offset.as_usize()) == Some(values_len)
+        {
+            return None;
+        }
+        let mut child_reachable = vec![false; values_len];
+        for index in 0..array.len() {
+            let is_reach = reachable.map(|m| m.value(index)).unwrap_or(true);
+            if is_reach && array.is_valid(index) {
+                let start = offsets[index].as_usize();
+                let end = offsets[index + 1].as_usize();
+                for v in child_reachable.iter_mut().take(end).skip(start) {
+                    *v = true;
+                }
+            }
+        }
+        Some(arrow_buffer::BooleanBuffer::from_iter(child_reachable))
+    }
+
+    fn oracle_map_child_reachability(
+        array: &arrow_array::MapArray,
+        reachable: Option<&arrow_buffer::BooleanBuffer>,
+    ) -> Option<arrow_buffer::BooleanBuffer> {
+        let values_len = array.entries().len();
+        let offsets = array.offsets();
+        if reachable.is_none()
+            && array.null_count() == 0
+            && offsets.first().copied() == Some(0)
+            && offsets.last().copied() == Some(values_len as i32)
+        {
+            return None;
+        }
+        let mut child_reachable = vec![false; values_len];
+        for index in 0..array.len() {
+            let is_reach = reachable.map(|m| m.value(index)).unwrap_or(true);
+            if is_reach && array.is_valid(index) {
+                let start = offsets[index] as usize;
+                let end = offsets[index + 1] as usize;
+                for v in child_reachable.iter_mut().take(end).skip(start) {
+                    *v = true;
+                }
+            }
+        }
+        Some(arrow_buffer::BooleanBuffer::from_iter(child_reachable))
+    }
+
+    fn oracle_fsl_child_reachability(
+        array: &arrow_array::FixedSizeListArray,
+        reachable: Option<&arrow_buffer::BooleanBuffer>,
+    ) -> Option<arrow_buffer::BooleanBuffer> {
+        let values_len = array.values().len();
+        let dimension = array.value_length() as usize;
+        let (first_value, final_value) = if array.is_empty() {
+            (0, 0)
+        } else {
+            (
+                array.value_offset(0) as usize,
+                array.value_offset(array.len() - 1) as usize + dimension,
+            )
+        };
+        if reachable.is_none()
+            && array.null_count() == 0
+            && first_value == 0
+            && final_value == values_len
+        {
+            return None;
+        }
+        let mut child_reachable = vec![false; values_len];
+        for index in 0..array.len() {
+            let is_reach = reachable.map(|m| m.value(index)).unwrap_or(true);
+            if is_reach && array.is_valid(index) {
+                let start = array.value_offset(index) as usize;
+                for v in child_reachable.iter_mut().skip(start).take(dimension) {
+                    *v = true;
+                }
+            }
+        }
+        Some(arrow_buffer::BooleanBuffer::from_iter(child_reachable))
+    }
+
+    #[test]
+    fn test_set_bit_range_edge_cases() {
+        for len in [0usize, 1, 7, 8, 9, 63, 64, 65, 1000] {
+            let ranges = [
+                (0, 0),
+                (len, len),
+                (len.saturating_add(5), len.saturating_add(10)),
+                (0, 1),
+                (len.saturating_sub(1), len),
+                (2, 6),
+                (6, 10),
+                (0, 8),
+                (8, 16),
+                (3, 29),
+                (7, len.saturating_add(3)),
+                (5, 2),
+            ];
+            for (start, end) in ranges {
+                let byte_len = arrow_buffer::bit_util::ceil(len, 8);
+                let mut buf = arrow_buffer::MutableBuffer::from_len_zeroed(byte_len);
+                ArrayFieldEncodingStrategy::set_bit_range(buf.as_slice_mut(), len, start, end);
+                let actual = arrow_buffer::BooleanBuffer::new(buf.into(), 0, len);
+                let expected =
+                    arrow_buffer::BooleanBuffer::from_iter((0..len).map(|i| i >= start && i < end));
+                assert_eq!(actual, expected, "len={len}, start={start}, end={end}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_positional_child_reachability_parity() {
+        use arrow_array::Int32Array;
+        use arrow_buffer::{BooleanBuffer, NullBuffer};
+
+        let values = Arc::new(Int32Array::from(vec![0; 20]));
+        let no_nulls = Int32Array::new(values.values().clone(), None);
+        let with_nulls = Int32Array::new(
+            values.values().clone(),
+            Some(NullBuffer::from_iter((0..20).map(|i| i % 3 != 0))),
+        );
+        let all_valid_null_buf =
+            Int32Array::new(values.values().clone(), Some(NullBuffer::new_valid(20)));
+        let reach_full = BooleanBuffer::from_iter((0..20).map(|i| i % 2 == 0));
+
+        for (offset, len) in [(0, 20), (0, 0), (3, 10), (5, 7), (13, 7)] {
+            let sliced_reach = reach_full.slice(offset, len);
+            let candidates: [Box<dyn Array>; 3] = [
+                Box::new(no_nulls.slice(offset, len)),
+                Box::new(with_nulls.slice(offset, len)),
+                Box::new(all_valid_null_buf.slice(offset, len)),
+            ];
+            for arr in &candidates {
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::positional_child_reachability(arr.as_ref(), None),
+                    oracle_positional_child_reachability(arr.as_ref(), None)
+                );
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::positional_child_reachability(
+                        arr.as_ref(),
+                        Some(&sliced_reach)
+                    ),
+                    oracle_positional_child_reachability(arr.as_ref(), Some(&sliced_reach))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_and_large_list_child_reachability_parity() {
+        use arrow_array::{Int32Array, LargeListArray, ListArray};
+        use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+
+        let values = Arc::new(Int32Array::from((0..30).collect::<Vec<_>>()));
+        let offsets_i32 = OffsetBuffer::new(vec![0i32, 3, 7, 7, 15, 20, 28, 30].into());
+        let offsets_i64 = OffsetBuffer::new(vec![0i64, 3, 7, 7, 15, 20, 28, 30].into());
+        // Row 1 and row 5 are null yet span non-empty child ranges [3..7] and [20..28]
+        let nulls = NullBuffer::from(vec![true, false, true, true, true, false, true]);
+        let list_no_null = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            offsets_i32.clone(),
+            values.clone(),
+            None,
+        );
+        let list_with_null = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            offsets_i32,
+            values.clone(),
+            Some(nulls.clone()),
+        );
+        let large_list_no_null = LargeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            offsets_i64.clone(),
+            values.clone(),
+            None,
+        );
+        let large_list_with_null = LargeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            offsets_i64,
+            values,
+            Some(nulls),
+        );
+        let empty_list = ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0i32].into()),
+            Arc::new(Int32Array::from(Vec::<i32>::new())),
+            None,
+        );
+        assert_eq!(
+            ArrayFieldEncodingStrategy::list_child_reachability(&empty_list, None),
+            oracle_list_child_reachability(&empty_list, None)
+        );
+        let empty_reach = BooleanBuffer::new_unset(0);
+        assert_eq!(
+            ArrayFieldEncodingStrategy::list_child_reachability(&empty_list, Some(&empty_reach)),
+            oracle_list_child_reachability(&empty_list, Some(&empty_reach))
+        );
+
+        let reach_full = BooleanBuffer::from(vec![true, true, false, true, false, true, true]);
+        for (offset, len) in [(0, 7), (1, 5), (2, 3), (4, 0)] {
+            let sliced_reach = reach_full.slice(offset, len);
+            for arr in [
+                list_no_null.slice(offset, len),
+                list_with_null.slice(offset, len),
+            ] {
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::list_child_reachability(&arr, None),
+                    oracle_list_child_reachability(&arr, None)
+                );
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::list_child_reachability(&arr, Some(&sliced_reach)),
+                    oracle_list_child_reachability(&arr, Some(&sliced_reach))
+                );
+            }
+            for arr in [
+                large_list_no_null.slice(offset, len),
+                large_list_with_null.slice(offset, len),
+            ] {
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::list_child_reachability(&arr, None),
+                    oracle_list_child_reachability(&arr, None)
+                );
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::list_child_reachability(&arr, Some(&sliced_reach)),
+                    oracle_list_child_reachability(&arr, Some(&sliced_reach))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_map_child_reachability_parity() {
+        use arrow_array::{Int32Array, MapArray, StructArray};
+        use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer};
+
+        let entry_fields = Fields::from(vec![
+            Field::new("keys", DataType::Utf8, false),
+            Field::new("values", DataType::Int32, true),
+        ]);
+        let entries = StructArray::new(
+            entry_fields.clone(),
+            vec![
+                Arc::new(StringArray::from(
+                    (0..18).map(|i| format!("k{i}")).collect::<Vec<_>>(),
+                )) as ArrayRef,
+                Arc::new(Int32Array::from((0..18).collect::<Vec<_>>())) as ArrayRef,
+            ],
+            None,
+        );
+        let entry_field = Arc::new(Field::new("entries", DataType::Struct(entry_fields), false));
+        let offsets = OffsetBuffer::new(vec![0i32, 2, 7, 7, 13, 18].into());
+        // Row 1 is null yet spans [2..7]
+        let nulls = NullBuffer::from(vec![true, false, true, true, false]);
+        let map_no_null = MapArray::new(
+            entry_field.clone(),
+            offsets.clone(),
+            entries.clone(),
+            None,
+            false,
+        );
+        let map_with_null = MapArray::new(entry_field, offsets, entries, Some(nulls), false);
+        let reach_full = BooleanBuffer::from(vec![true, true, false, true, true]);
+
+        for (offset, len) in [(0, 5), (1, 3), (2, 3), (3, 0)] {
+            let sliced_reach = reach_full.slice(offset, len);
+            for arr in [
+                map_no_null.slice(offset, len),
+                map_with_null.slice(offset, len),
+            ] {
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::map_child_reachability(&arr, None),
+                    oracle_map_child_reachability(&arr, None)
+                );
+                assert_eq!(
+                    ArrayFieldEncodingStrategy::map_child_reachability(&arr, Some(&sliced_reach)),
+                    oracle_map_child_reachability(&arr, Some(&sliced_reach))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_fsl_child_reachability_parity() {
+        use arrow_array::{FixedSizeListArray, Int32Array};
+        use arrow_buffer::{BooleanBuffer, NullBuffer};
+
+        for size in [0i32, 1, 3, 16] {
+            let num_rows = if size == 0 { 0usize } else { 10usize };
+            let values_len = num_rows * size as usize;
+            let values = Arc::new(Int32Array::from((0..values_len as i32).collect::<Vec<_>>()));
+            let item_field = Arc::new(Field::new("item", DataType::Int32, true));
+            let nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 3 != 1));
+            let fsl_no_null =
+                FixedSizeListArray::new(item_field.clone(), size, values.clone(), None);
+            let fsl_with_null = FixedSizeListArray::new(item_field, size, values, Some(nulls));
+            let reach_full = BooleanBuffer::from_iter((0..num_rows).map(|i| i % 2 == 0));
+
+            let slices: &[(usize, usize)] = if size == 0 {
+                &[(0, 0)]
+            } else {
+                &[(0, num_rows), (1, 6), (3, 4), (5, 0)]
+            };
+            for &(offset, len) in slices {
+                let sliced_reach = reach_full.slice(offset, len);
+                for arr in [
+                    fsl_no_null.slice(offset, len),
+                    fsl_with_null.slice(offset, len),
+                ] {
+                    assert_eq!(
+                        ArrayFieldEncodingStrategy::fixed_size_list_child_reachability(&arr, None),
+                        oracle_fsl_child_reachability(&arr, None),
+                        "size={size}, offset={offset}, len={len}"
+                    );
+                    assert_eq!(
+                        ArrayFieldEncodingStrategy::fixed_size_list_child_reachability(
+                            &arr,
+                            Some(&sliced_reach)
+                        ),
+                        oracle_fsl_child_reachability(&arr, Some(&sliced_reach)),
+                        "size={size}, offset={offset}, len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_force_valid_under_null_struct_parity() {
+        use arrow_array::{FixedSizeListArray, Int32Array, StructArray};
+        use arrow_buffer::NullBuffer;
+
+        // Test via clear_unreachable_v2_0_fsl_struct_validity across sliced non-zero bit offsets.
+        // Non-nullable child field `x` has physical nulls strictly under null struct rows ->
+        // forced valid. Nullable child field `y` must stay untouched.
+        let num_rows = 20usize;
+        let child_fields = Fields::from(vec![
+            Field::new("x", DataType::Int32, false),
+            Field::new("y", DataType::Int32, true),
+        ]);
+        let struct_nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 3 != 0));
+        let child_x_nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 6 != 0));
+        let child_y_nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 5 != 0));
+        let child_x = Int32Array::new((0..num_rows as i32).collect(), Some(child_x_nulls));
+        let child_y = Int32Array::new((0..num_rows as i32).collect(), Some(child_y_nulls.clone()));
+        let struct_arr = StructArray::new(
+            child_fields.clone(),
+            vec![Arc::new(child_x) as ArrayRef, Arc::new(child_y) as ArrayRef],
+            Some(struct_nulls),
+        );
+        let fsl = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(child_fields), true)),
+            2,
+            Arc::new(struct_arr),
+            None,
+        )) as ArrayRef;
+
+        for (offset, len) in [(0, 10), (1, 7), (2, 5)] {
+            let sliced = fsl.slice(offset, len);
+            let cleared =
+                ArrayFieldEncodingStrategy::clear_unreachable_v2_0_fsl_struct_validity(sliced)
+                    .unwrap();
+            let cleared_fsl = cleared
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            let cleared_struct = cleared_fsl
+                .values()
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            assert_eq!(cleared_struct.null_count(), 0);
+            let cleared_x = cleared_struct.column(0);
+            let cleared_y = cleared_struct.column(1);
+            assert_eq!(cleared_x.null_count(), 0);
+            let base = offset * 2;
+            for i in 0..cleared_y.len() {
+                assert_eq!(
+                    cleared_y.is_valid(i),
+                    child_y_nulls.is_valid(base + i),
+                    "offset={offset}, len={len}, i={i}"
+                );
+            }
+        }
+
+        // All-valid NullBuffer on non-nullable child under null struct -> untouched (early return)
+        let num_rows = 12usize;
+        let single_field = Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+        let struct_nulls = NullBuffer::from_iter((0..num_rows).map(|i| i % 2 == 0));
+        let valid_child_nulls = NullBuffer::new_valid(num_rows);
+        let child = Int32Array::new((0..num_rows as i32).collect(), Some(valid_child_nulls));
+        let struct_arr = StructArray::new(
+            single_field.clone(),
+            vec![Arc::new(child) as ArrayRef],
+            Some(struct_nulls),
+        );
+        let fsl = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(single_field), true)),
+            2,
+            Arc::new(struct_arr),
+            None,
+        )) as ArrayRef;
+        let cleared =
+            ArrayFieldEncodingStrategy::clear_unreachable_v2_0_fsl_struct_validity(fsl).unwrap();
+        let cleared_fsl = cleared
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let cleared_struct = cleared_fsl
+            .values()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(cleared_struct.null_count(), 0);
+        assert_eq!(cleared_struct.column(0).null_count(), 0);
+
+        // Also exercise sliced StructArray with non-zero bit offset inside FSL
+        let struct_nulls = NullBuffer::from_iter((0..20usize).map(|i| i % 3 != 0));
+        let child_x_nulls = NullBuffer::from_iter((0..20usize).map(|i| i % 6 != 0));
+        let child_x = Int32Array::new((0..20i32).collect(), Some(child_x_nulls));
+        let struct_arr = StructArray::new(
+            Fields::from(vec![Field::new("x", DataType::Int32, false)]),
+            vec![Arc::new(child_x) as ArrayRef],
+            Some(struct_nulls),
+        )
+        .slice(1, 14);
+        let fsl = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, false)])),
+                true,
+            )),
+            2,
+            Arc::new(struct_arr),
+            None,
+        )) as ArrayRef;
+        let cleared =
+            ArrayFieldEncodingStrategy::clear_unreachable_v2_0_fsl_struct_validity(fsl).unwrap();
+        let cleared_fsl = cleared
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        let cleared_struct = cleared_fsl
+            .values()
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(cleared_struct.null_count(), 0);
+        assert_eq!(cleared_struct.column(0).null_count(), 0);
     }
 }

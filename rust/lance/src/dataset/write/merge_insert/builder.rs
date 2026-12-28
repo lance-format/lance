@@ -124,6 +124,10 @@ impl MergeInsertBuilder {
         })
     }
 
+    pub(in crate::dataset) fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
+    }
+
     /// Specify what should happen when a target row matches a row in the source.
     ///
     /// Updates may omit target fields, but any supplied list must include all
@@ -429,6 +433,14 @@ impl MergeInsertBuilder {
         self
     }
 
+    pub(in crate::dataset) fn params(&self) -> &MergeInsertParams {
+        &self.params
+    }
+
+    pub(in crate::dataset) fn write_params(&self) -> &WriteParams {
+        &self.write_params
+    }
+
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
@@ -481,6 +493,7 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
+            staged_context: None,
             pending_data_uploads: None,
         })
     }
