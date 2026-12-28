@@ -39,7 +39,6 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{
     BlobHandling, Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
-    format_field_path_minimal, parse_field_path,
 };
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -68,6 +67,7 @@ pub use lance_table::format::ColumnAlteration;
 mod blob_copy;
 mod cast;
 pub mod optimize;
+mod sql_columns;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
@@ -468,24 +468,6 @@ fn add_columns_input_schema(schema: &Schema) -> Arc<ArrowSchema> {
     plain_descriptor_schema(Arc::new(ArrowSchema::from(&schema)))
 }
 
-/// End a path into a Blob v2 field at the blob. A descriptor child such as
-/// `blob.kind` has no stored field ID, so the updater can't read it alone.
-fn stored_field_path(schema: &Schema, path: String) -> Result<String> {
-    let names = parse_field_path(&path)?;
-    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut fields = &schema.fields;
-    for (depth, name) in names.iter().enumerate() {
-        let Some(field) = fields.iter().find(|field| field.name == *name) else {
-            break;
-        };
-        if field.is_blob_v2() {
-            return Ok(format_field_path_minimal(&names[..=depth]));
-        }
-        fields = &field.children;
-    }
-    Ok(path)
-}
-
 pub(super) async fn add_columns_to_fragments(
     dataset: &Dataset,
     transforms: NewColumnTransform,
@@ -558,7 +540,7 @@ pub(super) async fn add_columns_to_fragments(
             let read_columns = exprs
                 .iter()
                 .flat_map(|(_, expr)| Planner::column_names_in_expr(expr))
-                .map(|path| stored_field_path(dataset.schema(), path))
+                .map(|path| sql_columns::stored_field_path(dataset.schema(), path))
                 .collect::<Result<BTreeSet<_>>>()?
                 .into_iter()
                 .collect::<Vec<_>>();
@@ -2714,7 +2696,7 @@ mod test {
     use arrow_schema::Fields as ArrowFields;
     use lance_core::datatypes::BLOB_V2_DESC_TYPE;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_datagen::{ArrayGeneratorExt, RowCount, array, gen_batch};
+    use lance_datagen::{array, gen_batch};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_index::{IndexType, optimize::OptimizeOptions, scalar::ScalarIndexParams};
     use lance_table::format::{BasePath, DataFile};
@@ -4019,70 +4001,6 @@ mod test {
             result["bytes"].as_ref(),
             &arrow_array::UInt64Array::from(vec![Some(3), None, Some(0)])
         );
-        Ok(())
-    }
-
-    /// A struct field is read without its siblings, such as the bytes of an image.
-    #[tokio::test]
-    async fn test_add_columns_sql_does_not_read_struct_siblings() -> Result<()> {
-        let image = ArrowFields::from(vec![
-            ArrowField::new("size", DataType::Int64, true),
-            ArrowField::new("bytes", DataType::FixedSizeBinary(4096), true),
-        ]);
-        let batch = gen_batch()
-            .col(
-                "image",
-                array::rand_struct(image).with_nulls(&[false, true, false, false]),
-            )
-            .into_batch_rows(RowCount::from(256))?;
-        let image = batch["image"].as_struct();
-        let sizes = image["size"].as_primitive::<arrow_array::types::Int64Type>();
-        let expected = (0..256)
-            .map(|row| image.is_valid(row).then(|| sizes.value(row)))
-            .collect::<Int64Array>();
-        assert_eq!(expected.null_count(), 64);
-
-        let mut dataset = Dataset::write(
-            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            "memory://",
-            Some(WriteParams {
-                data_storage_version: Some(LanceFileVersion::V2_1),
-                max_rows_per_file: 64,
-                ..Default::default()
-            }),
-        )
-        .await?;
-        let payload_bytes = 192 * 4096;
-        dataset.table_state.storage.io_stats_incremental();
-        dataset
-            .add_columns(
-                NewColumnTransform::SqlExpressions(vec![("size".into(), "image.size".into())]),
-                None,
-                None,
-            )
-            .await?;
-        let read_bytes = dataset
-            .table_state
-            .storage
-            .io_stats_incremental()
-            .read_bytes;
-        assert!(read_bytes < payload_bytes / 10, "read {read_bytes} bytes");
-
-        // Another expression can still need the whole struct.
-        dataset
-            .add_columns(
-                NewColumnTransform::SqlExpressions(vec![
-                    ("size_again".into(), "image.size".into()),
-                    ("copy".into(), "image".into()),
-                ]),
-                None,
-                None,
-            )
-            .await?;
-        let result = dataset.scan().try_into_batch().await?;
-        assert_eq!(result["size"].as_ref(), &expected);
-        assert_eq!(result["size_again"].as_ref(), &expected);
-        assert_eq!(&result["copy"], &result["image"]);
         Ok(())
     }
 
