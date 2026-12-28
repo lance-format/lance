@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from array import array
-from collections import UserDict
+from collections import UserDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
@@ -177,6 +177,84 @@ def _nested_numpy_scalar(value):
             [(1.75, "total")],
             id="map-key",
         ),
+        pytest.param(
+            pa.struct([("amount", pa.int64())]),
+            {b"amount": 4.0},
+            {b"amount": 1.75},
+            id="struct-byte-dict",
+        ),
+        pytest.param(
+            pa.struct([("amount", pa.int64())]),
+            [(b"amount", 4.0)],
+            [(b"amount", 1.75)],
+            id="struct-byte-pair",
+        ),
+        pytest.param(
+            pa.list_(pa.struct([("amount", pa.int64())])),
+            [{b"amount": 4.0}],
+            [{b"amount": 1.75}],
+            id="nested-struct-byte",
+        ),
+        pytest.param(
+            pa.struct([("amount", pa.int64())]),
+            deque([(b"amount", 4.0)]),
+            deque([(b"amount", 1.75)]),
+            id="struct-deque",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            [{"key": "total", "value": 4.0}],
+            [{"key": "total", "value": 1.75}],
+            id="map-dict-entry",
+        ),
+        pytest.param(
+            pa.map_(pa.int64(), pa.string()),
+            [{"key": 4.0, "value": "total"}],
+            [{"key": 1.75, "value": "total"}],
+            id="map-dict-key",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            [{b"key": "total", b"value": 4.0}],
+            [{b"key": "total", b"value": 1.75}],
+            id="map-byte-entry",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            {("total", 4.0)},
+            {("total", 1.75)},
+            id="map-set",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            deque([("total", 4.0)]),
+            deque([("total", 1.75)]),
+            id="map-deque",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            np.array([{"key": "total", "value": 4.0}], dtype=object),
+            np.array([{"key": "total", "value": 1.75}], dtype=object),
+            id="map-object-array",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            {"x": ("total", 4.0)}.values(),
+            {"x": ("total", 1.75)}.values(),
+            id="map-dict-values",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.list_(pa.int64())),
+            [{"key": "total", "value": [4.0]}],
+            [{"key": "total", "value": [1.75]}],
+            id="map-nested-list",
+        ),
+        pytest.param(
+            pa.list_(pa.int64(), 2),
+            np.array([[4.0, 7.0]]),
+            np.array([[1.75, 7.0]]),
+            id="fixed-list-multidimensional",
+        ),
     ],
 )
 def test_dict_integer_schema_rejects_fractional_values(
@@ -291,6 +369,70 @@ def test_dict_integer_schema_uses_row_mapping_values(tmp_path):
     for row in (Row(qty=1.75), UserDict(qty=1.75)):
         with pytest.raises(ValueError, match="fractional value.*qty"):
             lance.write_dataset([{"qty": 4}, row], tmp_path, schema=schema)
+
+
+@pytest.mark.parametrize("key", [b"qty", "qty"])
+def test_dict_schema_column_key_precedence(tmp_path, key):
+    schema = pa.schema([("qty", pa.int64())])
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        lance.write_dataset({key: iter([1.75])}, tmp_path / "invalid", schema=schema)
+    ds = lance.write_dataset(
+        {b"qty": [1.75], "qty": [4.0]}, tmp_path / "valid", schema=schema
+    )
+    assert ds.to_table().to_pydict() == {"qty": [4]}
+    ds = lance.write_dataset({b"qty": iter([4.0])}, tmp_path / "byte", schema=schema)
+    assert ds.to_table().to_pydict() == {"qty": [4]}
+
+
+@pytest.mark.parametrize("layout", ["rows", "columns"])
+def test_dict_integer_schema_struct_key_kind(tmp_path, layout):
+    dtype = pa.struct([("score", pa.float32()), ("amount", pa.int64())])
+    schema = pa.schema([("qty", dtype)])
+
+    def input(values):
+        return [{"qty": v} for v in values] if layout == "rows" else {"qty": values}
+
+    values = [
+        {b"score": 1.75, b"amount": 4.0, "amount": 1.75},
+        {"amount": 1.75, b"amount": 7.0},
+    ]
+    ds = lance.write_dataset(input(values), tmp_path / "valid", schema=schema)
+    assert ds.to_table() == pa.table({"qty": values}, schema=schema)
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        lance.write_dataset(
+            input([{b"score": 1.75}, {"amount": 4.0, b"amount": 1.75}]),
+            tmp_path / "invalid",
+            schema=schema,
+        )
+
+
+def test_dict_integer_schema_uses_arrow_sequence_items(tmp_path):
+    class Values(list):
+        def __iter__(self):
+            return iter([4.0])
+
+    class Struct(dict):
+        def __getitem__(self, key):
+            return 4.0
+
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        lance.write_dataset(
+            {"qty": Values([1.75])},
+            tmp_path / "column",
+            schema=pa.schema([("qty", pa.int64())]),
+        )
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        lance.write_dataset(
+            {"qty": [Values([1.75])]},
+            tmp_path / "list",
+            schema=pa.schema([("qty", pa.list_(pa.int64()))]),
+        )
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        lance.write_dataset(
+            {"qty": [Struct(amount=1.75)]},
+            tmp_path / "struct",
+            schema=pa.schema([("qty", pa.struct([("amount", pa.int64())]))]),
+        )
 
 
 def test_dict_without_schema_infers_floating_values(tmp_path):
