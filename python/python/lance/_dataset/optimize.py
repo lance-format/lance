@@ -51,6 +51,7 @@ class DatasetOptimizer:
         source_budget_mode: Optional[Literal["hard", "soft"]] = None,
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
+        max_overlays_per_fragment: Optional[int] = None,
         max_data_files_per_fragment: Optional[int] = None,
         reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
@@ -101,6 +102,7 @@ class DatasetOptimizer:
         ``lance.compaction.max_source_fragments``,
         ``lance.compaction.max_source_rows``,
         ``lance.compaction.max_source_bytes``,
+        ``lance.compaction.max_overlays_per_fragment``,
         ``lance.compaction.max_data_files_per_fragment``,
         ``lance.compaction.source_budget_mode``,
         ``lance.compaction.data_storage_version``.
@@ -216,6 +218,11 @@ class DatasetOptimizer:
             Uses the compaction config target when set, otherwise the dataset's
             default write version. Does not change that default or the versions
             of unselected files. V1/V2 cross-family targets are rejected.
+        max_overlays_per_fragment: int, optional
+            Maximum number of data overlays a fragment may carry before it is
+            rewritten into a fresh fragment with its overlays materialized into
+            the base data. Set to 0 to fold every fragment carrying an overlay.
+            If not specified, uses the manifest config value, or 10.
         max_data_files_per_fragment: int, optional
             Maximum number of data files a fragment may hold columns in before
             its columns are repacked into fewer files. Each ``add_columns``
@@ -282,6 +289,7 @@ class DatasetOptimizer:
                 source_budget_mode=source_budget_mode,
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
+                max_overlays_per_fragment=max_overlays_per_fragment,
                 max_data_files_per_fragment=max_data_files_per_fragment,
                 reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,

@@ -238,6 +238,15 @@ class CompactionOptions(TypedDict, total=False):
     are not combined into the same task. Duplicate and unknown IDs are
     ignored. (default: None)
     """
+    max_overlays_per_fragment: Optional[int]
+    """
+    Maximum number of data overlays a fragment may carry before it is rewritten
+    into a fresh fragment with its overlays materialized into the base data.
+    Set to 0 to fold every fragment carrying an overlay. Disabling the trigger
+    entirely is a table config setting (``"none"``), not a per-call value.
+    (default: the table config ``lance.compaction.max_overlays_per_fragment``,
+    else 10)
+    """
     max_data_files_per_fragment: Optional[int]
     """
     Maximum number of data files a fragment may hold columns in before its

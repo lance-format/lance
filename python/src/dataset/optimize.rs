@@ -127,6 +127,13 @@ fn parse_compaction_options(
                     opts.data_storage_version = Some(version.parse().infer_error()?);
                 }
             }
+            "max_overlays_per_fragment" => {
+                // `None` means "keep the manifest config value", not "disable the
+                // trigger"; only the config string "none" disables it.
+                if let Some(limit) = extract_in_range::<Option<usize>>(&key, &value)? {
+                    opts.max_overlays_per_fragment = Some(limit);
+                }
+            }
             "max_data_files_per_fragment" => {
                 opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
             }
