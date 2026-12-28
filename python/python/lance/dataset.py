@@ -1074,6 +1074,10 @@ class LanceDataset(pa.dataset.Dataset):
              expression to match null rows.
              As in PyArrow, ``isin`` is false for a null row, so ``~isin`` keeps
              null rows. The SQL filter ``NOT IN`` drops them.
+             NaN comparisons and null conditions in ``if_else`` can select
+             different rows than ``pyarrow.Table.filter``. See
+             `PyArrow expression filters
+             <https://lance.org/guide/read_and_write/#pyarrow-expression-filters>`_.
 
             - VectorSearchQuery is a vector search that can only be applied to full
              text search. Example:
@@ -1923,9 +1927,10 @@ class LanceDataset(pa.dataset.Dataset):
             Or a dictionary of column names to SQL expressions.
             All columns are fetched if None or unspecified.
         filter : pa.compute.Expression or str
-            Expression or str that is a valid SQL where clause. See
-            `Lance filter pushdown <https://lance.org/guide/read_and_write/#filter-push-down>`_
-            for valid SQL expressions.
+            A `PyArrow expression
+            <https://lance.org/guide/read_and_write/#pyarrow-expression-filters>`_
+            or a `SQL WHERE clause
+            <https://lance.org/guide/read_and_write/#filter-push-down>`_.
         limit: int, default None
             Fetch up to this many rows. All rows if None or unspecified.
         offset: int, default None
@@ -3443,7 +3448,8 @@ class LanceDataset(pa.dataset.Dataset):
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
-            Count only rows matching this predicate.
+            Count only rows matching this predicate. See :meth:`scanner` for
+            how PyArrow expressions handle NaN and null values.
         scalar_index_policy : str, optional
             Override the saved policy for this count. For example,
             ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
@@ -3930,6 +3936,9 @@ class LanceDataset(pa.dataset.Dataset):
         predicate : str or pa.compute.Expression
             The predicate to use to select rows to delete. May either be a SQL
             string or a pyarrow Expression.
+            For NaN comparisons or nullable ``if_else`` conditions, see
+            `PyArrow expression filters
+            <https://lance.org/guide/read_and_write/#pyarrow-expression-filters>`_.
         conflict_retries : int, optional
             Number of times to retry the operation if there is contention.
             Default is 10.

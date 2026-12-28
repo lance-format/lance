@@ -150,7 +150,8 @@ Append new batches to an existing dataset without rewriting existing fragments:
 
 ## Deleting rows
 
-Lance supports deleting rows from a dataset using a SQL filter, as described in [Filter push-down](#filter-push-down).
+Lance supports deleting rows from a dataset using a [SQL filter](#filter-push-down).
+In Python, you can also pass a [PyArrow expression](#pyarrow-expression-filters).
 For example, to delete Bob's row from the dataset above, one could use:
 
 === "Python"
@@ -1446,6 +1447,42 @@ Lance internally stores data in Arrow format. The mapping from SQL types to Arro
 | `binary` | `Binary` |
 
 (1) See precision mapping in previous table.
+
+#### PyArrow expression filters
+
+In Python, `to_table`, `count_rows`, and `delete` accept a PyArrow expression.
+Lance evaluates it after conversion to Substrait. The following filters can
+match different rows than `pyarrow.Table.filter`. Both examples use a dataset
+`ds` of tasks with an ID, a floating-point score, an urgency flag, and an age
+in days.
+
+**NaN comparisons.** Lance orders NaN above all numbers and treats it as
+equal to itself. PyArrow evaluates `NaN > 1.0` and `NaN == NaN` as false.
+To select scores above 1.0 and exclude NaN, test for NaN explicitly.
+
+```python
+import pyarrow.compute as pc
+
+score = pc.field("score")
+above = ~score.is_nan() & (score > 1.0)
+ds.to_table(filter=above)
+```
+
+**Null conditions.** When the condition is null, PyArrow's `if_else`
+returns null and the filter drops the row. Lance evaluates the expression
+as SQL `CASE` and takes the else branch. For example, an eight-day-old task
+with unknown urgency would match the seven-day threshold. To exclude tasks
+with unknown urgency, require a valid condition.
+
+```python
+urgent = pc.field("urgent")
+days = pc.field("days")
+overdue = urgent.is_valid() & pc.if_else(urgent, days > 1, days > 7)
+ds.to_table(columns=["id"], filter=overdue)
+```
+
+Before calling `ds.delete(overdue)`, check the matching IDs with the same
+filter on the dataset you intend to modify.
 
 #### Filtering on elements of a list of structs
 

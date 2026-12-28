@@ -797,6 +797,36 @@ def test_pyarrow_filter_rejects_unsupported_substrait_type(tmp_path, column):
     assert ds.count_rows() == 4
 
 
+@pytest.mark.parametrize(
+    "expr,guard",
+    [
+        pytest.param(pc.field("score") > 1.0, ~pc.field("score").is_nan(), id="nan"),
+        pytest.param(
+            pc.if_else(pc.field("urgent"), pc.field("days") > 1, pc.field("days") > 7),
+            pc.field("urgent").is_valid(),
+            id="null_condition",
+        ),
+    ],
+)
+def test_pyarrow_filter_explicit_guards(tmp_path, expr, guard):
+    """The predicates in the filter guide select the same rows as Table.filter."""
+    table = pa.table(
+        {
+            "id": range(6),
+            "score": [0.0, float("nan"), 2.0, None, 3.0, 1.0],
+            "urgent": [True, None, False, True, False, None],
+            "days": [1, 8, 7, 2, 8, 0],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    expected = table.filter(expr)["id"].to_pylist()
+    predicate = guard & expr
+    assert ds.to_table(filter=predicate)["id"].to_pylist() == expected
+    assert ds.count_rows(filter=predicate) == len(expected)
+    ds.delete(predicate)
+    assert ds.to_table()["id"].to_pylist() == [i for i in range(6) if i not in expected]
+
+
 _NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)
 
 
