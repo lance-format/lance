@@ -17,13 +17,14 @@ fn main() -> Result<(), String> {
 
     // Let clippy know about our custom cfg attribute
     println!(
-        "cargo::rustc-check-cfg=cfg(kernel_support, values(\"half\", \"avx512_f16\", \"avx512_bf16\", \"amx_fp16\"))"
+        "cargo::rustc-check-cfg=cfg(kernel_support, values(\"half\", \"avx512_f16\", \"avx512_bf16\", \"amx_fp16\", \"avx512_pq8\", \"avx512_fp16_pq8\", \"amx_bf16_pq8\", \"amx_fp16_pq8\"))"
     );
     println!("cargo::rustc-check-cfg=cfg(simd_fallback)");
 
     println!("cargo:rerun-if-changed=src/simd/f16.c");
     println!("cargo:rerun-if-changed=src/simd/bf16.c");
     println!("cargo:rerun-if-changed=src/simd/amx_fp16.c");
+    println!("cargo:rerun-if-changed=src/simd/pq8_gemm.c");
     println!("cargo:rerun-if-env-changed=LANCE_AMX_FP16_CC");
 
     // Important: we don't use `cfg!(target_arch)` here because that is the target_arch
@@ -106,6 +107,78 @@ fn main() -> Result<(), String> {
             } else {
                 println!("cargo:rustc-cfg=kernel_support=\"amx_fp16\"");
             };
+            if let Err(err) = build_pq8_gemm_with_probe(
+                "pq8_gemm_amx_bf16",
+                &[
+                    "-march=sapphirerapids",
+                    "-mamx-bf16",
+                    "-mamx-tile",
+                    "-DLANCE_PQ8_TARGET_AMX_BF16",
+                ],
+                b"#include <immintrin.h>\nvoid t(const void* a,const void* b){_tile_loadd(1,a,64);_tile_loadd(2,b,64);_tile_dpbf16ps(0,1,2);_tile_release();}\n",
+            ) {
+                println!(
+                    "cargo:warning=Skipping build of AMX-BF16 PQ8 GEMM kernel. Error: {}",
+                    err
+                );
+            } else {
+                println!("cargo:rustc-cfg=kernel_support=\"amx_bf16_pq8\"");
+            }
+            if let Err(err) = build_pq8_gemm_with_probe(
+                "pq8_gemm_amx_fp16",
+                &[
+                    "-march=sapphirerapids",
+                    "-mamx-fp16",
+                    "-mamx-tile",
+                    "-DLANCE_PQ8_TARGET_AMX_FP16",
+                ],
+                b"#include <immintrin.h>\nvoid t(const void* a,const void* b){_tile_loadd(1,a,64);_tile_loadd(2,b,64);_tile_dpfp16ps(0,1,2);_tile_release();}\n",
+            ) {
+                println!(
+                    "cargo:warning=Skipping build of AMX-FP16 PQ8 GEMM kernel. Error: {}",
+                    err
+                );
+            } else {
+                println!("cargo:rustc-cfg=kernel_support=\"amx_fp16_pq8\"");
+            }
+        }
+        if let Err(err) = build_pq8_gemm_with_probe(
+            "pq8_gemm_avx512",
+            &[
+                "-march=sapphirerapids",
+                "-mavx512f",
+                "-mavx512bw",
+                "-mavx512vl",
+                "-mavx512bf16",
+                "-DLANCE_PQ8_TARGET_AVX512",
+            ],
+            b"#include <immintrin.h>\n__m512 t(__m512 c,__m512bh a,__m512bh b){return _mm512_dpbf16_ps(c,a,b);}\n",
+        ) {
+            println!(
+                "cargo:warning=Skipping build of AVX-512 PQ8 GEMM kernel. Error: {}",
+                err
+            );
+        } else {
+            println!("cargo:rustc-cfg=kernel_support=\"avx512_pq8\"");
+        }
+        if let Err(err) = build_pq8_gemm_with_probe(
+            "pq8_gemm_avx512_fp16",
+            &[
+                "-march=sapphirerapids",
+                "-mavx512f",
+                "-mavx512bw",
+                "-mavx512vl",
+                "-mavx512fp16",
+                "-DLANCE_PQ8_TARGET_AVX512_FP16",
+            ],
+            b"#include <immintrin.h>\n__m512h t(__m512h a,__m512h b,__m512h c){return _mm512_fmadd_ph(a,b,c);}\n",
+        ) {
+            println!(
+                "cargo:warning=Skipping build of AVX-512 FP16 PQ8 GEMM kernel. Error: {}",
+                err
+            );
+        } else {
+            println!("cargo:rustc-cfg=kernel_support=\"avx512_fp16_pq8\"");
         }
         // Build a version with AVX
         // While GCC doesn't have support for _Float16 until GCC 12, clang
@@ -278,6 +351,94 @@ fn cc_supports_amx_fp16(cc: &str, flags: &[&str]) -> bool {
         .map(|d| format!("{d}/amx_fp16_probe.o"))
         .unwrap_or_else(|_| "/dev/null".to_string());
 
+    let mut cmd = Command::new(cc);
+    cmd.args(flags)
+        .args([
+            "-Werror=implicit-function-declaration",
+            "-x",
+            "c",
+            "-c",
+            "-",
+            "-o",
+        ])
+        .arg(&out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(src).is_err()
+    {
+        return false;
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Compile one ISA-isolated translation unit of `src/simd/pq8_gemm.c`, probing
+/// candidate C compilers until one both passes `probe_src` and compiles the
+/// full unit cleanly (for example, clang-16 passes the AVX-512 BF16 probe but
+/// can fail on `_mm512_cvtne2ps_pbh`, so falling through to gcc or newer clang
+/// keeps the build portable).
+fn build_pq8_gemm_with_probe(
+    lib_name: &str,
+    flags: &[&str],
+    probe_src: &[u8],
+) -> Result<(), String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let prefer_amx_cc = flags.iter().any(|f| f.contains("amx"));
+    if prefer_amx_cc && let Ok(cc) = env::var("LANCE_AMX_FP16_CC") {
+        candidates.push(cc);
+    }
+    if let Ok(default_cc) = cc::Build::new()
+        .get_compiler()
+        .path()
+        .to_str()
+        .ok_or(())
+        .map(str::to_string)
+    {
+        candidates.push(default_cc);
+    }
+    if !prefer_amx_cc && let Ok(cc) = env::var("LANCE_AMX_FP16_CC") {
+        candidates.push(cc);
+    }
+    for c in ["gcc", "clang-18", "clang-17", "clang-16", "clang"] {
+        candidates.push(c.to_string());
+    }
+    let mut last_err = format!("no C compiler supporting flags {flags:?} found for {lib_name}");
+    for compiler in candidates {
+        if !cc_supports_probe(&compiler, flags, probe_src) {
+            continue;
+        }
+        let mut builder = cc::Build::new();
+        builder
+            .compiler(&compiler)
+            .std("c17")
+            .file("src/simd/pq8_gemm.c")
+            .flag("-funroll-loops")
+            .flag("-O3")
+            .flag("-Wall")
+            .flag("-Wextra");
+        for flag in flags {
+            builder.flag(flag);
+        }
+        match builder.try_compile(lib_name) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn cc_supports_probe(cc: &str, flags: &[&str], src: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let out = env::var("OUT_DIR")
+        .map(|d| format!("{d}/pq8_probe.o"))
+        .unwrap_or_else(|_| "/dev/null".to_string());
     let mut cmd = Command::new(cc);
     cmd.args(flags)
         .args([
