@@ -3900,7 +3900,9 @@ impl Dataset {
     /// Resume currently requires a native local destination, a source with a
     /// persisted transaction identity, and no managed blobs or external bases.
     /// Incomplete destinations are not published. Retry the same snapshot and
-    /// target; ordinary deep clone discards any resume receipts.
+    /// target; ordinary deep clone discards any resume receipts. On a native
+    /// local target, a non-resume clone that fails conclusively removes the
+    /// files it copied; other targets keep them until a retry overwrites them.
     pub async fn deep_clone_with_resume(
         &mut self,
         target_path: &str,
@@ -3976,14 +3978,22 @@ impl Dataset {
         } else {
             io_parallelism
         };
+        let copy_targets = plan
+            .paths
+            .iter()
+            .map(|(relative_path, _, _)| {
+                let mut target_path = target_base.clone();
+                target_path.extend(relative_path.parts());
+                target_path
+            })
+            .collect::<Vec<_>>();
         let copy_futures = plan
             .paths
             .iter()
-            .map(|(relative_path, source_path, base_id)| {
+            .zip(&copy_targets)
+            .map(|((_relative_path, source_path, base_id), target_path)| {
                 let source = &src_ds;
                 let target_store = Arc::clone(&target_store);
-                let mut target_path = target_base.clone();
-                target_path.extend(relative_path.parts());
                 let lock = initial_history_lock.as_ref();
                 async move {
                     let source_store = source.storage(*base_id).await?;
@@ -3992,12 +4002,12 @@ impl Dataset {
                         &source_store,
                         source_path,
                         &target_store,
-                        &target_path,
+                        target_path,
                     )
                     .await?;
                     #[cfg(all(test, unix))]
                     if let Some(marker) = std::env::var_os("LANCE_RESUMABLE_DATASET_TEST_MARKER") {
-                        std::fs::write(marker, relative_path.to_string())?;
+                        std::fs::write(marker, _relative_path.to_string())?;
                         std::future::pending::<()>().await;
                     }
                     Ok(())
@@ -4005,12 +4015,20 @@ impl Dataset {
             })
             .collect::<Vec<_>>();
 
-        futures::stream::iter(copy_futures)
+        if let Err(error) = futures::stream::iter(copy_futures)
             .buffer_unordered(io_parallelism)
             .collect::<Vec<_>>()
             .await
             .into_iter()
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()
+        {
+            if let Some(lock) = &initial_history_lock
+                && let Err(cleanup) = lock.discard_unpublished_copies(&copy_targets).await
+            {
+                tracing::warn!(%cleanup, "Failed to remove copied files after a failed deep clone");
+            }
+            return Err(error);
+        }
 
         // Record a Clone operation and commit via CommitBuilder
         let ref_name = src_ds.manifest.branch.clone();
@@ -4031,14 +4049,33 @@ impl Dataset {
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_indices(&plan.indices);
         let source_table = src_ds.table_view().to_table();
+        // The commit consumes the lock, so keep a guard to own the copied names
+        // until publication is settled.
+        let cleanup_guard = initial_history_lock.clone();
         let resume_guard = if resume {
             initial_history_lock.clone()
         } else {
             None
         };
-        let mut new_ds = builder
+        let mut new_ds = match builder
             .execute_with_initial_history_lock(txn, initial_history_lock, Some(&source_table))
-            .await?;
+            .await
+        {
+            Ok(new_ds) => new_ds,
+            Err(error) => {
+                // A publish may still be running after a timeout, and a commit
+                // with unknown status may have landed the manifest. Keep the
+                // copies in both cases.
+                if !matches!(error.find_root(), Error::Timeout { .. })
+                    && !error.is_commit_status_unknown()
+                    && let Some(lock) = &cleanup_guard
+                    && let Err(cleanup) = lock.discard_unpublished_copies(&copy_targets).await
+                {
+                    tracing::warn!(%cleanup, "Failed to remove copied files after a failed deep clone");
+                }
+                return Err(error);
+            }
+        };
         if let Some(guard) = resume_guard
             && let Err(error) = guard.finish_clone_resume().await
         {

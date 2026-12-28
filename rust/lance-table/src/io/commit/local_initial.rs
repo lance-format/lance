@@ -285,6 +285,40 @@ impl InitialHistoryLock {
         .await
     }
 
+    /// Remove the copies this clone made when no manifest has been attached.
+    ///
+    /// The initial history lock is the ownership check for those names: only a
+    /// native local target holds it, so no other clone can publish while the
+    /// files are removed. Resume clones keep their copies for the retry.
+    pub async fn discard_unpublished_copies(&self, files: &[ObjectPath]) -> Result<()> {
+        if self.clone_snapshot.is_some() {
+            return Ok(());
+        }
+        let paths = files
+            .iter()
+            .map(lance_io::local::path_to_filesystem)
+            .collect::<Result<Vec<_>>>()?;
+        self.with_blocking(move |lock| {
+            if has_attached_manifest(&lock.directory)? {
+                return Ok(());
+            }
+            let mut first_error = None;
+            for path in &paths {
+                if let Err(error) = fs::remove_file(path)
+                    && error.kind() != io::ErrorKind::NotFound
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Clear retained receipts after the clone has published successfully.
     pub async fn finish_clone_resume(&self) -> Result<()> {
         if self.clone_snapshot.is_none() {
@@ -713,6 +747,79 @@ mod tests {
                 .join(CLONE_RESUME_DIR)
                 .exists()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_unpublished_copies_keeps_published_and_resume_files() {
+        use super::super::RenameCommitHandler;
+
+        let root = TempStrDir::default();
+        let target_uri = format!("{}/target", root.as_str());
+        let (store, base) = Storage::from_uri(&target_uri).await.unwrap();
+        let (source, source_base) = Storage::from_uri(&format!("{}/source", root.as_str()))
+            .await
+            .unwrap();
+        let from = source_base.join("file");
+        let to = base.clone().join("data").join("file");
+        let local_file = Path::new(&target_uri).join("data/file");
+        source.put(&from, b"original").await.unwrap();
+
+        let lock = InitialHistoryLock::for_deep_clone_with_resume(
+            &RenameCommitHandler,
+            &store,
+            &base,
+            &target_uri,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        InitialHistoryLock::copy_file(Some(&lock), &source, &from, &store, &to)
+            .await
+            .unwrap();
+        assert!(local_file.exists());
+
+        let manifest = lock.directory.join("1.manifest");
+        fs::write(&manifest, b"manifest").unwrap();
+        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+            .await
+            .unwrap();
+        assert!(local_file.exists(), "a visible manifest owns the copies");
+
+        fs::remove_file(&manifest).unwrap();
+        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+            .await
+            .unwrap();
+        assert!(
+            !local_file.exists(),
+            "an unpublished clone reclaims its copies"
+        );
+        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+            .await
+            .unwrap();
+        // The publication lock is exclusive: release it before a resume clone
+        // acquires the same lock file.
+        drop(lock);
+
+        let resumed = InitialHistoryLock::for_deep_clone_with_resume(
+            &RenameCommitHandler,
+            &store,
+            &base,
+            &target_uri,
+            Some("snapshot-1".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        InitialHistoryLock::copy_file(Some(&resumed), &source, &from, &store, &to)
+            .await
+            .unwrap();
+        resumed
+            .discard_unpublished_copies(std::slice::from_ref(&to))
+            .await
+            .unwrap();
+        assert!(local_file.exists(), "resume receipts vouch for the copies");
     }
 
     #[test]
