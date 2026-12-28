@@ -18,8 +18,8 @@ use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
 use super::bounds::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
-    score_sum_upper_bound_factor,
+    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
+    score_sum_upper_bound, score_sum_upper_bound_factor,
 };
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
@@ -529,7 +529,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 let essential_term = posting.term_index();
                 let essential_weight = posting.query_weight;
-                let sole_query_clause = non_essential.is_empty();
+                // With three or more optionals the scalar loop tests the same
+                // suffix against many essential hits. Invert that test once
+                // per floor, including changes of tie mode at the same score.
+                let score_limit = |floor: f32, mode: CompetitiveFloorMode| {
+                    let cutoff = match mode {
+                        CompetitiveFloorMode::Exclusive => floor,
+                        CompetitiveFloorMode::Inclusive => floor.next_down(),
+                    };
+                    if floor.is_finite() && cutoff > 0.0 {
+                        exclusive_partial_score_limit(
+                            total_non_essential_bound,
+                            cutoff,
+                            total_sum_upper_bound_factor,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let mut limit = score_limit(self.threshold, self.floor_mode);
                 let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
 
                 macro_rules! consider_candidate {
@@ -553,27 +571,28 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     )
                             }
                         };
-                        if !(self.threshold > 0.0
-                            && score_sum_cannot_compete(
+                        let skip = match limit {
+                            Some(max_rejected) => score <= max_rejected,
+                            None => cannot_compete(
                                 score,
                                 total_non_essential_bound,
                                 self.threshold,
                                 total_sum_upper_bound_factor,
                                 self.floor_mode,
-                            ))
-                        {
+                            ),
+                        };
+                        if !skip {
                             if let Some(document_key) =
                                 self.documents.document_key_for_doc_id(doc as u32)
                             {
                                 let mut total = score;
-                                if !sole_query_clause {
-                                    scores_by_query_rank.fill(0.0);
-                                    scores_by_query_rank[essential_query_rank] = score;
-                                }
+                                scores_by_query_rank.fill(0.0);
+                                scores_by_query_rank[essential_query_rank] = score;
                                 let mut rejected = false;
                                 for i in (0..non_essential.len()).rev() {
-                                    if self.threshold > 0.0
-                                        && score_sum_cannot_compete(
+                                    // The entry test already covers the full prefix.
+                                    if i + 1 < non_essential.len()
+                                        && cannot_compete(
                                             total,
                                             non_essential[i].prefix_bound,
                                             self.threshold,
@@ -614,14 +633,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 // Apply the caller's floor mode only after the
                                 // canonical query-order score is available.
                                 if !rejected {
-                                    let canonical_score = if sole_query_clause {
-                                        score
-                                    } else {
-                                        scores_by_query_rank
-                                            .iter()
-                                            .copied()
-                                            .fold(0.0_f32, |sum, contribution| sum + contribution)
-                                    };
+                                    let canonical_score = scores_by_query_rank
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, |sum, contribution| sum + contribution);
                                     if self.threshold <= 0.0
                                         || self
                                             .floor_mode
@@ -648,6 +663,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                         )? && let Some(kth) = candidates.kth_score_if_full()
                                         {
                                             self.update_threshold(kth, params.wand_factor);
+                                            limit = score_limit(self.threshold, self.floor_mode);
                                         }
                                     }
                                 }
@@ -1089,11 +1105,9 @@ pub(super) struct MaxScoreSoaScratch {
     ess_scores: Vec<f32>,
     ess_freqs: Vec<u32>,
     raw_scores: Vec<f32>,
-    opt_scores: Vec<f32>,
     opt_freqs: Vec<u32>,
-    opt_s: [Vec<f32>; 2],
-    opt_f: [Vec<u32>; 2],
-    partial: Vec<f32>,
+    // Only the first of two probes needs to survive until collection.
+    first_hits: Vec<(u32, f32)>,
     scores_by_query_rank: SmallVec<[f32; 16]>,
 }
 
@@ -1103,12 +1117,9 @@ impl MaxScoreSoaScratch {
             + (self.ess_scores.capacity()
                 + self.ess_freqs.capacity()
                 + self.raw_scores.capacity()
-                + self.opt_scores.capacity()
-                + self.opt_freqs.capacity()
-                + self.partial.capacity()
-                + self.opt_s.iter().map(Vec::capacity).sum::<usize>()
-                + self.opt_f.iter().map(Vec::capacity).sum::<usize>())
+                + self.opt_freqs.capacity())
                 * size_of::<u32>()
+            + self.first_hits.capacity() * size_of::<(u32, f32)>()
             + if self.scores_by_query_rank.spilled() {
                 self.scores_by_query_rank.capacity() * size_of::<f32>()
             } else {
@@ -1125,17 +1136,8 @@ impl MaxScoreSoaScratch {
             ess_scores: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             ess_freqs: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             raw_scores: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            opt_scores: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            opt_freqs: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            opt_s: [
-                Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-                Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            ],
-            opt_f: [
-                Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-                Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            ],
-            partial: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
+            opt_freqs: vec![0; MAX_POSTING_BLOCK_SIZE],
+            first_hits: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             scores_by_query_rank: SmallVec::from_elem(0.0, num_query_terms),
         }
     }
@@ -1487,8 +1489,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         scratch.docs.clear();
         scratch.ess_scores.clear();
         scratch.ess_freqs.clear();
-        scratch.opt_scores.clear();
-        scratch.opt_freqs.clear();
         bulk_bm25_tf(
             essential_weight,
             hits,
@@ -1520,260 +1520,120 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return Ok(());
         }
 
-        let mut opt_term = 0u32;
-        let mut opt_rank = 0usize;
-
-        if non_essential.len() == 1 {
-            let optional = &mut non_essential[0];
-            opt_term = optional.posting.term_index();
-            opt_rank = optional.query_rank;
-            let require_best = essential_window_bound.is_finite()
+        // Probe in descending bound order. Only compact when doing so
+        // saves work on a later probe. Keep the first contribution separate
+        // from the essential score for the final query-order f32 sum.
+        let documents = self.documents;
+        let score_optional = |scorer: &S, posting: &PostingIterator, freq: u32, doc: u32| {
+            bm25_tf_from_caches(posting.query_weight, freq, doc, norm_k_ref)
+                .unwrap_or_else(|| posting.score(scorer, freq, documents.scoring_num_tokens(doc)))
+        };
+        let requires_hit = |remaining: f64| {
+            essential_window_bound.is_finite()
                 && essential_window_bound > 0.0
+                && remaining.is_finite()
                 && cannot_compete(
                     essential_window_bound,
-                    0.0,
+                    remaining,
                     self.threshold,
                     total_sum_upper_bound_factor,
                     self.floor_mode,
-                );
-            let query_weight = optional.posting.query_weight;
-            // With a single optional clause `total_non_essential_bound` is that
-            // clause's own `prefix_bound`, so the entry filter above already
-            // applied this predicate; re-running it here was a no-op pass.
-            scratch.opt_scores.clear();
-            scratch.opt_scores.resize(scratch.docs.len(), 0.0);
-            scratch.opt_freqs.clear();
-            scratch.opt_freqs.resize(scratch.docs.len(), 0);
-            let probe = &mut optional.posting;
-            probe.merge_optional_freqs(&scratch.docs, &mut scratch.opt_freqs);
-            let mut w = 0usize;
-            for r in 0..scratch.docs.len() {
-                let freq = scratch.opt_freqs[r];
-                if freq == 0 && require_best {
+                )
+        };
+        if let [last, first] = non_essential {
+            let remaining = last.prefix_bound;
+            let required = requires_hit(remaining);
+            let freqs = &mut scratch.opt_freqs[..scratch.docs.len()];
+            first.posting.merge_optional_freqs(&scratch.docs, freqs);
+            scratch.first_hits.clear();
+            for (r, &freq) in freqs.iter().enumerate() {
+                if required && freq == 0 {
                     continue;
                 }
+                let doc = scratch.docs[r];
                 let contribution = if freq == 0 {
                     0.0
                 } else {
-                    bm25_tf_from_caches(query_weight, freq, scratch.docs[r] as u32, norm_k_ref)
-                        .unwrap_or_else(|| {
-                            probe.score(
-                                &self.scorer,
-                                freq,
-                                self.documents.scoring_num_tokens(scratch.docs[r] as u32),
-                            )
-                        })
+                    score_optional(&self.scorer, &first.posting, freq, doc as u32)
                 };
-                scratch.docs[w] = scratch.docs[r];
-                scratch.ess_scores[w] = scratch.ess_scores[r];
-                scratch.ess_freqs[w] = scratch.ess_freqs[r];
-                scratch.opt_scores[w] = contribution;
-                scratch.opt_freqs[w] = freq;
-                w += 1;
-            }
-            scratch.docs.truncate(w);
-            scratch.ess_scores.truncate(w);
-            scratch.ess_freqs.truncate(w);
-            scratch.opt_scores.truncate(w);
-            scratch.opt_freqs.truncate(w);
-        } else if non_essential.len() == 2 {
-            let n_live = scratch.docs.len();
-            for slot in 0..2 {
-                scratch.opt_s[slot].clear();
-                scratch.opt_s[slot].resize(n_live, 0.0);
-                scratch.opt_f[slot].clear();
-                scratch.opt_f[slot].resize(n_live, 0);
-            }
-            scratch.partial.clear();
-            scratch.partial.extend_from_slice(&scratch.ess_scores);
-            let opt_term = [
-                non_essential[0].posting.term_index(),
-                non_essential[1].posting.term_index(),
-            ];
-            let opt_rank = [non_essential[0].query_rank, non_essential[1].query_rank];
-            let remaining_without_best = non_essential[0].prefix_bound;
-            let require_best = essential_window_bound.is_finite()
-                && essential_window_bound > 0.0
-                && remaining_without_best.is_finite()
-                && cannot_compete(
-                    essential_window_bound,
-                    remaining_without_best,
+                if cannot_compete(
+                    scratch.ess_scores[r] + contribution,
+                    remaining,
                     self.threshold,
                     total_sum_upper_bound_factor,
                     self.floor_mode,
-                );
-            let apply = [1usize, 0];
-            for (step, &idx) in apply.iter().enumerate() {
-                let required = require_best && step == 0;
-                let query_weight = non_essential[idx].posting.query_weight;
-                // Step 0 probes the second optional, whose `prefix_bound` is
-                // `total_non_essential_bound`; the entry filter already applied
-                // that predicate while `partial` still equalled the essential
-                // score, so re-filtering here would be a no-op pass.
-                if !required && step > 0 {
-                    let prefix_bound = non_essential[idx].prefix_bound;
-                    let mut w = 0usize;
-                    for r in 0..scratch.docs.len() {
-                        if cannot_compete(
-                            scratch.partial[r],
-                            prefix_bound,
-                            self.threshold,
-                            total_sum_upper_bound_factor,
-                            self.floor_mode,
-                        ) {
-                            continue;
-                        }
-                        scratch.docs[w] = scratch.docs[r];
-                        scratch.ess_scores[w] = scratch.ess_scores[r];
-                        scratch.ess_freqs[w] = scratch.ess_freqs[r];
-                        scratch.opt_s[0][w] = scratch.opt_s[0][r];
-                        scratch.opt_s[1][w] = scratch.opt_s[1][r];
-                        scratch.opt_f[0][w] = scratch.opt_f[0][r];
-                        scratch.opt_f[1][w] = scratch.opt_f[1][r];
-                        scratch.partial[w] = scratch.partial[r];
-                        w += 1;
-                    }
-                    scratch.docs.truncate(w);
-                    scratch.ess_scores.truncate(w);
-                    scratch.ess_freqs.truncate(w);
-                    scratch.partial.truncate(w);
-                    scratch.opt_s[0].truncate(w);
-                    scratch.opt_s[1].truncate(w);
-                    scratch.opt_f[0].truncate(w);
-                    scratch.opt_f[1].truncate(w);
-                    if scratch.docs.is_empty() {
-                        return Ok(());
-                    }
-                }
-                let n = scratch.docs.len();
-                scratch.opt_f[idx].clear();
-                scratch.opt_f[idx].resize(n, 0);
-                let probe = &mut non_essential[idx].posting;
-                probe.merge_optional_freqs(&scratch.docs, &mut scratch.opt_f[idx]);
-                let mut w = 0usize;
-                for r in 0..n {
-                    let freq = scratch.opt_f[idx][r];
-                    if freq == 0 && required {
-                        continue;
-                    }
-                    let contribution = if freq == 0 {
-                        0.0
-                    } else {
-                        bm25_tf_from_caches(query_weight, freq, scratch.docs[r] as u32, norm_k_ref)
-                            .unwrap_or_else(|| {
-                                probe.score(
-                                    &self.scorer,
-                                    freq,
-                                    self.documents.scoring_num_tokens(scratch.docs[r] as u32),
-                                )
-                            })
-                    };
-                    scratch.docs[w] = scratch.docs[r];
-                    scratch.ess_scores[w] = scratch.ess_scores[r];
-                    scratch.ess_freqs[w] = scratch.ess_freqs[r];
-                    scratch.opt_s[0][w] = scratch.opt_s[0][r];
-                    scratch.opt_s[1][w] = scratch.opt_s[1][r];
-                    scratch.opt_f[0][w] = scratch.opt_f[0][r];
-                    scratch.opt_f[1][w] = scratch.opt_f[1][r];
-                    scratch.opt_s[idx][w] = contribution;
-                    scratch.opt_f[idx][w] = freq;
-                    scratch.partial[w] = scratch.partial[r] + contribution;
-                    w += 1;
-                }
-                scratch.docs.truncate(w);
-                scratch.ess_scores.truncate(w);
-                scratch.ess_freqs.truncate(w);
-                scratch.partial.truncate(w);
-                scratch.opt_s[0].truncate(w);
-                scratch.opt_s[1].truncate(w);
-                scratch.opt_f[0].truncate(w);
-                scratch.opt_f[1].truncate(w);
-                if scratch.docs.is_empty() {
-                    return Ok(());
-                }
-            }
-            for i in 0..scratch.docs.len() {
-                let mut active = [(essential_query_rank, scratch.ess_scores[i]); 3];
-                let mut active_len = 1usize;
-                for (o, &rank) in opt_rank.iter().enumerate() {
-                    if scratch.opt_f[o][i] > 0 {
-                        active[active_len] = (rank, scratch.opt_s[o][i]);
-                        active_len += 1;
-                    }
-                }
-                let canonical = canonical_small_score_sum(&mut active[..active_len]);
-                if (self.threshold > 0.0
-                    && !self.floor_mode.accepts_score(canonical, self.threshold))
-                    || candidates.rejects_score(canonical)
-                {
+                ) {
                     continue;
                 }
-                let Some(document_key) = self
-                    .documents
-                    .document_key_for_doc_id(scratch.docs[i] as u32)
-                else {
-                    continue;
-                };
-                let doc_length = self.documents.scoring_num_tokens(scratch.docs[i] as u32);
-                let mut freqs = SmallVec::<[(u32, u32); 3]>::new();
-                freqs.push((essential_term, scratch.ess_freqs[i]));
-                for (o, &term) in opt_term.iter().enumerate() {
-                    if scratch.opt_f[o][i] > 0 {
-                        freqs.push((term, scratch.opt_f[o][i]));
-                    }
-                }
-                if candidates.insert(
-                    ScoredDoc::new(document_key, canonical),
-                    doc_length,
-                    scratch.docs[i],
-                    freqs.into_iter(),
-                )? && let Some(kth) = candidates.kth_score_if_full()
-                {
-                    self.update_threshold(kth, wand_factor);
-                }
+                let w = scratch.first_hits.len();
+                scratch.docs[w] = doc;
+                scratch.ess_scores[w] = scratch.ess_scores[r];
+                scratch.ess_freqs[w] = scratch.ess_freqs[r];
+                scratch.first_hits.push((freq, contribution));
             }
-            return Ok(());
+            let n = scratch.first_hits.len();
+            if n == 0 {
+                return Ok(());
+            }
+            scratch.docs.truncate(n);
+            scratch.ess_scores.truncate(n);
+            scratch.ess_freqs.truncate(n);
         }
 
-        for i in 0..scratch.docs.len() {
-            let opt_freq = if non_essential.len() == 1 {
-                scratch.opt_freqs.get(i).copied().unwrap_or(0)
+        let require_last = non_essential.len() == 1 && requires_hit(0.0);
+        let freqs = &mut scratch.opt_freqs[..scratch.docs.len()];
+        if let Some(last) = non_essential.first_mut() {
+            last.posting.merge_optional_freqs(&scratch.docs, freqs);
+        }
+        for (i, &doc) in scratch.docs.iter().enumerate() {
+            let last_freq = freqs[i];
+            if require_last && last_freq == 0 {
+                continue;
+            }
+            let essential = (essential_query_rank, scratch.ess_scores[i]);
+            let last = non_essential
+                .first()
+                .filter(|_| last_freq != 0)
+                .map(|last| {
+                    (
+                        last.query_rank,
+                        score_optional(&self.scorer, &last.posting, last_freq, doc as u32),
+                    )
+                });
+            let (first_freq, first) = if let [_, first] = non_essential {
+                let (freq, score) = scratch.first_hits[i];
+                (freq, (freq != 0).then_some((first.query_rank, score)))
             } else {
-                0
+                (0, None)
             };
-            let canonical = if non_essential.is_empty() {
-                scratch.ess_scores[i]
-            } else if opt_freq > 0 {
-                let mut active = [
-                    (essential_query_rank, scratch.ess_scores[i]),
-                    (opt_rank, scratch.opt_scores[i]),
-                ];
-                canonical_small_score_sum(&mut active)
-            } else {
-                0.0_f32 + scratch.ess_scores[i]
+            // Keep the canonical fold, with a fixed number of ranks for each hit pattern.
+            let canonical = match (last, first) {
+                (Some(a), Some(b)) => canonical_small_score_sum(&mut [essential, a, b]),
+                (Some(a), None) | (None, Some(a)) => canonical_small_score_sum(&mut [essential, a]),
+                (None, None) if non_essential.is_empty() => essential.1,
+                (None, None) => 0.0_f32 + essential.1,
             };
             if (self.threshold > 0.0 && !self.floor_mode.accepts_score(canonical, self.threshold))
                 || candidates.rejects_score(canonical)
             {
                 continue;
             }
-            let Some(document_key) = self
-                .documents
-                .document_key_for_doc_id(scratch.docs[i] as u32)
-            else {
+            let Some(document_key) = self.documents.document_key_for_doc_id(doc as u32) else {
                 continue;
             };
-            let doc_length = self.documents.scoring_num_tokens(scratch.docs[i] as u32);
-            let mut freqs = SmallVec::<[(u32, u32); 2]>::new();
-            freqs.push((essential_term, scratch.ess_freqs[i]));
-            if opt_freq > 0 {
-                freqs.push((opt_term, opt_freq));
-            }
+            let doc_length = self.documents.scoring_num_tokens(doc as u32);
+            let optional_freqs = non_essential
+                .iter()
+                .zip([last_freq, first_freq])
+                .filter_map(|(clause, freq)| match freq {
+                    0 => None,
+                    _ => Some((clause.posting.term_index(), freq)),
+                });
             if candidates.insert(
                 ScoredDoc::new(document_key, canonical),
                 doc_length,
-                scratch.docs[i],
-                freqs.into_iter(),
+                doc,
+                std::iter::once((essential_term, scratch.ess_freqs[i])).chain(optional_freqs),
             )? && let Some(kth) = candidates.kth_score_if_full()
             {
                 self.update_threshold(kth, wand_factor);
