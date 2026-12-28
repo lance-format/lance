@@ -36,18 +36,26 @@ use datafusion_substrait::substrait::proto::{
     sort_field::{SortDirection, SortKind},
 };
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::utils::address::RowAddress;
+use lance_core::utils::tempfile::TempStrDir;
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan};
 use lance_datagen::{array, gen_batch};
+use lance_io::stream::RecordBatchStream;
 use lance_table::format::Fragment;
 use prost::Message;
 use rstest::rstest;
 use tempfile::tempdir;
 
-use crate::Dataset;
-use crate::dataset::scanner::{AggregateExpr, SplitOptions};
+use crate::dataset::WriteParams;
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::scanner::{
+    AggregateExpr, AggregateSplitPlan, IndexSplitPolicy, PartialScanOptions, SplitOptions,
+    execute_partial_aggregate_split, scan_partial_state,
+};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, assert_plan_node_equals};
+use crate::{Dataset, Error};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::scalar::FullTextSearchQuery;
@@ -962,6 +970,370 @@ async fn test_aggregate_single_row() {
     assert_eq!(batch.column(3).as_primitive::<Int64Type>().value(0), 42); // MAX
 }
 
+// Dispatch lazily in reverse order, with two workers sharing the session.
+async fn merge_tasks(dataset: &Dataset, plan: AggregateSplitPlan) -> RecordBatch {
+    let plan = Arc::new(plan);
+    let coordinator = plan.clone();
+    let uri = dataset.uri().to_owned();
+    let session = dataset.session();
+    let states = stream::iter((0..plan.splits().len()).rev())
+        .map(move |i| {
+            let task = plan.serialize_partial_aggregate_split(i).unwrap();
+            let builder = DatasetBuilder::from_uri(&uri).with_session(session.clone());
+            async move {
+                let options = PartialScanOptions {
+                    batch_size: Some(i % 2 + 1),
+                    ..Default::default()
+                };
+                execute_partial_aggregate_split(builder, &task, &options).await
+            }
+        })
+        .buffered(2)
+        .try_flatten();
+    let results = coordinator.merge(states).unwrap();
+    let schema = results.schema();
+    arrow::compute::concat_batches(&schema, &results.try_collect::<Vec<_>>().await.unwrap())
+        .unwrap()
+}
+
+async fn merge_packaged_splits(dataset: &Dataset, bytes: &[u8], max_rows: u64) -> RecordBatch {
+    let plan = dataset
+        .plan_partial_aggregate_splits(
+            bytes,
+            None,
+            &SplitOptions {
+                max_rows: Some(max_rows),
+                max_bytes: None,
+            },
+            &IndexSplitPolicy::default(),
+        )
+        .await
+        .unwrap();
+    merge_tasks(dataset, plan).await
+}
+
+#[tokio::test]
+async fn partial_aggregate_task_requires_its_own_plan_and_complete_bytes() {
+    let dir = TempStrDir::default();
+    let dataset = create_numeric_dataset(&dir, 2, 4).await;
+    let bytes = create_aggregate_rel(
+        vec![count_star_measure(0)],
+        vec![],
+        vec![],
+        vec![agg_extension(0, "count")],
+        vec!["n".into()],
+    );
+    let options = SplitOptions::default();
+    let policy = IndexSplitPolicy::default().with_unindexed_max_rows(2);
+    let filter = "x > 0";
+    let plan = dataset
+        .plan_partial_aggregate_splits(&bytes, Some(filter), &options, &policy)
+        .await
+        .unwrap();
+    let mut scan = dataset.scan();
+    scan.filter(filter)
+        .unwrap()
+        .aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
+    let ordinary = scan
+        .plan_aggregate_splits_by_index(&options, &policy)
+        .await
+        .unwrap();
+    assert_eq!(plan.splits(), ordinary.splits());
+    assert_eq!(plan.splits().len(), 4);
+    // Only the filter reads x. With COUNT(*) alone, a byte cap would have no effect.
+    let by_bytes = dataset
+        .plan_partial_aggregate_splits(
+            &bytes,
+            Some(filter),
+            &SplitOptions {
+                max_bytes: Some(1),
+                ..options
+            },
+            &policy,
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_bytes.splits().len(), 8);
+    let error = ordinary.serialize_partial_aggregate_split(0).unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error.to_string().contains("plan_partial_aggregate_splits"),
+        "{error}"
+    );
+    let error = plan
+        .serialize_partial_aggregate_split(usize::MAX)
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("split_index={}", usize::MAX)),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("{} aggregate splits", plan.splits().len())),
+        "{error}"
+    );
+
+    let task = plan.serialize_partial_aggregate_split(0).unwrap();
+    let state = dataset.serialize_partial_state(&plan.splits()[0]).unwrap();
+    let error = scan_partial_state(DatasetBuilder::from_uri(&dir), &task, &["x"], None)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("partial table state"), "{error}");
+    // Include prefixes ending exactly on a protobuf field boundary.
+    for invalid in (0..task.len())
+        .map(|end| &task[..end])
+        .chain([state.as_slice()])
+    {
+        let error = execute_partial_aggregate_split(
+            DatasetBuilder::from_uri(&dir),
+            invalid,
+            &PartialScanOptions::default(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("partial aggregate task"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_aggregate_validates_before_pruning() {
+    let dir = TempStrDir::default();
+    let dataset = create_numeric_dataset(&dir, 2, 4).await;
+    let bytes = create_aggregate_rel(
+        vec![count_star_measure(0)],
+        vec![],
+        vec![],
+        vec![agg_extension(0, "count")],
+        vec!["n".into()],
+    );
+    let options = SplitOptions::default();
+    let policy = IndexSplitPolicy::default();
+    let absent = format!("_rowaddr = {}", u64::from(RowAddress::first_row(99)));
+    let plan = dataset
+        .plan_partial_aggregate_splits(&bytes, Some(&absent), &options, &policy)
+        .await
+        .unwrap();
+    assert!(plan.splits().is_empty());
+    let result = merge_tasks(&dataset, plan).await;
+    assert_eq!(result["n"].as_primitive::<Int64Type>().value(0), 0);
+    for (input, limit, message) in [
+        (&[][..], None, "substrait_aggregate"),
+        (&[0xff][..], None, "cannot decode substrait_aggregate"),
+        (bytes.as_slice(), Some(0), "max_rows=0"),
+    ] {
+        let error = dataset
+            .plan_partial_aggregate_splits(
+                input,
+                Some(&absent),
+                &SplitOptions {
+                    max_rows: limit,
+                    max_bytes: None,
+                },
+                &policy,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    for (filter, message) in [
+        ("_rowoffset < 1 OR true", "_rowoffset"),
+        ("random() > 0 AND false", "random"),
+    ] {
+        let error = dataset
+            .plan_partial_aggregate_splits(&bytes, Some(filter), &options, &policy)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+}
+
+#[rstest]
+#[case::inside_fragment(3)]
+#[case::one_fragment(4)]
+#[case::multiple_fragments(8)]
+#[tokio::test]
+async fn partial_aggregate_tasks_keep_query_and_snapshot(#[case] max_rows: u64) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        (
+            "k",
+            Utf8,
+            [
+                Some("A"),
+                Some("A"),
+                Some("A"),
+                Some("B"),
+                Some("A"),
+                Some("A"),
+                Some("B"),
+                None,
+                Some("A"),
+                Some("A"),
+                None,
+                Some("A")
+            ]
+        ),
+        (
+            "x",
+            Int32,
+            [
+                Some(2),
+                Some(4),
+                Some(2),
+                None,
+                Some(4),
+                Some(12),
+                None,
+                Some(5),
+                None,
+                Some(100),
+                Some(5),
+                Some(200)
+            ]
+        ),
+        (
+            "keep",
+            Boolean,
+            [
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(true),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(true)
+            ]
+        )
+    )
+    .unwrap();
+    let dir = TempStrDir::default();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("id = 9").await.unwrap();
+    let mut kept = simple_agg_measure(1, 2);
+    kept.filter = Some(field_ref(3));
+    let bytes = create_aggregate_rel(
+        vec![
+            count_star_measure(0),
+            simple_agg_measure(0, 2),
+            simple_agg_measure(1, 2),
+            simple_agg_measure(2, 2),
+            simple_agg_measure(3, 2),
+            simple_agg_measure(4, 2),
+            kept,
+        ],
+        vec![field_ref(1)],
+        vec![Grouping {
+            expression_references: vec![0],
+            ..Default::default()
+        }],
+        vec![
+            agg_extension(0, "count"),
+            agg_extension(1, "sum"),
+            agg_extension(2, "avg"),
+            agg_extension(3, "min"),
+            agg_extension(4, "max"),
+        ],
+        ["k", "n", "present", "total", "mean", "lo", "hi", "kept"]
+            .map(str::to_string)
+            .to_vec(),
+    );
+    let filter = "id < 11";
+    let options = SplitOptions {
+        max_rows: Some(max_rows),
+        max_bytes: None,
+    };
+    let policy = IndexSplitPolicy::default();
+    let mut scan = dataset.scan();
+    scan.filter(filter)
+        .unwrap()
+        .aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
+    let full = scan.plan_aggregate_splits(&options).await.unwrap();
+    let plan = dataset
+        .plan_partial_aggregate_splits(&bytes, Some(filter), &options, &policy)
+        .await
+        .unwrap();
+    assert_eq!(plan.splits(), full.splits());
+    assert_eq!(plan.partial_schema(), full.partial_schema());
+    let expected = scan.try_into_batch().await.unwrap();
+    // Serialize only after the caller's handle points to a newer deletion file.
+    dataset.delete("id = 5").await.unwrap();
+    let latest = DatasetBuilder::from_uri(&dir)
+        .with_session(dataset.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(latest.count_rows(None).await.unwrap(), 10);
+    let merged = merge_tasks(&latest, plan).await;
+    let sorted = |batch: &RecordBatch| {
+        let indices = arrow::compute::sort_to_indices(&batch["k"], None, None).unwrap();
+        arrow::compute::take_record_batch(batch, &indices).unwrap()
+    };
+    let merged = sorted(&merged);
+    assert_eq!(merged, sorted(&expected));
+    assert_eq!(
+        merged["k"].as_string::<i32>().iter().collect::<Vec<_>>(),
+        [None, Some("A"), Some("B")]
+    );
+    assert_eq!(merged["n"].as_primitive::<Int64Type>().values(), &[2, 6, 2]);
+    assert_eq!(
+        merged["present"].as_primitive::<Int64Type>().values(),
+        &[2, 5, 0]
+    );
+    assert_eq!(
+        merged["total"]
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(10), Some(24), None]
+    );
+    assert_eq!(
+        merged["mean"]
+            .as_primitive::<Float64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(5.), Some(4.8), None]
+    );
+    assert_eq!(
+        merged["kept"]
+            .as_primitive::<Int64Type>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some(5), Some(20), None]
+    );
+    assert_eq!(latest.count_rows(None).await.unwrap(), 10);
+}
+
 #[rstest]
 #[case::global(false)]
 #[case::grouped(true)]
@@ -983,9 +1355,10 @@ async fn test_distinct_aggregate_splits_from_substrait(
     )
     .unwrap();
     let schema = data.schema();
+    let dir = TempStrDir::default();
     let dataset = Dataset::write(
         RecordBatchIterator::new([Ok(data)], schema),
-        "memory://",
+        dir.as_str(),
         None,
     )
     .await
@@ -1061,6 +1434,7 @@ async fn test_distinct_aggregate_splits_from_substrait(
         .await
         .unwrap();
     assert_eq!(plan.splits().len(), 2);
+    let packaged = merge_packaged_splits(&dataset, &bytes, 4).await;
     let partials = stream::iter(plan.splits().to_vec())
         .then(move |split| {
             let mut worker = dataset.scan();
@@ -1085,6 +1459,7 @@ async fn test_distinct_aggregate_splits_from_substrait(
     };
     let merged = sort(&merged);
     assert_eq!(merged, sort(&expected));
+    assert_eq!(sort(&packaged), merged);
     assert_eq!(merged.num_rows(), if grouped { 2 } else { 1 });
     let last = merged.num_rows() - 1;
     if ordered {
@@ -1151,15 +1526,17 @@ async fn dispersion_aggregate_splits_from_substrait(#[values(false, true)] group
     let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
         .unwrap()
         .encode_to_vec();
+    let dir = TempStrDir::default();
     let ds = Dataset::write(
         RecordBatchIterator::new([Ok(data)], schema),
-        "memory://",
+        dir.as_str(),
         None,
     )
     .await
     .unwrap();
     let mut scan = ds.scan();
-    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    scan.aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
     let unsplit = scan.try_into_batch().await.unwrap();
     let plan = scan
         .plan_aggregate_splits(&SplitOptions {
@@ -1184,7 +1561,9 @@ async fn dispersion_aggregate_splits_from_substrait(#[values(false, true)] group
         .unwrap();
     let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(merged.schema(), unsplit.schema());
-    for batch in [&unsplit, &merged] {
+    let packaged = merge_packaged_splits(&ds, &bytes, 3).await;
+    assert_eq!(packaged.schema(), unsplit.schema());
+    for batch in [&unsplit, &merged, &packaged] {
         assert_eq!(batch.num_rows(), if grouped { 3 } else { 1 });
         for row in 0..batch.num_rows() {
             let (sample, population): (Option<f64>, Option<f64>) = if grouped {
@@ -1276,15 +1655,17 @@ async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped
     let bytes = to_substrait_plan(query.logical_plan().inputs()[0], &ctx.state())
         .unwrap()
         .encode_to_vec();
+    let dir = TempStrDir::default();
     let ds = Dataset::write(
         RecordBatchIterator::new([Ok(data)], schema),
-        "memory://",
+        dir.as_str(),
         None,
     )
     .await
     .unwrap();
     let mut scan = ds.scan();
-    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    scan.aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
     let unsplit = scan.try_into_batch().await.unwrap();
 
     let check = |batch: &RecordBatch| {
@@ -1358,6 +1739,9 @@ async fn pairwise_aggregate_splits_from_substrait(#[values(false, true)] grouped
     let merged = arrow::compute::concat_batches(&batches[0].schema(), &batches).unwrap();
     assert_eq!(merged.schema(), unsplit.schema());
     check(&merged);
+    let packaged = merge_packaged_splits(&ds, &bytes, 4).await;
+    assert_eq!(packaged.schema(), unsplit.schema());
+    check(&packaged);
 }
 
 #[tokio::test]
@@ -1370,9 +1754,10 @@ async fn ordered_collections_from_substrait() {
     )
     .unwrap();
     let schema = batch.schema();
+    let dir = TempStrDir::default();
     let dataset = Dataset::write(
         RecordBatchIterator::new([Ok(batch)], schema),
-        "memory://",
+        dir.as_str(),
         None,
     )
     .await
@@ -1405,7 +1790,8 @@ async fn ordered_collections_from_substrait() {
         vec!["tags".into(), "joined".into()],
     );
     let mut scan = dataset.scan();
-    scan.aggregate(AggregateExpr::substrait(bytes)).unwrap();
+    scan.aggregate(AggregateExpr::substrait(bytes.as_slice()))
+        .unwrap();
     let plan = scan
         .plan_aggregate_splits(&SplitOptions {
             max_rows: Some(2),
@@ -1424,6 +1810,7 @@ async fn ordered_collections_from_substrait() {
     let merged = result.try_next().await.unwrap().unwrap();
     assert!(result.try_next().await.unwrap().is_none());
     assert_eq!(merged, scan.try_into_batch().await.unwrap());
+    assert_eq!(merge_packaged_splits(&dataset, &bytes, 2).await, merged);
     assert_eq!(
         merged["tags"]
             .as_list::<i32>()

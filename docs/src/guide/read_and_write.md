@@ -1115,6 +1115,63 @@ If pruning leaves no splits, merge an empty stream. A global `COUNT`
 returns zero, other global aggregates return NULL, and a grouped query
 returns no rows.
 
+#### Run Rust aggregate workers without reading the manifest
+
+A [partial table state](#scan-splits-from-a-partial-table-state) can also
+supply the input to an aggregate. Use this when opening the full manifest
+on every worker is expensive. The coordinator can still prune fragments
+and size splits by index coverage. Workers evaluate the SQL filter on data
+rows. Use the full snapshot for worker-side scalar index searches, row ID
+masks or expressions that need `_rowoffset`.
+
+With the `substrait` feature, pass the serialized aggregate and the SQL
+filter to `Dataset::plan_partial_aggregate_splits`. The plan pins the
+snapshot and retains the query. Serialize one task as each worker is
+scheduled. Each task includes its own copy of the query, the fragment
+slices and the part of the manifest they need.
+
+```rust
+use std::sync::Arc;
+use futures::{stream, StreamExt, TryStreamExt};
+use lance::dataset::builder::DatasetBuilder;
+use lance::dataset::scanner::{
+    IndexSplitPolicy, PartialScanOptions, SplitOptions, execute_partial_aggregate_split,
+};
+
+let plan = Arc::new(ds.plan_partial_aggregate_splits(
+    &aggregate_bytes, Some("price > 0"), &SplitOptions::default(), &IndexSplitPolicy::default(),
+).await?);
+
+// Run workers locally. In a distributed engine, send only the task bytes
+// and supply the table URI, credentials and read options on each worker.
+let coordinator = plan.clone();
+let uri = ds.uri().to_owned();
+let partials = stream::iter(0..plan.splits().len())
+    .then(move |i| {
+        let task = plan.serialize_partial_aggregate_split(i);
+        let builder = DatasetBuilder::from_uri(&uri);
+        async move {
+            execute_partial_aggregate_split(builder, &task?, &PartialScanOptions::default()).await
+        }
+    })
+    .try_flatten();
+let mut results = coordinator.merge(partials)?;
+while let Some(batch) = results.try_next().await? {
+    compute_on_batch(batch);
+}
+```
+
+If your engine already distributes the query, use
+`Scanner::plan_aggregate_splits` and call `ds.serialize_partial_state(split)`
+on the same snapshot for each split. On the worker, pass the state, the
+same `AggregateExpr` and the same SQL filter to
+`execute_aggregate_split_from_partial_state`. This also works without the
+`substrait` feature for native Rust expressions.
+
+Both aggregate workers return intermediate states. Use `merge` even for
+one split, and run the same Lance build on every process. Use
+`scan_partial_state` only when the worker should return rows.
+
 ### Aggregate scan splits in Python
 
 Pass the same serialized Substrait aggregate plan to each scanner. For

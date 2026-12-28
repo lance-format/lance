@@ -257,6 +257,34 @@ impl TableBuilder {
         Ok(self)
     }
 
+    /// Open a worker's serialized snapshot, replacing any previously selected
+    /// tag, branch or version. A tag would otherwise trigger a manifest read.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_table::io::commit::ManifestNamingScheme;
+    /// # use lance_table_runtime::TableBuilder;
+    /// # async fn worker(uri: &str, manifest: &[u8], naming: ManifestNamingScheme) -> Result<()> {
+    /// let table = TableBuilder::from_uri(uri)
+    ///     .with_pinned_serialized_manifest(manifest, naming)?
+    ///     .load().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub fn with_pinned_serialized_manifest(
+        self,
+        manifest: &[u8],
+        naming_scheme: ManifestNamingScheme,
+    ) -> Result<Self> {
+        let mut builder = self.with_serialized_manifest_naming_scheme(manifest, naming_scheme)?;
+        builder.version = builder
+            .manifest
+            .as_ref()
+            .map(|manifest| Ref::from((manifest.branch.as_deref(), Some(manifest.version))));
+        Ok(builder)
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
@@ -1239,6 +1267,17 @@ mod tests {
             HashMap::new(),
         );
         let naming = ManifestNamingScheme::V2;
+        let encoded = lance_table::format::pb::Manifest::from(&first).encode_to_vec();
+        let pinned = builder
+            .clone()
+            .with_tag("missing")
+            .with_pinned_serialized_manifest(&encoded, naming)
+            .unwrap()
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(pinned.manifest.version, first.version);
+        assert_eq!(pinned.manifest.fragments, first.fragments);
         write_manifest_file_to_path(
             &store,
             &mut first,

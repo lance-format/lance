@@ -15,8 +15,11 @@ use prost::Message;
 use roaring::RoaringBitmap;
 
 use super::{
-    DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice, MaterializationStyle,
+    AggregateExpr, DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice,
+    MaterializationStyle, Scanner,
 };
+#[cfg(feature = "substrait")]
+use super::{AggregateSplitPlan, IndexSplitPolicy, SplitOptions};
 use crate::dataset::builder::DatasetBuilder;
 use crate::io::exec::Planner;
 use crate::{Dataset, Error, Result};
@@ -45,7 +48,8 @@ impl LateMaterialization {
     }
 }
 
-/// Worker-local settings for [`scan_partial_state_with_options`]. Unset fields
+/// Worker-local settings for [`scan_partial_state_with_options`] and
+/// [`execute_aggregate_split_from_partial_state`]. Unset fields
 /// keep the scanner defaults. These settings are never serialized.
 ///
 /// ```
@@ -86,6 +90,160 @@ struct PartialState {
     /// Encoded last, so any truncation fails decoding or the version check.
     #[prost(string, tag = "4")]
     lance_version: String,
+}
+
+#[cfg(feature = "substrait")]
+pub(super) struct PartialAggregateContext {
+    dataset: Arc<Dataset>,
+    substrait_aggregate: bytes::Bytes,
+    filter: Option<String>,
+}
+
+// Keep the serialized query and SQL literals out of the plan's debug output.
+#[cfg(feature = "substrait")]
+impl std::fmt::Debug for PartialAggregateContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PartialAggregateContext")
+            .finish_non_exhaustive()
+    }
+}
+
+// Use different tags from PartialState so a row scan cannot silently ignore
+// the query. The required state comes last to detect truncated tasks.
+#[cfg(feature = "substrait")]
+#[derive(prost::Message)]
+#[prost(skip_debug)]
+struct PartialAggregateTask {
+    #[prost(string, optional, tag = "10")]
+    filter: Option<String>,
+    #[prost(bytes = "bytes", tag = "11")]
+    substrait_aggregate: bytes::Bytes,
+    #[prost(bytes, tag = "12")]
+    partial_state: Vec<u8>,
+}
+
+#[cfg(feature = "substrait")]
+impl Dataset {
+    /// Experimental: plan aggregate splits whose workers need no manifest read.
+    /// The plan retains this snapshot, the original [Substrait aggregate](AggregateExpr::substrait)
+    /// and the SQL filter for [serialization](AggregateSplitPlan::serialize_partial_aggregate_split).
+    /// As in [`Scanner::plan_aggregate_splits_by_index`], index coverage can
+    /// affect split boundaries. Workers apply the filter to the data directly.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::{IndexSplitPolicy, SplitOptions};
+    /// # async fn example(dataset: &Dataset, aggregate: &[u8]) -> Result<()> {
+    /// let plan = dataset.plan_partial_aggregate_splits(
+    ///     aggregate, Some("price > 0"), &SplitOptions::default(), &IndexSplitPolicy::default(),
+    /// ).await?;
+    /// for i in 0..plan.splits().len() {
+    ///     let task = plan.serialize_partial_aggregate_split(i)?;
+    ///     // Send this task to a worker.
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn plan_partial_aggregate_splits(
+        &self,
+        substrait_aggregate: &[u8],
+        filter: Option<&str>,
+        options: &SplitOptions,
+        policy: &IndexSplitPolicy,
+    ) -> Result<AggregateSplitPlan> {
+        self.ensure_published()?;
+        if substrait_aggregate.is_empty() {
+            return Err(Error::invalid_input(
+                "substrait_aggregate must not be empty",
+            ));
+        }
+        let mut scanner = self.scan();
+        configure_partial_query(
+            &mut scanner,
+            filter,
+            Some(AggregateExpr::substrait(substrait_aggregate)),
+        )?;
+        let mut plan = scanner
+            .plan_aggregate_splits_by_index(options, policy)
+            .await?;
+        plan.partial_state = Some(Box::new(PartialAggregateContext {
+            dataset: scanner.dataset,
+            substrait_aggregate: bytes::Bytes::copy_from_slice(substrait_aggregate),
+            filter: filter.map(str::to_owned),
+        }));
+        Ok(plan)
+    }
+}
+
+#[cfg(feature = "substrait")]
+impl AggregateSplitPlan {
+    /// Encode one zero-based split for [`execute_partial_aggregate_split`].
+    /// The opaque task is only valid for the same table and Lance build.
+    /// See [`Dataset::plan_partial_aggregate_splits`] for an example.
+    pub fn serialize_partial_aggregate_split(&self, split_index: usize) -> Result<Vec<u8>> {
+        let context = self.partial_state.as_ref().ok_or_else(|| {
+            Error::not_supported(
+                "serializing aggregate tasks requires Dataset::plan_partial_aggregate_splits",
+            )
+        })?;
+        let split = self.splits().get(split_index).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "split_index={split_index} is out of bounds for {} aggregate splits",
+                self.splits().len()
+            ))
+        })?;
+        Ok(PartialAggregateTask {
+            filter: context.filter.clone(),
+            substrait_aggregate: context.substrait_aggregate.clone(),
+            partial_state: context.dataset.serialize_partial_state(split)?,
+        }
+        .encode_to_vec())
+    }
+}
+
+/// Experimental: run one [serialized aggregate split](AggregateSplitPlan::serialize_partial_aggregate_split).
+/// Supply the original table URI, storage credentials and worker-local options.
+/// The task supplies the snapshot, slices, SQL filter and aggregate.
+/// Forward every batch to [`AggregateSplitPlan::merge`] exactly once.
+///
+/// ```
+/// # use lance::Result;
+/// # use lance::dataset::builder::DatasetBuilder;
+/// # use lance::dataset::scanner::{PartialScanOptions, execute_partial_aggregate_split};
+/// # async fn example(uri: &str, task: &[u8]) -> Result<()> {
+/// let partials = execute_partial_aggregate_split(
+///     DatasetBuilder::from_uri(uri), task, &PartialScanOptions::default(),
+/// ).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "substrait")]
+pub async fn execute_partial_aggregate_split(
+    builder: DatasetBuilder,
+    task: &[u8],
+    options: &PartialScanOptions,
+) -> Result<DatasetRecordBatchStream> {
+    let task = PartialAggregateTask::decode(task).map_err(|error| {
+        Error::invalid_input(format!(
+            "cannot decode a partial aggregate task of {} bytes: {error}",
+            task.len()
+        ))
+    })?;
+    if task.substrait_aggregate.is_empty() || task.partial_state.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "partial aggregate task requires nonempty substrait_aggregate and partial_state, got {} and {} bytes",
+            task.substrait_aggregate.len(),
+            task.partial_state.len()
+        )));
+    }
+    execute_aggregate_split_from_partial_state(
+        builder,
+        &task.partial_state,
+        AggregateExpr::substrait(task.substrait_aggregate),
+        task.filter.as_deref(),
+        options,
+    )
+    .await
 }
 
 impl Dataset {
@@ -266,6 +424,68 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
     filter: Option<&str>,
     options: &PartialScanOptions,
 ) -> Result<DatasetRecordBatchStream> {
+    let (dataset, slices) = open_partial_state(builder, state).await?;
+    let mut scanner = dataset.scan();
+    scanner.project(columns)?;
+    configure_partial_query(&mut scanner, filter, None)?;
+    options.apply(&mut scanner)?;
+    scanner.with_fragment_slices(&slices).await?;
+    scanner.try_into_stream().await
+}
+
+/// Experimental: compute partial aggregate states without opening the table's
+/// manifest file. Pass the same aggregate and SQL filter used to plan the
+/// splits. The worker derives its input columns from those expressions.
+///
+/// Use [`Dataset::serialize_partial_state`] on the planning snapshot. The
+/// restrictions of [`scan_partial_state`] apply, including the prohibition on
+/// `_rowoffset` in any expression. For a row ID mask or scalar index lookups,
+/// use [`Scanner::execute_aggregate_split`] on the full snapshot instead.
+///
+/// Send all batches to [`super::AggregateSplitPlan::merge`] exactly once.
+/// Workers and coordinator must run the same build.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::builder::DatasetBuilder;
+/// # use lance::dataset::scanner::{AggregateExpr, PartialScanOptions, SplitOptions,
+/// #     execute_aggregate_split_from_partial_state};
+/// # async fn example(dataset: &Dataset) -> Result<()> {
+/// let aggregate = AggregateExpr::builder().avg("price").alias("mean").build();
+/// let mut scan = dataset.scan();
+/// scan.filter("price > 0")?.aggregate(aggregate.clone())?;
+/// let plan = scan.plan_aggregate_splits(&SplitOptions::default()).await?;
+/// for split in plan.splits() {
+///     let state = dataset.serialize_partial_state(split)?;
+///     let partials = execute_aggregate_split_from_partial_state(
+///         DatasetBuilder::from_uri(dataset.uri()), &state, aggregate.clone(),
+///         Some("price > 0"), &PartialScanOptions::default(),
+///     ).await?;
+///     // Forward this stream to the coordinator.
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn execute_aggregate_split_from_partial_state(
+    builder: DatasetBuilder,
+    state: &[u8],
+    aggregate: AggregateExpr,
+    filter: Option<&str>,
+    options: &PartialScanOptions,
+) -> Result<DatasetRecordBatchStream> {
+    let (dataset, slices) = open_partial_state(builder, state).await?;
+    let mut scanner = dataset.scan();
+    scanner.use_scalar_index(false);
+    configure_partial_query(&mut scanner, filter, Some(aggregate))?;
+    options.apply(&mut scanner)?;
+    // Only execute_aggregate_split should install the physical selection.
+    scanner.execute_aggregate_split(&slices).await
+}
+
+async fn open_partial_state(
+    builder: DatasetBuilder,
+    state: &[u8],
+) -> Result<(Dataset, Vec<FragmentSlice>)> {
     let state = PartialState::decode(state).map_err(|error| {
         Error::invalid_input(format!(
             "cannot decode a partial table state of {} bytes: {error}",
@@ -307,12 +527,6 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
         .clone()
         .unwrap_or_default()
         .with_cache_identity(None);
-    // Pin the serialized snapshot. A tag on the builder would load its manifest first.
-    let manifest = pb::Manifest::decode(state.manifest.as_slice())?;
-    let builder = match &manifest.branch {
-        Some(branch) => builder.with_branch(branch, Some(manifest.version)),
-        None => builder.with_version(manifest.version),
-    };
     let naming_scheme = if state.v2_manifest_naming {
         ManifestNamingScheme::V2
     } else {
@@ -320,7 +534,7 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
     };
     let mut dataset = builder
         .with_session(Arc::new(session))
-        .with_serialized_manifest_naming_scheme(&state.manifest, naming_scheme)?
+        .with_pinned_serialized_manifest(&state.manifest, naming_scheme)?
         .load()
         .await?;
     // Only data file metadata uses the caller's cache: its keys name the store
@@ -329,10 +543,25 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
         let cache = cache.for_dataset(&dataset.table_state.uri);
         dataset.table_state.metadata_cache = Arc::new(cache.data_files_only());
     }
-    let mut scanner = dataset.scan();
-    scanner.project(columns)?;
+    Ok((dataset, slices))
+}
+
+fn configure_partial_query(
+    scanner: &mut Scanner,
+    filter: Option<&str>,
+    aggregate: Option<AggregateExpr>,
+) -> Result<()> {
     if let Some(filter) = filter {
         scanner.filter(filter)?;
+    }
+    if let Some(aggregate) = aggregate {
+        // Here the protobuf came from the caller, not a file in the dataset.
+        scanner.aggregate(aggregate).map_err(|error| match error {
+            Error::IO { source, .. } if source.is::<prost::DecodeError>() => {
+                Error::invalid_input(format!("cannot decode substrait_aggregate: {source}"))
+            }
+            other => other,
+        })?;
     }
     // Before constant folding, which can hide the column until planning.
     let filter_has_row_offset = scanner.get_raw_expr_filter()?.is_some_and(|filter| {
@@ -340,31 +569,45 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
             .iter()
             .any(|column| column == ROW_OFFSET)
     });
-    if scanner.projection_plan.must_add_row_offset || filter_has_row_offset {
+    let aggregate_has_row_offset = scanner.aggregate.as_ref().is_some_and(|aggregate| {
+        aggregate
+            .required_columns()
+            .iter()
+            .any(|column| column == ROW_OFFSET)
+    });
+    if scanner.projection_plan.must_add_row_offset
+        || filter_has_row_offset
+        || aggregate_has_row_offset
+    {
         return Err(Error::not_supported(format!(
             "{ROW_OFFSET} is not supported when scanning a partial table state"
         )));
     }
-    if let Some(batch_size) = options.batch_size {
-        scanner.batch_size(batch_size);
+    Ok(())
+}
+
+impl PartialScanOptions {
+    fn apply(&self, scanner: &mut Scanner) -> Result<()> {
+        if let Some(batch_size) = self.batch_size {
+            scanner.batch_size(batch_size);
+        }
+        if let Some(batch_readahead) = self.batch_readahead {
+            scanner.batch_readahead(batch_readahead);
+        }
+        if let Some(fragment_readahead) = self.fragment_readahead {
+            scanner.fragment_readahead(fragment_readahead);
+        }
+        if let Some(io_buffer_size) = self.io_buffer_size {
+            scanner.io_buffer_size(io_buffer_size);
+        }
+        if let Some(late_materialization) = &self.late_materialization {
+            scanner.materialization_style(late_materialization.resolve(scanner.dataset.schema())?);
+        }
+        if let Some(callback) = &self.scan_stats_callback {
+            scanner.scan_stats_callback(callback.clone());
+        }
+        Ok(())
     }
-    if let Some(batch_readahead) = options.batch_readahead {
-        scanner.batch_readahead(batch_readahead);
-    }
-    if let Some(fragment_readahead) = options.fragment_readahead {
-        scanner.fragment_readahead(fragment_readahead);
-    }
-    if let Some(io_buffer_size) = options.io_buffer_size {
-        scanner.io_buffer_size(io_buffer_size);
-    }
-    if let Some(late_materialization) = &options.late_materialization {
-        scanner.materialization_style(late_materialization.resolve(dataset.schema())?);
-    }
-    if let Some(callback) = &options.scan_stats_callback {
-        scanner.scan_stats_callback(callback.clone());
-    }
-    scanner.with_fragment_slices(&slices).await?;
-    scanner.try_into_stream().await
 }
 
 #[cfg(test)]
@@ -373,20 +616,26 @@ mod tests {
 
     use arrow_array::RecordBatch;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
+    use arrow_array::types::{Float64Type, Int32Type, Int64Type};
     use arrow_select::concat::concat_batches;
-    use futures::TryStreamExt;
+    use datafusion::functions_aggregate::sum::sum;
+    use datafusion::logical_expr::{ExprFunctionExt, col, lit};
+    use futures::{StreamExt, TryStreamExt, stream};
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_datafusion::utils::SCALAR_INDEX_EVALUATIONS_METRIC;
     use lance_datagen::{array, gen_batch};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::local::to_local_path;
     use lance_io::storage::StorageParams;
+    use lance_io::stream::RecordBatchStream;
     use lance_io::utils::tracking_store::IOTracker;
     use rstest::rstest;
 
     use super::*;
     use crate::dataset::WriteParams;
+    #[cfg(not(feature = "substrait"))]
+    use crate::dataset::scanner::{AggregateSplitPlan, SplitOptions};
     use crate::index::DatasetIndexExt;
     use crate::session::Session;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
@@ -473,6 +722,78 @@ mod tests {
         }
     }
 
+    async fn merge_workers(
+        plan: &AggregateSplitPlan,
+        workers: Vec<DatasetRecordBatchStream>,
+    ) -> RecordBatch {
+        for worker in &workers {
+            assert_eq!(worker.schema().fields(), plan.partial_schema().fields());
+        }
+        let results = plan.merge(stream::iter(workers).flatten()).unwrap();
+        concat_batches(
+            &results.schema(),
+            &results.try_collect::<Vec<_>>().await.unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::address_row_ids(false)]
+    #[case::stable_row_ids(true)]
+    #[tokio::test]
+    async fn partial_aggregate_matches_full_snapshot(#[case] stable_row_ids: bool) {
+        let (dir, dataset) = fixture(stable_row_ids).await;
+        let aggregate = AggregateExpr::builder()
+            .count_star()
+            .alias("n")
+            .sum("id")
+            .alias("total")
+            .avg("id")
+            .alias("mean")
+            .build();
+        let mut scan = dataset.scan();
+        scan.filter(FILTER)
+            .unwrap()
+            .aggregate(aggregate.clone())
+            .unwrap();
+        let plan = scan
+            .plan_aggregate_splits(&SplitOptions {
+                max_rows: Some(8),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let session = Arc::new(Session::default());
+        let mut workers = Vec::new();
+        let options = PartialScanOptions::default();
+        for split in plan.splits().iter().rev() {
+            let state = dataset.serialize_partial_state(split).unwrap();
+            let run = || {
+                execute_aggregate_split_from_partial_state(
+                    DatasetBuilder::from_uri(&dir).with_session(session.clone()),
+                    &state,
+                    aggregate.clone(),
+                    Some(FILTER),
+                    &options,
+                )
+            };
+            let full = scan.execute_aggregate_split(split).await.unwrap();
+            assert_eq!(
+                merge_workers(&plan, vec![run().await.unwrap()]).await,
+                merge_workers(&plan, vec![full]).await
+            );
+            workers.push(run().await.unwrap());
+        }
+        let merged = merge_workers(&plan, workers).await;
+        assert_eq!(merged, scan.try_into_batch().await.unwrap());
+        assert_eq!(merged["n"].as_primitive::<Int64Type>().value(0), 17);
+        assert_eq!(merged["total"].as_primitive::<Int64Type>().value(0), 267);
+        assert_eq!(
+            merged["mean"].as_primitive::<Float64Type>().value(0),
+            267.0 / 17.0
+        );
+    }
+
     #[rstest]
     #[case::address_row_ids(false)]
     #[case::stable_row_ids(true)]
@@ -544,8 +865,11 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::rows(false)]
+    #[case::aggregate(true)]
     #[tokio::test]
-    async fn filtered_partial_scan_sends_no_manifest_request() {
+    async fn filtered_partial_scan_sends_no_manifest_request(#[case] aggregate: bool) {
         let (_dir, mut dataset) = fixture(false).await;
         let version = dataset.version().version;
         let branch = dataset.create_branch("exp", version, None).await.unwrap();
@@ -557,9 +881,61 @@ mod tests {
                 backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             });
-            assert_eq!(scan_ids(builder, &state, Some(FILTER)).await, expected);
+            if aggregate {
+                let count = AggregateExpr::builder().count_star().alias("n").build();
+                let mut scan = source.scan();
+                scan.filter(FILTER)
+                    .unwrap()
+                    .aggregate(count.clone())
+                    .unwrap();
+                let plan = scan
+                    .plan_aggregate_splits(&SplitOptions::default())
+                    .await
+                    .unwrap();
+                let evaluations = Arc::new(AtomicUsize::new(usize::MAX));
+                let reported = evaluations.clone();
+                let options = PartialScanOptions {
+                    batch_size: Some(2),
+                    scan_stats_callback: Some(Arc::new(move |stats| {
+                        reported.store(
+                            stats
+                                .all_counts
+                                .get(SCALAR_INDEX_EVALUATIONS_METRIC)
+                                .copied()
+                                .unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
+                    })),
+                    ..Default::default()
+                };
+                let worker = execute_aggregate_split_from_partial_state(
+                    builder,
+                    &state,
+                    count,
+                    Some(FILTER),
+                    &options,
+                )
+                .await
+                .unwrap();
+                let result = merge_workers(&plan, vec![worker]).await;
+                assert_eq!(
+                    result["n"].as_primitive::<Int64Type>().value(0),
+                    expected.len() as i64
+                );
+                assert_eq!(evaluations.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(scan_ids(builder, &state, Some(FILTER)).await, expected);
+            }
             let requests = tracker.stats().requests;
-            assert!(!requests.is_empty(), "{}", source.uri());
+            assert!(
+                requests.iter().any(|request| {
+                    request.method != "head"
+                        && request.path.as_ref().contains("data/")
+                        && request.path.as_ref().ends_with(".lance")
+                }),
+                "{}: {requests:?}",
+                source.uri()
+            );
             assert!(
                 requests
                     .iter()
@@ -598,6 +974,20 @@ mod tests {
             .unwrap();
         assert!(dataset.schema().has_dictionary_types());
         let expected = dataset.scan().try_into_batch().await.unwrap();
+        let a_count = dataset
+            .count_rows(Some("label = 'a'".into()))
+            .await
+            .unwrap();
+        let count = AggregateExpr::builder().count_star().alias("n").build();
+        let plan = dataset
+            .scan()
+            .filter("label = 'a'")
+            .unwrap()
+            .aggregate(count.clone())
+            .unwrap()
+            .plan_aggregate_splits(&SplitOptions::default())
+            .await
+            .unwrap();
         let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
         std::fs::remove_file(to_local_path(&dataset.manifest_location().path)).unwrap();
 
@@ -613,6 +1003,20 @@ mod tests {
         assert_eq!(
             concat_batches(&expected.schema(), &batches).unwrap(),
             expected
+        );
+        let worker = execute_aggregate_split_from_partial_state(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            count,
+            Some("label = 'a'"),
+            &PartialScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        let merged = merge_workers(&plan, vec![worker]).await;
+        assert_eq!(
+            merged["n"].as_primitive::<Int64Type>().value(0),
+            a_count as i64
         );
     }
 
@@ -735,6 +1139,170 @@ mod tests {
                 expected,
                 "{filter:?}"
             );
+        }
+    }
+
+    #[rstest]
+    #[case::empty(&[], 0)]
+    #[case::end(&[(10, 0)], 0)]
+    #[case::deleted(&[(2, 1)], 0)]
+    #[case::overlap(&[(3, 4), (0, 5), (3, 4), (9, 1)], 7)]
+    #[tokio::test]
+    async fn partial_count_uses_only_selected_rows(
+        #[case] ranges: &[(u64, u64)],
+        #[case] expected: i64,
+    ) {
+        let (dir, dataset) = fixture(false).await;
+        let slices = ranges
+            .iter()
+            .map(|&(row_offset, row_count)| FragmentSlice {
+                fragment_id: 1,
+                row_offset,
+                row_count,
+            })
+            .collect::<Vec<_>>();
+        let state = dataset.serialize_partial_state(&slices).unwrap();
+        // An output alias is not a reference to the full snapshot's row offset.
+        let aggregate = AggregateExpr::builder()
+            .count_star()
+            .alias(ROW_OFFSET)
+            .build();
+        let plan = dataset
+            .scan()
+            .aggregate(aggregate.clone())
+            .unwrap()
+            .plan_aggregate_splits(&SplitOptions::default())
+            .await
+            .unwrap();
+        let worker = execute_aggregate_split_from_partial_state(
+            DatasetBuilder::from_uri(&dir),
+            &state,
+            aggregate,
+            None,
+            &PartialScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        let merged = merge_workers(&plan, vec![worker]).await;
+        assert_eq!(
+            merged[ROW_OFFSET].as_primitive::<Int64Type>().value(0),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_aggregate_row_identifiers_stay_within_the_split() {
+        let (dir, dataset) = fixture(true).await;
+        let split = &slices(&dataset)[2..3];
+        let state = dataset.serialize_partial_state(split).unwrap();
+        let address = u64::from(RowAddress::first_row(1));
+        for filter in [
+            "_rowid IN (1, 10, 12, 13, 16)".to_string(),
+            format!(
+                "_rowaddr IN (1, {address}, {}, {}, {})",
+                address + 2,
+                address + 3,
+                address + 6
+            ),
+        ] {
+            let aggregate = AggregateExpr::builder().sum("id").alias("total").build();
+            let mut scan = dataset.scan();
+            scan.filter(&filter)
+                .unwrap()
+                .aggregate(aggregate.clone())
+                .unwrap();
+            let plan = scan
+                .plan_aggregate_splits(&SplitOptions::default())
+                .await
+                .unwrap();
+            let worker = execute_aggregate_split_from_partial_state(
+                DatasetBuilder::from_uri(&dir),
+                &state,
+                aggregate,
+                Some(&filter),
+                &PartialScanOptions::default(),
+            )
+            .await
+            .unwrap();
+            let full = scan.execute_aggregate_split(split).await.unwrap();
+            let merged = merge_workers(&plan, vec![worker]).await;
+            assert_eq!(merged, merge_workers(&plan, vec![full]).await);
+            assert_eq!(merged["total"].as_primitive::<Int64Type>().value(0), 23);
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_aggregate_reports_missing_data_file() {
+        let (dir, dataset) = fixture(false).await;
+        let state = dataset
+            .serialize_partial_state(&slices(&dataset)[..1])
+            .unwrap();
+        let file = &dataset.fragments()[0].files[0].path;
+        std::fs::remove_file(to_local_path(&dataset.data_dir().child(file.as_str()))).unwrap();
+        let read = async {
+            let worker = execute_aggregate_split_from_partial_state(
+                DatasetBuilder::from_uri(&dir),
+                &state,
+                AggregateExpr::builder().sum("id").build(),
+                None,
+                &PartialScanOptions::default(),
+            )
+            .await?;
+            worker.try_collect::<Vec<_>>().await
+        };
+        let error = read.await.unwrap_err();
+        // DataFusion can share the read error across consumers, exposing it
+        // as an external error instead of unwrapping the storage error.
+        assert!(
+            error.is_not_found()
+                || matches!(&error, Error::External { source } if source.to_string().contains("Not found:")),
+            "{error}"
+        );
+        assert!(error.to_string().contains(file), "{error}");
+    }
+
+    #[tokio::test]
+    async fn partial_aggregate_rejects_row_offset_references() {
+        let (dir, dataset) = fixture(false).await;
+        let state = dataset
+            .serialize_partial_state(&slices(&dataset)[2..3])
+            .unwrap();
+        let filtered = sum(col("id"))
+            .filter(col(ROW_OFFSET).gt(lit(1_u64)))
+            .build()
+            .unwrap();
+        let ordered = sum(col("id"))
+            .order_by(vec![col(ROW_OFFSET).sort(true, true)])
+            .build()
+            .unwrap();
+        for (aggregate, filter) in [
+            (
+                AggregateExpr::builder().count_star().build(),
+                Some("_rowoffset < 1 OR true"),
+            ),
+            (
+                AggregateExpr::builder()
+                    .group_by(ROW_OFFSET)
+                    .count_star()
+                    .build(),
+                None,
+            ),
+            (AggregateExpr::builder().sum(ROW_OFFSET).build(), None),
+            (AggregateExpr::datafusion(vec![], vec![filtered]), None),
+            (AggregateExpr::datafusion(vec![], vec![ordered]), None),
+        ] {
+            let error = execute_aggregate_split_from_partial_state(
+                DatasetBuilder::from_uri(&dir),
+                &state,
+                aggregate,
+                filter,
+                &PartialScanOptions::default(),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+            assert!(error.to_string().contains(ROW_OFFSET), "{error}");
         }
     }
 
