@@ -385,6 +385,65 @@ async fn test_fenced_writer_stops_appending_to_the_wal(#[case] enable_memtable: 
     assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
 }
 
+/// A writer that dies with one WAL PUT landed and the next entry's PUT in
+/// flight leaves exactly the acknowledged rows to replay; the put behind the
+/// landed one is never acknowledged.
+#[tokio::test]
+async fn test_replay_after_a_crash_between_pipelined_puts() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let base_uri = "memory:///";
+    let schema = create_test_schema();
+    let shard_id = Uuid::new_v4();
+    let config = memtable_config_with_pk(shard_id);
+    let writer = Arc::new(
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri,
+            config.clone(),
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap(),
+    );
+    let put = |start: i32| {
+        let writer = writer.clone();
+        let batch = create_test_batch(&schema, start, 2);
+        tokio::spawn(async move { writer.put(vec![batch]).await })
+    };
+
+    let (first_entered, release_first) =
+        controls.hold_next_put(writer.wal_flusher.wal_entry_path(1));
+    let first = put(0);
+    tokio::time::timeout(Duration::from_secs(5), first_entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let (second_entered, release_second) =
+        controls.hold_next_put(writer.wal_flusher.wal_entry_path(2));
+    let second = put(10);
+    release_first.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    // The crash point: entry 1 landed, entry 2 encoded with its PUT in flight.
+    tokio::time::timeout(Duration::from_secs(5), second_entered)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let successor = ShardWriter::open(store, base_path, base_uri, config, schema.clone(), vec![])
+        .await
+        .unwrap();
+    let stats = successor.memtable_stats().await.unwrap();
+    assert_eq!((stats.row_count, stats.batch_count), (2, 1));
+
+    release_second.send(()).unwrap();
+    let error = second.await.unwrap().unwrap_err();
+    assert_eq!(error.fence_reason(), Some(FenceReason::PeerClaimedEpoch));
+    assert_eq!(successor.memtable_stats().await.unwrap().row_count, 2);
+    successor.close().await.unwrap();
+}
+
 /// A doomed open must fail on local validation *before* it claims the epoch,
 /// so it cannot fence the healthy writer already serving the shard. The
 /// index-config check used to run *after* `claim_epoch` (and, for a successor,

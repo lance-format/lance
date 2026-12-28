@@ -4,10 +4,13 @@
 //! Shard writer close-stage composition.
 
 use super::super::*;
+use crate::dataset::mem_wal::test_util::failing_memory_store;
+use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::write::tasks::MessageHandler;
 use crate::dataset::mem_wal::write::test_support::{
-    create_local_store, create_test_batch, create_test_schema,
+    create_local_store, create_test_batch, create_test_schema, memtable_config_with_pk,
 };
+use arrow_array::types::Int32Type;
 
 #[test]
 fn test_merge_close_stage_preserves_first_error() {
@@ -169,5 +172,100 @@ async fn test_coalesced_wal_trigger_appends_through_the_active_memtable() {
     handler.handle(trigger).await.unwrap();
     let active_end = state.read().await.memtable.batch_store().global_end();
     assert_eq!(active_end, 2);
+    // The active store's PUT can still be in flight when the trigger returns.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while writer.wal_flusher.durable() < active_end {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the trigger must append both generations");
     assert_eq!(writer.wal_flusher.durable(), active_end);
+}
+
+/// Ids of the batches in the WAL entries that have landed, in position order.
+async fn landed_ids(tailer: &WalTailer) -> Vec<i32> {
+    let mut ids = Vec::new();
+    let mut position = 1;
+    while let Some(entry) = tailer.read_entry(position).await.unwrap() {
+        for batch in &entry.batches {
+            ids.extend(batch.column(0).as_primitive::<Int32Type>().values());
+        }
+        position += 1;
+    }
+    ids
+}
+
+/// Concurrent durable writers whose appends encode behind the PUT in flight:
+/// a put is acknowledged only once the entry holding it has landed, and the
+/// WAL holds every batch exactly once, in batch order.
+#[tokio::test]
+async fn test_pipelined_wal_appends_under_concurrent_writers() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let schema = create_test_schema();
+    let shard_id = Uuid::new_v4();
+    let writer = Arc::new(
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            "memory:///",
+            memtable_config_with_pk(shard_id),
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap(),
+    );
+    let tailer = Arc::new(WalTailer::new(store, base_path, "", shard_id));
+    // Hold one PUT so the puts behind it encode while it is in flight.
+    let (entered, release) = controls.hold_next_put(writer.wal_flusher.wal_entry_path(2));
+    let writers: Vec<_> = (0..4)
+        .map(|writer_id| {
+            let (writer, tailer, schema) = (writer.clone(), tailer.clone(), schema.clone());
+            tokio::spawn(async move {
+                for put in 0..8 {
+                    let id = writer_id * 100 + put;
+                    writer
+                        .put(vec![create_test_batch(&schema, id, 1)])
+                        .await
+                        .unwrap();
+                    assert!(
+                        landed_ids(&tailer).await.contains(&id),
+                        "put {id} was acknowledged before its WAL entry landed"
+                    );
+                }
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release.send(()).unwrap();
+    for task in writers {
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let WriterMode::MemTable { state, .. } = &writer.mode else {
+        unreachable!("the test enables memtables");
+    };
+    let batch_store = state.read().await.memtable.batch_store();
+    let batch_order: Vec<i32> = (0..batch_store.len())
+        .map(|position| {
+            batch_store
+                .get(position)
+                .unwrap()
+                .data
+                .column(0)
+                .as_primitive::<Int32Type>()
+                .value(0)
+        })
+        .collect();
+    assert_eq!(batch_order.len(), 32);
+    assert_eq!(landed_ids(&tailer).await, batch_order);
+    Arc::into_inner(writer).unwrap().close().await.unwrap();
 }

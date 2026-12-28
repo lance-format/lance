@@ -105,8 +105,7 @@ pub(super) struct WalFlushHandler {
     /// How often to append in the background. `None` disables the ticker, leaving
     /// the append size-triggered (and freeze/close-triggered) only.
     flush_interval: Option<Duration>,
-    stats: SharedWriteStats,
-    observer: Option<Arc<dyn WalObserver>>,
+    recorder: AppendRecorder,
 }
 
 impl WalFlushHandler {
@@ -118,13 +117,17 @@ impl WalFlushHandler {
         stats: SharedWriteStats,
         observer: Option<Arc<dyn WalObserver>>,
     ) -> Self {
+        let recorder = AppendRecorder {
+            memtable_state: memtable_state.clone(),
+            stats,
+            observer,
+        };
         Self {
             wal_flusher,
             memtable_state,
             wal_only_state,
             flush_interval,
-            stats,
-            observer,
+            recorder,
         }
     }
 }
@@ -175,9 +178,32 @@ impl MessageHandler<TriggerWalFlush> for WalFlushHandler {
                 while let Some((source, end_batch_position, active)) =
                     self.resolve_next_pending().await
                 {
-                    let durable = self.wal_flusher.durable();
-                    let result = self.flush_and_record(source, end_batch_position).await;
-                    let stop = active || result.is_err() || self.wal_flusher.durable() == durable;
+                    let (result, progressed) = match source {
+                        // A store's appends encode behind the PUT in flight.
+                        WalFlushSource::BatchStore { batch_store } => {
+                            let recorder = self.recorder.clone();
+                            match self
+                                .wal_flusher
+                                .flush_ahead(
+                                    &batch_store,
+                                    end_batch_position,
+                                    |landed| async move {
+                                        recorder.record(&landed, landed.wal_io_duration).await;
+                                    },
+                                )
+                                .await
+                            {
+                                Ok(started) => (Ok(empty_flush_result()), started),
+                                Err(error) => (Err(error), false),
+                            }
+                        }
+                        source => {
+                            let durable = self.wal_flusher.durable();
+                            let result = self.flush_and_record(source, end_batch_position).await;
+                            (result, self.wal_flusher.durable() != durable)
+                        }
+                    };
+                    let stop = active || result.is_err() || !progressed;
                     last = Some(result);
                     if stop {
                         break;
@@ -231,8 +257,11 @@ impl WalFlushHandler {
     /// trigger appends through.
     async fn resolve_next_pending(&self) -> Option<(WalFlushSource, usize, bool)> {
         if let Some(state_lock) = self.memtable_state.as_ref() {
+            // Before the state lock: a PUT that lands takes the state lock to
+            // record itself, and `WalFlusher::flush` waits for it holding the
+            // in-flight slot this reads.
+            let appended = self.wal_flusher.appended().await;
             let state = state_lock.read().await;
-            let durable = self.wal_flusher.durable();
             let active = state.memtable.batch_store();
 
             return next_pending_store(
@@ -241,7 +270,7 @@ impl WalFlushHandler {
                     .iter()
                     .map(|frozen| frozen.memtable.batch_store()),
                 Arc::clone(&active),
-                durable,
+                appended,
             )
             .map(|store| {
                 let end = store.len();
@@ -272,29 +301,16 @@ impl WalFlushHandler {
     }
 
     /// Append `source` through `end_batch_position`, then record the appended
-    /// entry's position in the writer state.
+    /// entry.
     async fn flush_and_record(
         &self,
         source: WalFlushSource,
         end_batch_position: usize,
     ) -> Result<WalFlushResult> {
+        let start = Instant::now();
         let result = self.do_flush(source, end_batch_position).await;
-
-        // Propagate the just-appended WAL entry position back into the
-        // writer state so a subsequent MemTable freeze can stamp the
-        // correct `covered_wal_entry_position` into the manifest. Without
-        // this, `replay_after_wal_entry_position` stays at 0 and replay
-        // re-reads already-flushed entries after restart.
-        //
-        // The handler updates state before signalling the completion cell so
-        // any waiter that reads state immediately after the cell fires sees
-        // the new position.
-        if let (Ok(flush_result), Some(state_lock)) = (&result, &self.memtable_state)
-            && let Some(entry) = &flush_result.entry
-        {
-            let mut state = state_lock.write().await;
-            state.last_flushed_wal_entry_position =
-                state.last_flushed_wal_entry_position.max(entry.position);
+        if let Ok(flush_result) = &result {
+            self.recorder.record(flush_result, start.elapsed()).await;
         }
         result
     }
@@ -316,8 +332,6 @@ impl WalFlushHandler {
         source: WalFlushSource,
         end_batch_position: usize,
     ) -> Result<WalFlushResult> {
-        let start = Instant::now();
-
         // Early-out for BatchStore sources where the watermark already
         // covers the requested end position. Detection of "frozen flush"
         // requires the active memtable's batch_store; WAL-only handlers
@@ -338,18 +352,27 @@ impl WalFlushHandler {
         }
 
         // Delegate the actual flush to the WalFlusher.
-        let flush_result = self.wal_flusher.flush(&source, end_batch_position).await?;
+        self.wal_flusher.flush(&source, end_batch_position).await
+    }
+}
 
-        let batches_flushed = flush_result
-            .entry
-            .as_ref()
-            .map(|e| e.num_batches)
-            .unwrap_or(0);
+/// Records appended WAL entries; a pipelined PUT records its own when it lands.
+#[derive(Clone)]
+struct AppendRecorder {
+    memtable_state: Option<Arc<RwLock<WriterState>>>,
+    stats: SharedWriteStats,
+    observer: Option<Arc<dyn WalObserver>>,
+}
 
-        if batches_flushed > 0 {
+impl AppendRecorder {
+    /// Record an appended entry in the stats and the writer state.
+    async fn record(&self, flush_result: &WalFlushResult, elapsed: Duration) {
+        let Some(entry) = &flush_result.entry else {
+            return;
+        };
+        if entry.num_batches > 0 {
             // One reading for both sinks, so the cumulative total and the
             // per-flush observation cannot disagree.
-            let elapsed = start.elapsed();
             self.stats.record_wal_flush(elapsed, flush_result.wal_bytes);
             self.stats.record_wal_io(flush_result.wal_io_duration);
             if let Some(observer) = &self.observer {
@@ -357,7 +380,20 @@ impl WalFlushHandler {
             }
         }
 
-        Ok(flush_result)
+        // Propagate the just-appended WAL entry position back into the
+        // writer state so a subsequent MemTable freeze can stamp the
+        // correct `covered_wal_entry_position` into the manifest. Without
+        // this, `replay_after_wal_entry_position` stays at 0 and replay
+        // re-reads already-flushed entries after restart.
+        //
+        // The handler updates state before signalling the completion cell so
+        // any waiter that reads state immediately after the cell fires sees
+        // the new position.
+        if let Some(state_lock) = &self.memtable_state {
+            let mut state = state_lock.write().await;
+            state.last_flushed_wal_entry_position =
+                state.last_flushed_wal_entry_position.max(entry.position);
+        }
     }
 }
 

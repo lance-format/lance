@@ -22,6 +22,7 @@ use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow_schema::Schema as ArrowSchema;
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::utils::tokio::{JoinHandle, spawn};
 use lance_core::{Error, FenceReason, Result};
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
@@ -44,6 +45,8 @@ pub(super) use prefetch::WalReplayReader;
 
 #[cfg(test)]
 mod lost_ack_tests;
+#[cfg(test)]
+mod pipeline_tests;
 
 /// Key for storing writer epoch in Arrow IPC file schema metadata.
 pub const WRITER_EPOCH_KEY: &str = "writer_epoch";
@@ -675,6 +678,29 @@ pub struct WalFlusher {
     wal_flush_cell: std::sync::Mutex<Option<WatchableOnceCell<super::write::DurabilityResult>>>,
     /// Whether a write-path trigger is queued and not yet taken by the handler.
     pending_trigger_queued: AtomicBool,
+    /// The append [`Self::flush_ahead`] left in flight.
+    put_in_flight: Mutex<Option<PutInFlight>>,
+}
+
+/// A WAL append whose PUT runs while the next entry is encoded.
+struct PutInFlight {
+    /// Writer-global batch count that is durable once the PUT lands.
+    end: usize,
+    put: JoinHandle<Result<WalFlushResult>>,
+}
+
+impl PutInFlight {
+    /// Wait for the PUT in `slot` to land, then empty the slot. The slot holds
+    /// the PUT until then, so a cancelled wait leaves it for the next append.
+    async fn land(slot: &mut Option<Self>) -> Option<Result<WalFlushResult>> {
+        let put = slot.as_mut()?;
+        let result = (&mut put.put).await;
+        *slot = None;
+        Some(match result {
+            Ok(landed) => landed,
+            Err(e) => Err(Error::io(format!("WAL PUT task failed: {e}"))),
+        })
+    }
 }
 
 impl WalFlusher {
@@ -699,6 +725,7 @@ impl WalFlusher {
             flush_tx: None,
             wal_flush_cell: std::sync::Mutex::new(Some(wal_flush_cell)),
             pending_trigger_queued: AtomicBool::new(false),
+            put_in_flight: Mutex::new(None),
         }
     }
 
@@ -844,6 +871,10 @@ impl WalFlusher {
         source: &WalFlushSource,
         end_batch_position: usize,
     ) -> Result<WalFlushResult> {
+        // This append starts from the durability cursor, so the PUT in flight
+        // lands first; holding the slot keeps another from starting meanwhile.
+        let mut in_flight = self.put_in_flight.lock().await;
+        let _ = PutInFlight::land(&mut in_flight).await;
         // Poison is terminal, so no append can make anything visible again. Without
         // this, a fenced writer's ticker re-sends its colliding PUT and the fence
         // check behind it every interval until the writer is closed.
@@ -860,8 +891,80 @@ impl WalFlusher {
                 "WalFlushSource::NextPending must be resolved by the flush handler",
             )),
         };
-        // A terminal failure means the watermark can never advance; latch the
-        // poison so waiters wake with the typed error and later writes fail fast.
+        self.latch(result)
+    }
+
+    /// Append `batch_store` through `end_batch_position` behind the PUT in
+    /// flight, without waiting for its own PUT.
+    ///
+    /// Encodes the batches past the PUT in flight while that PUT runs, waits
+    /// for it, then starts this entry's PUT and returns. PUTs still run one at
+    /// a time in batch order, and each advances the durability cursor when it
+    /// lands, so a batch is acknowledged only once its own entry and every
+    /// entry before it have landed. When the PUT in flight fails, the entry
+    /// encoded behind it is dropped and the error returned. [`Self::flush`]
+    /// waits for the PUT this leaves in flight.
+    ///
+    /// The caller passes the oldest store holding batches past
+    /// [`Self::appended`]. `on_landed` runs after the PUT lands and the
+    /// cursor advances. Returns whether a PUT started.
+    pub(crate) async fn flush_ahead<F, Fut>(
+        self: &Arc<Self>,
+        batch_store: &Arc<BatchStore>,
+        end_batch_position: usize,
+        on_landed: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(WalFlushResult) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let mut in_flight = self.put_in_flight.lock().await;
+        self.check_poisoned()?;
+        // A finished PUT may have failed, and then its batches are pending again.
+        if in_flight.as_ref().is_some_and(|put| put.put.is_finished()) {
+            PutInFlight::land(&mut in_flight).await.transpose()?;
+        }
+        let from = in_flight
+            .as_ref()
+            .map_or_else(|| self.durable(), |put| put.end);
+        let start_batch_position = batch_store.local_end(from);
+        if start_batch_position >= end_batch_position {
+            return Ok(false);
+        }
+        let entry = self.latch(
+            self.encode_range(batch_store, start_batch_position, end_batch_position)
+                .await,
+        )?;
+        PutInFlight::land(&mut in_flight).await.transpose()?;
+        let flusher = Arc::clone(self);
+        let store = Arc::clone(batch_store);
+        let put = spawn(async move {
+            let result = flusher.put_range(&store, end_batch_position, entry).await;
+            let result = flusher.latch(result);
+            if let Ok(landed) = &result {
+                on_landed(landed.clone()).await;
+            }
+            result
+        });
+        *in_flight = Some(PutInFlight {
+            end: batch_store.global_offset() + end_batch_position,
+            put,
+        });
+        Ok(true)
+    }
+
+    /// The writer-global batch count that is durable or in the PUT in flight:
+    /// where the next append starts.
+    pub(crate) async fn appended(&self) -> usize {
+        match self.put_in_flight.lock().await.as_ref() {
+            Some(put) if !put.put.is_finished() => put.end,
+            _ => self.durable(),
+        }
+    }
+
+    /// A terminal failure means the watermark can never advance; latch the
+    /// poison so waiters wake with the typed error and later writes fail fast.
+    fn latch<T>(&self, result: Result<T>) -> Result<T> {
         if let Err(e) = &result
             && is_terminal_failure(e)
         {
@@ -896,6 +999,19 @@ impl WalFlusher {
             return Ok(empty_flush_result());
         }
 
+        let entry = self
+            .encode_range(batch_store, start_batch_position, end_batch_position)
+            .await?;
+        self.put_range(batch_store, end_batch_position, entry).await
+    }
+
+    /// Encode batches `[start, end)` of `batch_store` as one WAL entry.
+    async fn encode_range(
+        &self,
+        batch_store: &BatchStore,
+        start_batch_position: usize,
+        end_batch_position: usize,
+    ) -> Result<EncodedWalEntry> {
         // Blob descriptors are inserted before their shared packed sidecar is
         // finalized so several puts can use one object. Finish that object before
         // any of those descriptors enter the WAL: after the append succeeds,
@@ -928,16 +1044,27 @@ impl WalFlusher {
         let record_batches: Vec<RecordBatch> =
             stored_batches.iter().map(|s| s.data.clone()).collect();
 
-        let start = Instant::now();
-        let append_result = self
-            .wal_appender
-            .append_for_target(
+        self.wal_appender
+            .encode_entry(
                 record_batches,
                 batch_store.target(),
                 Some(batch_store.generation()),
             )
-            .await?;
-        let wal_io_duration = start.elapsed();
+            .await
+    }
+
+    /// Write an entry encoded by [`Self::encode_range`], then mark the store
+    /// durable through `end_batch_position`.
+    async fn put_range(
+        &self,
+        batch_store: &BatchStore,
+        end_batch_position: usize,
+        entry: EncodedWalEntry,
+    ) -> Result<WalFlushResult> {
+        let encode_duration = entry.encode_duration;
+        let start = Instant::now();
+        let append_result = self.wal_appender.put_entry(entry).await?;
+        let wal_io_duration = encode_duration + start.elapsed();
 
         // Advance the writer-global durability cursor and wake waiters. The range
         // just appended is `[start, end)` *local to this store*, so it must be
@@ -1162,6 +1289,15 @@ pub struct WalAppendResult {
     pub wal_bytes: usize,
 }
 
+/// A WAL entry encoded by [`WalAppender::encode_entry`] and not yet written.
+#[derive(Debug)]
+struct EncodedWalEntry {
+    data: Bytes,
+    num_batches: usize,
+    num_rows: usize,
+    encode_duration: Duration,
+}
+
 /// A WAL entry read from storage.
 #[derive(Debug, Clone)]
 pub struct WalReadEntry {
@@ -1356,7 +1492,19 @@ impl WalAppender {
         target: Option<&MemTableDataTarget>,
         generation: Option<u64>,
     ) -> Result<WalAppendResult> {
+        let entry = self.encode_entry(batches, target, generation).await?;
+        self.put_entry(entry).await
+    }
+
+    /// Encode batches as this appender's next WAL entry, without writing it.
+    async fn encode_entry(
+        &self,
+        batches: Vec<RecordBatch>,
+        target: Option<&MemTableDataTarget>,
+        generation: Option<u64>,
+    ) -> Result<EncodedWalEntry> {
         validate_appender_batches(&batches)?;
+        let start = Instant::now();
         // Serializing (and compressing) a multi-MB entry is CPU-bound, so it
         // runs off the async workers to avoid stalling other shards' puts.
         let (entry_batches, epoch, owned_target, compression) = (
@@ -1378,9 +1526,23 @@ impl WalAppender {
             .await
             .map_err(|e| Error::io(format!("WAL serialization task failed: {e}")))??,
         );
+        Ok(EncodedWalEntry {
+            data: wal_data,
+            num_batches: batches.len(),
+            num_rows: batches.iter().map(RecordBatch::num_rows).sum(),
+            encode_duration: start.elapsed(),
+        })
+    }
+
+    /// Write an encoded entry at the next WAL position.
+    async fn put_entry(&self, entry: EncodedWalEntry) -> Result<WalAppendResult> {
+        let EncodedWalEntry {
+            data: wal_data,
+            num_batches,
+            num_rows,
+            ..
+        } = entry;
         let wal_bytes = wal_data.len();
-        let num_batches = batches.len();
-        let num_rows = batches.iter().map(RecordBatch::num_rows).sum();
 
         let mut position = self.next_entry_position.lock().await;
         let mut pos = self.resolve_append_position(*position).await?;
