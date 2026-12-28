@@ -27,6 +27,7 @@ use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex};
 use lance_index::vector::flat::storage::FLAT_COLUMN;
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_index::vector::storage::VectorStore;
+use lance_index::vector::utils::is_finite;
 use lance_linalg::distance::{
     BinaryHashValues, ClusteringResult, cluster_pairwise_result,
     extract_binary_hashes_from_fixed_list, pairwise_hamming_distance_binary_parallel,
@@ -471,13 +472,16 @@ pub async fn get_ivf_partition_info_segments(
     get_ivf_partition_info_impl(dataset, index_name, Some(segment_ids)).await
 }
 
-/// Drops rows whose hash is null, as an IVF_FLAT index does. Such a row has
-/// no hash to compare, but the bytes left in its slot (usually zeros) would
-/// match every other null hash and be reported as a duplicate.
+/// Drops rows whose hash is null or has a null byte, as an IVF_FLAT index does.
+/// Such a row has no complete hash to compare, but the bytes left in its null
+/// slots (usually zeros) could match other rows and be reported as a duplicate.
 fn drop_null_hashes(batch: RecordBatch, column: &str) -> Result<RecordBatch> {
-    match batch.column_by_name(column) {
-        Some(hashes) if hashes.null_count() > 0 => {
-            let keep = arrow::compute::is_not_null(hashes)?;
+    let hashes = batch
+        .column_by_name(column)
+        .and_then(|hashes| hashes.as_fixed_size_list_opt());
+    match hashes {
+        Some(hashes) if hashes.null_count() > 0 || hashes.values().null_count() > 0 => {
+            let keep = is_finite(hashes);
             Ok(arrow::compute::filter_record_batch(&batch, &keep)?)
         }
         _ => Ok(batch),
@@ -1409,14 +1413,15 @@ mod tests {
         use tempfile::tempdir;
 
         // Distinct hashes, except rows 20 and 21 which share one. Rows 3, 7
-        // and 11 have no hash; their slots hold zeros.
+        // and 11 have no hash; their slots hold zeros. Row 15 has a null byte,
+        // and its bytes are zeros like the valid hash of row 0.
         let num_rows = 40u64;
         let null_rows = [3, 7, 11];
         let item = Arc::new(Field::new("item", DataType::UInt8, true));
         let hash_bytes = (0..num_rows)
             .flat_map(|row| {
                 match row {
-                    _ if null_rows.contains(&row) => 0u64,
+                    _ if null_rows.contains(&row) || row == 15 => 0u64,
                     21 => 20u64.wrapping_mul(0x9E37_79B9_7F4A_7C15),
                     _ => row.wrapping_mul(0x9E37_79B9_7F4A_7C15),
                 }
@@ -1426,10 +1431,16 @@ mod tests {
         let validity = (0..num_rows)
             .map(|row| !null_rows.contains(&row))
             .collect::<Vec<_>>();
+        let byte_validity = (0..num_rows * 8)
+            .map(|byte| byte != 15 * 8 + 2)
+            .collect::<Vec<_>>();
         let hashes = FixedSizeListArray::try_new(
             item.clone(),
             8,
-            Arc::new(UInt8Array::from(hash_bytes)),
+            Arc::new(UInt8Array::new(
+                hash_bytes.into(),
+                Some(NullBuffer::from(byte_validity)),
+            )),
             Some(NullBuffer::from(validity)),
         )
         .unwrap();
@@ -1461,7 +1472,7 @@ mod tests {
             .await
             .unwrap();
 
-        // The index leaves null hashes out, so only rows 20 and 21 match.
+        // The index leaves these rows out, so only rows 20 and 21 match.
         let expected = vec![vec![20, 21]];
         let groups = |reader| {
             collect_clusters(reader)
