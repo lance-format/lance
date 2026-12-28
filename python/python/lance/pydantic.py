@@ -444,16 +444,8 @@ def _model_row(value, fields):
     if isinstance(value, Mapping):
         if all(isinstance(key, str) for key in value):
             return value
-        row = {}
-        for key, item in value.items():
-            name = (
-                key.decode("utf-8", errors="surrogateescape")
-                if isinstance(key, bytes)
-                else key
-            )
-            row.setdefault(name, item)
-        return row
-    if isinstance(value, tuple) and (
+        items = value.items()
+    elif isinstance(value, tuple) and (
         not value
         or not all(
             isinstance(item, (list, tuple))
@@ -463,12 +455,15 @@ def _model_row(value, fields):
         )
     ):
         return dict(zip(fields, value, strict=True))
-    # Use indices so Arrow can check the field names without coercing the values.
-    positions = pa.scalar(
-        [(name, i) for i, (name, _) in enumerate(value)],
-        type=pa.struct([(name, pa.int64()) for name in fields]),
-    ).as_py()
-    return {name: value[i][1] for name, i in positions.items() if i is not None}
+    else:
+        # Named pairs can contain serialized aliases outside the declared fields.
+        items = value
+    row = {}
+    for key, item in items:
+        if isinstance(key, bytes):
+            key = key.decode("utf-8", errors="surrogateescape")
+        row.setdefault(key, item)
+    return row
 
 
 _LIST_TYPES = (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
@@ -481,42 +476,53 @@ class _DumpNames(Enum):
     UNKNOWN = "unknown"
 
 
-def _record_fields(model, row, target, names_mode):
-    """Bind only projected dump keys to their model fields."""
-    fields = _model_fields(model)
+def _record_bindings(model, fields, row, target, names_mode):
+    """Map projected columns to emitted keys and their declared fields."""
     if names_mode is _DumpNames.DECLARED or (
         names_mode is _DumpNames.DEFAULT
         and not model.model_config.get("serialize_by_alias")
     ):
-        return fields
+        return {}
     aliases = {}
     for name, field in fields.items():
-        if not field.exclude:
-            key = field.serialization_alias or name
-            aliases.setdefault(key, []).append(name)
-    for key in target.names:
-        if key not in row or key not in aliases:
+        if not field.exclude and field.serialization_alias is not None:
+            aliases.setdefault(field.serialization_alias, []).append(name)
+    bindings = {}
+    projected = set(target.names)
+    for name in projected:
+        key = name
+        if key not in row:
+            field = fields.get(name)
+            if field is None or field.exclude:
+                continue
+            key = field.serialization_alias
+            # An explicitly projected dump key belongs to its own column.
+            if key not in row or key in projected:
+                continue
+        if key not in aliases:
             continue
-        names = aliases[key]
-        if len(names) > 1 or (key in fields and key != names[0]):
+        owners = aliases[key]
+        if len(owners) != 1 or (key in fields and key != owners[0]):
             raise ValueError(f"Ambiguous aliases in {model.__name__} for {key!r}")
-    return {**fields, **{key: fields[names[0]] for key, names in aliases.items()}}
+        bindings[name] = (key, fields[owners[0]])
+    return bindings
 
 
 def _prepare_record(value, target, model, path, names_mode):
     fields = _model_fields(model) if model else {}
     row = _model_row(value, fields or target.names)
+    bindings = {}
     if model and _PYDANTIC_V2:
         decorators = model.__pydantic_decorators__
         if decorators.model_serializers:
             names_mode = _DumpNames.UNKNOWN
-        fields = _record_fields(model, row, target, names_mode)
+        bindings = _record_bindings(model, fields, row, target, names_mode)
     result = {}
     for column in target:
         name = column.name
-        if name not in row:
+        key, field = bindings.get(name, (name, fields.get(name)))
+        if key not in row:
             continue
-        field = fields.get(name)
         annotation = _field_annotation(field) if field is not None else None
         # A serializer can dump a child with its own by_alias setting.
         child_names = names_mode
@@ -527,17 +533,17 @@ def _prepare_record(value, target, model, path, names_mode):
             ):
                 child_names = _DumpNames.UNKNOWN
         result[name] = _prepare_value(
-            row[name], column.type, annotation, field, f"{path}.{name}", child_names
+            row[key], column.type, annotation, field, f"{path}.{name}", child_names
         )
     return result
 
 
 def _check_float_range(values, dtype, path):
     # Arrow allows ordinary rounding but also turns finite numbers into infinity.
-    if dtype.bit_width < 64:
-        limit = float(np.finfo(dtype.to_pandas_dtype()).max)
-        if any(abs(x) > limit and math.isfinite(x) for x in values):
-            raise ValueError(f"Floating-point overflow at {path} for {dtype}")
+    limit = float(np.finfo(dtype.to_pandas_dtype()).max)
+    # math.isfinite would narrow a finite longdouble to an infinite double.
+    if any(limit < abs(x) < math.inf for x in values):
+        raise ValueError(f"Floating-point overflow at {path} for {dtype}")
 
 
 def _prepare_value(value, dtype, annotation, field, path, names_mode):
@@ -591,7 +597,8 @@ def _prepare_value(value, dtype, annotation, field, path, names_mode):
             and isinstance(value, list)
             and all(type(x) is float for x in value)
         ):
-            _check_float_range(value, child, path)
+            if child.bit_width < 64:
+                _check_float_range(value, child, path)
             return value
         return [
             _prepare_value(

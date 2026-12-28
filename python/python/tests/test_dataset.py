@@ -552,6 +552,89 @@ def test_pydantic_passthrough_dump_aliases(tmp_path, write):
         assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
 
 
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer("value")
+        def serialize_value(self, value):
+            if value:
+                return np.finfo(np.longdouble).max
+            return np.longdouble("inf")
+
+    args = () if write is lance.write_dataset else (Row,)
+    schema = pa.schema([("value", dtype)])
+    ds = write(*args, [Row(value=0)], tmp_path, schema=schema)
+    assert ds.to_table()["value"].to_pylist() == [float("inf")]
+    if np.finfo(np.longdouble).max > np.finfo(dtype.to_pandas_dtype()).max:
+        with pytest.raises(ValueError, match="overflow.*value"):
+            write(*args, [Row(value=1)], tmp_path, mode="append", schema=schema)
+        assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize("dump", ["override", "pairs"])
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_emitted_alias(tmp_path, write, dump):
+    from pydantic import Field, model_serializer
+
+    class Payment(BaseModel):
+        amount: int | None = Field(serialization_alias="price")
+
+        if dump == "override":
+
+            def model_dump(self, **kwargs):
+                kwargs["by_alias"] = True
+                return super().model_dump(**kwargs)
+        else:
+
+            @model_serializer
+            def serialize(self):
+                return (("price", self.amount),)
+
+    args = () if write is lance.write_dataset else (Payment,)
+    row = Payment(amount=42)
+    ds = write(*args, [row], tmp_path)
+    write(*args, [row], tmp_path, mode="append", schema=ds.schema)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [{"amount": 42}] * 2
+    if write is lance.write_dataset:
+        schema = pa.schema([("price", pa.int64())])
+        explicit = write([row], tmp_path / "projected", schema=schema)
+        assert explicit.to_table().to_pylist() == [{"price": 42}]
+
+
+def test_pydantic_declared_schema_append_with_serializer(tmp_path):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int | None = Field(serialization_alias="points")
+        other: int
+
+        @field_serializer("other")
+        def serialize_other(self, value):
+            return value
+
+    class Batch(Reading):
+        readings: list[Reading]
+
+    def row(score):
+        return Batch(score=score, other=1, readings=[Reading(score=score + 1, other=2)])
+
+    ds = lance.write_dataset([row(7)], tmp_path)
+    lance.write_dataset([row(9)], tmp_path, schema=ds.schema, mode="append")
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        row(score).model_dump(by_alias=False) for score in (7, 9)
+    ]
+
+
 def test_pydantic_projected_aliases(tmp_path):
     from pydantic import ConfigDict, Field, field_serializer
 
