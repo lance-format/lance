@@ -13,7 +13,6 @@ import re
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
-from heapq import heappush, heappushpop
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -622,21 +621,27 @@ class PrioritizedItem(Generic[T]):
 
 
 def reservoir_sampling(stream: Iterable[T], k: int) -> list[T]:
+    if isinstance(k, bool):
+        raise TypeError("k must be an integer, not bool")
+    k = operator.index(k)
+    if k < 0:
+        raise ValueError(f"k must be non-negative, got {k}")
+    it = iter(stream)
+    if k == 0:
+        return []
     rng = np.random.default_rng()
-    heap = []
-    for idx, item in enumerate(stream):
-        entry = PrioritizedItem(rng.integers(0, k * 2), item)
-        if len(heap) < k:
-            heappush(heap, entry)
+    reservoir: list[T] = []
+    for idx, item in enumerate(it):
+        if idx < k:
+            reservoir.append(item)
         else:
-            vic = heappushpop(heap, entry)
-            del vic
-        if idx % 10240 == 0:
+            j = int(rng.integers(0, idx + 1))
+            if j < k:
+                reservoir[j] = item
+        if idx > 0 and idx % 10240 == 0:
             LOGGER.info("Force Python GC")
             gc.collect()
-    samples = [i.item for i in heap]
-    del heap
-    return samples
+    return reservoir
 
 
 class Sampler(ABC):

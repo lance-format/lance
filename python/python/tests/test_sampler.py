@@ -2491,3 +2491,30 @@ def test_dataset_sample_whole_dataset_literal_column_names_with_row_metadata(
     actual = view.sample(len(view), randomize_order=False)
     assert actual.schema.equals(expected.schema)
     assert actual.equals(expected)
+
+
+def test_reservoir_sampling():
+    from lance.sampler import reservoir_sampling
+
+    assert reservoir_sampling(range(10), 0) == []
+    assert reservoir_sampling([], 5) == []
+    assert sorted(
+        reservoir_sampling([{"id": 1}, {"id": 2}], 5), key=lambda d: d["id"]
+    ) == [
+        {"id": 1},
+        {"id": 2},
+    ]
+
+    with pytest.raises(ValueError, match="non-negative"):
+        reservoir_sampling(range(10), -1)
+    with pytest.raises(TypeError, match="integer"):
+        reservoir_sampling(range(10), True)
+    with pytest.raises(TypeError):
+        reservoir_sampling(123, 0)  # type: ignore[arg-type]
+
+    # Across 200 trials of k=2 over 200 elements (400 draws total, expected 200
+    # from the second half with std ~10), bounded priorities froze at 0 tail hits.
+    tail_draws = sum(
+        x >= 100 for _ in range(200) for x in reservoir_sampling(range(200), 2)
+    )
+    assert 130 <= tail_draws <= 270
