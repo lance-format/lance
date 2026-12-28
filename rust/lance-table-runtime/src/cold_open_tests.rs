@@ -1690,7 +1690,7 @@ async fn test_r1_latest_version_open_without_with_version_coalesces_prefix_and_h
     let alt_index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vec_idx_latest_replacement_longer_name".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -1924,7 +1924,7 @@ async fn test_r1_checkout_latest_and_main_tag_propagate_refreshed_etag_on_replac
     let index_a = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_gen_a".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 2,
         fragment_bitmap: None,
@@ -1941,7 +1941,7 @@ async fn test_r1_checkout_latest_and_main_tag_propagate_refreshed_etag_on_replac
     let index_b = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_gen_b_replacement_name".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 2,
         fragment_bitmap: None,

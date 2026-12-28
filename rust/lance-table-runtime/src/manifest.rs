@@ -2185,7 +2185,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_large_manifest_prefix_coalescing_offset_zero_nonzero_and_edge_cases() {
-        use lance_core::datatypes::Schema;
+        use lance_core::datatypes::{FieldId, Schema};
         use lance_table::format::DataStorageFormat;
         use prost_types::Any;
         use std::collections::HashMap;
@@ -2251,7 +2251,7 @@ mod tests {
         let idx = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "id_btree".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: None,
