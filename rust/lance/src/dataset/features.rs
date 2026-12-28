@@ -591,6 +591,13 @@ mod tests {
                 .contains("needs feature decimal32_and_decimal64"),
             "{error}"
         );
+        // No edition has the feature.
+        assert!(
+            error
+                .to_string()
+                .contains("Enable it with update_features(enable=[\"decimal32_and_decimal64\"])"),
+            "{error}"
+        );
         assert_eq!(files(), before);
 
         // The table accepts the same overwrite when the features can be enabled.
@@ -752,5 +759,30 @@ mod tests {
                 .contains("needs feature mixed_data_file_versions"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_refusal_names_every_missing_feature() {
+        let mut dataset = create(FeatureChange::default()).await;
+        let texts = record_batch!(("text", Utf8, ["a", "b", "c"]), ("id", Int32, [1, 2, 3]));
+        let schema = texts.as_ref().unwrap().schema();
+        let reader = arrow_array::RecordBatchIterator::new([texts], schema);
+        dataset.merge(reader, "id", "id").await.unwrap();
+        let params = InvertedIndexParams::default().with_covering_columns(vec!["value".into()]);
+        let error = dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Creating a full-text index with covering columns needs features \
+                 independent_covering_fields and object_metadata, which this table has not \
+                 enabled. Move the table to edition 15 with update_features(edition=\"15\"), \
+                 or enable only these features with \
+                 update_features(enable=[\"independent_covering_fields\", \"object_metadata\"])"
+            ),
+            "{error}"
+        );
+        assert!(dataset.load_indices().await.unwrap().is_empty());
     }
 }

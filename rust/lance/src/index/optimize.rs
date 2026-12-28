@@ -123,6 +123,7 @@ use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::label_list::{
     LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
 };
+use lance_table::feature_flags::{Feature, how_to_enable};
 use lance_table::format::{Fragment, IndexMetadata};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
@@ -717,11 +718,10 @@ async fn optimization_unavailable_reason(
         && !scalar::allows_row_addr_indices(dataset).await?
     {
         // A scan covers the rows that the index does not.
-        return Ok(Some(
-            "rebuilding it on this table with stable row IDs needs feature row_addr_indices. \
-             Enable it with update_features(enable=[\"row_addr_indices\"])"
-                .to_string(),
-        ));
+        return Ok(Some(format!(
+            "rebuilding it on this table with stable row IDs needs feature row_addr_indices. {}",
+            how_to_enable(&[Feature::RowAddrIndices])
+        )));
     }
     for segment in segments {
         if let Some(history) = tagged_history {

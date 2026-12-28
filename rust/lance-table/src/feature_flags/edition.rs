@@ -116,6 +116,24 @@ impl Edition {
             })
     }
 
+    /// The oldest edition that has all of `features`. `None` if one of them is not part
+    /// of any edition.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::{Edition, Feature};
+    ///
+    /// let edition = Edition::including(&[Feature::ObjectMetadata]).unwrap();
+    /// assert_eq!(edition.name(), "15");
+    /// assert!(Edition::including(&[Feature::StableRowIds]).is_none());
+    /// ```
+    pub fn including(features: &[Feature]) -> Option<&'static Self> {
+        Self::ALL.iter().find(|edition| {
+            features
+                .iter()
+                .all(|feature| edition.features().any(|f| f == *feature))
+        })
+    }
+
     /// The public name, such as `"15"`.
     pub const fn name(&self) -> &'static str {
         self.name

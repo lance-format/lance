@@ -628,19 +628,19 @@ impl FeatureSet {
     pub fn ensure_enabled(&self, features: &[Feature], operation: impl Display) -> Result<()> {
         let missing: Vec<_> = features
             .iter()
-            .filter(|feature| !self.is_enabled(**feature))
-            .map(|feature| feature.name())
+            .copied()
+            .filter(|feature| !self.is_enabled(*feature))
             .collect();
-        let (noun, pronoun) = match missing.len() {
+        let noun = match missing.len() {
             0 => return Ok(()),
-            1 => ("feature", "it"),
-            _ => ("features", "them"),
+            1 => "feature",
+            _ => "features",
         };
+        let names: Vec<_> = missing.iter().map(|feature| feature.name()).collect();
         Err(Error::invalid_input(format!(
-            "{operation} needs {noun} {}, which this table has not enabled. \
-             Enable {pronoun} with update_features(enable=[\"{}\"])",
-            missing.join(" and "),
-            missing.join("\", \"")
+            "{operation} needs {noun} {}, which this table has not enabled. {}",
+            names.join(" and "),
+            how_to_enable(&missing)
         )))
     }
 
@@ -741,6 +741,29 @@ pub fn describe_feature_flags(flags: u64) -> String {
         })
         .collect::<Vec<_>>();
     format!("{flags} ({})", names.join(", "))
+}
+
+/// How to enable `features` on a table that lacks them, for the end of an error message.
+///
+/// Suggests the edition that has them first: one version is easier to match with client
+/// versions than a list of features.
+pub fn how_to_enable(features: &[Feature]) -> String {
+    let names: Vec<_> = features.iter().map(|feature| feature.name()).collect();
+    let enable = format!("update_features(enable=[\"{}\"])", names.join("\", \""));
+    let one = features.len() == 1;
+    match Edition::including(features) {
+        Some(edition) => format!(
+            "Move the table to edition {name} with update_features(edition=\"{name}\"), \
+             or enable only {} with {enable}",
+            if one {
+                "this feature"
+            } else {
+                "these features"
+            },
+            name = edition.name(),
+        ),
+        None => format!("Enable {} with {enable}", if one { "it" } else { "them" }),
+    }
 }
 
 #[cfg(test)]

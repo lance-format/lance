@@ -7,7 +7,7 @@ use lance_core::{Error, Result, datatypes::Field};
 use lance_file::version::ConcreteFileVersion;
 
 use super::{DataFile, DataStorageFormat, Manifest};
-use crate::feature_flags::Feature;
+use crate::feature_flags::{Feature, how_to_enable};
 
 /// Validate the file versions and column mappings of an opened manifest.
 pub fn check_manifest_storage_version(manifest: &mut Manifest) -> Result<()> {
@@ -162,9 +162,9 @@ fn check_manifest_storage_contract(
 pub fn mixed_versions_error(requested: ConcreteFileVersion, default: ConcreteFileVersion) -> Error {
     Error::invalid_input(format!(
         "Writing file version {requested} into this table needs feature mixed_data_file_versions, \
-         which it has not enabled. Enable it with \
-         update_features(enable=[\"mixed_data_file_versions\"]), or omit data_storage_version \
-         to write the table's default ({default})."
+         which it has not enabled. {}. To write the table's default ({default}) \
+         instead, omit data_storage_version",
+        how_to_enable(&[Feature::MixedDataFileVersions])
     ))
 }
 

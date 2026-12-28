@@ -19,7 +19,9 @@ mod feature;
 mod usage;
 
 pub use edition::{Edition, FeatureChange, TableFeatures};
-pub use feature::{DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags};
+pub use feature::{
+    DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags, how_to_enable,
+};
 pub(crate) use usage::{
     apply_feature_change, change_default_file_version, enable_features_already_in_use,
     ensure_features_enabled,

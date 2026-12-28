@@ -73,9 +73,13 @@ the feature. For example, small deletions go to a deletion file unless the table
 
 ```text
 Writing file version 2.2 into this table needs feature mixed_data_file_versions, which it has
-not enabled. Enable it with update_features(enable=["mixed_data_file_versions"]), or omit
-data_storage_version to write the table's default (2.1).
+not enabled. Move the table to edition 12 with update_features(edition="12"), or enable only this
+feature with update_features(enable=["mixed_data_file_versions"]). To write the table's default
+(2.1) instead, omit data_storage_version
 ```
+
+The error suggests an edition first, because a single version is easier to match with the
+versions of your clients. Enable single features when you can't move to the whole edition yet.
 
 Some options and calls need a feature and enable it too:
 
