@@ -629,10 +629,7 @@ public class TransactionTest {
         Overwrite operation = assertInstanceOf(Overwrite.class, readOverwrite.operation());
         BasePath expectedBasePath = new BasePath(0, Optional.of("initial"), basePath, false);
         BasePath readBasePath = operation.getInitialBases().orElseThrow().get(0);
-        assertEquals(expectedBasePath.getId(), readBasePath.getId());
-        assertEquals(expectedBasePath.getName(), readBasePath.getName());
-        assertEquals(expectedBasePath.getPath(), readBasePath.getPath());
-        assertEquals(expectedBasePath.isDatasetRoot(), readBasePath.isDatasetRoot());
+        assertEquals(expectedBasePath, readBasePath);
 
         dataset.initializeMemWal(new InitializeMemWalParams().withUnsharded());
         String dirId = dataset.memWalIndexDetails().orElseThrow().dirId();
@@ -1491,6 +1488,31 @@ public class TransactionTest {
     Function<Operation, Transaction> tx =
         o -> new Transaction.Builder().uuid("u").operation(o).build();
     assertEqHash(tx.apply(a), tx.apply(b), tx.apply(diff));
+  }
+
+  @Test
+  public void testBasePathAndRefEqualsAndHashCode() {
+    BasePath base1 = new BasePath(1, Optional.of("hot"), "s3://bucket/hot", false);
+    BasePath base2 = new BasePath(1, Optional.of("hot"), "s3://bucket/hot", false);
+    assertEqHash(base1, base2, new BasePath(2, Optional.of("hot"), "s3://bucket/hot", false));
+    assertNotEquals(base1, new BasePath(1, Optional.of("cold"), "s3://bucket/hot", false));
+    assertNotEquals(base1, new BasePath(1, Optional.empty(), "s3://bucket/hot", false));
+    assertNotEquals(base1, new BasePath(1, Optional.of("hot"), "s3://bucket/cold", false));
+    assertNotEquals(base1, new BasePath(1, Optional.of("hot"), "s3://bucket/hot", true));
+    assertEqHash(
+        new BasePath(0, null, "/unnamed", false),
+        new BasePath(0, Optional.empty(), "/unnamed", false),
+        base1);
+
+    assertEqHash(Ref.ofMain(), Ref.ofMain(), Ref.ofMain(1));
+    assertEqHash(Ref.ofMain(3), Ref.ofMain(3), Ref.ofMain(4));
+    assertEqHash(Ref.ofBranch("dev"), Ref.ofBranch("dev"), Ref.ofBranch("staging"));
+    assertEqHash(Ref.ofBranch("dev", 2), Ref.ofBranch("dev", 2), Ref.ofBranch("dev", 3));
+    assertNotEquals(Ref.ofBranch("dev", 2), Ref.ofBranch("staging", 2));
+    assertNotEquals(Ref.ofBranch("dev", 2), Ref.ofMain(2));
+    assertEqHash(Ref.ofTag("v1.0"), Ref.ofTag("v1.0"), Ref.ofTag("v2.0"));
+    assertNotEquals(Ref.ofTag("dev"), Ref.ofBranch("dev"));
+    assertEqHash(new Ref(null, null, null), Ref.ofMain(), Ref.ofTag("v1.0"));
   }
 
   @Test

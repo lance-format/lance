@@ -16,6 +16,7 @@ package org.lance;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Preconditions;
 
+import java.util.Objects;
 import java.util.Optional;
 
 public class Ref {
@@ -24,9 +25,9 @@ public class Ref {
   private final Optional<String> tagName;
 
   public Ref(Optional<Long> versionNumber, Optional<String> branchName, Optional<String> tagName) {
-    this.versionNumber = versionNumber;
-    this.branchName = branchName;
-    this.tagName = tagName;
+    this.versionNumber = versionNumber == null ? Optional.empty() : versionNumber;
+    this.branchName = branchName == null ? Optional.empty() : branchName;
+    this.tagName = tagName == null ? Optional.empty() : tagName;
   }
 
   public Optional<Long> getVersionNumber() {
@@ -78,6 +79,25 @@ public class Ref {
   public static Ref ofTag(String tagName) {
     Preconditions.checkArgument(tagName != null && !tagName.isEmpty(), "tagName must not be empty");
     return new Ref(Optional.empty(), Optional.empty(), Optional.of(tagName));
+  }
+
+  @Override
+  public boolean equals(Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (o == null || getClass() != o.getClass()) {
+      return false;
+    }
+    Ref ref = (Ref) o;
+    return Objects.equals(versionNumber, ref.versionNumber)
+        && Objects.equals(branchName, ref.branchName)
+        && Objects.equals(tagName, ref.tagName);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(versionNumber, branchName, tagName);
   }
 
   @Override
