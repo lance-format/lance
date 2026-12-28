@@ -52,6 +52,7 @@ class DatasetOptimizer:
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
         max_data_files_per_fragment: Optional[int] = None,
+        min_dead_bytes_ratio: Optional[float] = None,
         reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
         data_cache_bytes: Optional[int] = None,
@@ -102,6 +103,7 @@ class DatasetOptimizer:
         ``lance.compaction.max_source_rows``,
         ``lance.compaction.max_source_bytes``,
         ``lance.compaction.max_data_files_per_fragment``,
+        ``lance.compaction.min_dead_bytes_ratio``,
         ``lance.compaction.source_budget_mode``,
         ``lance.compaction.data_storage_version``.
 
@@ -223,6 +225,20 @@ class DatasetOptimizer:
             backfill adds one file per fragment. A repack rewrites only the
             columns that move and keeps rows, fragment ids and indices as they
             are. If not specified, uses the manifest config value, or no limit.
+        min_dead_bytes_ratio: float, optional
+            Reclaim a data file's dead columns only when the share of that
+            file's bytes that no live column occupies is at least this ratio.
+            The share is measured per data file from its footer, so a dead wide
+            column can qualify while a dead narrow one does not. Footers are
+            only read when this is set and the manifest shows dead slots.
+            Dead columns come from dropped columns, in-place column rewrites,
+            and repacks; columns tombstoned by ``merge_insert`` count too.
+            Only used with ``reclaim_dead_columns=True`` and ignored otherwise,
+            so a table that carries the config key can still run ordinary
+            compactions. When omitted, the table config
+            ``lance.compaction.min_dead_bytes_ratio`` applies; without either,
+            any dead slot is reclaimed. For example,
+            ``compact_files(reclaim_dead_columns=True, min_dead_bytes_ratio=0.5)``.
         reclaim_dead_columns: bool, default False
             Repack one eligible V2 file per fragment that holds both live and
             dead columns. Whole-fragment rewrites take precedence. Requires a
@@ -284,6 +300,7 @@ class DatasetOptimizer:
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
                 max_data_files_per_fragment=max_data_files_per_fragment,
+                min_dead_bytes_ratio=min_dead_bytes_ratio,
                 reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
                 data_cache_bytes=data_cache_bytes,

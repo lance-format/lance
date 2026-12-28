@@ -91,7 +91,7 @@ Rust callers using `DefaultCompactionPlanner::plan_groups` (or `plan_groups_with
 When `scope` is `"all"` or `"repack_columns"`, the planner inspects fragments that were neither selected by a rewrite task nor listed in `excluded_fragment_ids`:
 
 - Repack planning runs after rewrite planning and is disabled under `"force_binary_copy"` (since repacking re-encodes moved columns).
-- **Dead-column reclamation** (`reclaim_dead_columns=True`) takes precedence per fragment over **file-count repacking** (`max_data_files_per_fragment`).
+- **Dead-column reclamation** (`reclaim_dead_columns=True`) takes precedence per fragment over **file-count repacking** (`max_data_files_per_fragment`). `min_dead_bytes_ratio` raises the share of a file's dead bytes required before it is reclaimed; the default reclaims any dead slot, and the option is ignored when reclamation is off.
 - Repacking preserves fragment IDs, row order, deletions, overlays, and index coverage, so no index remapping is performed. See [Repack columns](read_and_write.md#repack-columns) for trigger eligibility and file-retention rules.
 
 ## Source budgets and incremental compaction

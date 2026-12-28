@@ -23,7 +23,6 @@ use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
-use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
 use lance_io::read_budget::ReadMemoryBudget;
@@ -32,6 +31,7 @@ use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 
 use super::GenericFileReader;
 use super::decoded_width::FileWidths;
+use crate::fragment::byte_attribution::{attribute_column_bytes, column_byte_owners};
 use crate::read_budget::DecodedColumnWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
@@ -227,35 +227,15 @@ impl Reader {
         default_priority: u32,
         file_scheduler: FileScheduler,
     ) -> Self {
-        if reader.version() == ConcreteFileVersion::V2_0 {
-            // A child rewrite can tombstone its ancestor IDs in the manifest,
-            // but V2.0 still needs those physical headers to read other children.
-            // Recover only structural headers, leaving superseded values excluded.
-            let missing_headers = projection
-                .fields_pre_order()
-                .filter(|field| {
-                    let logical_type = &field.logical_type;
-                    (logical_type.is_struct()
-                        || logical_type.is_list()
-                        || logical_type.is_large_list())
-                        && !field.is_packed_struct()
-                        && !field.is_blob()
-                        && !field_id_to_column_idx.contains_key(&(field.id as u32))
-                })
-                .map(|field| field.id)
-                .collect::<HashSet<_>>();
-            if !missing_headers.is_empty() {
-                let (field_ids, column_indices) =
-                    file_versions::data_file_columns(reader.version(), reader.schema());
-                Arc::make_mut(&mut field_id_to_column_idx).extend(
-                    field_ids
-                        .into_iter()
-                        .zip(column_indices)
-                        .filter(|(field_id, _)| missing_headers.contains(field_id))
-                        .map(|(field_id, column_index)| (field_id as u32, column_index as u32)),
-                );
-            }
-        }
+        // A child rewrite can tombstone its ancestor IDs in the manifest, but
+        // V2.0 still needs those physical headers to read other children.
+        // Recover only structural headers, leaving superseded values excluded.
+        crate::fragment::byte_attribution::recover_v2_0_structural_headers(
+            reader.version(),
+            reader.schema(),
+            &projection,
+            Arc::make_mut(&mut field_id_to_column_idx),
+        );
         Self {
             reader,
             projection,
@@ -336,53 +316,6 @@ impl Reader {
             })
             .boxed())
     }
-}
-
-/// Column boundaries for byte attribution.
-///
-/// `slots` is `data_file.fields` zipped with `column_indices`. Every
-/// non-negative column index is a boundary, including each repeated tombstone
-/// (`-2`). Keying the read map by field id would keep only the last tombstone
-/// and treat the earlier column as a continuation of the previous field.
-///
-/// `field_id_to_column_idx` may also name a v2.0 structural header whose slot
-/// was tombstoned. That header is still the field's bytes, so it replaces the
-/// tombstone on its column. A replaced value column is not put back, and its
-/// tombstone stays a boundary.
-fn column_byte_owners(
-    slots: &[(i32, i32)],
-    field_id_to_column_idx: &BTreeMap<u32, u32>,
-) -> BTreeMap<u32, u32> {
-    let mut owners = BTreeMap::new();
-    let mut slotted_field_ids = HashSet::new();
-    for &(field_id, column_index) in slots {
-        if column_index < 0 {
-            continue;
-        }
-        owners.insert(column_index as u32, field_id as u32);
-        slotted_field_ids.insert(field_id as u32);
-    }
-    for (&field_id, &column_idx) in field_id_to_column_idx {
-        if !slotted_field_ids.contains(&field_id) {
-            owners.insert(column_idx, field_id);
-        }
-    }
-    owners
-}
-
-/// Bytes of a column with no boundary extend the field that owns the previous
-/// column. Columns before the first boundary stay on field 0, matching the
-/// historical default.
-fn attribute_column_bytes(owners: &BTreeMap<u32, u32>, column_sizes: &[u64]) -> Vec<(u32, u64)> {
-    let mut stats = Vec::with_capacity(column_sizes.len());
-    let mut current_field_id = 0;
-    for (column_idx, size_bytes) in column_sizes.iter().copied().enumerate() {
-        if let Some(field_id) = owners.get(&(column_idx as u32)) {
-            current_field_id = *field_id;
-        }
-        stats.push((current_field_id, size_bytes));
-    }
-    stats
 }
 
 impl GenericFileReader for Reader {

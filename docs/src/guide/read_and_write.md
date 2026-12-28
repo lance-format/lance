@@ -1793,8 +1793,24 @@ one holding a recomputed embedding, keep their paths and column mappings.
 Whole-fragment rewrites take precedence. With both triggers enabled, reclamation
 takes precedence for each fragment eligible for repacking.
 
+By default a file is reclaimed when it has any dead slot. Set
+`min_dead_bytes_ratio` to require a larger share first; the share is measured
+per data file from its footer, so a dead wide column can qualify while a dead
+narrow one does not. Footers are only read when the option is set.
+Columns tombstoned by `merge_insert`, dropped columns and in-place column
+rewrites all count as dead. The option is ignored, rather than an error, when
+`reclaim_dead_columns` is off, so a table that carries the config key can still
+run ordinary compactions.
+
 ```python
 dataset.optimize.compact_files(reclaim_dead_columns=True, scope="repack_columns")
+
+# Only rewrite a file when at least half of its bytes are dead.
+dataset.optimize.compact_files(
+    reclaim_dead_columns=True,
+    min_dead_bytes_ratio=0.5,
+    scope="repack_columns",
+)
 
 # Keep just the latest version when older versions are no longer needed.
 dataset.cleanup_old_versions(retain_versions=1)

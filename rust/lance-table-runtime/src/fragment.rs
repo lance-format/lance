@@ -3,6 +3,7 @@
 
 //! Read the files and row metadata that make up a table fragment.
 
+pub(crate) mod byte_attribution;
 mod columns;
 mod deletions;
 mod file_reader;

@@ -82,20 +82,22 @@ fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<i32>) -> Opt
     fragment.replace_files(schema, &[file]).ok()
 }
 
-/// Pick the first mixed file whose live columns can move without changing any
-/// other live file. The same projection and replacement rules apply at commit.
-pub(super) fn plan_fragment_reclaim(
+/// The files of `fragment` that a reclaim can rewrite, with the top-level
+/// columns each would move. Empty when no file qualifies. The same projection
+/// and replacement rules apply at commit.
+pub(super) fn reclaim_candidates(
     schema: &Schema,
     schema_ids: &HashSet<i32>,
     shared_paths: &HashSet<&str>,
     fragment: &Fragment,
-) -> Option<Vec<Vec<i32>>> {
+) -> Vec<(usize, Vec<i32>)> {
     if !supports_v2_repack(fragment) {
-        return None;
+        return Vec::new();
     }
     let spilled = fragment.spilled_row_lineage_field_ids();
     let is_live = |file: &DataFile| file.fields.iter().any(|id| schema_ids.contains(id));
-    fragment.files.iter().enumerate().find_map(|(index, file)| {
+    let mut candidates = Vec::new();
+    for (index, file) in fragment.files.iter().enumerate() {
         if file.base_id.is_some()
             || shared_paths.contains(file.path.as_str())
             || !is_live(file)
@@ -105,11 +107,12 @@ pub(super) fn plan_fragment_reclaim(
                 .iter()
                 .any(|id| is_dead_user_slot(*id, schema_ids))
         {
-            return None;
+            continue;
         }
 
         let coverage = file.covered_field_ids(schema);
         let mut columns = BTreeSet::new();
+        let mut movable = true;
         for field in &schema.fields {
             let mut leaves = HashSet::new();
             leaf_ids(field, &mut leaves);
@@ -117,14 +120,17 @@ pub(super) fn plan_fragment_reclaim(
                 continue;
             }
             if !leaves.is_subset(&coverage) || holds_blob(field) {
-                return None;
+                movable = false;
+                break;
             }
             columns.insert(field.id);
         }
-        if columns.is_empty() {
-            return None;
+        if !movable || columns.is_empty() {
+            continue;
         }
-        let after = propose(schema, fragment, &columns)?;
+        let Some(after) = propose(schema, fragment, &columns) else {
+            continue;
+        };
         let other_live_files =
             fragment
                 .files
@@ -143,10 +149,34 @@ pub(super) fn plan_fragment_reclaim(
             .any(|remaining| remaining.path == file.path && remaining.base_id.is_none())
             || !surviving_live_files.eq(other_live_files)
         {
-            return None;
+            continue;
         }
-        Some(vec![columns.into_iter().collect()])
-    })
+        candidates.push((index, columns.into_iter().collect()));
+    }
+    candidates
+}
+
+/// Pick the first mixed file whose live columns can move without changing any
+/// other live file and whose dead byte share clears `min_dead_bytes_ratio`.
+pub(super) fn plan_fragment_reclaim(
+    schema: &Schema,
+    schema_ids: &HashSet<i32>,
+    shared_paths: &HashSet<&str>,
+    fragment: &Fragment,
+    min_dead_bytes_ratio: Option<f64>,
+    dead_byte_ratios: Option<&HashMap<String, f64>>,
+) -> Option<Vec<Vec<i32>>> {
+    // `0.0` means "any dead slot", the same as `None`.
+    let min_dead_bytes_ratio = min_dead_bytes_ratio.filter(|ratio| *ratio > 0.0);
+    reclaim_candidates(schema, schema_ids, shared_paths, fragment)
+        .into_iter()
+        .find(|(index, _)| match min_dead_bytes_ratio {
+            None => true,
+            Some(min_ratio) => dead_byte_ratios
+                .and_then(|ratios| ratios.get(fragment.files[*index].path.as_str()).copied())
+                .is_some_and(|ratio| ratio >= min_ratio),
+        })
+        .map(|(_, columns)| vec![columns])
 }
 
 /// The new files a repack of `fragment` should write, each the top-level
@@ -1104,4 +1134,67 @@ pub(super) async fn commit_repacked_files(
     .await?;
     commit_stage.complete();
     Ok(metrics)
+}
+
+#[cfg(test)]
+mod reclaim_tests {
+    use super::*;
+    use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
+    use std::collections::{HashMap, HashSet};
+
+    fn mixed_file(path: &str, live: i32, dead: i32) -> DataFile {
+        DataFile::new(
+            path,
+            vec![live, dead],
+            vec![0, 1],
+            ConcreteFileVersion::V2_2,
+            None,
+            None,
+        )
+    }
+
+    /// A threshold applies to each file, so a mostly live first file is
+    /// skipped and a mostly dead second one is reclaimed. Without a threshold,
+    /// or with `0.0`, the first candidate wins.
+    #[test]
+    fn reclaim_picks_the_first_file_that_clears_the_ratio() {
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("a", ArrowDataType::Int32, false),
+            ArrowField::new("b", ArrowDataType::Int32, false),
+        ]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let (a, b) = (schema.fields[0].id, schema.fields[1].id);
+        let schema_ids: HashSet<i32> = schema.fields_pre_order().map(|field| field.id).collect();
+        let mut fragment = Fragment::new(0);
+        fragment.files = vec![
+            mixed_file("first.lance", a, TOMBSTONE_FIELD_ID),
+            mixed_file("second.lance", b, TOMBSTONE_FIELD_ID),
+        ];
+        let shared = HashSet::new();
+        let ratios = HashMap::from([
+            ("first.lance".to_string(), 0.2),
+            ("second.lance".to_string(), 0.9),
+        ]);
+
+        assert_eq!(
+            plan_fragment_reclaim(
+                &schema,
+                &schema_ids,
+                &shared,
+                &fragment,
+                Some(0.5),
+                Some(&ratios)
+            ),
+            Some(vec![vec![b]])
+        );
+        assert_eq!(
+            plan_fragment_reclaim(&schema, &schema_ids, &shared, &fragment, Some(0.0), None),
+            Some(vec![vec![a]])
+        );
+        assert_eq!(
+            plan_fragment_reclaim(&schema, &schema_ids, &shared, &fragment, None, None),
+            Some(vec![vec![a]])
+        );
+    }
 }

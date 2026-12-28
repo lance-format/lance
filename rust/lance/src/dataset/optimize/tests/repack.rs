@@ -82,6 +82,15 @@ fn repack_options(max_files: Option<usize>) -> CompactionOptions {
     }
 }
 
+async fn reclaim_tasks(dataset: &Dataset, ratio: f64) -> usize {
+    let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        min_dead_bytes_ratio: Some(ratio),
+        ..repack_options(None)
+    })
+    .unwrap();
+    planner.plan(dataset).await.unwrap().num_tasks()
+}
+
 fn layout(dataset: &Dataset) -> Vec<Vec<Vec<i32>>> {
     dataset
         .get_fragments()
@@ -486,6 +495,268 @@ async fn reclaim_removes_mixed_files_without_changing_rows_or_indices() {
         .unwrap();
     assert_eq!((idle.files_added, idle.files_removed), (0, 0));
     assert_eq!(dataset.version().version, version);
+}
+
+/// A merge_insert column rewrite tombstones the old cells. `min_dead_bytes_ratio`
+/// decides whether that file is reclaimed, and the reclaim drops the tombstoned
+/// file rather than leaving it in the fragment.
+#[tokio::test]
+async fn reclaim_requires_the_configured_dead_byte_ratio() {
+    let first = abc_batch(0, 4);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(first.clone())], first.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Match on `b` and rewrite `a`, leaving `b` and `c` live in the old file.
+    let update = record_batch!(
+        ("b", Int32, [0, 10, 20, 30]),
+        ("a", Int32, [10, 11, 12, 13])
+    )
+    .unwrap();
+    MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["b".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![update])
+        .await
+        .unwrap();
+    dataset.checkout_latest().await.unwrap();
+
+    let stats = dataset.column_layout_stats();
+    let ratio = stats[0].dead_slot_ratio;
+    assert!(
+        (ratio - 0.25).abs() < 1e-9,
+        "tombstoned a in the old a, b, c file plus the new a file is one of four slots, got \
+         {ratio}"
+    );
+
+    assert_eq!(
+        reclaim_tasks(&dataset, 0.5).await,
+        0,
+        "a fragment below the ratio is left alone"
+    );
+    assert_eq!(
+        reclaim_tasks(&dataset, 0.2).await,
+        1,
+        "a fragment above the ratio is reclaimed"
+    );
+
+    let before = dataset.scan().try_into_batch().await.unwrap();
+    let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        min_dead_bytes_ratio: Some(0.2),
+        ..repack_options(None)
+    })
+    .unwrap();
+    compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
+
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), before);
+    for file in &dataset.get_fragments()[0].metadata().files {
+        assert!(
+            file.fields.iter().all(|id| *id >= 0),
+            "reclaim left a fully tombstoned file: {:?}",
+            file.fields
+        );
+    }
+    assert_eq!(
+        reclaim_tasks(&dataset, 0.2).await,
+        0,
+        "the reclaimed file is gone, so a second plan has nothing to do"
+    );
+}
+
+fn byte_width_batch(wide: bool, updated: bool) -> RecordBatch {
+    let ids = Int32Array::from_iter_values(0..4);
+    // The update source omits `keep`, so `RewriteColumns` leaves it live in the
+    // old file instead of rewriting every column.
+    let mut fields = vec![Field::new("id", DataType::Int32, false)];
+    if !updated {
+        fields.push(Field::new("keep", DataType::Int32, false));
+    }
+    if wide {
+        fields.push(Field::new("v", DataType::Utf8, false));
+        let schema = Arc::new(Schema::new(fields));
+        let suffix = if updated { "!" } else { "" };
+        let values = StringArray::from_iter_values((0..4).map(|i| format!("{i:0>4096}{suffix}")));
+        if updated {
+            RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(values)]).unwrap()
+        } else {
+            let keep = Int32Array::from_iter_values(100..104);
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(ids), Arc::new(keep), Arc::new(values)],
+            )
+            .unwrap()
+        }
+    } else {
+        fields.push(Field::new("v", DataType::Int32, false));
+        let schema = Arc::new(Schema::new(fields));
+        let values = if updated {
+            Int32Array::from_iter_values(10..14)
+        } else {
+            Int32Array::from_iter_values(0..4)
+        };
+        if updated {
+            RecordBatch::try_new(schema, vec![Arc::new(ids), Arc::new(values)]).unwrap()
+        } else {
+            let keep = Int32Array::from_iter_values(100..104);
+            RecordBatch::try_new(
+                schema,
+                vec![Arc::new(ids), Arc::new(keep), Arc::new(values)],
+            )
+            .unwrap()
+        }
+    }
+}
+
+/// Rewrites `v` in place, tombstoning it in the old file, which still holds `id`.
+async fn byte_width_dataset(wide: bool) -> Dataset {
+    let first = byte_width_batch(wide, false);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(first.clone())], first.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let update = byte_width_batch(wide, true);
+    MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![update])
+        .await
+        .unwrap();
+    dataset.checkout_latest().await.unwrap();
+    dataset
+}
+
+/// The threshold compares each file's dead share in bytes, so a dead wide
+/// column and a dead narrow one with the same slot ratio get different outcomes.
+#[tokio::test]
+async fn reclaim_threshold_measures_dead_bytes_not_slots() {
+    let narrow = byte_width_dataset(false).await;
+    let wide = byte_width_dataset(true).await;
+    for dataset in [&narrow, &wide] {
+        assert_eq!(
+            dataset.column_layout_stats()[0].dead_slot_ratio,
+            0.25,
+            "one of four slots is tombstoned"
+        );
+    }
+
+    assert_eq!(
+        reclaim_tasks(&narrow, 0.6).await,
+        0,
+        "a dead int32 column is not worth a rewrite"
+    );
+    assert_eq!(
+        reclaim_tasks(&wide, 0.6).await,
+        1,
+        "a dead 4 KiB-wide column is worth a rewrite"
+    );
+}
+
+/// Blob V1 payloads are written to the data section but not to
+/// `page.buffer_sizes`. Once their column is dropped they are dead bytes, so a
+/// file that is almost all dead payload must clear a high threshold.
+#[tokio::test]
+async fn reclaim_counts_dropped_blob_payloads() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("blob", DataType::LargeBinary, false).with_metadata(HashMap::from([(
+            BLOB_META_KEY.to_string(),
+            "true".to_string(),
+        )])),
+    ]));
+    let payloads: Vec<Vec<u8>> = (0..4).map(|i| vec![i as u8; 64 * 1024]).collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(LargeBinaryArray::from_iter(
+                payloads.iter().map(|payload| Some(payload.as_slice())),
+            )),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.drop_columns(&["blob"]).await.unwrap();
+
+    assert_eq!(
+        reclaim_tasks(&dataset, 0.9).await,
+        1,
+        "payloads stored in the data file are dead once their column is dropped"
+    );
+
+    let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        min_dead_bytes_ratio: Some(0.9),
+        ..repack_options(None)
+    })
+    .unwrap();
+    compact_files_with_planner(&mut dataset, None, &planner)
+        .await
+        .unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap().num_rows(), 4);
+}
+
+#[test]
+fn min_dead_bytes_ratio_is_validated_only_when_reclaiming() {
+    let error = DefaultCompactionPlanner::new_with_reclaim_dead_columns(CompactionOptions {
+        min_dead_bytes_ratio: Some(1.5),
+        ..repack_options(None)
+    })
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("min_dead_bytes_ratio"),
+        "{error}"
+    );
+
+    // A table that carries the key must still run ordinary compaction, where
+    // reclamation and the threshold are ignored.
+    assert!(
+        DefaultCompactionPlanner::new(CompactionOptions {
+            min_dead_bytes_ratio: Some(1.5),
+            ..Default::default()
+        })
+        .is_ok()
+    );
+}
+
+#[test]
+fn min_dead_bytes_ratio_reads_the_dataset_config() {
+    let options = CompactionOptions::from_dataset_config(&std::collections::HashMap::from([(
+        "lance.compaction.min_dead_bytes_ratio".to_string(),
+        "0.5".to_string(),
+    )]))
+    .unwrap();
+    assert_eq!(options.min_dead_bytes_ratio, Some(0.5));
 }
 
 /// A run that rewrites some fragments and repacks others commits the

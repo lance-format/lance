@@ -247,6 +247,14 @@ class CompactionOptions(TypedDict, total=False):
     keeps rows, fragment ids and indices as they are. (default: the table config
     ``lance.compaction.max_data_files_per_fragment``, else None)
     """
+    min_dead_bytes_ratio: Optional[float]
+    """
+    Reclaim dead columns only when the share of a data file's bytes that no
+    live column occupies is at least this ratio. Counted per file, in bytes.
+    Only used with ``reclaim_dead_columns=True`` and ignored otherwise.
+    (default: the table config ``lance.compaction.min_dead_bytes_ratio``, else
+    reclaim any dead slot)
+    """
     reclaim_dead_columns: bool
     """
     Repack one eligible V2 file per fragment holding both live and dead

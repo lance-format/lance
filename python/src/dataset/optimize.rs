@@ -130,6 +130,13 @@ fn parse_compaction_options(
             "max_data_files_per_fragment" => {
                 opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
             }
+            "min_dead_bytes_ratio" => {
+                // Keep the value loaded from the table config when the caller
+                // passes None as a placeholder, like the other options.
+                if !value.is_none() {
+                    opts.min_dead_bytes_ratio = Some(extract_ratio(value.py(), &key, &value)?);
+                }
+            }
             "reclaim_dead_columns" => {
                 reclaim_dead_columns = extract_in_range(&key, &value)?;
             }
