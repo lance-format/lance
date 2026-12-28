@@ -13,6 +13,7 @@ use lance_table_runtime::caches::DeletionFileKey;
 use roaring::RoaringBitmap;
 
 use super::live_rows;
+use crate::dataset::fragment::FileFragment;
 use crate::{Dataset, Result};
 
 /// The rows that index segments may return, as far as the deletion files read
@@ -52,19 +53,27 @@ impl CandidateDeletions {
             };
             covered |= fragments;
         }
-        covered &= dataset.fragment_bitmap().as_ref();
+        let view = dataset.table_view();
+        let live_ids = view.current_fragment_bitmap();
+        if live_ids.len() != view.fragments().len() as u64 {
+            // Old manifests can repeat ids, and only the complete mask knows which
+            // descriptor counts.
+            return Ok(None);
+        }
+        covered &= live_ids.as_ref();
 
+        let covered_ids = covered.iter().collect::<Vec<_>>();
+        let deletion_files = view
+            .find_fragments(&covered_ids)
+            .flatten()
+            .filter_map(|fragment| Some((fragment.id, fragment.deletion_file.as_ref()?)))
+            .filter(|(_, deletion_file)| !deletion_file.is_inline())
+            .collect::<Vec<_>>();
         let enough_unread = num_candidates.max(dataset.table_state.storage.io_parallelism());
         let mut num_unread = 0;
-        for fragment in dataset.iter_fragments() {
-            let Some(deletion_file) = &fragment.deletion_file else {
-                continue;
-            };
-            if deletion_file.is_inline() || !covered.contains(fragment.id as u32) {
-                continue;
-            }
+        for (fragment_id, deletion_file) in deletion_files {
             let key =
-                DeletionFileKey::try_new(fragment.id, deletion_file, &dataset.manifest.base_paths)?;
+                DeletionFileKey::try_new(fragment_id, deletion_file, &dataset.manifest.base_paths)?;
             if !dataset
                 .table_state
                 .metadata_cache
@@ -103,13 +112,21 @@ impl CandidateDeletions {
             .map(|&row| RowAddress::from(row).fragment_id())
             .collect::<RoaringBitmap>()
             & &self.unchecked;
-        let live_rows = stream::iter(&fragments)
-            .filter_map(|id| {
-                let fragment = self.dataset.get_fragment(id as usize);
-                async move { fragment.map(|fragment| (id, fragment)) }
-            })
-            .map(|(id, fragment)| async move {
-                Ok::<_, crate::Error>((id, live_rows(&fragment).await?))
+        let ids = fragments.iter().collect::<Vec<_>>();
+        let metadata = self
+            .dataset
+            .table_view()
+            .find_fragments(&ids)
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let live_rows = stream::iter(metadata)
+            .map(|metadata| {
+                let fragment = FileFragment::new(self.dataset.clone(), metadata);
+                async move {
+                    let live_rows = live_rows(&fragment).await?;
+                    Ok::<_, crate::Error>((fragment.id() as u32, live_rows))
+                }
             })
             .buffer_unordered(self.dataset.table_state.storage.io_parallelism())
             .try_collect::<Vec<_>>()
@@ -236,6 +253,47 @@ mod tests {
             }
             assert_eq!(saves_reads(segments.clone(), 1).await, expected);
         }
+    }
+
+    /// The manifest of a dataset can be replaced on its own, so the fragment ids
+    /// kept with the dataset may be those of another version.
+    #[tokio::test]
+    async fn covers_the_fragments_of_the_current_manifest() {
+        let dir = TempStrDir::default();
+        let (dataset, mut segments) = table_with_deletions(dir.as_str()).await;
+        let mut stale = Arc::unwrap_or_clone(dataset);
+        let mut appended = stale.clone();
+        let batch = arrow_array::record_batch!(("id", Int32, [120, 121])).unwrap();
+        let schema = batch.schema();
+        appended
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        stale.manifest = appended.manifest.clone();
+        let last = NUM_FRAGMENTS as u32;
+        segments[0].fragment_bitmap = Some((0..=last).collect());
+
+        let mut deletions = CandidateDeletions::try_new(Arc::new(stale), &segments, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let mask = deletions.mask(&(0..=last).collect());
+        assert!(mask.selected(row(last, 0)));
+        assert!(deletions.are_live(&[row(last, 0)]).await.unwrap());
+        assert!(!deletions.are_live(&[row(last, 2)]).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn declines_when_fragment_ids_repeat() {
+        let dir = TempStrDir::default();
+        let (dataset, segments) = table_with_deletions(dir.as_str()).await;
+        let mut dataset = Arc::unwrap_or_clone(dataset);
+        let fragments = Arc::make_mut(&mut Arc::make_mut(&mut dataset.manifest).fragments);
+        fragments.push(fragments[0].clone());
+        let deletions = CandidateDeletions::try_new(Arc::new(dataset), &segments, 1)
+            .await
+            .unwrap();
+        assert!(deletions.is_none());
     }
 
     #[tokio::test]
