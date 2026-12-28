@@ -12,12 +12,21 @@ async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsert
         .execute(vec![target])
         .await
         .unwrap();
-    ds.create_index(
-        &[key],
-        IndexType::BTree,
+    for name in [key, other] {
+        ds.create_index(
+            &[&format_field_path(&[name])],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let tail = record_batch!((key, Int64, [2]), (other, Int64, [11])).unwrap();
+    ds.append(
+        RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
         None,
-        &ScalarIndexParams::default(),
-        false,
     )
     .await
     .unwrap();
@@ -32,7 +41,7 @@ async fn indexed_merge_job(key: &str, other: &str, insert: bool) -> (MergeInsert
         .try_build()
         .unwrap();
     // Only the requested key matches.
-    let source = record_batch!((key, Int64, [1]), (other, Int64, [20])).unwrap();
+    let source = record_batch!((key, Int64, [1, 2]), (other, Int64, [20, 21])).unwrap();
     (job, source)
 }
 
@@ -58,15 +67,22 @@ async fn test_index_join_route_rewrite(#[case] insert: bool, #[case] expected: J
     assert_eq!(report.joins[0].join_type, expected);
 }
 
-/// Two literal quotes in the key must not collapse to one when building the join.
+/// Both the index and the uncovered scan must use the literal column name.
+#[rstest::rstest]
+#[case::quotes(r#"customer""id"#, r#"customer"id"#)]
+#[case::path("`a-b`", "a-b")]
 #[tokio::test]
-async fn test_merge_key_embedded_quotes() {
-    let (job, source) = indexed_merge_job(r#"customer""id"#, r#"customer"id"#, true).await;
+async fn test_index_join_literal_key(#[case] key: &str, #[case] other: &str) {
+    let (job, source) = indexed_merge_job(key, other, true).await;
     let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+    assert_eq!(
+        report.joins[0].strategy,
+        crate::dataset::MergeInsertJoinStrategy::Index
+    );
     let stats = report.stats.unwrap();
     assert_eq!(
         (stats.num_updated_rows, stats.num_inserted_rows),
-        (1, 0),
+        (2, 0),
         "{}",
         report.execution.plan
     );

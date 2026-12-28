@@ -35,6 +35,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::{
     ROW_ADDR, ROW_ID, Result,
+    datatypes::escape_field_path_for_project,
     utils::{address::RowAddress, deletion::DeletionVector},
 };
 use lance_select::{RowAddrMask, RowAddrTreeMap};
@@ -115,7 +116,10 @@ impl IndexJoinSpec {
             scanner.with_physical_row_addr_prefilter(rows);
         }
         scanner
-            .project(&[&self.key.column])?
+            .project_with_transform(&[(
+                &self.key.column,
+                escape_field_path_for_project(&self.key.column_path),
+            )])?
             .with_row_id()
             .with_row_address();
         Ok(scanner)
@@ -692,11 +696,14 @@ impl UncoveredRows {
     ) -> Result<Self> {
         let dataset = spec.provider.dataset();
         let column = &spec.key.column;
-        let field = dataset.schema().field(column).ok_or_else(|| {
-            lance_core::Error::internal(format!(
-                "index join column '{column}' is missing from the dataset schema"
-            ))
-        })?;
+        let field = dataset
+            .schema()
+            .field(&spec.key.column_path)
+            .ok_or_else(|| {
+                lance_core::Error::internal(format!(
+                    "index join column '{column}' is missing from the dataset schema"
+                ))
+            })?;
         let converter = RowConverter::new(vec![SortField::new(field.data_type())])?;
 
         let mut scanner = spec.uncovered_scanner()?;

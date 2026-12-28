@@ -69,7 +69,7 @@ pub fn serves_key(key: &LookupIndex, max_uncovered_map_bytes: u64) -> bool {
 /// dictionary keys, and maps over `max_uncovered_map_bytes` are ineligible.
 fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<Uncovered> {
     let dataset = key.dataset();
-    let key_type = &dataset.schema().field(&key.column)?.data_type();
+    let key_type = &dataset.schema().field(&key.column_path)?.data_type();
     // The index treats -0.0 and 0.0 as one key, but the map of uncovered rows
     // compares encoded bits, so the two would match differently.
     // A valid dictionary index may point to a null. Row encoding also
