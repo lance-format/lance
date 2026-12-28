@@ -18,6 +18,7 @@ import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -26,6 +27,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -88,13 +90,20 @@ public class LanceSchema {
   }
 
   public Schema asArrowSchema() {
+    LongSupplier nextDictionaryId = LanceField.unusedDictionaryIdSupplier(fields);
     return new Schema(
-        fields.stream().map(LanceField::asArrowField).collect(Collectors.toList()), metadata);
+        fields.stream()
+            .map(field -> field.asArrowField(nextDictionaryId))
+            .collect(Collectors.toList()),
+        metadata);
   }
 
   public Schema asArrowSchemaWithFieldIds() {
+    LongSupplier nextDictionaryId = LanceField.unusedDictionaryIdSupplier(fields);
     return new Schema(
-        fields.stream().map(LanceField::asArrowFieldWithFieldIds).collect(Collectors.toList()),
+        fields.stream()
+            .map(field -> field.asArrowFieldWithFieldIds(nextDictionaryId))
+            .collect(Collectors.toList()),
         metadata);
   }
 
@@ -172,18 +181,26 @@ public class LanceSchema {
 
   private static LanceField fixedSizeListField(
       Field field, Map<String, String> metadata, int fieldId, String path) {
+    if (field.getChildren().size() != 1) {
+      throw new IllegalArgumentException(
+          "FixedSizeList field '"
+              + path
+              + "' must have exactly 1 child field, got "
+              + field.getChildren().size());
+    }
     Field item = field.getChildren().get(0);
+    String itemPath = path + "." + item.getName();
     // Mirrors LogicalType::try_from in lance-core: "fixed_size_list:{item}:{dimension}". The item
     // is carried by this string alone, so its own field is not a child of the Lance field.
     String logicalType =
         "fixed_size_list:"
-            + itemLogicalType(item, path + "." + item.getName())
+            + itemLogicalType(item, itemPath, false)
             + ":"
             + ((ArrowType.FixedSizeList) field.getType()).getListSize();
     // A struct item is stored as a child field with its own ID. Other items are not.
     List<LanceField> children =
-        item.getType() instanceof ArrowType.Struct
-            ? Collections.singletonList(fromArrowField(item, path + "." + item.getName()))
+        item.getDictionary() == null && item.getType() instanceof ArrowType.Struct
+            ? Collections.singletonList(fromArrowField(item, itemPath))
             : Collections.emptyList();
     return new LanceField(
         fieldId,
@@ -202,16 +219,53 @@ public class LanceSchema {
   }
 
   /** The logical type of a FixedSizeList item, as named by LogicalType::try_from in lance-core. */
-  private static String itemLogicalType(Field item, String path) {
+  private static String itemLogicalType(Field item, String path, boolean nested) {
+    if (item.getDictionary() != null) {
+      DictionaryEncoding dictionary = item.getDictionary();
+      ArrowType.Int indexType = dictionary.getIndexType();
+      if (indexType == null) {
+        throw new IllegalArgumentException(
+            "Field '" + path + "' has a DictionaryEncoding without an index type");
+      }
+      String indexLogical = intLogicalType(indexType, path);
+      String valueLogical = nonDictionaryItemLogicalType(item, path, nested);
+      if ("struct".equals(valueLogical)
+          || "lance.bfloat16".equals(valueLogical)
+          || valueLogical.contains(":")) {
+        throw new IllegalArgumentException(
+            "Field '"
+                + path
+                + "' has unsupported FixedSizeList dictionary value logical type '"
+                + valueLogical
+                + "'");
+      }
+      return "dict:" + valueLogical + ":" + indexLogical + ":" + dictionary.isOrdered();
+    }
+    return nonDictionaryItemLogicalType(item, path, nested);
+  }
+
+  private static String nonDictionaryItemLogicalType(Field item, String path, boolean nested) {
     ArrowType type = item.getType();
     if (type instanceof ArrowType.Struct) {
+      if (nested) {
+        throw new IllegalArgumentException(
+            "Field '" + path + "' is a nested FixedSizeList of Struct, which is unsupported");
+      }
       return "struct";
     }
     if (type instanceof ArrowType.FixedSizeList) {
+      if (item.getChildren().size() != 1) {
+        throw new IllegalArgumentException(
+            "FixedSizeList field '"
+                + path
+                + "' must have exactly 1 child field, got "
+                + item.getChildren().size());
+      }
+      Field child = item.getChildren().get(0);
       // Mirrors LogicalType::try_from in lance-core, where a fixed-size list item may itself be a
       // fixed-size list: "fixed_size_list:fixed_size_list:float:3:4".
       return "fixed_size_list:"
-          + itemLogicalType(item.getChildren().get(0), path)
+          + itemLogicalType(child, path + "." + child.getName(), true)
           + ":"
           + ((ArrowType.FixedSizeList) type).getListSize();
     }
@@ -230,8 +284,7 @@ public class LanceSchema {
       return "bool";
     }
     if (type instanceof ArrowType.Int) {
-      ArrowType.Int integer = (ArrowType.Int) type;
-      return (integer.getIsSigned() ? "int" : "uint") + integer.getBitWidth();
+      return intLogicalType((ArrowType.Int) type, path);
     }
     if (type instanceof ArrowType.FloatingPoint) {
       switch (((ArrowType.FloatingPoint) type).getPrecision()) {
@@ -288,6 +341,15 @@ public class LanceSchema {
             + "' is a FixedSizeList item of unsupported type "
             + type
             + "; only primitives and structs are supported");
+  }
+
+  private static String intLogicalType(ArrowType.Int integer, String path) {
+    int bitWidth = integer.getBitWidth();
+    if (bitWidth != 8 && bitWidth != 16 && bitWidth != 32 && bitWidth != 64) {
+      throw new IllegalArgumentException(
+          "Field '" + path + "' has unsupported integer bit width " + bitWidth);
+    }
+    return (integer.getIsSigned() ? "int" : "uint") + bitWidth;
   }
 
   private static String timeUnitSuffix(TimeUnit unit) {
