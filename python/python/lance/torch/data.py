@@ -778,13 +778,20 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 self.dataset.scanner(columns=list(cols)).projected_schema
             except ValueError as e:
                 raise KeyError(f"Cannot select columns {list(cols)}: {e}") from e
+        raw_schema = (
+            getattr(getattr(self.dataset, "_ds", None), "schema", schema)
+            if getattr(self.dataset, "_default_scan_options", None) is not None
+            else schema
+        )
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is the path of a column can select a blob column.
-            field, stored = _field_at_path(schema, source)
+            field, stored = _field_at_path(raw_schema, source)
             if field is None or not _is_blob_column(field):
                 continue
-            if schema.get_field_index(source) < 0 and not self._selects_blob(source):
+            if raw_schema.get_field_index(source) < 0 and not self._selects_blob(
+                source
+            ):
                 continue
             logging.debug("Column %s is a Blob column", col)
             blob_cols[col] = stored
@@ -794,8 +801,17 @@ class LanceDataset(torch.utils.data.IterableDataset):
         """Whether a scan reads the path of a blob column as that column. For example,
         ``meta.score-1`` is a subtraction in SQL."""
         columns = {path: path} if isinstance(self.columns, dict) else [path]
+        kwargs = {}
+        if (getattr(self.dataset, "_default_scan_options", None) or {}).get(
+            "blob_handling"
+        ) == "all_binary":
+            kwargs["blob_handling"] = "blobs_descriptions"
         try:
-            scanner = self.dataset.scanner(columns=columns, with_row_id=True)
+            scanner = self.dataset.scanner(
+                columns=columns,
+                with_row_id=True,
+                **kwargs,
+            )
             field = scanner.projected_schema.field(path)
         except ValueError:
             # Reading the column reports the error.

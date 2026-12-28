@@ -1916,6 +1916,102 @@ def test_blob_column_paths(tmp_path, version, sharded):
             next(iter(LanceDataset(ds, batch_size=4, columns=[column])))
 
 
+@pytest.mark.parametrize("blob_handling", [None, "all_binary"])
+@pytest.mark.parametrize("version", [1, 2])
+def test_blob_column_paths_from_saved_projection(tmp_path, version, blob_handling):
+    """Saved projections still resolve nested blob paths against the stored schema."""
+    payloads = [None, b"blob-1"]
+    if version == 1:
+        blobs = pa.array(payloads, pa.large_binary())
+        nested = pa.field(
+            "image", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+        )
+    else:
+        blobs = lance.blob_array(payloads)
+        nested = lance.blob_field("image")
+    meta = pa.StructArray.from_arrays([blobs], fields=[nested])
+    table = pa.table(
+        [pa.array([0, 1]), meta],
+        schema=pa.schema([pa.field("id", "int64"), pa.field("meta", meta.type)]),
+    )
+    lance.write_dataset(
+        table, tmp_path, data_storage_version="2.1" if version == 1 else "2.2"
+    )
+    scan_options = {"columns": ["meta.image"]}
+    if blob_handling is not None:
+        scan_options["blob_handling"] = blob_handling
+    view = lance.dataset(tmp_path, default_scan_options=scan_options)
+    (batch,) = LanceDataset(view, batch_size=2, to_tensor_fn=lambda batch, **_: batch)
+    assert [value and value.read() for value in batch["meta.image"]] == payloads
+    assert all(
+        value is None or isinstance(value, lance.BlobFile)
+        for value in batch["meta.image"]
+    )
+    if blob_handling is None:
+        empty_view = lance.dataset(tmp_path, default_scan_options={})
+        (empty_batch,) = LanceDataset(
+            empty_view,
+            batch_size=2,
+            columns=["meta.image"],
+            to_tensor_fn=lambda batch, **_: batch,
+        )
+        assert [
+            value and value.read() for value in empty_batch["meta.image"]
+        ] == payloads
+        assert all(
+            value is None or isinstance(value, lance.BlobFile)
+            for value in empty_batch["meta.image"]
+        )
+
+
+def test_blob_column_proxy_without_blob_handling_kwarg(tmp_path):
+    """Proxies whose scanner rejects blob_handling still read nested blobs."""
+    payloads = [b"a", b"b"]
+    blobs = lance.blob_array(payloads)
+    meta = pa.StructArray.from_arrays([blobs], fields=[lance.blob_field("image")])
+    table = pa.table(
+        [pa.array([0, 1]), meta],
+        schema=pa.schema([pa.field("id", "int64"), pa.field("meta", meta.type)]),
+    )
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+
+    class Proxy:
+        @property
+        def schema(self):
+            return ds.schema
+
+        def count_rows(self):
+            return ds.count_rows()
+
+        def get_fragments(self):
+            return ds.get_fragments()
+
+        def take_blobs(self, *args, **kwargs):
+            return ds.take_blobs(*args, **kwargs)
+
+        def take_row_ids(self, *args, **kwargs):
+            return ds.take_row_ids(*args, **kwargs)
+
+        def scanner(self, columns=None, with_row_id=False, **kwargs):
+            if "blob_handling" in kwargs:
+                raise TypeError("unexpected keyword argument 'blob_handling'")
+            return ds.scanner(columns=columns, with_row_id=with_row_id, **kwargs)
+
+    proxy = Proxy()
+    for columns, key in (
+        (["meta.image"], "meta.image"),
+        ({"img": "meta.image"}, "img"),
+    ):
+        (batch,) = LanceDataset(
+            proxy,
+            batch_size=2,
+            columns=columns,
+            to_tensor_fn=lambda batch, **_: batch,
+        )
+        assert all(isinstance(value, lance.BlobFile) for value in batch[key])
+        assert [value.read() for value in batch[key]] == payloads
+
+
 def test_blob_column_name_in_other_case(tmp_path):
     """SQL also finds a column by a name in another case."""
     blobs = lance.blob_array([b"a", b"b"])
