@@ -241,7 +241,7 @@ struct BindingEntry {
 /// Only weak provider references are kept, so this does not retain stores or
 /// form a cycle. Observed revocation survives reconstruction of a base store.
 #[derive(Default)]
-pub(crate) struct LocalAwsBaseBindings(Mutex<BaseBindings>);
+pub struct LocalAwsBaseBindings(Mutex<BaseBindings>);
 
 #[derive(Default)]
 struct BaseBindings {
@@ -249,7 +249,7 @@ struct BaseBindings {
     snapshots: Weak<StorageOptionsAccessor>,
 }
 
-pub(crate) fn base_aws_credentials(
+pub fn base_aws_credentials(
     primary: &StorageParams,
     base: &StorageParams,
     primary_uri: Option<&str>,

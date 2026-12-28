@@ -4549,8 +4549,8 @@ mod tests {
     use serial_test::serial;
 
     #[cfg(feature = "aws")]
-    #[test]
-    fn local_aws_credentials_partition_storage_params_and_stay_private() {
+    #[tokio::test]
+    async fn local_aws_credentials_partition_storage_params_and_stay_private() {
         use object_store::StaticCredentialProvider;
         use object_store::aws::AwsCredential;
 
@@ -4570,11 +4570,39 @@ mod tests {
             ..params.clone()
         };
         assert_ne!(params, other);
-        let registry = HashMap::from([(params.clone(), "first"), (other.clone(), "second")]);
-        assert_eq!(registry.get(&params), Some(&"first"));
-        assert_eq!(registry.get(&other), Some(&"second"));
         assert!(params.storage_options().is_none());
         assert!(!format!("{params:?}").contains("catalog-"));
+
+        // Open the native clients against a local endpoint. No request is
+        // needed to test whether the registry shares the cached store.
+        let accessor = Arc::new(StorageOptionsAccessor::with_static_options(HashMap::from(
+            [
+                ("aws_endpoint".into(), "http://127.0.0.1:1".into()),
+                ("aws_allow_http".into(), "true".into()),
+                ("aws_region".into(), "us-east-1".into()),
+            ],
+        )));
+        let params = StorageParams {
+            storage_options_accessor: Some(accessor.clone()),
+            ..params
+        };
+        let other = StorageParams {
+            storage_options_accessor: Some(accessor),
+            ..other
+        };
+        let registry = Arc::new(StorageRegistry::default());
+        let uri = "s3://fixture/probe";
+        let (first, _) = Storage::from_uri_and_params(registry.clone(), uri, &params)
+            .await
+            .unwrap();
+        let (same, _) = Storage::from_uri_and_params(registry.clone(), uri, &params)
+            .await
+            .unwrap();
+        let (different, _) = Storage::from_uri_and_params(registry, uri, &other)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &different));
     }
 
     use crate::storage::{

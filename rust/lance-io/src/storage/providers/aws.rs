@@ -1592,8 +1592,7 @@ mod tests {
         let error = AwsStoreProvider
             .new_backend(Url::parse("s3://fixture").unwrap(), &params)
             .await
-            .err()
-            .expect("unsupported binding must fail before opening S3");
+            .expect_err("unsupported binding must fail before opening S3");
         assert!(error.to_string().contains(message));
     }
 
