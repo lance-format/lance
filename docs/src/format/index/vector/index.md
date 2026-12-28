@@ -63,17 +63,17 @@ row ids throughout, and merging never combines segments of differing domain.
 
 ### Overview
 
-A logical vector index can contain multiple IVF segments. Each segment has
-a coarse quantizer that ranks partitions by the distance from the query
-vector to each partition's centroid.
+A logical vector index can contain multiple IVF segments. In each segment,
+the coarse quantizer uses the distances from the query vector to the
+partition centroids to select candidate partitions. This step is called
+**partition selection**.
 
-For a given query, segments with the same distance metric and the same
-centroids in partition ID order produce the same ranking and centroid
-distances. A reader can compute both once and reuse them across those
-segments. Lance stores a fingerprint of the coarse quantizer in the manifest
-so readers can identify these groups before opening any index files.
+Segments can share this step when they use the same distance metric and
+each partition ID maps to the same centroid across segments. An optional
+fingerprint in the manifest lets the reader identify these groups before
+opening any index files.
 
-Consider a vector index with four segments.
+Consider four segments with valid fingerprints.
 
 | Segment | Fingerprint | Coarse quantizer |
 | --- | --- | --- |
@@ -82,14 +82,15 @@ Consider a vector index with four segments.
 | C | `f2` | M2 |
 | D | `f1` | M1 |
 
-The reader needs only two rankings per query. Segments A, B, and D share
-the ranking for M1. Segment C uses the ranking for M2. Each segment still
-searches its own partitions.
+The reader can perform partition selection just twice per query, once for
+each coarse quantizer. Segments A, B, and D share the selected partition IDs
+and corresponding query-to-centroid distances for M1. Segment C uses the
+results for M2. The reader still searches each segment's own partitions.
 
 ### Metadata
 
-The manifest stores the fingerprint in the optional
-`VectorIndexDetails.coarse_routing_identity` field (field 10).
+The optional `VectorIndexDetails.coarse_routing_identity` field (field 10)
+in the manifest binds the fingerprint to a physical segment.
 
 ```protobuf
 message VectorIndexDetails {
@@ -112,8 +113,9 @@ At write time, `segment_uuid` holds a copy of the enclosing
 `IndexMetadata.uuid.uuid`. If an older writer copies the index details to
 a new physical segment, the UUID mismatch alerts readers to the stale binding.
 
-Readers use `segment_uuid` to validate the binding and compare only
-`fingerprint` across segments. The segment UUID is excluded from the hash.
+Readers check each `segment_uuid` against its own segment's UUID, then
+compare only `fingerprint` across segments. The segment UUID is excluded
+from the hash.
 
 A populated identity adds 54 bytes to the serialized `VectorIndexDetails`
 per segment, excluding any growth in the length prefixes of enclosing
@@ -160,7 +162,7 @@ computes L2 distances on normalized vectors.
 #### Centroid Data
 
 Write the centroids in ascending partition ID order. Within each centroid,
-keep the coordinates in their stored order. An IVF index with `N` partitions
+keep the coordinates in their stored order. An IVF segment with `N` partitions
 and dimension `D` contributes exactly `N × D` scalar values.
 
 ```text
@@ -185,13 +187,15 @@ the following information.
 
 ### Writer Requirements
 
-Writers may omit the fingerprint for any operation. When present, it must
-describe the final persisted coarse quantizer.
+Writers may omit `coarse_routing_identity` for any operation. When present,
+its fingerprint must describe the output segment's final persisted coarse
+quantizer.
 
-1. When rewriting the routing state, assign a new physical segment UUID.
-   If the routing state changes, recompute the fingerprint or clear the identity.
-2. If the writer verifies that routing is unchanged, it may reuse a valid
-   input fingerprint.
+1. When rewriting the state used for partition selection, assign a new
+   physical segment UUID. If that state changes, recompute the fingerprint
+   or omit the identity.
+2. If the writer verifies that this state is unchanged, it may reuse a
+   valid input fingerprint.
 3. When writing an identity, set `segment_uuid` to the output segment's UUID.
 4. If the writer cannot establish a valid identity for the output segment,
    it must omit the field.
@@ -222,14 +226,15 @@ Before using a fingerprint, readers must validate each segment independently.
    UUID in the manifest.
 3. Verify that `fingerprint` is exactly 32 bytes.
 
-Readers may share the partition ranking and centroid distances for the same
-query only among validated segments with equal fingerprints. If any check fails,
-the reader must select partitions independently for that segment. Other
-segments remain eligible for reuse.
+For a given query, readers may reuse the selected partition IDs and
+corresponding query-to-centroid distances only across segments that pass
+all three checks and have the same fingerprint. If any check fails, the
+reader must select partitions independently for that segment. Other
+segments can still share partition selection.
 
-In the following example, the reader can reduce seven rankings to four.
-Each validated group needs one ranking, and segments 6 and 7 each need
-their own.
+In the following example, the reader can perform partition selection four
+times for seven segments. It selects partitions once for segments 1–3,
+once for segments 4–5, and separately for segments 6 and 7.
 
 ```text
 Vector index
@@ -244,8 +249,8 @@ Vector index
 `-- Segment 7 (UUID mismatch)
 ```
 
-**Equal fingerprints establish only that partition selection is equivalent.**
-Readers must still search each segment's own partitions. A fingerprint
+**A validated fingerprint applies only to partition selection.** Readers
+must still search each segment's own partitions. Matching fingerprints
 cannot establish index integrity, quantization codebook compatibility, or
 eligibility for a physical merge.
 
@@ -255,9 +260,10 @@ eligibility for a physical merge.
   partitions independently for each segment.
 - Newer readers can read existing indices without a rewrite or rebuild.
   They select partitions independently for segments that lack the field.
-- Older writers may copy a fingerprint when rewriting a segment. Readers
-  detect stale bindings by checking `segment_uuid` and fall back to
-  independent partition selection for that segment.
+- Older writers may copy the entire identity when replacing a segment.
+  If the stored UUID differs from the new segment's UUID, readers select
+  partitions independently for that segment. The UUID check cannot detect
+  an in-place change to the coarse quantizer under the same UUID.
 
 Field 10 is reserved for v1 and must never be repurposed. Future fingerprint
 schemes must use a different optional field and a separately specified hash
