@@ -1715,6 +1715,61 @@ async fn test_merge_insert_on_composite_float_zero_key(
     }
 }
 
+/// NaNs with different bits are different keys, also a signaling and a quiet
+/// one that arithmetic would make equal. An index must not change that.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_insert_on_composite_nan_key(#[values(true, false)] use_index: bool) {
+    let signaling = f64::from_bits(0x7ff0_0000_0000_0001);
+    let quiet = f64::from_bits(0x7ff8_0000_0000_0001);
+    let target = record_batch!(
+        ("key", Float64, [signaling, quiet, signaling]),
+        ("id", Int32, [1, 2, 3]),
+        ("value", Int32, [10, 20, 30])
+    )
+    .unwrap();
+    let schema = target.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(target)], schema.clone());
+    let mut ds = Dataset::write(reader, "memory://", None).await.unwrap();
+    for column in ["key", "id"] {
+        ds.create_index(
+            &[column],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Only the last source key equals a target key.
+    let source = record_batch!(
+        ("key", Float64, [quiet, signaling, signaling]),
+        ("id", Int32, [1, 2, 3]),
+        ("value", Int32, [11, 21, 31])
+    )
+    .unwrap();
+    let source = Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
+    let (ds, stats) =
+        MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".to_string(), "id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap()
+            .execute_reader(source)
+            .await
+            .unwrap();
+
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 2));
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    assert_eq!(values, [10, 11, 20, 21, 31]);
+}
+
 /// `try_build` refuses write parameters a merge insert sets on its own
 /// builder or cannot honor.
 #[tokio::test]
