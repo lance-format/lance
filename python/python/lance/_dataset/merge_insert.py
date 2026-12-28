@@ -155,7 +155,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             :func:`~lance.write_dataset` accepts.
         schema: Optional[pa.Schema]
             The schema of the data.  This only needs to be supplied whenever the data
-            source is some kind of generator.
+            source is some kind of generator. Fractional numbers for integer
+            fields in dictionary inputs with an explicit schema raise
+            ``ValueError``; see :func:`~lance.write_dataset`.
 
         Raises
         ------
@@ -201,7 +203,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             :func:`~lance.write_dataset` accepts.
         schema: Optional[pa.Schema]
             The schema of the data.  This only needs to be supplied whenever the data
-            source is some kind of generator.
+            source is some kind of generator. Fractional numbers for integer
+            fields in dictionary inputs with an explicit schema raise
+            ``ValueError``; see :func:`~lance.write_dataset`.
         """
         if _is_native_dataset_source(data_obj, schema):
             return super(MergeInsertBuilder, self).execute_uncommitted_dataset(
@@ -566,7 +570,9 @@ class MergeInsertBuilder(_MergeInsertBuilder):
             :func:`~lance.write_dataset` accepts.
         schema : Optional[pa.Schema], default None
             The schema of the data. This only needs to be supplied whenever the data
-            source is some kind of generator.
+            source is some kind of generator. Fractional numbers for integer
+            fields in dictionary inputs with an explicit schema raise
+            ``ValueError``; see :func:`~lance.write_dataset`.
 
         Returns
         -------

@@ -479,7 +479,9 @@ class LanceFragment(pa.dataset.Fragment):
             The data to be written to the fragment.
         schema: pa.Schema, optional
             The schema of the data. If not specified, the schema will be inferred
-            from the data.
+            from the data. With dictionary inputs and an explicit schema,
+            fractional values for integer fields raise ``ValueError`` instead of
+            being truncated; see :func:`~lance.write_dataset`.
         max_rows_per_group: int, optional, default 1024
             The maximum number of rows per group in the data file. ``None``
             leaves the writer default in place.

@@ -8540,8 +8540,11 @@ def write_dataset(
         pandas DataFrame it is used instead of the default pandas to arrow
         conversion. Input that cannot be cast to it raises an error. When
         writing Python dictionaries with an integer destination field, fractional
-        numbers raise ``ValueError`` instead of being truncated. Use a compatible
-        floating-point field to preserve fractions.
+        numbers raise ``ValueError`` instead of being truncated. This also applies
+        to merge and merge-insert, fragment creation, and MemWAL put and delete
+        when they receive dictionary inputs with an explicit schema. Use a
+        compatible floating-point field to preserve fractions, or explicitly
+        round the input if integer conversion is intended.
     mode: str
         **create** - create a new dataset (raises if uri already exists).
         **overwrite** - create a new snapshot version

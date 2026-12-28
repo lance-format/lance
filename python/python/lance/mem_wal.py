@@ -255,7 +255,9 @@ class ShardWriter:
             string column is rejected. Null structs are rejected on a table of
             file version 2.0, which cannot store them.
         schema : pa.Schema, optional
-            Schema hint, needed when *data* is a generator.
+            Schema hint, needed when *data* is a generator. With dictionary
+            inputs and an explicit schema, fractional values for integer fields
+            raise ``ValueError``; see :func:`~lance.write_dataset`.
         max_bytes : int, default 268435456 (256 MiB)
             Positive byte budget for owned Arrow array memory and batch
             structures. Batches whose buffers already exceed the remaining
@@ -299,7 +301,10 @@ class ShardWriter:
             column(s). Non-primary-key columns, if present, are ignored by
             the Rust core delete path.
         schema : pa.Schema, optional
-            Schema hint, needed when *keys* is a generator.
+            Schema hint, needed when *keys* is a generator. With dictionary
+            inputs and an explicit schema, fractional values for integer fields
+            raise ``ValueError`` rather than deleting a truncated key. Supply
+            the intended integer key explicitly.
         max_bytes : int, default 268435456 (256 MiB)
             Positive input byte budget, measured as in :meth:`put`, including
             any non-key columns supplied by the reader. Reading stops on the
