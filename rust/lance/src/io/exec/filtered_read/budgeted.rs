@@ -562,11 +562,10 @@ impl SharedAdmittedTasks {
                     !units_exhausted && producer_live.load(Ordering::Acquire) < current_unit_cap();
                 let waiting_for_unit_slot = !units_exhausted && !can_pull_unit;
 
-                let can_poll_pending = !pending_streams.is_empty()
-                    && (!has_blob_v2 || stream_pool.ready_tasks_len() < decode_concurrency);
-                let waiting_for_task_slot = has_blob_v2
-                    && !pending_streams.is_empty()
-                    && stream_pool.ready_tasks_len() >= decode_concurrency;
+                let ready_tasks_full =
+                    has_blob_v2 && stream_pool.ready_tasks_len() >= decode_concurrency;
+                let can_poll_pending = !pending_streams.is_empty() && !ready_tasks_full;
+                let waiting_for_task_slot = !pending_streams.is_empty() && ready_tasks_full;
                 let waiting_for_pool = marked_exhausted || waiting_for_task_slot;
 
                 let wakeup_fut = producer_wakeup.notified();

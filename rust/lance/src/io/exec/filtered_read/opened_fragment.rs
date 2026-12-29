@@ -538,49 +538,60 @@ mod tests {
             .await
             .unwrap();
 
-        // Run multiple synchronized rounds where all workers race to allocate
-        // paired tickets simultaneously, then reserve in staggered/reverse
-        // order under exact 1-batch materialization capacity and tight read
-        // memory budget.
+        // Run multiple synchronized rounds where an initial held 1-batch
+        // reservation forces all concurrent workers to allocate paired tickets
+        // together and queue on both FIFOs before the blocker is released; any
+        // ticket-order inversion between the materialization and read-budget
+        // FIFOs deadlocks immediately once the blocker drops.
         for _round in 0..8 {
             let budget = Arc::new(ReadMemoryBudget::new(ONE_BATCH_BYTES));
             let shared = SharedPayloadReader::new(budget.reader(QueryId::unique()));
             let mat_ctx = BlobMaterializationContext::new(None, Some(ONE_BATCH_BYTES));
+            let blocker_admission = shared.materialization_admission(&mat_ctx);
+            let blocker = crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                &dataset,
+                output_schema.as_ref(),
+                desc_batch.clone(),
+                &mat_ctx,
+                blocker_admission,
+            )
+            .await
+            .unwrap();
             let alloc_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
-            let reserve_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+            let queued_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS + 1));
 
-            let tasks = (0..WORKERS).map(|idx| {
-                let dataset = dataset.clone();
-                let desc_batch = desc_batch.clone();
-                let output_schema = output_schema.clone();
-                let shared = shared.clone();
-                let mat_ctx = mat_ctx.clone();
-                let alloc_barrier = alloc_barrier.clone();
-                let reserve_barrier = reserve_barrier.clone();
-                tokio::spawn(async move {
-                    alloc_barrier.wait().await;
-                    let admission = shared.materialization_admission(&mat_ctx);
-                    reserve_barrier.wait().await;
-                    // Deliberately stagger earlier workers so later workers
-                    // hit `admission.reserve(...)` first; any FIFO inversion
-                    // between payload and materialization tickets deadlocks.
-                    if idx < WORKERS / 2 {
-                        tokio::time::sleep(Duration::from_millis((WORKERS - idx) as u64)).await;
-                    }
-                    let materialized =
-                        crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                            &dataset,
-                            output_schema.as_ref(),
-                            desc_batch,
-                            &mat_ctx,
-                            admission,
-                        )
-                        .await
-                        .unwrap();
-                    assert_eq!(materialized.batch().num_rows(), ROWS_PER_BATCH);
-                    drop(materialized);
+            let tasks: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let dataset = dataset.clone();
+                    let desc_batch = desc_batch.clone();
+                    let output_schema = output_schema.clone();
+                    let shared = shared.clone();
+                    let mat_ctx = mat_ctx.clone();
+                    let alloc_barrier = alloc_barrier.clone();
+                    let queued_barrier = queued_barrier.clone();
+                    tokio::spawn(async move {
+                        alloc_barrier.wait().await;
+                        let admission = shared.materialization_admission(&mat_ctx);
+                        queued_barrier.wait().await;
+                        let materialized =
+                            crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                                &dataset,
+                                output_schema.as_ref(),
+                                desc_batch,
+                                &mat_ctx,
+                                admission,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(materialized.batch().num_rows(), ROWS_PER_BATCH);
+                        drop(materialized);
+                    })
                 })
-            });
+                .collect();
+
+            queued_barrier.wait().await;
+            tokio::task::yield_now().await;
+            drop(blocker);
 
             tokio::time::timeout(
                 Duration::from_secs(15),

@@ -6207,21 +6207,90 @@ async fn test_budgeted_partitions_blob_v2_one_batch_materialization_no_deadlock(
         options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
         let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
         let ctx = context();
-        let streams: Vec<_> = (0..4)
+        let mut streams: Vec<_> = (0..4)
             .map(|p| plan.execute(p, ctx.clone()).unwrap())
             .collect();
+        // Start polling before releasing the storage gate so fragments hit
+        // storage concurrently under 1-batch materialization capacity.
+        let mut p0_fut = Box::pin(streams[0].try_next());
+        let w0 = FlagWaker::new();
+        let waker0 = futures::task::waker_ref(&w0);
+        let mut cx0 = std::task::Context::from_waker(&waker0);
+        assert!(p0_fut.as_mut().poll(&mut cx0).is_pending());
+        within(15, gate.wait_entered()).await;
         gate.release();
 
+        let mut all = Vec::new();
+        if let Some(first) = within(30, p0_fut).await.unwrap() {
+            all.push(first);
+        }
         let drained = within(
             30,
             futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
         )
         .await
         .unwrap();
-        assert_eq!(
-            by_id(drained.into_iter().flatten().collect()).unwrap(),
-            expected
-        );
+        all.extend(drained.into_iter().flatten());
+        assert_eq!(by_id(all).unwrap(), expected);
+        assert_released_eventually(&dataset).await;
+    }
+}
+
+/// Regression test for Blob v2 producer liveness with `P = 2`,
+/// `fragment_readahead = 1` (`initial_units = 1`, `ramp_target = 0`), and
+/// multi-batch units: transitioning `ready_tasks` from full (`>= P`) back to
+/// available (`< P`) while the sole live unit still has pending batches must
+/// always wake the producer instead of parking exclusively on
+/// `producer_wakeup`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_blob_v2_readahead_one_multi_batch_liveness() {
+    let dir = TempStrDir::default();
+    const FRAGS: usize = 3;
+    const ROWS_PER_FRAG: usize = 32;
+    const PAYLOAD_BYTES: usize = 32 * 1024;
+    const BATCH_SIZE: u32 = 4; // 8 batches per fragment/unit
+    const ONE_BATCH_BYTES: u64 = (BATCH_SIZE as u64) * (PAYLOAD_BYTES as u64);
+    write_blob_v2_dataset_sized(&dir, FRAGS, ROWS_PER_FRAG, PAYLOAD_BYTES).await;
+
+    let unbudgeted = open(&dir, None).await;
+    let mut scan = unbudgeted.scan();
+    scan.project(&["id", "blobs"])
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .batch_size(BATCH_SIZE as usize);
+    let expected = by_id(vec![scan.try_into_batch().await.unwrap()]).unwrap();
+
+    for _round in 0..6 {
+        let dataset = open(&dir, Some(ONE_BATCH_BYTES)).await;
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["id", "blobs"], OnMissing::Error)
+            .unwrap()
+            .with_blob_handling(BlobHandling::AllBinary);
+        let mut options = FilteredReadOptions::new(projection)
+            .with_batch_size(BATCH_SIZE)
+            .with_fragment_readahead(1)
+            .with_materialization_readahead_bytes(ONE_BATCH_BYTES);
+        options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        let ctx = context();
+        let mut p0 = plan.execute(0, ctx.clone()).unwrap();
+        let mut p1 = plan.execute(1, ctx).unwrap();
+
+        let mut all = Vec::new();
+        // Take one batch on Partition 0 and pause it while Partition 1 drains
+        // with backpressure, forcing repeated full -> available `ready_tasks`
+        // transitions under `fragment_readahead = 1` (`ramp_target = 0`).
+        if let Some(first) = within(15, p0.try_next()).await.unwrap() {
+            all.push(first);
+        }
+        while let Some(batch) = within(15, p1.try_next()).await.unwrap() {
+            all.push(batch);
+            tokio::task::yield_now().await;
+        }
+        all.extend(within(15, p0.try_collect::<Vec<_>>()).await.unwrap());
+        assert_eq!(by_id(all).unwrap(), expected);
+        assert_eq!(plan.peak_live_units().await, Some(1));
         assert_released_eventually(&dataset).await;
     }
 }
@@ -6272,17 +6341,18 @@ async fn test_budgeted_partitions_constrained_io_buffer_reordered_readiness() {
     let expected = by_id(vec![unbudgeted.scan().try_into_batch().await.unwrap()]).unwrap();
     let frag0_path = unbudgeted.fragments()[0].files[0].path.clone();
 
-    // (a) Deliberately delay Fragment 0 behind Fragments 1..5 so lower-priority
-    // streams enter the pool first while Fragment 0 holds highest ScanScheduler
-    // priority (0) under an explicit 256 KiB I/O buffer (< 1 fragment).
+    // (a) Deliberately gate Fragment 0 until `peak_live_units > P = 2` so
+    // lower-priority streams are deterministically admitted ahead of Fragment 0
+    // while Fragment 0 holds highest ScanScheduler priority (0) under an
+    // explicit 256 KiB I/O buffer (< 1 fragment).
     let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
     let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
     let mut options = FilteredReadOptions::basic_full_read(&dataset)
-        .with_batch_size(64)
+        .with_batch_size(32)
         .with_fragment_readahead(FRAGS)
         .with_io_buffer_size(256 * 1024);
     options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
-    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let plan = Arc::new(FilteredReadExec::try_new(dataset.clone(), options, None).unwrap());
     let ctx = context();
     let streams: Vec<_> = (0..2)
         .map(|p| plan.execute(p, ctx.clone()).unwrap())
@@ -6292,16 +6362,25 @@ async fn test_budgeted_partitions_constrained_io_buffer_reordered_readiness() {
         futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>()));
     let release_task = {
         let gate = gate.clone();
+        let plan = plan.clone();
         tokio::spawn(async move {
-            gate.wait_entered().await;
-            // Let Fragments 1..5 finish opening and enter the pool ahead of Fragment 0.
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            within(15, gate.wait_entered()).await;
+            within(15, async {
+                while plan.peak_live_units().await.unwrap_or(0) <= 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
             gate.release();
         })
     };
 
     let drained = within(30, drain_fut).await.unwrap();
     release_task.await.unwrap();
+    assert!(
+        plan.peak_live_units().await.unwrap_or(0) > 2,
+        "test must admit more live units than decode workers (P = 2)"
+    );
     assert_eq!(
         by_id(drained.into_iter().flatten().collect()).unwrap(),
         expected
