@@ -5132,6 +5132,7 @@ async fn test_compaction_withdraws_a_covered_index_without_failing() {
 
     let vec_id = dataset.schema().field_id("vec").unwrap();
     let payload_id = dataset.schema().field_id("payload").unwrap();
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let current = dataset.load_indices().await.unwrap();
     let mut covered = current[0].clone();
     covered.fields = vec![vec_id, payload_id];

@@ -1321,6 +1321,7 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         let other_field_id = dataset.schema().field("other").unwrap().id;
         // Carried columns are part of the persisted declaration, not FTS inputs.
         segment.fields.push(other_field_id);

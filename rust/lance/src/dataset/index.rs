@@ -879,6 +879,7 @@ mod tests {
 
         let a_id = dataset.schema().field("a").unwrap().id;
         let b_id = dataset.schema().field("b").unwrap().id;
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         let current = dataset.load_indices().await.unwrap();
         let mut legacy_covered = current[0].clone();
         legacy_covered.fields = vec![a_id, b_id];

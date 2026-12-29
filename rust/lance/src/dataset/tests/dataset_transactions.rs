@@ -3650,6 +3650,7 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         local_fragment_aliases: Default::default(),
         minor_version: 0,
     };
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     dataset
         .apply_commit(
             Transaction::new(
@@ -4128,6 +4129,7 @@ mod composite {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         };
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         dataset
             .apply_commit(
                 Transaction::new(

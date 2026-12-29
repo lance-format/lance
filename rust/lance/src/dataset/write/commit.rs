@@ -118,7 +118,7 @@ impl<'a> CommitBuilder<'a> {
     /// ```
     /// use lance::dataset::{CommitBuilder, FeatureChange};
     ///
-    /// let change = FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?;
+    /// let change = FeatureChange::parse(Some("17"), &["stable_row_ids"], &[] as &[&str])?;
     /// let _builder = CommitBuilder::new("memory://dataset").with_feature_change(change);
     /// # Ok::<(), lance::Error>(())
     /// ```
@@ -451,11 +451,6 @@ impl<'a> CommitBuilder<'a> {
         self.inner = self
             .inner
             .with_stable_row_id_migration_activation(next_row_id);
-        self
-    }
-
-    pub(crate) fn with_non_reusable_field_id_migration_activation(mut self) -> Self {
-        self.inner = self.inner.with_non_reusable_field_id_migration_activation();
         self
     }
 

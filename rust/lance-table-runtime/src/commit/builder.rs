@@ -614,13 +614,6 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
-    pub fn with_non_reusable_field_id_migration_activation(mut self) -> Self {
-        self.manifest_config = self
-            .manifest_config
-            .with_activate_non_reusable_field_ids(true);
-        self
-    }
-
     /// Mark this commit as the last step of the host's deep clone, which has
     /// already copied the source's data, deletion and index files to the
     /// destination.

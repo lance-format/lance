@@ -2321,12 +2321,18 @@ impl Transaction {
     /// the request for object metadata.
     pub(super) fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
         manifest.feature_set = manifest.feature_set.with(&[Feature::ObjectMetadata])?;
+        Self::activate_non_reusable_field_ids(manifest, "allocate a clustering definition")
+    }
+
+    /// Start the non-reusable field-id contract, if it is not active yet, in order to
+    /// do `purpose`.
+    fn activate_non_reusable_field_ids(manifest: &mut Manifest, purpose: &str) -> Result<()> {
         if manifest.uses_non_reusable_field_ids() {
             return Ok(());
         }
         if let Some((fragment, field)) = Self::duplicate_file_field_id(&manifest.fragments) {
             return Err(Error::invalid_input(format!(
-                "cannot allocate a clustering definition: fragment {fragment} stores field id \
+                "cannot {purpose}: fragment {fragment} stores field id \
                  {field} in more than one data file, which must be repaired before field ids \
                  become non-reusable; migrate the dataset to non-reusable field ids first"
             )));
@@ -2549,6 +2555,10 @@ impl Transaction {
         }
 
         if let Some(change) = config.feature_change() {
+            let requested = change.apply(manifest.feature_set)?;
+            if current_manifest.is_some() && requested.is_enabled(Feature::NonReusableFieldIds) {
+                Self::activate_non_reusable_field_ids(&mut manifest, "change the features")?;
+            }
             apply_feature_change(
                 &mut manifest,
                 change,

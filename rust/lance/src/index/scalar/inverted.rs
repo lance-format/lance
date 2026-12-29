@@ -2372,6 +2372,7 @@ mod tests {
         // touches covered-column storage, so declaring the uninvolved `id`
         // column as carried is a faithful stand-in for a genuinely covered
         // FTS segment.
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         let covered = IndexMetadata {
             fields: vec![tags_field_id, id_field_id],
             covering_fields: vec![id_field_id],

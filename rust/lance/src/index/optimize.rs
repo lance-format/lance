@@ -6541,6 +6541,7 @@ mod tests {
         .execute_uncommitted()
         .await
         .unwrap();
+        crate::utils::test::covering::enable_covering(&mut original).await;
         let field = original.schema().field("value").unwrap().id;
         covered.fields.push(field);
         covered.covering_fields = vec![field];

@@ -29,8 +29,7 @@ next commit sets the flag.
 
 - **always**: every table has it. Its flag is only set while the table uses the feature.
 - **yes**: with one metadata commit.
-- **migration**: with one commit that also prepares the rows or the schema. It conflicts with
-  every concurrent write.
+- **migration**: with one commit that also prepares the rows. It conflicts with every concurrent write.
 - **at creation**: only when the table is created.
 - **no**: it cannot be chosen by name.
 
@@ -56,7 +55,7 @@ edition it has.
 | `fragment_tree` | 12 | | no | — | — | Reserved. |
 | `independent_covering_fields` | 13 | 17 | yes | when unused | 15 | An index declares the columns it is keyed on and the columns it carries separately. |
 | `managed_blobs` | 14 | 17 | yes | when no retained version uses it | 14 | Blob objects are stored independently of the data file that refers to them. |
-| `non_reusable_field_ids` | 15 | 17 | migration | never | 14 | The ID of a dropped column is never given to another column. |
+| `non_reusable_field_ids` | 15 | 17 | yes | never | 14 | The ID of a dropped column is never given to another column. |
 | `zone_write_seeds` | 16 | 17 | yes | never | 15 | Data files contain statistics that speed up building zone maps. |
 | `object_metadata` | 17 | 17 | yes | when unused | 15 | The table stores clustering definitions, or metadata on fragments and index segments. |
 | `row_addr_indices` | 18 | 17 | yes | when unused | 15 | A table with stable row IDs can have indexes that store row addresses, as new scalar and full-text indexes do. |

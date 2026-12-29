@@ -3179,6 +3179,7 @@ async fn test_covered_index_commit_recalculates_fragment_bitmap_without_panickin
         .await
         .unwrap();
 
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let b_id = dataset.schema().field("b").unwrap().id;
     let current = dataset.load_indices().await.unwrap();
     let mut covered = current[0].clone();

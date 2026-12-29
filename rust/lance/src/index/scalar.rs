@@ -3827,6 +3827,7 @@ mod tests {
         // here on top of a real single-field segment: read plumbing never touches
         // covered-column storage, so a declaration naming a real, uninvolved
         // column is a faithful stand-in for a genuinely covered segment.
+        crate::utils::test::covering::enable_covering(&mut ds).await;
         segment.fields.push(other_field_id);
         segment.covering_fields = vec![other_field_id];
         ds.commit_existing_index_segments("id_idx", "id", vec![segment])

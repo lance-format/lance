@@ -46,9 +46,9 @@ the edition, unless the table already writes a newer one. You cannot move a tabl
 edition `17`, because some of its features can never be disabled. To leave it, write the data
 to a new table.
 
-Moving to edition `17` and enabling `stable_row_ids` are each one commit, but it conflicts with
-every write that runs at the same time. If it fails with a conflict, call `update_features`
-again.
+Writers can keep running while you move a table to edition `17`. Only enabling `stable_row_ids`
+conflicts with every write that runs at the same time. If it fails with a conflict, call
+`update_features` again. You cannot restore a version from before the table had edition `17`.
 
 ### Single features
 

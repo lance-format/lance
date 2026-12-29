@@ -1975,6 +1975,7 @@ async fn test_commit_existing_index_segments_recognizes_covered_index_by_name() 
     // -- there is no producer in this phase, so this is done directly.
     let id_field = dataset.schema().field("id").unwrap().id;
     let extra_field = dataset.schema().field("extra").unwrap().id;
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let current = dataset.load_indices_by_name(index_name).await.unwrap();
     let covered_segments = current
         .iter()
@@ -2745,6 +2746,7 @@ async fn test_committing_a_plain_segment_beside_a_covered_unsupported_one_is_rej
 
     // Give the hidden segment a carried column. A newer build is exactly
     // where a covering segment would come from.
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let hidden = manifest_index(&dataset, "id_idx").await;
     let payload_id = dataset.schema().field("payload").unwrap().id;
     let mut hidden_covered = hidden.clone();
@@ -3224,6 +3226,7 @@ async fn test_covering_bits_follow_the_committed_declarations(
             .await
             .unwrap();
     }
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let transaction = redeclare_covering(
         &dataset,
         &plain,
@@ -3474,6 +3477,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
             .unwrap()
             .clone()
     };
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let winner = redeclare_covering(&dataset, &plain(a), vec![a, b], vec![b]);
     let retried = redeclare_covering(&dataset, &plain(c), vec![c], vec![c, b]);
 

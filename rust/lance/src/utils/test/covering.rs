@@ -17,9 +17,11 @@ use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::Feature;
 use lance_testing::datagen::generate_random_array;
 
 use crate::Dataset;
+use crate::dataset::FeatureChange;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -173,6 +175,7 @@ pub async fn commit_synthetic_covered_index(
     keyed: &str,
     carried: &str,
 ) -> (i32, i32) {
+    enable_covering(dataset).await;
     let keyed_id = dataset.schema().field_id(keyed).unwrap();
     let carried_id = dataset.schema().field_id(carried).unwrap();
 
@@ -227,6 +230,12 @@ pub async fn append_three_int_column_rows(dataset: &mut Dataset, rows: i32) {
     dataset.append(reader, None).await.unwrap();
 }
 
+/// Let the table have covering indexes, which it must opt in to.
+pub async fn enable_covering(dataset: &mut Dataset) {
+    let change = FeatureChange::enabling([Feature::CoveredIndexMetadata]);
+    dataset.update_features(&change).await.unwrap();
+}
+
 /// Re-commit the index keyed on `keyed` so that it declares `carried` as a
 /// covering column, and return the two field ids.
 ///
@@ -234,6 +243,7 @@ pub async fn append_three_int_column_rows(dataset: &mut Dataset, rows: i32) {
 /// which is what tests about one covered index not blocking the others rely
 /// on.
 pub async fn declare_covering(dataset: &mut Dataset, keyed: &str, carried: &str) -> (i32, i32) {
+    enable_covering(dataset).await;
     let keyed_id = dataset.schema().field_id(keyed).unwrap();
     let carried_id = dataset.schema().field_id(carried).unwrap();
 

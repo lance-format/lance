@@ -354,7 +354,7 @@ impl Feature {
     /// How a table comes to have the feature.
     pub const fn enable_rule(self) -> EnableRule {
         match self {
-            Self::StableRowIds | Self::NonReusableFieldIds => EnableRule::Migration,
+            Self::StableRowIds => EnableRule::Migration,
             Self::TableUuid => EnableRule::AtCreation,
             Self::UseV2FormatDeprecated
             | Self::DisableTransactionFile
@@ -372,6 +372,7 @@ impl Feature {
             | Self::SpilledRowLineage
             | Self::IndependentCoveringFields
             | Self::ManagedBlobs
+            | Self::NonReusableFieldIds
             | Self::ZoneWriteSeeds
             | Self::ObjectMetadata
             | Self::RowAddrIndices

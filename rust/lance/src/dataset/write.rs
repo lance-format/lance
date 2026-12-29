@@ -4940,6 +4940,7 @@ mod tests {
         // Declare `payload` as carried, then re-check.
         let id_field = dataset.schema().field_id("id").unwrap();
         let payload_field = dataset.schema().field_id("payload").unwrap();
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         let current = dataset.load_indices().await.unwrap();
         let mut covered = current[0].clone();
         covered.fields = vec![id_field, payload_field];

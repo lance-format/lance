@@ -45,8 +45,8 @@ impl Dataset {
     /// Moving to an edition also raises the data file version of new files. Existing
     /// files are never rewritten.
     ///
-    /// Features that the rows or the schema have to be prepared for, such as
-    /// `stable_row_ids`, conflict with every concurrent write. This does not retry;
+    /// Enabling `stable_row_ids` conflicts with every concurrent write, and so does the
+    /// repair of duplicate field IDs that some old releases wrote. This does not retry;
     /// call it again. The change applies to the latest version of the table, which
     /// this handle then points to.
     ///
@@ -86,7 +86,12 @@ impl Dataset {
 
         let is_added = |feature: Feature| after.is_enabled(feature) && !before.is_enabled(feature);
         let assigns_row_ids = is_added(Feature::StableRowIds);
-        let fixes_field_ids = is_added(Feature::NonReusableFieldIds);
+        // Old releases could give two fields of a fragment the same ID.
+        let mut manifest = self.manifest.as_ref().clone();
+        let fixes_field_ids = is_added(Feature::NonReusableFieldIds) && {
+            fix_schema(&mut manifest)?;
+            manifest.fragments != self.manifest.fragments
+        };
 
         let mut builder = CommitBuilder::new(Arc::new(self.clone()))
             .with_checked_feature_change(change.clone(), self.manifest.version);
@@ -94,11 +99,6 @@ impl Dataset {
             // `Merge` conflicts with every operation that modifies data, so a
             // successful commit means that no concurrent write was missed.
             builder = builder.with_max_retries(0);
-            let mut manifest = self.manifest.as_ref().clone();
-            if fixes_field_ids {
-                fix_schema(&mut manifest)?;
-                builder = builder.with_non_reusable_field_id_migration_activation();
-            }
             let mut fragments = manifest.fragments.as_ref().clone();
             if assigns_row_ids {
                 // Restore carries the high-water mark forward across a version that
@@ -313,6 +313,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_overwriting_with_an_edition() {
+        let dataset = create(FeatureChange::default()).await;
+        let mut dataset = InsertBuilder::new(Arc::new(dataset))
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                features: change(Some("17"), &[], &[]),
+                ..Default::default()
+            })
+            .execute(vec![batch()])
+            .await
+            .unwrap();
+        assert_eq!(dataset.features().to_string(), "17");
+        dataset.delete("id = 2").await.unwrap();
+        dataset.validate().await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn test_explicit_file_version_overrides_edition() {
         let dataset = InsertBuilder::new("memory://")
             .with_params(&WriteParams {
@@ -370,7 +388,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_enabling_metadata_features_survives_a_concurrent_append() {
-        let mut stale = create(FeatureChange::default()).await;
+        let stale = create(FeatureChange::default()).await;
         InsertBuilder::new(Arc::new(stale.clone()))
             .with_params(&WriteParams {
                 mode: WriteMode::Append,
@@ -379,8 +397,10 @@ mod tests {
             .execute(vec![batch()])
             .await
             .unwrap();
-        stale
-            .update_features(&change(Some("17"), &[], &[]))
+        // This handle does not see the append, so the commit has to rebase over it.
+        let mut stale = CommitBuilder::new(Arc::new(stale))
+            .with_feature_change(change(Some("17"), &[], &[]))
+            .execute(empty_commit())
             .await
             .unwrap();
         assert_eq!(stale.features().to_string(), "17");
