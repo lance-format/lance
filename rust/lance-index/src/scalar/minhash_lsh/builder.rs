@@ -95,16 +95,23 @@ impl RowIdTransform<'_> {
     async fn apply(
         &self,
         row_ids: &UInt64Array,
-        frag_reuse_index: Option<&dyn RowIdRemapper>,
+        frag_reuse_index: Option<&MinHashRemapper>,
     ) -> Result<Vec<Option<u64>>> {
-        let mut row_ids: Vec<Option<u64>> = row_ids
-            .values()
-            .iter()
-            .map(|&row_id| match frag_reuse_index {
-                Some(remapper) => remapper.remap_row_id(row_id),
-                None => Some(row_id),
-            })
-            .collect();
+        let mut row_ids: Vec<Option<u64>> = match frag_reuse_index {
+            None => row_ids.values().iter().copied().map(Some).collect(),
+            Some(MinHashRemapper::Legacy(remapper)) => row_ids
+                .values()
+                .iter()
+                .map(|&row_id| remapper.remap_row_id(row_id))
+                .collect(),
+            Some(MinHashRemapper::Batch(batch_remapper)) => {
+                let mut translated = Vec::with_capacity(row_ids.len());
+                for chunk in row_ids.values().chunks(MINHASH_BATCH_REMAP_CHUNK_SIZE) {
+                    translated.extend(remap_row_ids_async(batch_remapper.as_ref(), chunk).await?);
+                }
+                translated
+            }
+        };
         match self {
             Self::Keep => {}
             Self::Filter(filter) => {
@@ -132,7 +139,7 @@ pub(super) struct SignatureSource<'a> {
     pub num_docs: usize,
     /// The deferred compactions the segment was opened with; see
     /// [`RowIdTransform::apply`].
-    pub frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+    pub frag_reuse_index: Option<MinHashRemapper>,
     pub transform: RowIdTransform<'a>,
 }
 
@@ -149,7 +156,7 @@ impl SignatureSource<'_> {
             None,
         );
         let transform = &self.transform;
-        let frag_reuse_index = self.frag_reuse_index.as_deref();
+        let frag_reuse_index = self.frag_reuse_index.as_ref();
         let stream = batches
             .map(move |batch| {
                 let generator = generator.clone();

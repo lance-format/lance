@@ -50,15 +50,34 @@ impl FragmentOpener {
         if selected_offsets.is_some() {
             frag_read_config = frag_read_config.with_row_address(true);
         }
-        let mut reader = fragment_read_task
-            .fragment
-            .open_with_open_cache(
-                schemas.read_schema.as_ref(),
-                frag_read_config,
-                &schemas.open_cache,
-                self.global_metrics.scoped_io_stats.clone(),
-            )
-            .await?;
+        let fragment = fragment_read_task.fragment.clone();
+        let open = fragment.open_with_open_cache(
+            schemas.read_schema.as_ref(),
+            frag_read_config,
+            &schemas.open_cache,
+            self.global_metrics.scoped_io_stats.clone(),
+        );
+        let mut reader = if fragment_read_task.all_live_rows {
+            // Load the deletions while the data files are opened, so that they
+            // do not add a round trip.
+            let (loaded, reader) = futures::try_join!(
+                FilteredReadStream::load_fragment(
+                    self.dataset.clone(),
+                    Arc::new(self.dataset.table_view().to_table()),
+                    fragment.metadata().clone(),
+                    /*include_deleted_rows=*/ false,
+                    /*needs_row_ids=*/ false,
+                ),
+                open
+            )?;
+            fragment_read_task.ranges = FilteredReadStream::full_frag_range(
+                loaded.num_physical_rows,
+                &loaded.deletion_vector,
+            );
+            reader
+        } else {
+            open.await?
+        };
 
         if fragment_read_task.with_deleted_rows {
             reader.with_make_deletions_null();

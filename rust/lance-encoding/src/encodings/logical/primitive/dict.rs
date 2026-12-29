@@ -19,6 +19,7 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 use arrow_select::take::TakeOptions;
+use lance_arrow::dictionary::trim_dictionaries;
 use lance_core::{Error, Result, error::LanceOptionExt};
 
 use crate::{
@@ -33,6 +34,9 @@ fn normalize_dict_nulls_impl<K: ArrowDictionaryKeyType>(
 ) -> Result<Arc<dyn Array>> {
     // TODO: Fast path when there is only one null index? (common case)
 
+    // Below, the position of every entry is converted to the key type, so an entry that no
+    // key addresses would be an error.
+    let array = trim_dictionaries(&array);
     let dict_array = array.as_dictionary_opt::<K>().expect_ok()?;
 
     if dict_array.values().null_count() == 0 {
@@ -226,7 +230,7 @@ pub fn encoded_dictionary_values(array: Arc<dyn Array>) -> Result<Arc<dyn Array>
     }
 }
 
-const EMPTY_INTERNER_SLOT: u32 = u32::MAX;
+pub(super) const EMPTY_INTERNER_SLOT: u32 = u32::MAX;
 
 #[inline]
 fn mix_u64(mut x: u64) -> u64 {
@@ -242,13 +246,13 @@ fn mix_u128(v: u128) -> u64 {
     mix_u64(lo ^ hi.wrapping_mul(0x9e3779b97f4a7c15))
 }
 
-struct CompactInterner {
-    slots: Vec<u32>,
-    mask: usize,
+pub(super) struct CompactInterner {
+    pub(super) slots: Vec<u32>,
+    pub(super) mask: usize,
 }
 
 impl CompactInterner {
-    fn new(max_dict_entries: u32, num_items: usize) -> Self {
+    pub(super) fn new(max_dict_entries: u32, num_items: usize) -> Self {
         let init_entries = (max_dict_entries as usize).min(num_items).clamp(16, 1024);
         let table_len = (init_entries * 2).next_power_of_two();
         Self {
@@ -258,8 +262,22 @@ impl CompactInterner {
     }
 
     #[cold]
-    fn grow(&mut self, count: usize, mut hash_of: impl FnMut(usize) -> u64) -> Option<()> {
+    pub(super) fn grow(&mut self, count: usize, hash_of: impl FnMut(usize) -> u64) -> Option<()> {
         let new_len = self.slots.len().checked_mul(2)?;
+        self.grow_to(new_len, count, hash_of)
+    }
+
+    #[cold]
+    pub(super) fn grow_to(
+        &mut self,
+        new_len: usize,
+        count: usize,
+        mut hash_of: impl FnMut(usize) -> u64,
+    ) -> Option<()> {
+        if new_len <= self.slots.len() {
+            return Some(());
+        }
+        debug_assert!(new_len.is_power_of_two());
         let new_mask = new_len - 1;
         let mut new_slots = vec![EMPTY_INTERNER_SLOT; new_len];
         for idx in 0..count {
@@ -916,6 +934,13 @@ mod tests {
         vec![0, 1, 2],
         vec![true, true, true],
         vec!["a", "c"]
+    )]
+    // An int8 key addresses 128 of these 130 entries.
+    #[case::null_value_and_more_entries_than_keys_address(
+        [vec![None], vec![Some("a"); 126], vec![Some("b"); 3]].concat(),
+        vec![0, 1, 127],
+        vec![true, true, true],
+        vec!["a", "b"]
     )]
     fn test_encoded_dictionary_values(
         #[case] values: Vec<Option<&str>>,

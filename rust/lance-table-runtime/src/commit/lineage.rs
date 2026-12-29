@@ -146,6 +146,38 @@ pub(super) async fn load_attempt_lineage(
     Ok(Some(Arc::new(spilled)))
 }
 
+/// Load spilled row IDs and `CreatedAt` versions needed when rewritten fragments
+/// carry inline row IDs from committed fragments.
+pub async fn load_rewrite_row_lineage(
+    view: TableView<'_>,
+    updated_fragments: &[Fragment],
+    updated_fragment_ids: &HashSet<u64>,
+    removed_fragment_ids: &HashSet<u64>,
+) -> Result<SpilledRowLineage> {
+    if view.manifest.reader_feature_flags & FLAG_SPILLED_ROW_LINEAGE == 0
+        || !view.manifest.uses_stable_row_ids()
+    {
+        return Ok(SpilledRowLineage::new());
+    }
+    let has_carried_ids = updated_fragments.iter().any(|fragment| {
+        matches!(fragment.row_id_meta, Some(RowIdMeta::Inline(_)))
+            && !has_writer_placed_lineage(fragment)
+    });
+    if !has_carried_ids {
+        return Ok(SpilledRowLineage::new());
+    }
+    let mut spilled = SpilledRowLineage::new();
+    load_update_sources(
+        view,
+        updated_fragments,
+        updated_fragment_ids,
+        removed_fragment_ids,
+        &mut spilled,
+    )
+    .await?;
+    Ok(spilled)
+}
+
 /// Load spilled `LastUpdatedAt` row-version metadata for partial column rewrites
 /// touching committed fragments not in `skip_fragment_ids`.
 pub async fn load_last_updated_at_lineage_for_rewrites(

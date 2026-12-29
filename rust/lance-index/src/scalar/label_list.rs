@@ -305,15 +305,17 @@ impl LabelListIndex {
         let mut result = self
             .values_index
             .search_exact_at(offsets[0], metrics, true)
-            .await?;
+            .await?
+            .into_owned();
         if !result.is_empty() {
-            result &= &self
+            let second = self
                 .values_index
                 .search_exact_at(offsets[1], metrics, true)
                 .await?;
+            result &= second.as_ref();
         }
         if result.is_empty() || offsets.len() == 2 {
-            return Ok(result);
+            return Ok(NullableRowAddrSet::new(result, RowAddrTreeMap::new()));
         }
 
         let mut seen = HashSet::from([offsets[0], offsets[1]]);
@@ -352,7 +354,7 @@ impl LabelListIndex {
     async fn combine_label_postings(
         &self,
         offsets: Vec<usize>,
-        intersection: Option<NullableRowAddrSet>,
+        intersection: Option<RowAddrTreeMap>,
         metrics: &dyn MetricsCollector,
     ) -> Result<NullableRowAddrSet> {
         let cap = if intersection.is_some() {
@@ -382,15 +384,26 @@ impl LabelListIndex {
                     .buffer_unordered(width)
             })
             .flatten();
-        let Some(mut result) = intersection else {
-            return self.set_union(postings, false).await;
+        // Only the accumulator needs ownership. Borrow each remaining posting
+        // until it has been combined, releasing its read charge before the next poll.
+        let result = if let Some(mut result) = intersection {
+            while !result.is_empty()
+                && let Some(posting) = postings.try_next().await?
+            {
+                result &= posting.as_ref();
+            }
+            result
+        } else {
+            let Some(first) = postings.try_next().await? else {
+                return Ok(NullableRowAddrSet::empty());
+            };
+            let mut result = first.into_owned();
+            while let Some(posting) = postings.try_next().await? {
+                result |= posting.as_ref();
+            }
+            result
         };
-        while !result.is_empty()
-            && let Some(posting) = postings.try_next().await?
-        {
-            result &= &posting;
-        }
-        Ok(result)
+        Ok(NullableRowAddrSet::new(result, RowAddrTreeMap::new()))
     }
 
     fn search_values<'a>(
@@ -2518,18 +2531,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::three_windows(&[140, 1, 40, 7, 79, 39])]
-    #[case::outside_of_all_windows(&[1, 40, 7, 81])]
+    #[case::three_windows(&[140, 1, 40, 7, 79, 39], false)]
+    #[case::outside_of_all_windows(&[1, 40, 7, 81], false)]
+    #[case::shared_postings(&[1, 1, 100, 40, 100], true)]
     #[tokio::test]
-    async fn test_labels_of_several_pages_stay_within_the_read_budget(#[case] labels: &[i32]) {
+    async fn test_labels_of_several_pages_stay_within_the_read_budget(
+        #[case] labels: &[i32],
+        #[case] cached: bool,
+    ) {
         use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
         use crate::scalar::budget_test_util::Budgeted;
 
         let (_directory, store, postings) = test_util::four_page_postings().await;
-        let bitmap = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
-            .await
-            .unwrap();
+        let cache = if cached {
+            LanceCache::with_capacity(16 << 20)
+        } else {
+            LanceCache::no_cache()
+        };
+        let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
         let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
         let budget = Arc::new(ReadMemoryBudget::new(16 << 20));
         let metrics = Budgeted(budget.reader(QueryId::unique()));
@@ -2549,6 +2569,17 @@ mod tests {
         };
         assert_eq!(row_addrs(&all.true_rows()), vec![test_util::SHARED_ROW]);
         assert_eq!(budget.reserved_bytes(), 0);
+        if cached {
+            // Neither the union nor the intersection may change a cached posting.
+            for (&key, expected) in labels.iter().zip(selected) {
+                let single = LabelListQuery::HasAnyLabel(vec![key.into()]);
+                let SearchResult::Exact(rows) = index.search(&single, &metrics).await.unwrap()
+                else {
+                    panic!("label-list search must be exact");
+                };
+                assert_eq!(rows.selected_rows(), expected);
+            }
+        }
     }
 
     #[tokio::test]

@@ -13,12 +13,14 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_schema::{DataType, Field, SchemaRef};
 use jni::objects::{JByteArray, JClass, JLongArray, JObject, JString, JValueGen};
-use jni::sys::{JNI_TRUE, jboolean, jint};
+use jni::sys::{JNI_TRUE, jboolean, jbyteArray, jint};
 use jni::{JNIEnv, sys::jlong};
+use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::scanner::{
     AggregateExpr, AggregateSplitPlan, ColumnOrdering, DatasetRecordBatchStream,
     ExecutionStatsCallback, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
-    MaterializationStyle, OrderedIndexMode, Scanner, SplitOptions,
+    LateMaterialization, MaterializationStyle, OrderedIndexMode, PartialScanOptions, Scanner,
+    SplitOptions, scan_partial_state_with_options,
 };
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
@@ -37,9 +39,10 @@ use uuid::Uuid;
 
 use crate::{
     RT, block_on,
-    blocking_dataset::{BlockingDataset, NATIVE_DATASET},
+    blocking_dataset::{BlockingDataset, NATIVE_DATASET, clone_dataset},
+    session::session_from_java,
     traits::IntoJava,
-    utils::parse_approx_mode,
+    utils::{extract_base_store_params, extract_storage_options, parse_approx_mode},
 };
 
 #[unsafe(no_mangle)]
@@ -1194,6 +1197,105 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativeExecuteAggregateSpl
         export_stream(stream, stream_addr)
     })();
     ok_or_throw_without_return!(env, result);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeSerializePartialState(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    j_slices: JObject,
+) -> jbyteArray {
+    let result = (|| -> Result<jbyteArray> {
+        let slices = parse_fragment_slices(&mut env, &j_slices)?
+            .ok_or_else(|| Error::input_error("slices is required".into()))?;
+        let dataset = clone_dataset(&mut env, &java_dataset)?;
+        let state = dataset.inner.serialize_partial_state(&slices)?;
+        Ok(env.byte_array_from_slice(&state)?.into_raw())
+    })();
+    ok_or_throw_with_return!(env, result, std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_nativeScanPartialState(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    state: JByteArray,
+    columns: JObject,           // List<String>
+    filter: JObject,            // Optional<String>
+    storage_options: JObject,   // Map<String, String>
+    base_store_params: JObject, // Map<String, Map<String, String>>
+    session: JObject,           // Session, null for none
+    options: JObject,           // PartialScanOptions
+    stream_addr: jlong,
+) {
+    let result = (|| -> Result<()> {
+        check_output_stream(stream_addr)?;
+        let uri: String = env.get_string(&uri)?.into();
+        let state = env.convert_byte_array(&state)?;
+        let columns = env.get_strings(&columns)?;
+        let filter = env.get_string_opt(&filter)?;
+        let storage_options = extract_storage_options(&mut env, &storage_options)?;
+        let mut builder = DatasetBuilder::from_uri(&uri);
+        if !storage_options.is_empty() {
+            builder = builder.with_storage_options(storage_options);
+        }
+        for (base_path, store_params) in extract_base_store_params(&mut env, &base_store_params)? {
+            builder = builder.with_base_store_params(base_path, store_params);
+        }
+        if let Some(session) = session_from_java(&mut env, &session)? {
+            builder = builder.with_session(session);
+        }
+        let options = partial_scan_options(&mut env, &options)?;
+        let stream = block_on(scan_partial_state_with_options(
+            builder,
+            &state,
+            &columns,
+            filter.as_deref(),
+            &options,
+        ))
+        .map_err(|error| match error.find_root() {
+            // The core reports a protobuf error in the embedded manifest as an IO error.
+            lance::Error::IO { source, .. } if source.is::<prost::DecodeError>() => {
+                Error::input_error(error.to_string())
+            }
+            _ => Error::from(error),
+        })?;
+        export_stream(stream, stream_addr)
+    })();
+    ok_or_throw_without_return!(env, result);
+}
+
+fn partial_scan_options(env: &mut JNIEnv, options: &JObject) -> Result<PartialScanOptions> {
+    let late_materialization =
+        env.get_optional_from_method(options, "getLateMaterialization", |env, style| {
+            let style_name = env.get_string_from_method(&style, "toRustString")?;
+            Ok(match style_name.as_str() {
+                "heuristic" => None,
+                "all_early" => Some(LateMaterialization::None),
+                "all_late" => Some(LateMaterialization::All),
+                "all_early_except" => Some(LateMaterialization::Columns(import_vec_from_method(
+                    env,
+                    &style,
+                    "getColumns",
+                    |env, column| Ok(env.get_string(&JString::from(column))?.into()),
+                )?)),
+                other => {
+                    return Err(Error::input_error(format!(
+                        "Unsupported materialization style: {other}"
+                    )));
+                }
+            })
+        })?;
+    Ok(PartialScanOptions {
+        batch_size: env.get_optional_long_from_method(options, "getBatchSize")?,
+        batch_readahead: env.get_optional_usize_from_method(options, "getBatchReadahead")?,
+        fragment_readahead: env.get_optional_usize_from_method(options, "getFragmentReadahead")?,
+        io_buffer_size: env.get_optional_u64_from_method(options, "getIoBufferSize")?,
+        late_materialization: late_materialization.flatten(),
+        ..Default::default()
+    })
 }
 
 const NATIVE_PLAN: &str = "nativePlanHandle";

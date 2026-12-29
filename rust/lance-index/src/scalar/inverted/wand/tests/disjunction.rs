@@ -434,6 +434,49 @@ fn test_or_plain_tail_does_not_advance_headless_window() {
     assert!(!wand.advance_tail_to_next_or_window());
 }
 
+/// Indexes that 0.26 and 0.27 built on a list of strings repeat a row ID when
+/// two elements of the list hold the same token.
+#[rstest]
+#[case::all(None, vec![0, 1, 2, 3, 5])]
+#[case::top_two(Some(2), vec![1, 5])]
+fn test_or_plain_lists_with_repeated_row_ids(
+    #[case] limit: Option<usize>,
+    #[case] expected: Vec<u64>,
+) {
+    let mut docs = DocSet::default();
+    for doc_id in 0..6 {
+        docs.append(doc_id, 1);
+    }
+    let posting = |position: u32, doc_ids: Vec<u32>, freqs: Vec<u32>, max_score: f32| {
+        PostingIterator::with_query_weight(
+            format!("term{position}"),
+            position,
+            position,
+            1.0,
+            generate_posting_list_with_freqs(doc_ids, freqs, max_score, None, false),
+            docs.len(),
+        )
+    };
+    let first = || posting(0, vec![0, 1, 1, 2, 5, 5], vec![1, 1, 1, 1, 3, 1], 3.0);
+    let second = || posting(1, vec![1, 1, 3, 5], vec![2, 1, 1, 2], 2.0);
+
+    // A block that ends before its own document makes the search below spin,
+    // so check this first.
+    let mut on_repeated = first();
+    on_repeated.next(1);
+    assert!(on_repeated.block_end_doc() >= 1);
+
+    let params = FtsSearchParams::new().with_limit(limit);
+    let mut wand = Wand::new(
+        Operator::Or,
+        [first(), second()].into_iter(),
+        &docs,
+        UnitScorer,
+    );
+    let candidates = wand.search(&params, &NoOpMetricsCollector).unwrap();
+    assert_eq!(sorted_candidate_row_ids(candidates), expected);
+}
+
 #[test]
 fn test_or_headless_tail_window_scans_past_final_top_tail() {
     let total = 3 * BLOCK_SIZE as u32;

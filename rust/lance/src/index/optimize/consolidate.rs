@@ -145,7 +145,7 @@ pub(super) async fn upgrade_units<'a>(
     {
         return Ok(Vec::new());
     }
-    let live = &dataset.table_state.fragment_bitmap;
+    let live = dataset.fragment_bitmap();
     // A stored bitmap is not coverage under a tagged history.
     let derived = if tagged {
         tagged_segment_coverage(dataset, segments, None).await?
@@ -318,6 +318,7 @@ async fn plan_unit_rebuild(
             .map(|segment| (*segment).clone())
             .collect(),
         num_indices_to_merge: None,
+        segment_size_ratio: None,
         enable_partition_rebalancing: false,
         retrain: false,
         rebuild: true,
@@ -346,9 +347,7 @@ async fn plan_scalar_upgrade(
     // A unit rebuilt alone records its coverage.
     let coverage = segments
         .iter()
-        .filter_map(|segment| {
-            segment.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-        })
+        .filter_map(|segment| segment.effective_fragment_bitmap(dataset.fragment_bitmap()))
         .fold(RoaringBitmap::new(), |covered, coverage| covered | coverage);
     if coverage.is_empty() {
         return Ok(0);
@@ -380,6 +379,7 @@ async fn plan_scalar_upgrade(
             reference: reference.clone(),
             old_segments: Vec::new(),
             num_indices_to_merge: Some(0),
+            segment_size_ratio: None,
             enable_partition_rebalancing: false,
             retrain: false,
             rebuild: true,
@@ -426,7 +426,7 @@ async fn plan_selection(
     let mut legacy = false;
     for segment in candidates.iter().rev() {
         let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .ok_or_else(|| {
                 Error::not_supported("consolidation requires known fragment coverage")
             })?;
@@ -588,6 +588,7 @@ async fn plan_selection(
                 reference: reference.clone(),
                 old_segments: Vec::new(),
                 num_indices_to_merge: Some(0),
+                segment_size_ratio: None,
                 enable_partition_rebalancing: false,
                 retrain: false,
                 rebuild: false,
@@ -657,7 +658,7 @@ pub(super) async fn validate_commit(
                 ));
             }
             let live = source
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .ok_or_else(|| {
                     Error::not_supported("consolidation requires known source coverage")
                 })?;
@@ -680,8 +681,7 @@ pub(super) async fn validate_commit(
             expected_metadata.created_at = now.created_at;
             if !same_created_at
                 || &expected_metadata != now
-                || now.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-                    != Some(live.clone())
+                || now.effective_fragment_bitmap(dataset.fragment_bitmap()) != Some(live.clone())
             {
                 return Err(Error::invalid_input(format!(
                     "consolidation source {uuid} changed; replan before committing"
@@ -743,7 +743,7 @@ pub(super) async fn validate_commit(
     for result in results.iter_mut() {
         let coverage = result
             .segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .ok_or_else(|| Error::invalid_input("consolidation result has unknown coverage"))?;
         let covered = actual.entry(result.segment.name.clone()).or_default();
         if !covered.is_disjoint(&coverage) {

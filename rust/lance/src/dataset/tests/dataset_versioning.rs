@@ -881,29 +881,98 @@ async fn test_versions_with_options(
 }
 
 #[tokio::test]
-async fn test_versions_before_rejects_recreated_branch() {
+async fn test_versions_reject_recreated_branch() {
     let mut root = write_versions("memory://", 1, true).await;
     let mut branch = root.create_branch("exp", 1, None).await.unwrap();
+    let table = branch.table_view().to_table();
     branch.append(id_rows(1, 1), None).await.unwrap();
     let first = branch
         .versions_with_options(0, Some(1), true)
         .await
         .unwrap();
     assert_eq!(version_ids(&first), vec![2]);
+    assert_eq!(version_ids(&table.versions().await.unwrap()), vec![1, 2]);
+    assert_eq!(table.count_versions().await.unwrap(), 2);
+
     root.delete_branch("exp").await.unwrap();
+    assert!(branch.version_refs().await.unwrap().is_empty());
+    assert_eq!(table.count_versions().await.unwrap(), 0);
     let new_branch = root.create_branch("exp", 1, None).await.unwrap();
-    let error = branch
-        .versions_before(first[0].version, None)
-        .await
-        .unwrap_err();
+    assert!(
+        branch
+            .versions_with_options(0, Some(0), true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for error in [
+        branch
+            .versions_before(first[0].version, None)
+            .await
+            .unwrap_err(),
+        branch.versions().await.unwrap_err(),
+        branch
+            .versions_with_options(1, Some(1), true)
+            .await
+            .unwrap_err(),
+        branch.version_refs().await.unwrap_err(),
+        branch.count_versions().await.unwrap_err(),
+        table.versions().await.unwrap_err(),
+        table
+            .versions_with_options(0, Some(1), true)
+            .await
+            .unwrap_err(),
+        table.version_refs().await.unwrap_err(),
+        table.count_versions().await.unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+        assert!(
+            error.to_string().contains("deleted and recreated"),
+            "{error}"
+        );
+    }
+    assert_eq!(version_ids(&new_branch.versions().await.unwrap()), vec![1]);
+    assert_eq!(new_branch.version_refs().await.unwrap()[0].version, 1);
+    assert_eq!(new_branch.count_versions().await.unwrap(), 1);
+    assert_eq!(
+        version_ids(&new_branch.versions_before(2, None).await.unwrap()),
+        vec![1]
+    );
+}
+
+#[tokio::test]
+async fn test_versions_reject_branch_replaced_during_read() {
+    let mut root = write_versions("memory://", 1, true).await;
+    let branch = root.create_branch("exp", 1, None).await.unwrap();
+    let gate = Arc::new(ManifestGetGate {
+        path: branch.table_state.manifest_location.path.clone(),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let branch =
+        branch.with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+    assert_eq!(branch.count_versions().await.unwrap(), 1);
+    assert_eq!(branch.version_refs().await.unwrap()[0].version, 1);
+    assert_eq!(probe.manifest_gets.load(AtomicOrdering::SeqCst), 0);
+
+    let replace = async {
+        tokio::time::timeout(Duration::from_secs(2), gate.started.notified())
+            .await
+            .expect("the page must read the branch manifest");
+        root.delete_branch("exp").await.unwrap();
+        root.create_branch("exp", 1, None).await.unwrap();
+        gate.resume.notify_one();
+    };
+    let (page, ()) = tokio::join!(branch.versions(), replace);
+    assert!(probe.manifest_gets.load(AtomicOrdering::SeqCst) > 0);
+    let error = page.unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(
         error.to_string().contains("deleted and recreated"),
         "{error}"
-    );
-    assert_eq!(
-        version_ids(&new_branch.versions_before(2, None).await.unwrap()),
-        vec![1]
     );
 }
 
@@ -1526,6 +1595,185 @@ async fn test_copy_of_detached_version_is_rejected(
     assert_eq!(copied.version().version, restored);
     assert_eq!(copied.uuid(), None);
     assert_eq!(copied.count_rows(None).await.unwrap(), 15);
+}
+
+#[rstest]
+#[case::earlier(true, true, 1.into())]
+#[case::tag(true, false, "release".into())]
+#[case::added(false, true, 1.into())]
+#[case::held_without_uuid(false, false, 2.into())]
+#[case::earlier_without_uuid(false, false, 1.into())]
+#[case::tag_without_uuid(false, false, "release".into())]
+#[tokio::test]
+async fn clone_rejects_replaced_source(
+    #[case] original: bool,
+    #[case] replacement: bool,
+    #[case] reference: Ref,
+) {
+    let dir = TempDir::default();
+    let path = dir.std_path().join("source");
+    let write = async |start, enable_table_uuid| {
+        let mut ds = Dataset::write(
+            id_rows(start, 2),
+            path.to_str().unwrap(),
+            Some(WriteParams {
+                enable_table_uuid,
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.append(id_rows(start + 2, 1), None).await.unwrap();
+        ds.tags().create("release", 1).await.unwrap();
+        ds
+    };
+    let original_table = write(10, original).await;
+    let target = dir.std_path().join("target");
+    let uri = target.to_str().unwrap();
+    let preview = original_table
+        .explain_deep_clone(uri, reference.clone(), None)
+        .await
+        .unwrap();
+    // Keep the preview's version out of the stale handle's session cache.
+    let mut stale = Dataset::open(path.to_str().unwrap()).await.unwrap();
+    std::fs::rename(&path, dir.std_path().join("old")).unwrap();
+    let mut current = write(90, replacement).await;
+
+    for result in [
+        stale
+            .explain_deep_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .shallow_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .deep_clone(uri, reference.clone(), None)
+            .await
+            .map(|_| ()),
+        stale
+            .deep_clone_with_resume(uri, reference.clone(), None, true)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(Error::RefConflict { .. })),
+            "{result:?}"
+        );
+    }
+    assert!(!target.exists());
+    let cloned = current.deep_clone(uri, reference, None).await.unwrap();
+    let rows = if preview.version == 1 { 2 } else { 3 };
+    assert_eq!(
+        cloned.count_rows(Some("id >= 90".into())).await.unwrap(),
+        rows
+    );
+    if replacement {
+        assert_ne!(cloned.uuid().unwrap(), current.uuid().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn clone_rechecks_source_before_publication() {
+    let dir = TempDir::default();
+    let path = dir.std_path().join("source");
+    let uri = path.to_str().unwrap();
+    let target = dir.std_path().join("target");
+    let source = Dataset::write(id_rows(10, 2), uri, None).await.unwrap();
+    let held = source.table_view().to_table();
+    let clone = Operation::Clone {
+        is_shallow: true,
+        ref_name: None,
+        ref_version: 1,
+        ref_path: source.uri().to_owned(),
+        branch_name: None,
+    };
+    std::fs::rename(&path, dir.std_path().join("old")).unwrap();
+    Dataset::write(id_rows(90, 2), uri, None).await.unwrap();
+    let result = CommitBuilder::new(target.to_str().unwrap())
+        .execute_with_initial_history_lock(Transaction::new(1, clone, None), None, Some(&held))
+        .await;
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    assert!(Dataset::open(target.to_str().unwrap()).await.is_err());
+}
+
+#[tokio::test]
+async fn deep_clone_rejects_changed_index_section() {
+    use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+    use lance_index::{IndexType, metrics::NoOpMetricsCollector, scalar::ScalarIndexParams};
+
+    let dir = TempDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{}/source", dir.path_str());
+    let mut source = Dataset::write(id_rows(0, 2), &uri, None).await.unwrap();
+    let mut index = source
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let version = source.version().version;
+    let original = index.uuid;
+    let clean = format!("{}/clean", dir.path_str());
+    source.deep_clone(&clean, version, None).await.unwrap();
+    Dataset::open(&clean)
+        .await
+        .unwrap()
+        .open_scalar_index("id", &original, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // Change only the index UUID. The manifest still points at the same offset.
+    index.uuid = uuid::Uuid::new_v4();
+    let replacement = source.table_state.base.clone().join("replacement.manifest");
+    let transaction = source.read_transaction().await.unwrap().unwrap();
+    let mut manifest = source.manifest().clone();
+    write_manifest_file_to_path(
+        &source.table_state.storage,
+        &mut manifest,
+        Some(vec![index]),
+        &replacement,
+        Some(
+            lance_table::format::pb::Transaction::try_from(&transaction)
+                .unwrap()
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(&manifest, source.manifest());
+
+    let path = source.manifest_location().path.clone();
+    let original = original.to_string();
+    let mut policy = ProxyBackendPolicy::new();
+    policy.set_before_policy(
+        "change_index",
+        Arc::new(move |method, key| {
+            if method == "list" && key.filename() == Some(original.as_str()) {
+                std::fs::rename(to_local_path(&replacement), to_local_path(&path))?;
+            }
+            Ok(())
+        }),
+    );
+    let mut source = source
+        .with_backend_wrappers([Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
+    let target = format!("{}/target", dir.path_str());
+    let result = source.deep_clone(&target, version, None).await;
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    assert!(Dataset::open(&target).await.is_err());
 }
 
 /// The commit API takes the clone source as plain fields, so the check cannot
@@ -2339,6 +2587,7 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
     for change in ["retarget", "metadata", "delete", "recreate"] {
         let observed = tags.observe("release").await.unwrap();
         let release = tags.observe("release").await.unwrap();
+        let retirement = tags.observe("release").await.unwrap();
         match change {
             "retarget" => {
                 peer.tags().update("release", 2).await.unwrap();
@@ -2372,6 +2621,11 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
             ),
             "{change}"
         );
+        if !shared_memory {
+            let err = retirement.delete().await.unwrap_err();
+            assert!(matches!(err, Error::RefConflict { .. }), "{change}: {err}");
+            assert!(err.to_string().contains("release"), "{err}");
+        }
         if change == "delete" {
             assert!(matches!(
                 peer.tags().get("release").await,
@@ -2382,6 +2636,39 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
             assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
         }
     }
+
+    let first = tags.observe("release").await.unwrap();
+    if shared_memory {
+        let err = first.delete().await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("release"), "{err}");
+        assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
+        tags.delete("release").await.unwrap();
+        return;
+    }
+
+    // The exact same bytes in a replacement file are a new generation.
+    let path = temp.std_path().join("_refs/tags/release.json");
+    let original = std::fs::read(&path).unwrap();
+    peer.tags().delete("release").await.unwrap();
+    std::fs::write(&path, &original).unwrap();
+    assert!(matches!(
+        first.delete().await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+
+    let a = tags.observe("release").await.unwrap();
+    let b = peer.tags().observe("release").await.unwrap();
+    let outcomes = tokio::join!(a.delete(), b.delete());
+    assert!(matches!(
+        outcomes,
+        (Ok(()), Err(Error::RefConflict { .. })) | (Err(Error::RefConflict { .. }), Ok(()))
+    ));
+    assert!(matches!(
+        tags.get("release").await,
+        Err(Error::RefNotFound { .. })
+    ));
 }
 
 /// A tag on an old version must not stop auto cleanup: the tagged version stays
@@ -7018,18 +7305,20 @@ async fn test_branch() {
     let (branch1_rows, _) = collect_rows(&updated_branch1).await;
     assert_eq!(branch1_rows, 80); // batch1+batch2
     assert_eq!(updated_branch1.version().version, 2);
-    let _ = updated_branch1
-        .table_state
-        .storage
-        .as_ref()
-        .io_stats_incremental();
+    // Only the branch registration should be read, regardless of history length.
+    let storage = &updated_branch1.table_state.storage;
+    storage.io_stats_incremental();
+    updated_branch1
+        .table_view()
+        .ensure_branch_exists()
+        .await
+        .unwrap();
+    let registration = storage.io_stats_incremental().read_bytes;
+    assert!(registration > 0);
     let branch1_versions = updated_branch1.version_refs().await.unwrap();
-    let io_stats = updated_branch1
-        .table_state
-        .storage
-        .as_ref()
-        .io_stats_incremental();
-    assert_eq!(io_stats.read_bytes, 0);
+    assert_eq!(storage.io_stats_incremental().read_bytes, registration);
+    assert_eq!(updated_branch1.count_versions().await.unwrap(), 2);
+    assert_eq!(storage.io_stats_incremental().read_bytes, registration);
     assert_eq!(
         branch1_versions
             .iter()
@@ -8537,6 +8826,32 @@ async fn write_versions(uri: &str, count: i32, enable_v2_manifest_paths: bool) -
         dataset.append(id_rows(i, 1), None).await.unwrap();
     }
     dataset
+}
+
+#[tokio::test]
+async fn test_implicit_branch_source_replaced_after_reservation() {
+    let dir = TempDir::default();
+    let other = TempDir::default();
+    let source = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let replacement = Dataset::write(id_rows(10, 1), &other.path_str(), None)
+        .await
+        .unwrap();
+    let reservation = source
+        .table_view()
+        .reserve_branch_from_ref("child", None, HashMap::new())
+        .await
+        .unwrap();
+    std::fs::copy(
+        to_local_path(&replacement.manifest_location().path),
+        to_local_path(&source.manifest_location().path),
+    )
+    .unwrap();
+
+    let err = source.complete_branch(reservation, None).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert!(source.checkout_version(("child", None)).await.is_err());
 }
 
 fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {

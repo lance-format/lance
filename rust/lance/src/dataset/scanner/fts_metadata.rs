@@ -406,17 +406,12 @@ impl Scanner {
             Some(schedulers),
         )
         .await?;
-        let inverted = index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .cloned()
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Index for column {} and segment {} is not an inverted index",
-                    column, segment.uuid
-                ))
-            })?;
-        Ok(Arc::new(inverted))
+        lance_index::scalar::downcast_scalar_index::<InvertedIndex>(index).map_err(|_| {
+            Error::invalid_input(format!(
+                "Index for column {} and segment {} is not an inverted index",
+                column, segment.uuid
+            ))
+        })
     }
 
     async fn count_flat_terms(

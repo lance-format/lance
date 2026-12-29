@@ -176,7 +176,7 @@ pub async fn resolve_fts_target(
         })
         .cloned()
         .collect();
-    let live_fragments = dataset.table_state.fragment_bitmap.as_ref();
+    let live_fragments = dataset.fragment_bitmap().as_ref();
     let indexed_fragments = metadata
         .iter()
         .try_fold(RoaringBitmap::new(), |mut coverage, segment| {

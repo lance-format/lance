@@ -140,6 +140,31 @@ impl EncodedPositionBlocks {
         Ok(())
     }
 
+    pub(super) fn append_to_and_clear(
+        &mut self,
+        bytes: &mut LargeBinaryBuilder,
+        block_offsets: &mut ListBuilder<UInt32Builder>,
+    ) -> Result<()> {
+        block_offsets.values().append_slice(&self.offsets);
+        for chunk in self.chunks.drain(..) {
+            bytes.write_all(&chunk.bytes)?;
+        }
+        bytes.write_all(&self.tail)?;
+        bytes.append_value([]);
+        block_offsets.append(true);
+        self.offsets.clear();
+        self.tail.clear();
+        self.byte_len = 0;
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offsets.clear();
+        self.chunks.clear();
+        self.tail.clear();
+        self.byte_len = 0;
+    }
+
     pub(super) fn into_columns(self) -> Result<Vec<ArrayRef>> {
         let mut bytes = LargeBinaryBuilder::with_capacity(1, self.byte_len);
         let mut offsets = ListBuilder::new(UInt32Builder::with_capacity(self.offsets.len()));

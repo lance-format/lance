@@ -529,7 +529,7 @@ impl Scanner {
                 .clone()
                 .unwrap_or_else(|| self.dataset.fragments().clone());
             overlay_stale_rows = self
-                .overlay_stale_index_rows(index_query, &candidate_frags)
+                .overlay_stale_index_rows(index_query, candidate_frags.as_slice())
                 .await?;
             if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
                 && !overlay_stale_rows.is_empty()
@@ -759,7 +759,7 @@ impl Scanner {
             mask
         };
         let index_result = IndexExprResult::exact(mask);
-        let fragments_covered = self.dataset.table_state.fragment_bitmap.as_ref().clone();
+        let fragments_covered = self.dataset.fragment_bitmap().as_ref().clone();
         let format = self.index_expr_result_format();
         let batch = index_result.serialize(&fragments_covered, format)?;
         // An index result is one control frame. Preserve both rows even when
@@ -1064,13 +1064,14 @@ impl Scanner {
 
     /// Conservatively union stale rows across the scalar expression's selected leaves.
     /// The full predicate is replayed, so exclusions also survive expression negation.
-    pub(super) async fn overlay_stale_index_rows(
+    pub(super) async fn overlay_stale_index_rows<'a>(
         &self,
         index_expr: &ScalarIndexExpr,
-        fragments: &[Fragment],
+        fragments: impl IntoIterator<Item = &'a Fragment> + Clone,
     ) -> Result<IndexVisibility> {
         if fragments
-            .iter()
+            .clone()
+            .into_iter()
             .all(|fragment| fragment.overlays.is_empty())
         {
             return Ok(IndexVisibility::from_physical_rows(

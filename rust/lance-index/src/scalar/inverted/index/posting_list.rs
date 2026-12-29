@@ -160,6 +160,74 @@ impl PostingList {
         self.len() == 0
     }
 
+    /// Estimate peak decoded heap bytes required by [`Self::into_builder`]
+    /// without decoding position streams.
+    pub(crate) fn estimated_builder_bytes(&self) -> usize {
+        let positional_overflow = if self.has_position() {
+            std::mem::size_of::<super::posting_builder::PostingListOverflow>().saturating_add(64)
+        } else {
+            0
+        };
+        match self {
+            Self::Plain(posting) => {
+                let base = posting.len().saturating_mul(16);
+                let pos_bytes = posting
+                    .positions
+                    .as_ref()
+                    .map_or(0, |p| p.values().len().saturating_mul(8));
+                base.saturating_add(pos_bytes)
+                    .saturating_add(positional_overflow)
+            }
+            Self::Compressed(posting) => {
+                let base = (posting.length as usize).saturating_mul(16);
+                if posting.positions.is_none() {
+                    return base;
+                }
+                let mut total_positions = 0usize;
+                let mut max_doc_positions = 0usize;
+                let mut max_block_positions = 0usize;
+                let mut cur_block_positions = 0usize;
+                let mut docs_in_block = 0usize;
+                let block_size = posting.block_size.max(1);
+                for (_, freq, _) in CompressedPostingListIterator::new(
+                    posting.length as usize,
+                    posting.blocks.clone(),
+                    posting.posting_tail_codec,
+                    None,
+                    posting.block_size,
+                ) {
+                    let f = freq as usize;
+                    total_positions = total_positions.saturating_add(f);
+                    max_doc_positions = max_doc_positions.max(f);
+                    cur_block_positions = cur_block_positions.saturating_add(f);
+                    docs_in_block += 1;
+                    if docs_in_block == block_size {
+                        max_block_positions = max_block_positions.max(cur_block_positions);
+                        cur_block_positions = 0;
+                        docs_in_block = 0;
+                    }
+                }
+                max_block_positions = max_block_positions.max(cur_block_positions);
+                // `CompressedPostingListIterator` holds one decoded block
+                // (`decoded_positions`, up to `2 * max_block_positions` u32s
+                // under `VarintDocDelta` geometric `Vec` growth) plus a per-doc
+                // buffer (`OwnedPositionsIter` / `decompress_positions`, up to
+                // `2 * max_doc_positions` u32s); `into_builder` copies into
+                // `positions_buf` (`max_doc_positions` u32s via `reserve_exact`)
+                // while building `PostingListBuilder` (up to
+                // `2 * total_positions` u32s including `Vec` growth slack) +
+                // `Box<PostingListOverflow>`.
+                base.saturating_add(positional_overflow).saturating_add(
+                    total_positions
+                        .saturating_mul(2)
+                        .saturating_add(max_block_positions.saturating_mul(2))
+                        .saturating_add(max_doc_positions.saturating_mul(3))
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+            }
+        }
+    }
+
     pub fn into_builder(self, docs: &DocSet) -> PostingListBuilder {
         let posting_tail_codec = match &self {
             Self::Plain(_) => PostingTailCodec::Fixed32,
@@ -213,6 +281,9 @@ impl PostingList {
                 for (doc_id, freq, positions) in posting.iter() {
                     if let Some(positions) = positions {
                         positions_buf.clear();
+                        if positions_buf.capacity() < freq as usize {
+                            positions_buf.reserve_exact(freq as usize);
+                        }
                         positions_buf.extend(positions);
                         builder.add_slice(doc_id, positions_buf.len() as u32, Some(&positions_buf));
                     } else {
@@ -948,6 +1019,52 @@ impl EncodedBlocks {
         let first_offset = start + prefix_len;
         self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
         Ok(())
+    }
+
+    pub(super) fn push_raw_block(&mut self, block: &[u8]) {
+        self.offsets.push(self.bytes.len() as u32);
+        self.bytes.extend_from_slice(block);
+    }
+
+    /// A constant downward shift during remap changes only the first doc id of
+    /// a full block. The sorted doc-id deltas and frequency payload are copied
+    /// verbatim without decoding or re-encoding.
+    pub(super) fn push_shifted_full_block_sub(
+        &mut self,
+        block: &[u8],
+        doc_id_shift: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        let first = block
+            .get(prefix_len..)
+            .and_then(|payload| payload.first_chunk::<4>())
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "compressed posting block too short ({} bytes) for header shift",
+                    block.len()
+                ))
+            })?;
+        let shifted = first.checked_sub(doc_id_shift).ok_or_else(|| {
+            Error::index(format!(
+                "posting block first doc id {first} - shift {doc_id_shift} underflows u32"
+            ))
+        })?;
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        if doc_id_shift > 0 {
+            let first_offset = start + prefix_len;
+            self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offsets.clear();
+        self.bytes.clear();
     }
 
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {

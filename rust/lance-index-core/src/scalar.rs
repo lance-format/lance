@@ -962,6 +962,23 @@ pub fn lookup_batch(
     )?)
 }
 
+/// Downcast an [`Arc<dyn ScalarIndex>`] to a concrete [`Arc<T>`] without cloning
+/// `T`, preserving the original `Arc` allocation and any weak references to it.
+///
+/// Returns `Err(index)` with the original handle if the concrete type is not `T`.
+pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
+    index: Arc<dyn ScalarIndex>,
+) -> std::result::Result<Arc<T>, Arc<dyn ScalarIndex>> {
+    if index.as_any().is::<T>() {
+        let any: Arc<dyn std::any::Any + Send + Sync> = index;
+        Ok(any
+            .downcast::<T>()
+            .expect("ScalarIndex concrete type verified via is::<T>()"))
+    } else {
+        Err(index)
+    }
+}
+
 /// A trait for a scalar index, a structure that can determine row ids that satisfy scalar queries
 #[async_trait]
 pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {

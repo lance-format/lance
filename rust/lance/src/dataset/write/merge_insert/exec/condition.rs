@@ -17,7 +17,7 @@ use datafusion::common::{
     tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
 };
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
+use datafusion::optimizer::simplify_expressions::SimplifyContext;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PhysicalExpr, PlanProperties,
     apply_expression_roots,
@@ -27,7 +27,7 @@ use datafusion::physical_plan::{
 use datafusion_expr::Expr;
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
-use lance_datafusion::membership::protect_memberships;
+use lance_datafusion::planner::Planner;
 use lance_datafusion::projection::ProjectionPlan;
 
 use crate::Dataset;
@@ -37,7 +37,8 @@ use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
 };
 
-/// Evaluates merge conditions over target columns on the rows they gate.
+/// Evaluates the merge conditions that are not part of the join plan
+/// (`DeferredConditions`) on the rows they gate.
 ///
 /// The join marks every matched row `Action::UpdateAll` and every target-only
 /// row `Action::Delete`; this node takes the conditions' target columns by row
@@ -164,21 +165,14 @@ impl MergeConditionExec {
         let eval_schema: SchemaRef = Arc::new(eval_df_schema.as_arrow().clone());
         // `create_physical_expr` only coerces, and some functions, such as
         // `coalesce`, cannot be executed before they are simplified.
-        let simplifier = ExprSimplifier::new(
-            SimplifyContext::builder()
-                .with_schema(Arc::new(eval_df_schema.clone()))
-                .with_config_options(Arc::new(session.config_options().clone()))
-                .with_query_execution_start_time(
-                    session.execution_props().query_execution_start_time,
-                )
-                .build(),
-        );
+        let simplify_context = SimplifyContext::builder()
+            .with_schema(Arc::new(eval_df_schema.clone()))
+            .with_config_options(Arc::new(session.config_options().clone()))
+            .with_query_execution_start_time(session.execution_props().query_execution_start_time)
+            .build();
         let physical = |condition: Expr, clause: &str| -> DFResult<Arc<dyn PhysicalExpr>> {
-            let condition = simplifier.coerce(condition, &eval_df_schema)?;
-            let condition = protect_memberships(condition, &eval_df_schema, &|part| {
-                simplifier.simplify(part)
-            })?;
-            let condition = simplifier.simplify(condition)?;
+            let condition =
+                Planner::optimize_expr_with_context(condition, simplify_context.clone())?;
             let condition = session.create_physical_expr(condition, &eval_df_schema)?;
             let data_type = condition.data_type(eval_schema.as_ref())?;
             if data_type != DataType::Boolean {

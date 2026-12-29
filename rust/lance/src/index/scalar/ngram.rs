@@ -112,9 +112,10 @@ pub(in crate::index) async fn open_and_merge_segments(
                 // coverage; the plan says whether its rows translate.
                 Some(SegmentRemappingPlan::Translate { .. }) => true,
                 Some(_) => false,
-                None => segment.fragment_bitmap.as_ref().is_none_or(|bitmap| {
-                    !bitmap.is_subset(dataset.table_state.fragment_bitmap.as_ref())
-                }),
+                None => segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|bitmap| !bitmap.is_subset(dataset.fragment_bitmap().as_ref())),
             }
         })
     {

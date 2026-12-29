@@ -83,12 +83,21 @@ public class LsmPointLookupPlanner implements AutoCloseable {
           nativeLookupPlannerHandle != 0, "LsmPointLookupPlanner is closed");
       try (ArrowArray array = ArrowArray.allocateNew(allocator);
           ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportVector(allocator, pkValue, null, array, schema);
-        ExecutionPlan plan =
-            nativePlanLookup(
-                array.memoryAddress(), schema.memoryAddress(), Optional.ofNullable(columns));
-        plan.allocator = allocator;
-        return plan;
+        try {
+          Data.exportVector(allocator, pkValue, null, array, schema);
+          ExecutionPlan plan =
+              nativePlanLookup(
+                  array.memoryAddress(), schema.memoryAddress(), Optional.ofNullable(columns));
+          plan.allocator = allocator;
+          return plan;
+        } finally {
+          if (array.snapshot().release != 0) {
+            array.release();
+          }
+          if (schema.snapshot().release != 0) {
+            schema.release();
+          }
+        }
       }
     }
   }

@@ -274,7 +274,7 @@ pub(crate) async fn derive_superseded_segments(
                 .map(|bitmap| (idx.uuid, bitmap))
         })
         .collect();
-    let live = dataset.table_state.fragment_bitmap.as_ref();
+    let live = dataset.fragment_bitmap().as_ref();
 
     let mut groups: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
     for index in stored.iter() {
@@ -3367,7 +3367,7 @@ pub(crate) mod tests {
         /// Union of the coverage the reader attributes to the usable
         /// segments of `name`, restricted to live fragments.
         async fn covered_fragments(dataset: &Dataset, name: &str) -> roaring::RoaringBitmap {
-            let live = dataset.table_state.fragment_bitmap.as_ref();
+            let live = dataset.fragment_bitmap().as_ref();
             let mut covered = roaring::RoaringBitmap::new();
             for index in dataset.load_indices().await.unwrap().iter() {
                 if index.name == name

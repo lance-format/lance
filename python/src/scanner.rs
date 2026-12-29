@@ -49,7 +49,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::vector::{
     ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query as VectorQuery, RqGraphScoring,
 };
-use lance_io::stream::reader_to_stream;
+use lance_io::stream::{RecordBatchStream, reader_to_stream};
 use lance_linalg::distance::MetricType;
 use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -488,6 +488,37 @@ impl Scanner {
             PyRuntimeError::new_err("requested total_hits missing after end of stream")
         })?;
         Ok((reader, hits.value, hits.relation.as_str()))
+    }
+
+    /// Schema of `to_logical_blobs`. This plans the scan but does not start it.
+    fn logical_blob_schema<'py>(self_: PyRef<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let scanner = self_.scanner.clone();
+        let schema = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .try_into_logical_blob_stream()
+                    .await
+                    .map(|stream| stream.schema())
+            })?
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        schema.to_pyarrow(self_.py())
+    }
+
+    /// Read this scan with its blobs as values that another dataset can be written from.
+    fn to_logical_blobs(
+        self_: PyRef<'_, Self>,
+    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let scanner = self_.scanner.clone();
+        let reader = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .try_into_logical_blob_stream()
+                    .await
+                    .map(LanceReader::from_stream)
+            })?
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+
+        Ok(PyArrowType(Box::new(reader)))
     }
 
     #[pyo3(signature = (output_limit=None))]

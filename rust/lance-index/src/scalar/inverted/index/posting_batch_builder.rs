@@ -51,21 +51,29 @@ impl PostingListBatchBuilder {
         } else if format_version.uses_shared_position_stream() {
             BatchPositionsBuilder::Shared {
                 bytes: LargeBinaryBuilder::with_capacity(capacity, 0),
-                block_offsets: ListBuilder::with_capacity(UInt32Builder::new(), capacity),
+                block_offsets: ListBuilder::with_capacity(
+                    UInt32Builder::with_capacity(capacity),
+                    capacity,
+                ),
             }
         } else {
             BatchPositionsBuilder::Legacy(ListBuilder::with_capacity(
-                ListBuilder::new(LargeBinaryBuilder::new()),
+                ListBuilder::with_capacity(
+                    LargeBinaryBuilder::with_capacity(capacity, 0),
+                    capacity,
+                ),
                 capacity,
             ))
         };
-        let impacts = schema
-            .field_with_name(IMPACT_COL)
-            .ok()
-            .map(|_| ListBuilder::with_capacity(LargeBinaryBuilder::new(), capacity));
+        let impacts = schema.field_with_name(IMPACT_COL).ok().map(|_| {
+            ListBuilder::with_capacity(LargeBinaryBuilder::with_capacity(capacity, 0), capacity)
+        });
         Self {
             schema,
-            postings: ListBuilder::with_capacity(LargeBinaryBuilder::new(), capacity),
+            postings: ListBuilder::with_capacity(
+                LargeBinaryBuilder::with_capacity(capacity, 0),
+                capacity,
+            ),
             impacts,
             max_scores: Float32Builder::with_capacity(capacity),
             lengths: UInt32Builder::with_capacity(capacity),
@@ -82,11 +90,66 @@ impl PostingListBatchBuilder {
         self.len == 0
     }
 
-    /// Encoded v3 payload bytes, excluding array offsets and allocation slack.
+    pub(super) fn has_impacts(&self) -> bool {
+        self.impacts.is_some()
+    }
+
+    /// Total allocated capacity across all value, offset (`i32`/`i64`),
+    /// validity, and primitive buffers held by this builder.
+    ///
+    /// Arrow 59.3.3 transfers backing `Vec`s preserving allocated capacity on
+    /// `finish()`, so this upper-bounds both live producer memory and the
+    /// resulting `RecordBatch`'s retained heap footprint.
+    pub(super) fn allocated_bytes(&self) -> usize {
+        fn large_binary_alloc(b: &LargeBinaryBuilder) -> usize {
+            b.values_capacity()
+                + b.offsets_capacity() * std::mem::size_of::<i64>()
+                + b.validity_capacity()
+        }
+        fn list_large_binary_alloc(b: &ListBuilder<LargeBinaryBuilder>) -> usize {
+            large_binary_alloc(b.values_ref())
+                + b.offsets_capacity() * std::mem::size_of::<i32>()
+                + b.validity_capacity()
+        }
+
+        let postings = list_large_binary_alloc(&self.postings);
+        let impacts = self.impacts.as_ref().map_or(0, list_large_binary_alloc);
+        let max_scores = self.max_scores.capacity() * std::mem::size_of::<f32>()
+            + self.max_scores.validity_capacity();
+        let lengths =
+            self.lengths.capacity() * std::mem::size_of::<u32>() + self.lengths.validity_capacity();
+        let positions = match &self.positions {
+            BatchPositionsBuilder::None => 0,
+            BatchPositionsBuilder::Shared {
+                bytes,
+                block_offsets,
+            } => {
+                large_binary_alloc(bytes)
+                    + block_offsets.values_ref().capacity() * std::mem::size_of::<u32>()
+                    + block_offsets.values_ref().validity_capacity()
+                    + block_offsets.offsets_capacity() * std::mem::size_of::<i32>()
+                    + block_offsets.validity_capacity()
+            }
+            BatchPositionsBuilder::Legacy(position_lists) => {
+                list_large_binary_alloc(position_lists.values_ref())
+                    + position_lists.offsets_capacity() * std::mem::size_of::<i32>()
+                    + position_lists.validity_capacity()
+            }
+        };
+        postings + impacts + max_scores + lengths + positions
+    }
+
+    /// Encoded posting, impact, and position payload bytes, excluding array
+    /// offsets and allocation slack.
     pub fn payload_bytes(&self) -> usize {
         let positions = match &self.positions {
+            BatchPositionsBuilder::None => 0,
             BatchPositionsBuilder::Shared { bytes, .. } => bytes.values_slice().len(),
-            _ => 0,
+            BatchPositionsBuilder::Legacy(position_lists) => position_lists
+                .values_ref()
+                .values_ref()
+                .values_slice()
+                .len(),
         };
         self.postings.values_ref().values_slice().len()
             + self
@@ -170,6 +233,65 @@ impl PostingListBatchBuilder {
                     docs_builder.append(true);
                 }
                 position_lists.append(true);
+            }
+        }
+
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Append directly from reusable `EncodedBlocks` and optional shared
+    /// `EncodedPositionBlocks` without allocating per-token `LargeBinaryArray`
+    /// wrappers.
+    pub(super) fn append_encoded_shared(
+        &mut self,
+        blocks: &EncodedBlocks,
+        impacts: Option<&ImpactSkipData>,
+        max_score: f32,
+        length: u32,
+        positions: Option<&mut EncodedPositionBlocks>,
+    ) -> Result<()> {
+        {
+            let values = self.postings.values();
+            for index in 0..blocks.len() {
+                values.append_value(blocks.block(index));
+            }
+        }
+        self.postings.append(true);
+        if let Some(impacts_builder) = &mut self.impacts {
+            let impacts = impacts.ok_or_else(|| {
+                Error::index(format!(
+                    "impacts builder missing impact data for posting length {}",
+                    length
+                ))
+            })?;
+            let values = impacts_builder.values();
+            for index in 0..impacts.entries().len() {
+                values.append_value(impacts.entries().value(index));
+            }
+            impacts_builder.append(true);
+        }
+        self.max_scores.append_value(max_score);
+        self.lengths.append_value(length);
+
+        match &mut self.positions {
+            BatchPositionsBuilder::None => {}
+            BatchPositionsBuilder::Shared {
+                bytes,
+                block_offsets,
+            } => {
+                let positions = positions.ok_or_else(|| {
+                    Error::index(format!(
+                        "positions builder missing position data for posting length {}",
+                        length
+                    ))
+                })?;
+                positions.append_to_and_clear(bytes, block_offsets)?;
+            }
+            BatchPositionsBuilder::Legacy(_) => {
+                return Err(Error::index(
+                    "append_encoded_shared cannot append to a legacy positions builder".to_owned(),
+                ));
             }
         }
 

@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 public class LanceSchema {
   static final String LANCE_FIELD_ID_KEY = "lance:field_id";
@@ -44,27 +45,42 @@ public class LanceSchema {
   }
 
   /**
-   * Get the unenforced primary key fields, ordered by position.
+   * Get the unenforced primary key fields, including nested ones, ordered by position.
+   *
+   * <p>Fields marked as key without a position come last, ordered by field id.
+   *
+   * <p>{@link LanceField#getName()} is only the last part of a nested field's path. Use {@link
+   * LanceField#getId()} to tell fields with the same name apart.
    *
    * @return primary key fields sorted by their position value
    */
   public List<LanceField> getUnenforcedPrimaryKey() {
-    return fields.stream()
+    return preOrder(fields)
         .filter(LanceField::isUnenforcedPrimaryKey)
-        .sorted(Comparator.comparingInt(f -> f.getUnenforcedPrimaryKeyPosition().orElse(0)))
+        .sorted(
+            Comparator.comparing((LanceField f) -> !f.getUnenforcedPrimaryKeyPosition().isPresent())
+                .thenComparingInt(f -> f.getUnenforcedPrimaryKeyPosition().orElse(0))
+                .thenComparingInt(LanceField::getId))
         .collect(Collectors.toList());
   }
 
   /**
-   * Get the unenforced clustering key fields, ordered by position.
+   * Get the unenforced clustering key fields, including nested ones, ordered by position.
+   *
+   * <p>{@link LanceField#getName()} is only the last part of a nested field's path. Use {@link
+   * LanceField#getId()} to tell fields with the same name apart.
    *
    * @return clustering key fields sorted by their position value
    */
   public List<LanceField> getUnenforcedClusteringKey() {
-    return fields.stream()
+    return preOrder(fields)
         .filter(LanceField::isUnenforcedClusteringKey)
         .sorted(Comparator.comparingInt(f -> f.getUnenforcedClusteringKeyPosition().orElse(0)))
         .collect(Collectors.toList());
+  }
+
+  private static Stream<LanceField> preOrder(List<LanceField> fields) {
+    return fields.stream().flatMap(f -> Stream.concat(Stream.of(f), preOrder(f.getChildren())));
   }
 
   public Map<String, String> metadata() {

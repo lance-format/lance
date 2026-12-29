@@ -38,6 +38,11 @@ public class Append implements Operation {
     return Objects.equals(fragments, that.fragments);
   }
 
+  @Override
+  public int hashCode() {
+    return Objects.hash(fragments);
+  }
+
   public List<FragmentMetadata> fragments() {
     return fragments;
   }

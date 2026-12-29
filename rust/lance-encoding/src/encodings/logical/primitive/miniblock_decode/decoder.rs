@@ -644,6 +644,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             num_buffers: self.num_buffers,
             max_visible_level,
             has_large_chunk: self.has_large_chunk,
+            variable_plan: std::sync::OnceLock::new(),
         }))
     }
 

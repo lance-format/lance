@@ -16,9 +16,15 @@ package org.lance;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
+import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.VectorLoader;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.VectorUnloader;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
+import org.apache.arrow.vector.ipc.message.ArrowRecordBatch;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.DictionaryUtility;
@@ -143,6 +149,75 @@ public class Utils {
         }
       }
       throw e;
+    }
+  }
+
+  /**
+   * Return the root allocator of {@code root}'s first allocated vector, or {@code fallback}. The
+   * root allocator avoids charging the export to a child allocator with a tight limit.
+   */
+  public static BufferAllocator resolveExportAllocator(
+      VectorSchemaRoot root, BufferAllocator fallback) {
+    if (root != null) {
+      for (FieldVector vector : root.getFieldVectors()) {
+        if (vector.getAllocator() != null) {
+          return vector.getAllocator().getRoot();
+        }
+      }
+    }
+    return fallback;
+  }
+
+  /**
+   * Return {@code batch} if its allocated vectors share {@code allocator}'s root, or a copy on
+   * {@code allocator} that the caller must close.
+   */
+  public static VectorSchemaRoot inAllocatorTree(
+      VectorSchemaRoot batch, BufferAllocator allocator) {
+    for (FieldVector vector : batch.getFieldVectors()) {
+      BufferAllocator vectorAllocator = vector.getAllocator();
+      if (vectorAllocator != null && vectorAllocator.getRoot() != allocator.getRoot()) {
+        return copyToAllocator(batch, allocator);
+      }
+    }
+    return batch;
+  }
+
+  // Copy via VectorUnloader/VectorLoader instead of VectorSchemaRootAppender because Arrow 18.3's
+  // VectorAppender crashes on LargeListVector (ClassCastException) used by aggregate states.
+  private static VectorSchemaRoot copyToAllocator(
+      VectorSchemaRoot batch, BufferAllocator allocator) {
+    VectorSchemaRoot copy = VectorSchemaRoot.create(batch.getSchema(), allocator);
+    List<ArrowBuf> copied = new ArrayList<>();
+    try (ArrowRecordBatch src = new VectorUnloader(batch).getRecordBatch()) {
+      for (ArrowBuf buf : src.getBuffers()) {
+        long size = buf.readableBytes();
+        ArrowBuf dst = size == 0 ? allocator.getEmpty() : allocator.buffer(size);
+        copied.add(dst);
+        if (size > 0) {
+          dst.setBytes(0, buf, buf.readerIndex(), size);
+          dst.writerIndex(size);
+        }
+      }
+      try (ArrowRecordBatch dst =
+          new ArrowRecordBatch(
+              src.getLength(),
+              src.getNodes(),
+              copied,
+              src.getBodyCompression(),
+              src.getVariadicBufferCounts(),
+              true,
+              false)) {
+        copied = null;
+        new VectorLoader(copy).load(dst);
+        return copy;
+      }
+    } catch (Throwable t) {
+      if (copied != null) {
+        copied.forEach(ArrowBuf::close);
+      }
+      copy.close();
+      throw t;
     }
   }
 

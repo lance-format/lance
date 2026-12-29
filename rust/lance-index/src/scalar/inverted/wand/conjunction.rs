@@ -428,7 +428,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             )
         };
 
-        if narrow_max_score >= self.threshold {
+        if !self.and_window_upper_bound_rejected(narrow_max_score) {
             self.up_to = Some(narrow_up_to);
             self.and_max_score = narrow_max_score;
             self.prepare_score_first_and_window();
@@ -479,7 +479,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 self.and_window_stats.range_blocks_scanned += range_blocks_scanned;
             }
 
-            if wide_max_score < self.threshold {
+            if self.and_window_upper_bound_rejected(wide_max_score) {
                 self.up_to = Some(lead_up_to);
                 self.and_max_score = wide_max_score;
                 #[cfg(test)]
@@ -589,6 +589,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     }
 
     pub(super) fn and_advance_target(&mut self, mut target: u64) -> u64 {
+        if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+            return TERMINATED_DOC_ID;
+        }
         if self.up_to.is_none_or(|up_to| target > up_to) {
             self.and_move_to_next_block(target);
         }
@@ -597,7 +600,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let Some(up_to) = self.up_to else {
                 return TERMINATED_DOC_ID;
             };
-            if self.and_max_score >= self.threshold {
+            if !self.and_window_upper_bound_rejected(self.and_max_score) {
                 return target;
             }
             #[cfg(test)]
@@ -608,6 +611,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 return TERMINATED_DOC_ID;
             }
             target = up_to + 1;
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                return TERMINATED_DOC_ID;
+            }
             self.and_move_to_next_block(target);
         }
     }

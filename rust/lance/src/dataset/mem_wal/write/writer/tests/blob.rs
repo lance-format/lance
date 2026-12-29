@@ -2745,3 +2745,217 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         "live MemWAL blob was deleted"
     );
 }
+
+mod lsm_read {
+    use super::*;
+    use crate::dataset::mem_wal::scanner::{
+        LsmDataSourceCollector, LsmPointLookupPlanner, LsmScanner, sstable_cache::RunOnOpen,
+    };
+    use crate::dataset::{
+        WriteParams,
+        mem_wal::{DatasetMemWalExt, util::sstable_uri},
+    };
+    use arrow_array::RecordBatchIterator;
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Field;
+    use datafusion::common::ScalarValue;
+    use lance_arrow::RecordBatchExt;
+    use lance_file::version::LanceFileVersion::V2_2;
+    use lance_index::scalar::FullTextSearchQuery;
+
+    const COLS: [&str; 4] = ["id", "blob", "meta", "blobs"];
+    const SHARD: Uuid = Uuid::from_u128(1);
+
+    fn k(i: i32) -> ScalarValue {
+        ScalarValue::Int32(Some(i))
+    }
+
+    fn fts_q() -> FullTextSearchQuery {
+        FullTextSearchQuery::new("apple".into())
+            .with_column("txt".into())
+            .unwrap()
+    }
+
+    fn blob_batch(id: i32, rows: &[&str]) -> RecordBatch {
+        let to_v = |s: &&str| match *s {
+            "" => BlobTestValue::Null,
+            v => BlobTestValue::Bytes(v.into()),
+        };
+        let b = create_blob_v2_batch(id, &rows.iter().map(to_v).collect::<Vec<_>>());
+        let (bf, bc) = (b.schema().field(1).clone(), b.column(1).clone());
+        let inner = Arc::new(bf.clone().with_name("inner"));
+        let item = Arc::new(bf.with_name("item"));
+        let meta = StructArray::new(vec![inner.clone()].into(), vec![bc.clone()], None);
+        let offs = OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows.len()));
+        let blobs = ListArray::new(item.clone(), offs, bc, None);
+        let txt = StringArray::from_iter_values(rows.iter().copied());
+        let (mut fs, mut cs) = (b.schema().fields().to_vec(), b.columns().to_vec());
+        let mt = DataType::Struct(vec![inner].into());
+        fs.push(Arc::new(Field::new("meta", mt, true)));
+        fs.push(Arc::new(Field::new("blobs", DataType::List(item), true)));
+        fs.push(Arc::new(Field::new("txt", DataType::Utf8, true)));
+        cs.extend([Arc::new(meta) as ArrayRef, Arc::new(blobs), Arc::new(txt)]);
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fs)), cs).unwrap()
+    }
+
+    type ScanFn = Box<dyn Fn(&[&str]) -> LsmScanner + Send>;
+
+    async fn open_ds(rows: &[&str]) -> (tempfile::TempDir, Arc<Dataset>, String) {
+        let (tmp, seed) = (tempfile::tempdir().unwrap(), blob_batch(1, rows));
+        let uri = format!("file://{}/base", tmp.path().display());
+        let sc = seed.schema();
+        let p = WriteParams {
+            data_storage_version: Some(V2_2),
+            ..Default::default()
+        };
+        let rdr = RecordBatchIterator::new([Ok(seed)], sc);
+        let mut ds = Box::pin(Dataset::write(rdr, &uri, Some(p))).await.unwrap();
+        ds.initialize_mem_wal().unsharded().execute().await.unwrap();
+        let dir = ds.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        (tmp, Arc::new(ds), dir)
+    }
+
+    async fn put(ds: &Dataset, id: i32, rows: &[&str]) -> ShardWriter {
+        let b = ds.mem_wal_writer_builder(SHARD);
+        let w = b.with_max_wal_buffer_size(1).open().await.unwrap();
+        w.put(vec![blob_batch(id, rows)]).await.unwrap();
+        w
+    }
+
+    async fn readers(
+        ds: &Arc<Dataset>,
+        dir: &str,
+        w: &ShardWriter,
+    ) -> (ScanFn, LsmPointLookupPlanner, Arc<RunOnOpen>) {
+        let (ds, dir) = (ds.clone(), dir.to_string());
+        let snaps = ds.mem_wal_shard_snapshots().await.unwrap();
+        let mem = w.in_memory_memtable_refs().await.unwrap();
+        let col = LsmDataSourceCollector::new(ds.clone(), snaps.clone())
+            .with_mem_wal_dir_id(&dir)
+            .with_in_memory_memtables(SHARD, mem.clone());
+        let sc = Arc::new(ArrowSchema::from(ds.schema()));
+        let id = Arc::new(arrow_schema_with_field_ids(ds.schema()));
+        let c = Arc::new(RunOnOpen::new(1, || {}));
+        let p = LsmPointLookupPlanner::new(col, vec!["id".into()], sc).unwrap();
+        let p = p.with_identity_schema(id).with_sstable_cache(c.clone());
+        let lsm: ScanFn = Box::new(move |cols| {
+            LsmScanner::new(ds.clone(), snaps.clone(), vec!["id".into()])
+                .with_mem_wal_dir_id(&dir)
+                .with_in_memory_memtables(SHARD, mem.clone())
+                .project(cols)
+                .unwrap()
+        });
+        (lsm, p, c)
+    }
+
+    async fn scan_ds(ds: &Arc<Dataset>, dir: &str, sst: Option<usize>, pred: &str) -> RecordBatch {
+        let mut ds = ds.clone();
+        if let Some(i) = sst {
+            let sn = ds.mem_wal_shard_snapshot(SHARD).await.unwrap();
+            let p = &sn.as_ref().unwrap().sstables[i].path;
+            let u = sstable_uri(ds.uri(), dir, &SHARD, p);
+            let b = sstable_dataset_builder(&u, Some(ds.session()), None);
+            ds = Arc::new(Box::pin(b.load()).await.unwrap());
+        }
+        let mut s = ds.scan();
+        s.project(&COLS).unwrap().filter(pred).unwrap();
+        let b = Box::pin(s.try_into_batch()).await.unwrap();
+        b.sort_by_column(0, None).unwrap()
+    }
+
+    async fn go(s: Result<LsmScanner>) -> RecordBatch {
+        let s = s.unwrap();
+        Box::pin(s.try_into_batch()).await.unwrap()
+    }
+
+    fn not_sup<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r.unwrap_err(), Error::NotSupported { .. }));
+    }
+
+    fn eq_ds(a: &RecordBatch, e: &RecordBatch, extra: usize) {
+        let a = a.sort_by_column(0, None).unwrap();
+        let n = e.num_columns();
+        assert_eq!(a.num_columns(), n + extra);
+        assert_eq!(&a.schema().fields()[..n], &e.schema().fields()[..]);
+        assert_eq!(&a.columns()[..n], e.columns());
+    }
+
+    #[tokio::test]
+    async fn test_lsm_blob_v2_reads_match_dataset_scan() {
+        let (_tmp, ds, dir) = open_ds(&["apple 1111", "other 2222", "short"]).await;
+        let b_all = scan_ds(&ds, &dir, None, "id > 0").await;
+        let base_s = LsmScanner::latest(ds.clone()).await.unwrap();
+        eq_ds(&go(base_s.project(&COLS)).await, &b_all, 0);
+
+        put(&ds, 4, &["apple 4444"]).await.close().await.unwrap();
+        let w = put(&ds, 5, &["apple 5555", ""]).await;
+        w.delete(vec![id_only_keys(&[2])]).await.unwrap();
+
+        let (lsm, p, cache) = readers(&ds, &dir, &w).await;
+        let all = go(Ok(lsm(&COLS))).await;
+        let fb = go(lsm(&COLS).filter("blob.size > 5")).await;
+        let fm = go(lsm(&COLS).filter("meta.inner.size > 5")).await;
+        let fts = go(lsm(&COLS).full_text_search(fts_q())).await;
+        let q = Float32Array::from(vec![0.0, 1.0]);
+        let vec_b = go(lsm(&COLS).nearest("vector", &q, 3)).await;
+
+        let pr_v = COLS.map(String::from);
+        let pr = Some(pr_v.as_slice());
+        let h5 = p.lookup(&[k(5)], pr).await.unwrap().unwrap();
+        assert!(p.lookup(&[k(2)], pr).await.unwrap().is_none());
+        let m5 = p.lookup_many(&[k(5), k(2)], pr).await.unwrap();
+        assert!(!cache.has_run(), "active lookup must stay on fast path");
+        let h1 = p.lookup(&[k(1)], pr).await.unwrap().unwrap();
+        let many = p.lookup_many(&[k(1), k(2), k(4), k(5)], pr).await.unwrap();
+        assert!(cache.has_run());
+        drop((lsm, p));
+        w.close().await.unwrap();
+
+        let (b1, b3) = (b_all.slice(0, 1), b_all.slice(2, 1));
+        let g0 = scan_ds(&ds, &dir, Some(0), "id > 0").await;
+        let g1 = scan_ds(&ds, &dir, Some(1), "id >= 5").await;
+        let (g1_5, sc) = (g1.slice(0, 1), b1.schema());
+        let exp_all = arrow_select::concat::concat_batches(&sc, [&b1, &b3, &g0, &g1]).unwrap();
+        let e145 = arrow_select::concat::concat_batches(&sc, [&b1, &g0, &g1_5]).unwrap();
+        eq_ds(&all, &exp_all, 0);
+        for b in [&fb, &fm, &many] {
+            eq_ds(b, &e145, 0);
+        }
+        for (a, e) in [(&h1, &b1), (&h5, &g1_5), (&m5, &g1_5)] {
+            eq_ds(a, e, 0);
+        }
+        eq_ds(&fts, &e145, 1);
+        eq_ds(&vec_b, &e145, 1);
+    }
+
+    #[tokio::test]
+    async fn test_lsm_blob_v2_refuses_descriptor_subfield_projection() {
+        let (_tmp, ds, dir) = open_ds(&["apple 1111"]).await;
+        put(&ds, 3, &["apple 3333"]).await.close().await.unwrap();
+        let w = put(&ds, 1, &["apple 2222", "apple 4444"]).await;
+        let (lsm, lp, cache) = readers(&ds, &dir, &w).await;
+        let b = ["id", "blob.size"];
+        let q = Float32Array::from(vec![0.0, 1.0]);
+        for s in [
+            Ok(lsm(&b)),
+            Ok(lsm(&["id", "meta.inner.kind"])),
+            Ok(lsm(&["id", "blobs.item.size"])),
+            lsm(&b).nearest("vector", &q, 1),
+            lsm(&b).full_text_search(fts_q()),
+        ] {
+            let s = s.unwrap();
+            not_sup(Box::pin(s.try_into_batch()).await);
+        }
+
+        let bad = b.map(String::from);
+        let p = Some(bad.as_slice());
+        assert!(lp.lookup(&[k(1)], None).await.unwrap().is_some());
+        not_sup(lp.lookup(&[k(1)], p).await);
+        not_sup(lp.lookup_many(&[k(1), k(2)], p).await);
+        let km = [vec![k(1)], vec![k(2)]];
+        not_sup(lp.lookup_many_keep_tombstone(&km, p).await);
+        assert!(!cache.has_run(), "active lookup must stay on fast path");
+        drop((lsm, lp));
+        w.close().await.unwrap();
+    }
+}

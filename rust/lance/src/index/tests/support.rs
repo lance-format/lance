@@ -72,12 +72,31 @@ pub fn segment_from_metadata(metadata: &IndexMetadata) -> IndexSegment {
 }
 
 pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Dataset {
-    write_fragmented_vector_dataset_with(uri, dimension, false).await
+    write_fragmented_vector_dataset_with_offset(uri, dimension, 0.0).await
 }
 
 pub async fn write_fragmented_vector_dataset_with(
     uri: &str,
     dimension: i32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, 0.0, enable_stable_row_ids).await
+}
+
+/// Same rows and row ids as [`write_fragmented_vector_dataset`], with a value
+/// offset that changes every vector payload.
+pub async fn write_fragmented_vector_dataset_with_offset(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, value_offset, false).await
+}
+
+async fn write_fragmented_vector_dataset_fields(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
     enable_stable_row_ids: bool,
 ) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
@@ -94,7 +113,7 @@ pub async fn write_fragmented_vector_dataset_with(
     let batches = (0..5)
         .map(|i| {
             let vector_values: Float32Array = (0..dimension * 80)
-                .map(|value| value as f32 + (i * 1000) as f32)
+                .map(|value| value as f32 + (i * 1000) as f32 + value_offset)
                 .collect();
             let vectors =
                 FixedSizeListArray::try_new_from_values(vector_values, dimension).unwrap();
@@ -746,7 +765,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    unreadable[0].fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
@@ -908,6 +927,10 @@ impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     ) -> Arc<dyn lance_io::storage::StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
 }
 
 pub async fn write_btree_table(
@@ -962,4 +985,70 @@ pub fn covering_bits(dataset: &Dataset) -> (u64, u64) {
         dataset.manifest.reader_feature_flags & covering,
         dataset.manifest.writer_feature_flags & covering,
     )
+}
+
+/// Lands `commits` versions from another writer before each of the first
+/// `attempts` commit attempts, so that each of them loses.
+#[derive(Debug)]
+pub struct ConcurrentWriter {
+    writer: tokio::sync::Mutex<Dataset>,
+    attempts: std::sync::atomic::AtomicUsize,
+    commits: usize,
+}
+
+impl ConcurrentWriter {
+    pub fn new(writer: Dataset, attempts: usize, commits: usize) -> Self {
+        Self {
+            writer: tokio::sync::Mutex::new(writer),
+            attempts: attempts.into(),
+            commits,
+        }
+    }
+}
+
+#[lance_derive::async_trait]
+impl lance_table::io::commit::CommitHandler for ConcurrentWriter {
+    async fn commit(
+        &self,
+        manifest: &mut lance_table::format::Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &lance_io::storage::Path,
+        storage: &lance_io::storage::Storage,
+        manifest_writer: lance_table::io::commit::ManifestWriter,
+        naming_scheme: lance_table::io::commit::ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<
+        lance_table::io::commit::ManifestLocation,
+        lance_table::io::commit::CommitError,
+    > {
+        use std::sync::atomic::Ordering;
+        if self
+            .attempts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            let mut writer = self.writer.lock().await;
+            writer.checkout_latest().await.unwrap();
+            for i in 0..self.commits {
+                writer
+                    .update_config([("concurrent", i.to_string().as_str())])
+                    .await
+                    .unwrap();
+            }
+            return Err(lance_table::io::commit::CommitError::CommitConflict);
+        }
+        lance_table::io::commit::RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                storage,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
 }

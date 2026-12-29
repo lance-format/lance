@@ -506,3 +506,199 @@ async fn test_rtree_merge_coverage_across_a_deferred_compaction(#[case] whole_gr
         "the merged index must hold every row of the fragment it claims"
     );
 }
+
+/// The coordinator plans disjoint tasks, workers execute them against the
+/// pinned snapshot, and committing publishes every merged segment at once.
+/// A second round consumes the packed outputs of the first, so merges must
+/// compose (the layout restoration is what makes that possible).
+#[tokio::test]
+async fn test_plan_and_commit_index_segment_merge() {
+    const DIMENSION: i32 = 4;
+    let test_dir = TempStrDir::default();
+    let mut dataset = write_fragmented_vector_dataset(&test_dir, DIMENSION).await;
+
+    let batch = dataset
+        .scan()
+        .project(&["vector"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let vectors = batch
+        .column_by_name("vector")
+        .expect("vector column should exist")
+        .as_fixed_size_list();
+    let values = vectors.values().as_primitive::<Float32Type>();
+    let centroids = train_kmeans::<Float32Type>(
+        values,
+        KMeansParams::new(None, 10, 1, DistanceType::L2),
+        DIMENSION as usize,
+        2,
+        2,
+    )
+    .unwrap()
+    .centroids
+    .as_primitive::<Float32Type>()
+    .clone();
+    let centroids =
+        Arc::new(FixedSizeListArray::try_new_from_values(centroids, DIMENSION).unwrap());
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(2, centroids).unwrap(),
+    );
+
+    let fragments = all_fragment_ids(&dataset);
+    assert_eq!(fragments.len(), 5);
+    let mut segments = Vec::with_capacity(fragments.len());
+    for fragment_id in fragments {
+        segments.push(
+            dataset
+                .create_index_builder(&["vector"], IndexType::Vector, &params)
+                .fragments(vec![fragment_id])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", segments)
+        .await
+        .unwrap();
+
+    assert!(
+        dataset
+            .plan_index_segment_merge("vector_idx", 1, None)
+            .await
+            .is_err()
+    );
+
+    let plan = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    // 5 segments at 2 per task would leave a singleton, so the tail folds
+    // into the previous task as [2, 3] rather than producing an unusable task.
+    assert_eq!(plan.tasks.len(), 2);
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.sources.len())
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert_eq!(plan.read_version, dataset.version_id());
+    let mut results = Vec::with_capacity(plan.tasks.len());
+    for task in &plan.tasks {
+        results.push(
+            dataset
+                .execute_index_merge_task(&plan, task.task_id)
+                .await
+                .unwrap(),
+        );
+    }
+    // A genuine segment built over the same rows and model but different
+    // vector payloads must not be publishable as this task's output. The
+    // payload digest is what rejects it.
+    let foreign_dir = TempStrDir::default();
+    let mut foreign =
+        write_fragmented_vector_dataset_with_offset(foreign_dir.as_str(), DIMENSION, 10_000.0)
+            .await;
+    let mut foreign_segments = Vec::new();
+    for source in &plan.tasks[0].sources {
+        for fragment_id in &source.fragment_ids {
+            foreign_segments.push(
+                foreign
+                    .create_index_builder(&["vector"], IndexType::Vector, &params)
+                    .fragments(vec![*fragment_id])
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+    }
+    let foreign_merged = foreign
+        .merge_existing_index_segments(foreign_segments)
+        .await
+        .unwrap();
+    let primary_store = dataset.storage(None).await.unwrap();
+    let dest_dir = dataset
+        .indices_dir()
+        .join(results[0].output.uuid.to_string());
+    let foreign_segment_dir = foreign.indices_dir().join(foreign_merged.uuid.to_string());
+    for file in foreign_merged.files.as_ref().unwrap() {
+        primary_store
+            .copy(
+                &foreign_segment_dir.clone().join(file.path.as_str()),
+                &dest_dir.clone().join(file.path.as_str()),
+            )
+            .await
+            .unwrap();
+    }
+    let err = dataset
+        .commit_index_merge_results(&plan, results.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("does not hold the payload"),
+        "{err}"
+    );
+
+    // Restore a genuine output so the rest of the flow can publish.
+    results[0] = dataset
+        .execute_index_merge_task(&plan, plan.tasks[0].task_id)
+        .await
+        .unwrap();
+
+    let worker_outputs = results
+        .iter()
+        .map(|result| result.output.uuid)
+        .collect::<Vec<_>>();
+    dataset
+        .commit_index_merge_results(&plan, results)
+        .await
+        .unwrap();
+
+    // Publication mints its own identity: the committed segments are copies
+    // whose UUIDs no worker ever saw, so worker-controlled paths cannot be
+    // swapped between admission and publication.
+    let after_first_round = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(after_first_round.len(), 2);
+    for segment in &after_first_round {
+        assert!(
+            !worker_outputs.contains(&segment.uuid),
+            "published segment {} must not reuse a worker-chosen output id",
+            segment.uuid
+        );
+    }
+
+    // A second round folds the two packed outputs into one root segment.
+    let second_round = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    assert_eq!(second_round.tasks.len(), 1);
+    let result = dataset
+        .execute_index_merge_task(&second_round, 0)
+        .await
+        .unwrap();
+    dataset
+        .commit_index_merge_results(&second_round, vec![result])
+        .await
+        .unwrap();
+
+    let remaining = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "the index should reduce to a single segment"
+    );
+    assert!(
+        dataset
+            .plan_index_segment_merge("vector_idx", 2, None)
+            .await
+            .unwrap()
+            .tasks
+            .is_empty()
+    );
+}

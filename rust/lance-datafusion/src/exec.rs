@@ -6,10 +6,14 @@
 use std::{
     collections::HashMap,
     fmt::{self, Formatter},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 
 use arrow_schema::Schema as ArrowSchema;
@@ -191,11 +195,18 @@ pub fn new_session_context_with_memory_tracking(
     ))
 }
 
-/// Cache key for session contexts based on resolved configuration values.
+/// Cache key for session contexts based on explicit non-spilling configuration
+/// values.
+///
+/// `SessionContextCache` is only used when `options.use_spilling() == false`,
+/// where `new_runtime_env` uses an `UnboundedMemoryPool` and never reads
+/// `LANCE_MEM_POOL_SIZE` or `LANCE_MAX_TEMP_DIRECTORY_SIZE`. Keying on the
+/// explicit `Option<u64>` fields avoids per-query `std::env::var` lookups while
+/// preserving distinct cache slots for callers that pass explicit sizes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct SessionContextCacheKey {
-    mem_pool_size: u64,
-    max_temp_directory_size: u64,
+    mem_pool_size: Option<u64>,
+    max_temp_directory_size: Option<u64>,
     target_partition: Option<usize>,
     filter_function_generation: u64,
 }
@@ -203,8 +214,8 @@ struct SessionContextCacheKey {
 impl SessionContextCacheKey {
     fn from_options(options: &LanceExecutionOptions, filter_function_generation: u64) -> Self {
         Self {
-            mem_pool_size: options.mem_pool_size(),
-            max_temp_directory_size: options.max_temp_directory_size(),
+            mem_pool_size: options.mem_pool_size,
+            max_temp_directory_size: options.max_temp_directory_size,
             target_partition: options.target_partition,
             filter_function_generation,
         }
@@ -212,53 +223,81 @@ impl SessionContextCacheKey {
 }
 
 struct CachedSessionContext {
+    key: SessionContextCacheKey,
     context: SessionContext,
-    last_access: Instant,
+    last_access: AtomicU64,
 }
 
 struct SessionContextCache {
     capacity: usize,
-    entries: Mutex<HashMap<SessionContextCacheKey, CachedSessionContext>>,
+    entries: ArcSwap<Vec<Arc<CachedSessionContext>>>,
+    latest_tick: AtomicU64,
+    write_lock: Mutex<()>,
 }
 
 impl SessionContextCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            entries: Mutex::new(HashMap::new()),
+            entries: ArcSwap::from_pointee(Vec::new()),
+            latest_tick: AtomicU64::new(0),
+            write_lock: Mutex::new(()),
         }
+    }
+
+    fn touch(&self, entries: &[Arc<CachedSessionContext>], entry: &CachedSessionContext) {
+        if entries.len() <= 1 {
+            return;
+        }
+        let latest = self.latest_tick.load(Ordering::Relaxed);
+        if entry.last_access.load(Ordering::Relaxed) == latest {
+            return;
+        }
+        let next = self.latest_tick.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.last_access.store(next, Ordering::Relaxed);
     }
 
     fn get_or_create(
         &self,
         options: &LanceExecutionOptions,
         filter_function_generation: u64,
-        now: impl FnOnce() -> Instant,
     ) -> SessionContext {
         let key = SessionContextCacheKey::from_options(options, filter_function_generation);
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = entries.get_mut(&key) {
-            entry.last_access = now();
+        let entries = self.entries.load();
+        if let Some(entry) = entries.iter().find(|entry| entry.key == key) {
+            self.touch(&entries, entry);
             return entry.context.clone();
         }
 
-        if entries.len() >= self.capacity
-            && let Some(lru_key) = entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_access)
-                .map(|(key, _)| key.clone())
-        {
-            entries.remove(&lru_key);
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.entries.load();
+        if let Some(entry) = current.iter().find(|entry| entry.key == key) {
+            self.touch(&current, entry);
+            return entry.context.clone();
         }
 
         let context = new_session_context(options);
-        entries.insert(
+        if self.capacity == 0 {
+            return context;
+        }
+
+        let mut next_entries: Vec<Arc<CachedSessionContext>> = current.iter().cloned().collect();
+        if next_entries.len() >= self.capacity
+            && let Some((lru_idx, _)) = next_entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.last_access.load(Ordering::Relaxed))
+        {
+            next_entries.swap_remove(lru_idx);
+        }
+
+        let tick = self.latest_tick.fetch_add(1, Ordering::Relaxed) + 1;
+        next_entries.push(Arc::new(CachedSessionContext {
             key,
-            CachedSessionContext {
-                context: context.clone(),
-                last_access: now(),
-            },
-        );
+            context: context.clone(),
+            last_access: AtomicU64::new(tick),
+        }));
+        self.entries.store(Arc::new(next_entries));
         context
     }
 }
@@ -282,7 +321,7 @@ pub fn get_session_context(options: &LanceExecutionOptions) -> SessionContext {
         return new_session_context(options);
     }
 
-    get_session_cache().get_or_create(options, filter_function_generation(), Instant::now)
+    get_session_cache().get_or_create(options, filter_function_generation())
 }
 
 /// Returns a new task context to execute one plan with `options`.
@@ -1049,15 +1088,15 @@ mod tests {
             target_partition: Some(1),
             ..Default::default()
         };
-        let first = cache.get_or_create(&options, 0, Instant::now);
-        let reused = cache.get_or_create(&options, 0, Instant::now);
+        let first = cache.get_or_create(&options, 0);
+        let reused = cache.get_or_create(&options, 0);
         assert!(Arc::ptr_eq(&first.state_ref(), &reused.state_ref()));
 
         let other_options = LanceExecutionOptions {
             target_partition: Some(2),
             ..options
         };
-        let other = cache.get_or_create(&other_options, 0, Instant::now);
+        let other = cache.get_or_create(&other_options, 0);
         assert!(!Arc::ptr_eq(&first.state_ref(), &other.state_ref()));
         assert_eq!(other.copied_config().target_partitions(), 2);
     }
@@ -1100,11 +1139,11 @@ mod tests {
     fn test_registered_filter_function_survives_cache_eviction() {
         let cache = SessionContextCache::new(1);
         let options = LanceExecutionOptions::default();
-        let previous = cache.get_or_create(&options, filter_function_generation(), Instant::now);
+        let previous = cache.get_or_create(&options, filter_function_generation());
 
         crate::udf::register_filter_function(test_udf("test_filter_udf_echo")).unwrap();
         let generation = filter_function_generation();
-        let session = cache.get_or_create(&options, generation, Instant::now);
+        let session = cache.get_or_create(&options, generation);
         assert!(!Arc::ptr_eq(&previous.state_ref(), &session.state_ref()));
 
         let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
@@ -1127,8 +1166,8 @@ mod tests {
             target_partition: Some(1),
             ..options.clone()
         };
-        cache.get_or_create(&other_options, generation, Instant::now);
-        let recreated = cache.get_or_create(&options, generation, Instant::now);
+        cache.get_or_create(&other_options, generation);
+        let recreated = cache.get_or_create(&options, generation);
         assert!(!Arc::ptr_eq(&session.state_ref(), &recreated.state_ref()));
         assert!(
             crate::planner::Planner::new_with_session(schema, recreated)
@@ -1300,14 +1339,12 @@ mod tests {
     #[test]
     fn test_session_context_cache_lru_eviction() {
         let cache = SessionContextCache::new(2);
-        let mut now = Instant::now();
-        let mut lookup = |mem_pool_size| {
-            now += Duration::from_millis(1);
+        let lookup = |mem_pool_size| {
             let options = LanceExecutionOptions {
                 mem_pool_size: Some(mem_pool_size),
                 ..Default::default()
             };
-            cache.get_or_create(&options, 0, || now).state_ref()
+            cache.get_or_create(&options, 0).state_ref()
         };
 
         let first = lookup(1024);
@@ -1335,26 +1372,43 @@ mod tests {
             session_ctx.copied_config().batch_size()
         );
         assert!(task_ctx.scalar_functions().contains_key("contains_tokens"));
-        // Each execution records the peak of its own reservations, although all
-        // of them go to the session's pool.
+        // Without a stats callback or an active `TRACE_EXECUTION` subscriber,
+        // `get_task_context` avoids cloning `RuntimeEnv` / wrapping
+        // `PeakRecordingPool`.
+        assert_eq!(
+            PeakRecordingPool::from_pool(task_ctx.memory_pool().as_ref()).is_some(),
+            tracing::enabled!(
+                target: lance_core::utils::tracing::TRACE_EXECUTION,
+                tracing::Level::INFO
+            )
+        );
+        // When a stats callback is registered, each execution records the peak
+        // of its own reservations while still delegating to the session's pool.
+        let tracked_options = LanceExecutionOptions {
+            execution_stats_callback: Some(Arc::new(|_: &ExecutionSummaryCounts| {})),
+            ..default_options
+        };
+        let tracked_ctx = get_task_context(&session_ctx, &tracked_options).unwrap();
+        let other_tracked_ctx = get_task_context(&session_ctx, &tracked_options).unwrap();
         let peak = |task_ctx: &TaskContext| {
             PeakRecordingPool::from_pool(task_ctx.memory_pool().as_ref())
                 .unwrap()
                 .peak_reserved()
         };
-        let reservation = MemoryConsumer::new("execution").register(task_ctx.memory_pool());
+        let reservation = MemoryConsumer::new("execution").register(tracked_ctx.memory_pool());
         reservation.grow(1000);
         let other_reservation =
-            MemoryConsumer::new("other execution").register(other_task_ctx.memory_pool());
+            MemoryConsumer::new("other execution").register(other_tracked_ctx.memory_pool());
         other_reservation.grow(10);
-        assert_eq!(peak(&task_ctx), 1000);
-        assert_eq!(peak(&other_task_ctx), 10);
+        assert_eq!(peak(&tracked_ctx), 1000);
+        assert_eq!(peak(&other_tracked_ctx), 10);
 
         let spill_options = LanceExecutionOptions {
             use_spilling: true,
             mem_pool_size: Some(64 * 1024 * 1024),
             target_partition: Some(3),
             batch_size: Some(17),
+            execution_stats_callback: Some(Arc::new(|_: &ExecutionSummaryCounts| {})),
             ..Default::default()
         };
         let spill_session_ctx = get_session_context(&spill_options);
@@ -1704,5 +1758,34 @@ mod tests {
             "report.plan must include executed ByteBoundedSortExec metrics, got:\n{}",
             report.plan
         );
+    }
+
+    #[test]
+    fn test_session_context_cache_concurrent_hits_and_misses() {
+        let cache = Arc::new(SessionContextCache::new(4));
+        let default_opts = LanceExecutionOptions::default();
+        let baseline = cache.get_or_create(&default_opts, 0).state_ref();
+
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let cache = Arc::clone(&cache);
+                let baseline = Arc::clone(&baseline);
+                scope.spawn(move || {
+                    let opts = LanceExecutionOptions::default();
+                    for i in 0..200 {
+                        let ctx = cache.get_or_create(&opts, 0);
+                        if t < 6 {
+                            assert!(Arc::ptr_eq(&ctx.state_ref(), &baseline));
+                        } else {
+                            let alt = LanceExecutionOptions {
+                                target_partition: Some((i % 2) + 1),
+                                ..Default::default()
+                            };
+                            let _ = cache.get_or_create(&alt, 0);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

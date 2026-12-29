@@ -74,7 +74,7 @@ impl<'a> StagedUpdateBuilder<'a> {
             .builder
             .build()?
             .with_deletion_options(deletion_options);
-        let carry_over_job = base_job.clone();
+        let write_version = base_job.write_version();
         let (passes, local_committed_ids) = build_update_passes(
             base_job,
             &target.manifest.fragments,
@@ -113,61 +113,23 @@ impl<'a> StagedUpdateBuilder<'a> {
             return Ok(0);
         }
 
-        // `validate_supplied_row_ids` compares raw inline row-ID sequences across
-        // fragments added in the same transaction without subtracting deletion files.
-        // When a later update partially rewrites an earlier local fragment carrying
-        // committed row IDs, carry its remaining untouched live rows into a new
-        // replacement fragment and remove the old local fragment.
-        let mut carry_over_frags = Vec::new();
-        let mut rewritten_local_ids = HashSet::new();
-        if !local_committed_ids.is_empty() {
-            for uncommitted in &uncommitted_list {
-                for entry in &uncommitted.deletions.updated {
-                    if local_committed_ids.contains(&entry.fragment_id)
-                        && entry.deletion_file.is_some()
-                        && rewritten_local_ids.insert(entry.fragment_id)
-                    {
-                        let mut frag = target
-                            .manifest
-                            .find_present_fragment(entry.fragment_id)
-                            .ok_or_else(|| {
-                                Error::internal(format!(
-                                    "Staged update touched missing local fragment {}",
-                                    entry.fragment_id
-                                ))
-                            })?
-                            .clone();
-                        frag.deletion_file = entry.deletion_file.clone();
-                        carry_over_frags.push(frag);
-                    }
-                }
-            }
-        }
-        let carry_over_fragments = if carry_over_frags.is_empty() {
-            Vec::new()
-        } else {
-            match carry_over_job
-                .into_fragment_copy(carry_over_frags)
-                .execute_uncommitted_with_artifacts()
-                .await
+        let carry_over_fragments = {
+            let mut del_refs: Vec<_> = uncommitted_list
+                .iter_mut()
+                .map(|uncommitted| &mut uncommitted.deletions)
+                .collect();
+            match super::carry_over_local_committed_fragments(
+                &target,
+                &local_committed_ids,
+                &mut del_refs,
+                write_version,
+                None,
+                None,
+                &mut artifacts,
+            )
+            .await
             {
-                Ok(executed) => {
-                    artifacts.extend(executed.commit_artifacts());
-                    for uncommitted in &mut uncommitted_list {
-                        uncommitted.deletions.updated.retain(|entry| {
-                            if rewritten_local_ids.contains(&entry.fragment_id) {
-                                uncommitted
-                                    .deletions
-                                    .removed_fragment_ids
-                                    .push(entry.fragment_id);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                    }
-                    executed.uncommitted.new_fragments
-                }
+                Ok(fragments) => fragments,
                 Err(err) => {
                     artifacts
                         .reclaim(

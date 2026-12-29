@@ -3,13 +3,14 @@
 
 //! Compose mapping readers along fragment lineage to reach live fragments.
 
+use super::frag_reuse_with_stable_row_ids::{JsonTargetSupport, inspect_json_target};
 use super::lifecycle::DerivedIndexListing;
 use crate::Dataset;
 use crate::index::frag_reuse::MissingCoverageReason;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_index::scalar::inverted::is_inverted_details_type;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use lance_table::system_index::frag_reuse::ledger::FragReuseLedger;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -111,15 +112,19 @@ pub(super) async fn load_indices(
             .into_iter()
             .zip(mapping.segment_coverage(&provenance))
         {
-            // FTS needs tokenizer settings when stored provenance yields no
-            // live coverage. A stored empty bitmap instead denotes withdrawn
-            // coverage, whose stale postings must stay excluded from queries.
-            let has_fts_provenance = super::segment::segment_has_inverted_details(index)
-                && index
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|bitmap| !bitmap.is_empty());
-            if coverage.is_empty() && !has_fts_provenance {
+            // FTS and MinHash need index settings (tokenizer / hashing params)
+            // when stored provenance yields no live coverage so queries can fall
+            // back to flat search. A stored empty bitmap instead denotes
+            // withdrawn coverage, whose stale postings/signatures must stay
+            // excluded from queries.
+            let needs_empty_coverage_definition =
+                (super::segment::segment_has_inverted_details(index)
+                    || super::segment::segment_has_minhashlsh_details(index))
+                    && index
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bitmap| !bitmap.is_empty());
+            if coverage.is_empty() && !needs_empty_coverage_definition {
                 empty_segments.insert(index.uuid);
                 continue;
             }
@@ -198,12 +203,13 @@ pub(super) async fn coverage_membership(
 }
 
 /// Whether [`segment_supports_batch_remapping`] answers for `index`'s type
-/// rather than for its own files: vector and inverted segments are decided by
-/// their file format, the other scalar types by their plugin.
+/// rather than for its own files/target details: vector, inverted, and JSON
+/// segments are decided per segment, the other scalar types by their plugin.
 fn batch_remapping_is_decided_by_type(index: &IndexMetadata) -> bool {
     index.index_details.as_ref().is_some_and(|details| {
         !super::segment::segment_has_vector_details(index)
             && !is_inverted_details_type(&details.type_url)
+            && IndexDetailsType::from_url(&details.type_url) != Some(IndexDetailsType::Json)
     })
 }
 
@@ -226,6 +232,16 @@ pub(crate) async fn segment_supports_batch_remapping(
         return Ok(Some(
             super::frag_reuse_remapping::inverted_supports_batch_remapping(dataset, index).await?,
         ));
+    }
+    if IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json) {
+        return Ok(match inspect_json_target(details) {
+            JsonTargetSupport::Corrupt(_) => None,
+            JsonTargetSupport::Unsupported(_) => Some(false),
+            JsonTargetSupport::Supported {
+                target_supports_batch,
+                ..
+            } => Some(target_supports_batch),
+        });
     }
     Ok(super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(details)
@@ -288,7 +304,7 @@ impl FragmentReuseIndex {
         }
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.table_state.fragment_bitmap.clone(),
+            live_fragments: dataset.fragment_bitmap().clone(),
             readers,
         }))
     }
@@ -296,6 +312,30 @@ impl FragmentReuseIndex {
     /// The live fragments of the snapshot this history was opened for.
     pub(super) fn live_fragments(&self) -> &RoaringBitmap {
         &self.live_fragments
+    }
+
+    /// Retired transition source fragments recorded with zero live rows.
+    pub(super) fn empty_source_fragments(&self) -> RoaringBitmap {
+        self.ledger
+            .transitions()
+            .iter()
+            .flat_map(|transition| transition.sources())
+            .filter(|source| source.physical_rows <= source.num_deleted_rows)
+            .map(|source| source.id as u32)
+            .collect()
+    }
+
+    /// Project stored fragment IDs forward through lifted legacy v0 compactions,
+    /// whose destination IDs may already appear in a segment's manifest bitmap.
+    pub(super) fn extend_lifted_legacy_destinations(&self, valid: &mut RoaringBitmap) {
+        for t in self.ledger.transitions() {
+            if t.legacy_dataset_version().is_some()
+                && !t.sources().is_empty()
+                && t.sources().iter().all(|s| valid.contains(s.id as u32))
+            {
+                valid.extend(t.destinations().iter().map(|d| d.id as u32));
+            }
+        }
     }
 
     /// Whether segment metadata could require translation. V1 may have projected
@@ -1021,18 +1061,14 @@ pub mod tests {
             minor_version: 0,
         };
         indices.push(fri.clone());
-        let manifest = Arc::make_mut(&mut dataset.manifest);
+        let mut manifest = dataset.manifest.as_ref().clone();
         manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        Arc::make_mut(&mut dataset.manifest).fragments = destinations.into();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            dataset
-                .manifest
-                .fragments
-                .iter()
-                .map(|f| f.id as u32)
-                .collect(),
-        );
+        manifest.fragments = destinations.into();
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset.index_cache.clear().await;
         let key = IndexMetadataKey {
             version: dataset.manifest.version,
@@ -1349,8 +1385,7 @@ pub mod tests {
             .unwrap();
         assert!(result[0].is_some_and(|a| {
             dataset
-                .table_state
-                .fragment_bitmap
+                .fragment_bitmap()
                 .contains(RowAddress::from(a).fragment_id())
         }));
         assert_eq!(
@@ -1464,14 +1499,13 @@ pub mod tests {
         assert!(Arc::ptr_eq(&first.readers[0], &current.readers[0]));
         assert!(Arc::ptr_eq(
             &first.live_fragments,
-            &previous.table_state.fragment_bitmap
+            previous.fragment_bitmap()
         ));
         assert!(Arc::ptr_eq(
             &current.live_fragments,
-            &dataset.table_state.fragment_bitmap
+            dataset.fragment_bitmap()
         ));
-        let added = (&*dataset.table_state.fragment_bitmap
-            - &*previous.table_state.fragment_bitmap)
+        let added = (dataset.fragment_bitmap().as_ref() - previous.fragment_bitmap().as_ref())
             .min()
             .unwrap();
         let added = u64::from(RowAddress::new_from_parts(added, 0));

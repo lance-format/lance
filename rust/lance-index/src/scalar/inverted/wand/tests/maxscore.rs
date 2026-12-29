@@ -207,7 +207,7 @@ fn maxscore_block_skip_stops_at_the_end_of_the_span() {
         prefix_bound: 1.0,
     }];
     let ess_term = clauses[0].posting.term_index();
-    let mut scratch = MaxScoreSoaScratch::new();
+    let mut scratch = MaxScoreSoaScratch::with_query_terms(1);
     let mut candidates = TopKCollector::new(10, 10);
     let mut chunk: Vec<(u64, u32)> = Vec::new();
     let mut comparisons = 0usize;
@@ -222,7 +222,6 @@ fn maxscore_block_skip_stops_at_the_end_of_the_span() {
         ess_term,
         1.0,
         1.0,
-        1,
         0.0,
         1.0,
         None,
@@ -315,7 +314,7 @@ fn maxscore_skips_a_dead_essential_block() {
         },
     ];
     let ess_term = clauses[1].posting.term_index();
-    let mut scratch = MaxScoreSoaScratch::new();
+    let mut scratch = MaxScoreSoaScratch::with_query_terms(2);
     let mut candidates = TopKCollector::new(10, 10);
     let mut chunk: Vec<(u64, u32)> = Vec::new();
     let mut comparisons = 0usize;
@@ -328,7 +327,6 @@ fn maxscore_skips_a_dead_essential_block() {
         ess_term,
         1.0,
         200.0,
-        2,
         0.01,
         1.0,
         None,
@@ -1045,4 +1043,228 @@ fn maxscore_top2_gap_boundary(#[values(2047_u32, 2048_u32, 2049_u32)] gap: u32) 
             "gap {gap} must stay on the general window path"
         );
     }
+}
+
+/// Verify wide queries (>8 and >16 terms, exercising both inline and spilled
+/// `MaxScoreSoaScratch::scores_by_query_rank`) preserve bit-exact score
+/// ordering against the canonical query-order sum across multiple windows,
+/// early rank-0 clause exhaustion (`clauses.retain`), early-rejected
+/// candidates, and surviving late-window winners in BOTH the multi-essential
+/// loop and the single-essential `consider_candidate!` path (`first_essential >= 3`).
+#[rstest]
+#[case::multi_essential_12(12, false)]
+#[case::multi_essential_24(24, false)]
+#[case::single_essential_12(12, true)]
+#[case::single_essential_24(24, true)]
+fn maxscore_wide_query_scratch_reuse_matches_reference_bit_exact(
+    #[case] num_terms: usize,
+    #[case] force_single_essential: bool,
+) {
+    let num_docs = 640usize;
+    let doc_len_for = |doc: usize| -> u32 {
+        if doc < 64 {
+            // Window 0 establishes a non-zero top-k threshold without
+            // shutting out later windows.
+            14 + (doc % 13) as u32
+        } else if doc.is_multiple_of(11) {
+            // Short late-window docs outscore Window 0 so surviving
+            // canonical-rescored candidates enter the final top-k heap.
+            3 + ((doc / 11) % 5) as u32
+        } else {
+            // Longer late-window docs trigger mid-loop early rejections
+            // after writing partial non-essential contributions.
+            35 + (doc % 23) as u32
+        }
+    };
+
+    let mut docs = DocSet::default();
+    for doc in 0..num_docs {
+        docs.append(doc as u64, doc_len_for(doc));
+    }
+
+    let mut postings = Vec::with_capacity(num_terms);
+    let mut doc_term_scores = vec![vec![0.0_f32; num_terms]; num_docs];
+    for rank in 0..num_terms {
+        let weight = if force_single_essential {
+            // Put one dominant essential clause at a middle rank (out of query
+            // order) so `first_essential == clauses.len() - 1 >= 3` routes
+            // later windows through `consider_candidate!`.
+            if rank == num_terms / 2 {
+                24.0_f32
+            } else {
+                0.08_f32 + ((rank * 5 + 1) % num_terms) as f32 * 0.017_f32
+            }
+        } else {
+            0.25_f32 + ((rank * 7 + 3) % num_terms) as f32 * 0.3713_f32
+        };
+        let stride = (rank % 5) + 1;
+        let offset = (rank * 11) % stride;
+        let mut ids = Vec::new();
+        let mut freqs = Vec::new();
+        let mut term_scores = Vec::new();
+        let mut term_max = 0.0_f32;
+        for (doc, scores) in doc_term_scores.iter_mut().enumerate() {
+            // Let rank 0 exhaust early (doc < 64) so `clauses.retain(...)`
+            // shrinks `clauses.len()` below `num_query_terms` while higher
+            // ranks still index `query_rank >= clauses.len()`.
+            let matches = if rank == 0 {
+                doc < 64 && doc.is_multiple_of(3)
+            } else if force_single_essential && rank == num_terms / 2 {
+                doc.is_multiple_of(2) || doc.is_multiple_of(11)
+            } else {
+                doc % stride == offset
+                    || (doc < 32 && rank.is_multiple_of(2))
+                    || doc.is_multiple_of(11)
+            };
+            if matches {
+                let freq = ((doc + rank) % 4) as u32 + 1;
+                ids.push(doc as u32);
+                freqs.push(freq);
+                let s = weight * InverseDocLengthScorer.doc_weight(freq, doc_len_for(doc));
+                scores[rank] = s;
+                term_scores.push(s);
+                term_max = term_max.max(s);
+            }
+        }
+        // `compress_posting_list` expects one block-max f32 per 128-doc block.
+        let block_maxes: Vec<f32> = term_scores
+            .chunks(crate::scalar::inverted::LEGACY_BLOCK_SIZE)
+            .map(|chunk| chunk.iter().copied().fold(0.0_f32, f32::max))
+            .collect();
+        let len = ids.len();
+        postings.push(PostingIterator::with_query_weight(
+            format!("t{rank}"),
+            rank as u32,
+            rank as u32,
+            weight,
+            generate_posting_list_with_freqs(ids, freqs, term_max, Some(block_maxes), true),
+            len,
+        ));
+    }
+
+    let limit = 15usize;
+    let mut wand = Wand::new(
+        Operator::Or,
+        postings.into_iter(),
+        &docs,
+        InverseDocLengthScorer,
+    );
+    let mut hits = wand
+        .maxscore_search(
+            &FtsSearchParams::default().with_limit(Some(limit)),
+            &NoOpMetricsCollector,
+        )
+        .unwrap();
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.document.cmp(&b.document))
+    });
+
+    if force_single_essential {
+        assert!(
+            wand.maxscore_single_essential_windows > 0,
+            "expected single-essential consider_candidate! path to execute"
+        );
+    } else {
+        assert!(
+            wand.maxscore_general_windows > 0,
+            "expected multi-essential canonical rescore path to execute"
+        );
+    }
+    assert!(
+        hits.iter().any(|h| h.document >= 128),
+        "expected surviving late-window winners after rank-0 exhaustion"
+    );
+
+    // Canonical query-order f32 fold reference.
+    let mut expected: Vec<(u64, f32)> = doc_term_scores
+        .iter()
+        .enumerate()
+        .filter_map(|(doc, scores)| {
+            if scores.iter().all(|&s| s == 0.0) {
+                None
+            } else {
+                let sum = scores.iter().copied().fold(0.0_f32, |acc, c| acc + c);
+                Some((doc as u64, sum))
+            }
+        })
+        .collect();
+    expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    expected.truncate(limit);
+
+    assert_eq!(hits.len(), expected.len());
+    for (hit, (exp_doc, exp_score)) in hits.iter().zip(expected.iter()) {
+        assert_eq!(hit.document, *exp_doc);
+        assert_eq!(
+            hit.score.to_bits(),
+            exp_score.to_bits(),
+            "doc {exp_doc} score bits differ for {num_terms}-term query (single_ess={force_single_essential}): got {} expected {}",
+            hit.score,
+            exp_score
+        );
+    }
+}
+
+#[test]
+fn maxscore_wide_query_spilled_scratch_memory_accounting() {
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use std::sync::Arc;
+
+    let num_terms = 24usize;
+    let num_docs = 64usize;
+    let mut docs = DocSet::default();
+    for doc in 0..num_docs as u64 {
+        docs.append(doc, 10);
+    }
+    let make_postings = || {
+        (0..num_terms).map(|rank| {
+            let ids: Vec<u32> = (0..num_docs as u32).collect();
+            let freqs = vec![1u32; num_docs];
+            let weight = 1.0_f32 + rank as f32 * 0.1_f32;
+            let score = weight * InverseDocLengthScorer.doc_weight(1, 10);
+            PostingIterator::with_query_weight(
+                format!("t{rank}"),
+                rank as u32,
+                rank as u32,
+                weight,
+                generate_posting_list_with_freqs(ids, freqs, score, Some(vec![score]), true),
+                num_docs,
+            )
+        })
+    };
+
+    // Ample pool: spilled scores_by_query_rank is reserved and fully released.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    let mem = crate::scalar::inverted::FtsSearchMemory::for_pool(&pool).unwrap();
+    {
+        let mut wand = Wand::new(Operator::Or, make_postings(), &docs, InverseDocLengthScorer)
+            .with_memory(Some(&mem), None)
+            .unwrap();
+        let hits = wand
+            .maxscore_search(
+                &FtsSearchParams::default().with_limit(Some(5)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 5);
+    }
+    assert_eq!(pool.reserved(), 0);
+
+    // Tight pool below workspace_memory reservation rejects cleanly and leaks 0 bytes.
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+    let tiny_mem = crate::scalar::inverted::FtsSearchMemory::for_pool(&tiny_pool).unwrap();
+    let wand = Wand::new(Operator::Or, make_postings(), &docs, InverseDocLengthScorer)
+        .with_memory(Some(&tiny_mem), None);
+    let err = match wand {
+        Err(err) => err,
+        Ok(mut wand) => wand
+            .maxscore_search(
+                &FtsSearchParams::default().with_limit(Some(5)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap_err(),
+    };
+    let _ = err;
+    assert_eq!(tiny_pool.reserved(), 0);
 }

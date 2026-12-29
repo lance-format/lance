@@ -33,6 +33,7 @@ use arrow_select::{interleave::interleave, take::take};
 use rand::prelude::*;
 
 pub mod deepcopy;
+pub mod dictionary;
 pub mod schema;
 pub use schema::*;
 pub mod bfloat16;

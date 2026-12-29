@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use chrono::{DateTime, Utc};
 use futures::stream::{self, StreamExt, TryStreamExt};
+use itertools::Either;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
@@ -141,6 +142,7 @@ pub struct TableState {
     // Keep the incarnation opened by this handle; the name may later be reused.
     pub branch_identifier: Arc<BranchIdentifier>,
     pub fragment_bitmap: Arc<RoaringBitmap>,
+    fragments_sorted: bool,
     pub metadata_cache: Arc<DSMetadataCache>,
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<StorageParams>>,
@@ -182,6 +184,7 @@ impl TableState {
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&manifest.fragments);
         Self {
             snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
@@ -198,7 +201,8 @@ impl TableState {
             index_cache,
             commit_handler,
             branch_identifier,
-            fragment_bitmap: Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect()),
+            fragment_bitmap,
+            fragments_sorted,
             metadata_cache,
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
@@ -265,9 +269,9 @@ impl TableState {
     }
 
     pub(crate) fn is_same_manifest(&self, manifest: &Manifest) -> bool {
-        self.snapshot_manifest
-            .as_ref()
-            .is_some_and(|snapshot| std::ptr::eq(snapshot.as_ptr(), manifest))
+        self.snapshot_manifest.as_ref().is_some_and(|snapshot| {
+            snapshot.strong_count() > 0 && std::ptr::eq(snapshot.as_ptr(), manifest)
+        })
     }
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
@@ -310,7 +314,9 @@ impl TableState {
         if new.base_paths != current.base_paths {
             self.clear_base_stores();
         }
-        self.fragment_bitmap = Arc::new(new.fragments.iter().map(|f| f.id as u32).collect());
+        let (fragment_bitmap, fragments_sorted) = build_fragment_index(&new.fragments);
+        self.fragment_bitmap = fragment_bitmap;
+        self.fragments_sorted = fragments_sorted;
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
@@ -408,6 +414,31 @@ impl TableState {
         };
         (Cow::Owned(cache.with_key_prefix(&fingerprint)), None)
     }
+}
+
+fn build_fragment_index(fragments: &[Fragment]) -> (Arc<RoaringBitmap>, bool) {
+    let strictly_sorted = fragments.windows(2).all(|w| w[0].id < w[1].id);
+    let ids = fragments.iter().map(|fragment| fragment.id as u32);
+    let bitmap = if strictly_sorted {
+        RoaringBitmap::from_sorted_iter(ids.clone()).unwrap_or_else(|_| ids.collect())
+    } else {
+        ids.collect()
+    };
+    (Arc::new(bitmap), strictly_sorted)
+}
+
+/// Seek within the remaining sorted fragments. Retain a match for repeated
+/// requests and probe exponentially across gaps in the requested IDs.
+fn advance_to_fragment<'a>(remaining: &mut &'a [Fragment], id: u64) -> Option<&'a Fragment> {
+    if remaining.first().is_some_and(|fragment| fragment.id < id) {
+        let mut end = 1;
+        while end < remaining.len() && remaining[end].id < id {
+            end *= 2;
+        }
+        let prefix = &remaining[..end.min(remaining.len())];
+        *remaining = &remaining[prefix.partition_point(|fragment| fragment.id < id)..];
+    }
+    remaining.first().filter(|fragment| fragment.id == id)
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
@@ -666,6 +697,46 @@ impl<'a> TableView<'a> {
             .unwrap_or_else(|| self.to_table()))
     }
 
+    /// Check that a clone stays within the table opened by the caller.
+    #[doc(hidden)]
+    pub async fn validate_clone_source(&self, source: TableView<'_>) -> Result<()> {
+        let held = self.manifest;
+        let selected = source.manifest;
+        let changed = || Error::RefConflict {
+            message: format!(
+                "Cannot clone version {} of {}: the source table or snapshot has changed",
+                selected.version, source.state.uri
+            ),
+        };
+        if held.table_uuid != selected.table_uuid {
+            return Err(changed());
+        }
+
+        let identity = &self.state.manifest_location.identity;
+        let matches = |manifest: &Manifest, location: &ManifestLocation| {
+            (identity.is_none() || *identity == location.identity)
+                && (std::ptr::eq(held.as_ref(), manifest)
+                    || crate::commit::same_read_snapshot(held, manifest))
+        };
+        if held.branch == selected.branch && held.version == selected.version {
+            if !matches(selected, source.manifest_location()) {
+                return Err(changed());
+            }
+        } else if held.table_uuid.is_none() {
+            // A different version cannot be compared directly. Re-read the
+            // opened version without trusting the session's cached manifest.
+            let (manifest, location) =
+                crate::commit::read_rebase_parent_manifest(&self.to_table(), held.version)
+                    .await
+                    .map_err(|err| if err.is_not_found() { changed() } else { err })?;
+            if !matches(&manifest, &location) {
+                return Err(changed());
+            }
+            self.ensure_branch_exists().await?;
+        }
+        Ok(())
+    }
+
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
     pub async fn checkout_version(&self, version: impl Into<refs::Ref>) -> Result<Option<Table>> {
         let reference: refs::Ref = version.into();
@@ -717,7 +788,7 @@ impl<'a> TableView<'a> {
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
         self.ensure_branch_exists().await?;
-        let location = self
+        let mut location = self
             .state
             .commit_handler
             .resolve_latest_location(&self.state.base, &self.state.storage)
@@ -728,11 +799,13 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
-        let manifest = Table::get_manifest(
+        let (manifest, _) = Table::get_manifest_with_tail(
             &self.state.storage,
-            &location,
+            &mut location,
             &self.state.uri,
             &self.state.session,
+            None,
+            || {},
         )
         .await?;
         self.ensure_branch_exists().await?;
@@ -753,8 +826,17 @@ impl<'a> TableView<'a> {
     }
 
     pub async fn ensure_branch_exists(&self) -> Result<()> {
+        self.check_branch(false).await
+    }
+
+    async fn check_branch(&self, allow_missing: bool) -> Result<()> {
         if let Some(branch) = self.manifest.branch.as_deref() {
-            let current = self.branches().get(branch).await?;
+            let current = match self.branches().get(branch).await {
+                // An empty listing of a deleted branch is valid. An empty page
+                // after skipping entries in a replacement branch is not.
+                Err(Error::RefNotFound { .. }) if allow_missing => return Ok(()),
+                result => result?,
+            };
             if &current.identifier != self.state.branch_identifier.as_ref() {
                 return Err(Error::RefNotFound {
                     message: format!("branch {branch} was deleted and recreated"),
@@ -762,6 +844,49 @@ impl<'a> TableView<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Read a page as in [`Table::versions_with_options`] on the opened branch.
+    ///
+    /// ```
+    /// # async fn history(table: lance_table_runtime::TableView<'_>) -> lance_core::Result<()> {
+    /// let newest = table.versions_with_options(0, Some(1), true).await?;
+    /// let count = table.count_versions().await?;
+    /// let refs = table.version_refs().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_with_options(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<Version>> {
+        let page = self
+            .state
+            .versions_with_options(offset, limit, descending)
+            .await?;
+        // Check after the last read in case the branch changed during enumeration.
+        if limit != Some(0) {
+            self.check_branch(page.is_empty()).await?;
+        }
+        Ok(page)
+    }
+
+    /// Count versions as in [`Table::count_versions`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn count_versions(&self) -> Result<u64> {
+        let count = self.state.count_versions().await?;
+        self.check_branch(count == 0).await?;
+        Ok(count)
+    }
+
+    /// List references as in [`Table::version_refs`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
+        let refs = self.state.version_refs().await?;
+        self.check_branch(refs.is_empty()).await?;
+        Ok(refs)
     }
 
     /// Read one descending page on the branch opened by this handle.
@@ -899,12 +1024,21 @@ impl<'a> TableView<'a> {
     /// Look up the fragment with `id` in the manifest.
     pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
         let id_u32 = u32::try_from(id).ok()?;
-        if self.state.is_same_manifest(self.manifest)
-            && !self.state.fragment_bitmap.contains(id_u32)
-        {
-            return None;
+        if !self.state.is_same_manifest(self.manifest) {
+            return self.manifest.find_present_fragment(id);
         }
-        self.manifest.find_present_fragment(id)
+        if self.state.fragments_sorted {
+            let fragments = self.manifest.fragments.as_slice();
+            fragments
+                .binary_search_by_key(&id, |fragment| fragment.id)
+                .ok()
+                .map(|idx| &fragments[idx])
+        } else {
+            if !self.state.fragment_bitmap.contains(id_u32) {
+                return None;
+            }
+            self.manifest.find_present_fragment(id)
+        }
     }
 
     /// Look up fragments for the given ids.
@@ -914,28 +1048,60 @@ impl<'a> TableView<'a> {
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        let use_fragment_bitmap = self.state.is_same_manifest(self.manifest);
-        let allow_rank_shortcut = use_fragment_bitmap
-            && self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize;
-        ids.iter().map(move |&id| {
-            if use_fragment_bitmap {
-                if !self.state.fragment_bitmap.contains(id) {
-                    return None;
-                }
-                if allow_rank_shortcut {
-                    let index = self.state.fragment_bitmap.rank(id) as usize - 1;
-                    if let Some(fragment) = self
-                        .manifest
-                        .fragments
-                        .get(index)
-                        .filter(|fragment| fragment.id == u64::from(id))
-                    {
-                        return Some(fragment);
-                    }
-                }
-            }
-            self.manifest.find_present_fragment(u64::from(id))
-        })
+        self.lookup_fragments(ids)
+    }
+
+    fn lookup_fragments<'b, Id: Copy + Ord + Into<u64>>(
+        &'b self,
+        ids: &'b [Id],
+    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
+        let mut fragments = self.manifest.fragments.as_slice();
+        let sorted = if self.state.is_same_manifest(self.manifest) {
+            self.state.fragments_sorted
+        } else {
+            ids.len() > 1 && fragments.windows(2).all(|w| w[0].id < w[1].id)
+        };
+        if sorted && ids.is_sorted() {
+            return Either::Left(ids.iter().map(move |&id| {
+                let id = id.into();
+                u32::try_from(id).ok()?;
+                advance_to_fragment(&mut fragments, id)
+            }));
+        }
+
+        Either::Right(ids.iter().map(move |&id| self.find_fragment(id.into())))
+    }
+
+    /// Load fragment metadata for `id` in this snapshot.
+    ///
+    /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
+    /// manifest without cloning; legacy manifests with out-of-order or duplicate
+    /// fragment IDs follow [`Manifest::find_present_fragment`].
+    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+        Ok(self.find_fragment(id).map(Cow::Borrowed))
+    }
+
+    /// Load fragment metadata for each requested ID in order, preserving
+    /// duplicates and returning `None` for IDs absent from this snapshot.
+    ///
+    /// Borrows directly from the loaded manifest without cloning; legacy
+    /// manifests with out-of-order or duplicate fragment IDs follow
+    /// [`Manifest::find_present_fragment`].
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
+        Ok(self
+            .lookup_fragments(ids)
+            .map(|f| f.map(Cow::Borrowed))
+            .collect())
+    }
+
+    /// Load all fragments in this snapshot.
+    ///
+    /// Returns a cloned handle to the snapshot's fragment list without cloning
+    /// individual [`Fragment`] entries.
+    #[doc(hidden)]
+    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        Ok(self.manifest.fragments.clone())
     }
 
     /// Count live rows in this snapshot.
@@ -1016,17 +1182,27 @@ impl<'a> TableView<'a> {
         version: impl Into<refs::Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<BranchReservation> {
+        self.reserve_branch_from_ref(branch, Some(version.into()), metadata)
+            .await
+    }
+
+    /// Pin the source through completion for an implicit reservation.
+    pub async fn reserve_branch_from_ref(
+        &self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
+        let source = refs::Selector::new(*self, version);
+        let implicit = matches!(source, refs::Selector::Checkout(_));
 
         let contents = self
             .branches()
-            .create_with_metadata(
-                branch,
-                version.into(),
-                refs::BranchCreation::Reserve(metadata),
-            )
+            .create_with_metadata(branch, source, refs::BranchCreation::Reserve(metadata))
             .await?;
         Ok(BranchReservation {
+            checkout: implicit.then(|| Box::new(self.to_table())),
             branch: branch.to_string(),
             source_branch: contents.parent_branch,
             source_version: contents.parent_version,
@@ -1098,6 +1274,24 @@ impl<'a> TableView<'a> {
     /// Ids of the fragments in this version.
     pub fn fragment_bitmap(&self) -> &'a Arc<RoaringBitmap> {
         &self.state.fragment_bitmap
+    }
+
+    /// Ids of the fragments in the active manifest, reusing `state.fragment_bitmap`
+    /// when the manifest has not been replaced and computing from `manifest.fragments`
+    /// otherwise.
+    #[doc(hidden)]
+    pub fn current_fragment_bitmap(&self) -> Cow<'a, RoaringBitmap> {
+        if self.state.is_same_manifest(self.manifest) {
+            Cow::Borrowed(self.state.fragment_bitmap.as_ref())
+        } else {
+            Cow::Owned(
+                self.manifest
+                    .fragments
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect(),
+            )
+        }
     }
 
     pub fn tags(&self) -> Tags<'a> {
@@ -2055,7 +2249,7 @@ impl Table {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Get one page of versions in the current version history.
@@ -2083,7 +2277,7 @@ impl Table {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.state
+        self.view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -2125,7 +2319,7 @@ impl Table {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.state.count_versions().await
+        self.view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -2136,7 +2330,7 @@ impl Table {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.state.version_refs().await
+        self.view().version_refs().await
     }
 
     /// List all detached manifest locations.

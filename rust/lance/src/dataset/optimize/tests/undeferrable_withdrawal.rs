@@ -3010,7 +3010,7 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
         .unwrap();
     let mut dataset = make_tagged(dataset).await;
     create_btree_index(&mut dataset).await;
-    let sources: Vec<u32> = dataset.table_state.fragment_bitmap.iter().collect();
+    let sources: Vec<u32> = dataset.fragment_bitmap().iter().collect();
     let params = InvertedIndexParams::default().stem(true);
     let staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
         .name(FTS_INDEX.to_string())
@@ -3022,9 +3022,9 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
         crate::index::frag_reuse::undeferrable_segments_covering(
             &dataset,
             std::iter::once(&staged),
-            dataset.table_state.fragment_bitmap.as_ref(),
+            dataset.fragment_bitmap().as_ref(),
             None,
-            dataset.table_state.fragment_bitmap.as_ref(),
+            dataset.fragment_bitmap().as_ref(),
         )
         .await
         .unwrap()
@@ -3032,7 +3032,7 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
     );
     let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
     run_deferred_compaction(&mut dataset, &options, None).await;
-    let destinations = dataset.table_state.fragment_bitmap.as_ref().clone();
+    let destinations = dataset.fragment_bitmap().as_ref().clone();
     let merged = if direct_commit {
         staged
     } else {

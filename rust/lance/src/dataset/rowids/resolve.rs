@@ -261,7 +261,8 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     // Step 3: Preserve `Dataset`'s per-fragment metadata validation on every
     // fragment (uncached so shared-session manifest views with distinct
     // `base_paths` never bypass validation).
-    for fragment in dataset.manifest.fragments.iter() {
+    let fragments = dataset.table_view().load_all_fragments().await?;
+    for fragment in fragments.iter() {
         let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
         validate_deletion_base_id(dataset, fragment)?;
     }
@@ -289,7 +290,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         let mut lookups = Vec::with_capacity(matching_indices.len());
         for idx in matching_indices {
             let span = &spans[idx];
-            let fragment = &dataset.manifest.fragments[span.slot];
+            let fragment = &fragments[span.slot];
             let offset = if let Some(start) = span.single_range_start {
                 Some((row_id - start) as u32)
             } else {
@@ -373,7 +374,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
     let mut lookups = Vec::with_capacity(per_span.len());
     for (span_idx, u_indices) in per_span {
         let span = &spans[span_idx];
-        let fragment = &dataset.manifest.fragments[span.slot];
+        let fragment = &fragments[span.slot];
         let frag_id = fragment.id as u32;
         let offsets: Vec<Option<u32>> = if let Some(start) = span.single_range_start {
             u_indices
@@ -487,14 +488,20 @@ pub async fn resolve_row_ids(
     let mut unique_ids: Vec<_> = sorted.iter().map(|&(id, _)| id).collect();
     unique_ids.dedup();
     let mut found = vec![None; unique_ids.len()];
-    let fragments: Vec<&Fragment> = dataset.manifest.fragments.iter().collect();
-    let (cached_fragments, loaded_fragments, prepared_fragments, excluded_fragments, parallelism) =
-        resolve_fragments(dataset, &fragments, &unique_ids, &mut found).await?;
+    let loaded_fragments = dataset.table_view().load_all_fragments().await?;
+    let fragments: Vec<&Fragment> = loaded_fragments.iter().collect();
+    let (
+        cached_fragments,
+        loaded_fragments_count,
+        prepared_fragments,
+        excluded_fragments,
+        parallelism,
+    ) = resolve_fragments(dataset, &fragments, &unique_ids, &mut found).await?;
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = dataset.manifest.fragments.len(),
+        total_fragments = loaded_fragments.len(),
         cached_fragments,
-        loaded_fragments,
+        loaded_fragments = loaded_fragments_count,
         prepared_fragments,
         excluded_fragments,
         preparation_parallelism = parallelism,

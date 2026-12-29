@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use datafusion_execution::SendableRecordBatchStream;
 use futures::{TryStreamExt, stream};
 use lance_core::error::Error;
@@ -114,6 +114,48 @@ pub(crate) async fn zone_bounds_included_frags<'a>(
         frag_ids.insert(validate_frag(bound.fragment_id)?);
     }
     Ok(frag_ids)
+}
+
+/// Read stored physical fragment IDs from a zone-based index file's
+/// `fragment_id` column without loading zone payloads or statistics.
+#[doc(hidden)]
+pub async fn read_zone_file_fragments(
+    store: &dyn super::IndexStore,
+    filename: &str,
+    index_label: &str,
+) -> Result<RoaringBitmap> {
+    let index_file = store.open_index_file(filename).await?;
+    let num_rows = index_file.num_rows();
+    if num_rows == 0 {
+        return Ok(RoaringBitmap::new());
+    }
+    let zones = index_file
+        .read_range(0..num_rows, Some(&["fragment_id"]))
+        .await?;
+    let fragment_ids = zones
+        .column_by_name("fragment_id")
+        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "{index_label}: missing UInt64 'fragment_id' column"
+            ))
+        })?;
+    if fragment_ids.null_count() > 0 {
+        return Err(Error::invalid_input(format!(
+            "{index_label}: 'fragment_id' column contains nulls"
+        )));
+    }
+    fragment_ids
+        .values()
+        .iter()
+        .map(|&fragment_id| {
+            u32::try_from(fragment_id).map_err(|_| {
+                Error::invalid_input(format!(
+                    "{index_label}: zone fragment id {fragment_id} does not fit a fragment id"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// Index-specific logic used while building zones.

@@ -14,6 +14,7 @@ use lance_core::ROW_ID;
 use lance_index::MAX_PARTITION_SIZE_FACTOR;
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::inverted::METADATA_FILE;
+use lance_index::scalar::inverted::query::MatchQuery;
 use lance_index::scalar::lance_format::LanceIndexStore;
 
 #[tokio::test]
@@ -1169,7 +1170,7 @@ async fn test_optimize_reports_segment_open_errors(
 }
 
 #[tokio::test]
-async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+async fn untranslatable_optimize_under_tagged_history_preserves_usable_coverage() {
     let mut dataset = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
@@ -1177,6 +1178,17 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
             array::cycle_utf8_literals(&["hello world", "lance"]),
         )
         .into_ram_dataset(FragmentCount(4), FragmentRowCount(2))
+        .await
+        .unwrap();
+    let untranslatable_params = ScalarIndexParams::new("LegacyNoBatchTest".to_string());
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::Scalar,
+            Some("legacy_idx".into()),
+            &untranslatable_params,
+            false,
+        )
         .await
         .unwrap();
     dataset
@@ -1228,7 +1240,21 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         .await
         .unwrap();
 
-    let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    let fm_before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(fm_before.len(), 1);
+    assert_eq!(
+        fm_before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3, 4, 5]))
+    );
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let before = dataset.load_indices_by_name("legacy_idx").await.unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(
         before[0].fragment_bitmap,
@@ -1239,7 +1265,11 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         None
     );
     assert_eq!(
-        dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+        dataset
+            .unindexed_fragments("legacy_idx")
+            .await
+            .unwrap()
+            .len(),
         2
     );
 
@@ -1251,14 +1281,18 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
             .await
             .unwrap();
         assert_eq!(
-            dataset.load_indices_by_name("text_idx").await.unwrap(),
+            dataset.load_indices_by_name("legacy_idx").await.unwrap(),
             before
         );
         assert_eq!(
-            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+            dataset
+                .unindexed_fragments("legacy_idx")
+                .await
+                .unwrap()
+                .len(),
             2
         );
-        dataset.index_statistics("text_idx").await.unwrap();
+        dataset.index_statistics("legacy_idx").await.unwrap();
     }
 
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
@@ -1268,7 +1302,7 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
     assert!(plan.merges.is_empty());
 
     let error = dataset
-        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
+        .optimize_indices(&OptimizeOptions::default().index_names(vec!["legacy_idx".into()]))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
@@ -1300,7 +1334,10 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
         .await
         .unwrap();
-    assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].reference.name, "legacy_idx");
+    assert_eq!(plan.merges.len(), 1);
+    assert_eq!(plan.merges[0].group, plan.tasks[0].group);
     let error = dataset
         .optimize_indices(&bounded.index_names(vec!["text_idx".into()]))
         .await
@@ -1312,14 +1349,10 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         .optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
-    assert!(
-        dataset
-            .unindexed_fragments("text_idx")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    dataset.index_statistics("text_idx").await.unwrap();
+    for name in ["legacy_idx", "text_idx"] {
+        assert!(dataset.unindexed_fragments(name).await.unwrap().is_empty());
+        dataset.index_statistics(name).await.unwrap();
+    }
 }
 
 #[rstest]
@@ -1343,13 +1376,13 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
         )
         .await
         .unwrap();
-    let fm_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let untranslatable_params = ScalarIndexParams::new("LegacyNoBatchTest".to_string());
     dataset
         .create_index(
             &["text"],
-            IndexType::Fm,
+            IndexType::Scalar,
             Some("text_idx".into()),
-            &fm_params,
+            &untranslatable_params,
             false,
         )
         .await
@@ -1439,7 +1472,7 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
     // A sibling on a fragment outside the rewrite history is directly readable.
     // It must also be preserved when the old segment cannot be translated.
     let sibling = dataset
-        .create_index_builder(&["text"], IndexType::Fm, &fm_params)
+        .create_index_builder(&["text"], IndexType::Scalar, &untranslatable_params)
         .name("text_idx".into())
         .fragments(vec![4])
         .replace(true)
@@ -1526,9 +1559,6 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
 
 /// Under a tagged history a stored bitmap is not coverage, so an upgrade
 /// rebuilds each segment over the coverage the tagged reader derives for it.
-///
-/// FM is left out: any optimize of one over rewritten fragments yields a
-/// segment the tagged reader excludes.
 #[rstest]
 #[case::btree("i", IndexType::BTree)]
 #[case::inverted("text", IndexType::Inverted)]
@@ -1985,7 +2015,7 @@ async fn test_optimize_trains_vector_definition_under_tagged_history() {
     assert_ne!(after[0].uuid, before[0].uuid);
     assert_eq!(
         after[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     dataset.validate().await.unwrap();
 
@@ -2353,7 +2383,7 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(retained.len(), 1);
     assert!(
         retained[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(updated.fragment_bitmap())
             .unwrap()
             .is_empty()
     );
@@ -2365,7 +2395,7 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(rebuilt.len(), 1);
     assert!(
         !rebuilt[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(updated.fragment_bitmap())
             .unwrap()
             .is_empty()
     );
@@ -2548,4 +2578,140 @@ async fn test_append_with_rebalancing_grows_partitions(
     }
     let recall = hits as f32 / (NUM_QUERIES * K) as f32;
     assert!(recall >= 0.5, "recall@{K} = {recall}");
+}
+
+async fn fts_query_ids(dataset: &Dataset, query: FtsQuery) -> Vec<i64> {
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap();
+    scan.full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["id"].as_primitive::<Int64Type>().values().to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+#[tokio::test]
+async fn test_blank_fts_details_append_optimize_and_describe() {
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let initial = dataset.load_indices_by_name("ws_idx").await.unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(initial[0].index_details.as_ref().unwrap().value.is_empty());
+
+    let extra = arrow_array::record_batch!(
+        ("id", Int64, [Some(4)]),
+        ("tag", Utf8, [Some("a")]),
+        ("ws", Utf8, [Some("Quick BROWN cat")])
+    )
+    .unwrap();
+    let extra_schema = extra.schema();
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(extra)], extra_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("ws_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert_eq!(
+        segments
+            .iter()
+            .filter(|s| s.index_details.as_ref().unwrap().value.is_empty())
+            .count(),
+        1
+    );
+
+    let match_query =
+        FtsQuery::Match(MatchQuery::new("Quick".into()).with_column(Some("ws".into())));
+    assert_eq!(fts_query_ids(&dataset, match_query).await, vec![1, 3, 4]);
+
+    let phrase_query =
+        FtsQuery::Phrase(PhraseQuery::new("Quick BROWN".into()).with_column(Some("ws".into())));
+    assert_eq!(fts_query_ids(&dataset, phrase_query).await, vec![1, 4]);
+
+    let descriptions = dataset.describe_indices(None).await.unwrap();
+    let ws_desc = descriptions.iter().find(|d| d.name() == "ws_idx").unwrap();
+    let details: serde_json::Value = serde_json::from_str(&ws_desc.details().unwrap()).unwrap();
+    assert_eq!(details["base_tokenizer"], "whitespace");
+    assert_eq!(details["lower_case"], false);
+    assert_eq!(details["stem"], false);
+    assert_eq!(details["with_position"], true);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_blank_fts_details_promote_segment(
+    #[values(None, Some(INVERTED_INDEX_VERSION_V1))] posting_format_version: Option<u32>,
+) {
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let mut ws_seg = dataset.load_indices_by_name("ws_idx").await.unwrap()[0].clone();
+    // Details with only the format version are still without the settings.
+    let blank = InvertedIndexDetails {
+        posting_format_version,
+        ..Default::default()
+    };
+    ws_seg.index_details = Some(Arc::new(prost_types::Any::from_msg(&blank).unwrap()));
+
+    let promoted = dataset
+        .merge_existing_index_segments(vec![ws_seg])
+        .await
+        .unwrap();
+    let details = promoted
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<InvertedIndexDetails>()
+        .unwrap();
+    assert_eq!(details.base_tokenizer.as_deref(), Some("whitespace"));
+    assert!(details.with_position);
+    assert!(!details.lower_case);
+    assert_eq!(
+        details.posting_format_version,
+        Some(INVERTED_INDEX_VERSION_V1)
+    );
+}
+
+#[tokio::test]
+async fn test_plain_filter_ignores_unreadable_blank_fts_index() {
+    // A plain filter on another column must not read or fail on an unreadable
+    // blank-details FTS index.
+    let test_dir = copy_test_data_to_tmp("v0.34.0/fts_blank_details").unwrap();
+    let ws_uuid = Dataset::open(&test_dir.path_str())
+        .await
+        .unwrap()
+        .load_indices_by_name("ws_idx")
+        .await
+        .unwrap()[0]
+        .uuid;
+    std::fs::remove_dir_all(
+        test_dir
+            .std_path()
+            .join("_indices")
+            .join(ws_uuid.to_string()),
+    )
+    .unwrap();
+
+    let dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+    let batch = dataset
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .filter("tag = 'a'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = batch["id"].as_primitive::<Int64Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 3]);
 }

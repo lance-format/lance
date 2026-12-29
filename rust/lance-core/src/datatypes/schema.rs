@@ -464,7 +464,9 @@ impl Schema {
             // The row count of a fixed-size list is derived by dividing the
             // number of items by the dimension, so a zero dimension would
             // panic with a divide-by-zero further down the write path.
-            validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            if field.logical_type.as_str().starts_with("fixed_size_list:") {
+                validate_fixed_size_list_dimensions(&field.name, &field.data_type())?;
+            }
         }
 
         Ok(())

@@ -3008,4 +3008,177 @@ mod tests {
         assert!(floor_dispatched && floor_rerun);
         assert_eq!(to_bit_pairs(floor_res.unwrap()), to_bit_pairs(base));
     }
+
+    #[tokio::test]
+    async fn multi_partition_compound_concurrent_matches_serial() {
+        let part0 = vec![
+            "alpha beta gamma delta",
+            "alpha beta epsilon",
+            "alpha zeta",
+            "beta gamma",
+        ];
+        let part1 = vec![
+            "alpha beta gamma",
+            "alpha beta gamma gamma",
+            "delta epsilon",
+            "alpha delta",
+        ];
+        let part2 = vec![
+            "alpha beta theta",
+            "alpha beta gamma delta epsilon",
+            "gamma delta",
+            "beta theta",
+        ];
+        let part3 = vec![
+            "alpha beta",
+            "alpha beta gamma",
+            "alpha beta delta",
+            "epsilon theta",
+        ];
+        let ids0: Vec<u64> = (0..4).collect();
+        let ids1: Vec<u64> = (4..8).collect();
+        let ids2: Vec<u64> = (8..12).collect();
+        let ids3: Vec<u64> = (12..16).collect();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_multi_partition_segment(
+            &[
+                (&part0, &ids0),
+                (&part1, &ids1),
+                (&part2, &ids2),
+                (&part3, &ids3),
+            ],
+            config,
+        )
+        .await;
+        assert_eq!(index.partition_count(), 4);
+
+        // 2 MUST + 1 SHOULD stays unfolded and exercises multi-partition
+        // `compound_search_with_scorer_plan` across `lance-cpu` chunks.
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Must, match_leaf("beta", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("gamma", Operator::Or, 1.0)),
+        ]));
+        for limit in [6usize, 7usize] {
+            let params = FtsSearchParams::new().with_limit(Some(limit));
+            let (baseline_res, dispatched) = track_folded_wand_dispatch(compound_search(
+                std::slice::from_ref(&index),
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            ))
+            .await;
+            assert!(!dispatched);
+            let baseline = to_bit_pairs(baseline_res.unwrap());
+            assert_eq!(baseline.len(), limit);
+
+            // Deterministically exercise both the single-`spawn_cpu` fast path
+            // (`workers = 1` -> `chunk_size = 4 >= 4`) and the multi-chunk
+            // `buffer_unordered` path (`workers = 2` -> `chunk_size = 2 < 4`).
+            for workers in [1usize, 2usize] {
+                let res = lance_core::utils::tokio::with_compute_concurrency(
+                    std::num::NonZeroUsize::new(workers).unwrap(),
+                    compound_search(
+                        std::slice::from_ref(&index),
+                        &query,
+                        &params,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(to_bit_pairs(res), baseline);
+            }
+
+            // Also run 32 concurrent searches simultaneously and assert
+            // bit-exact determinism under shared `MODERN_SEARCHES` pressure.
+            let tasks = (0..32).map(|_| {
+                let index = index.clone();
+                let query = query.clone();
+                let params = params.clone();
+                tokio::spawn(async move {
+                    compound_search(
+                        &[index],
+                        &query,
+                        &params,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                })
+            });
+            for result in futures::future::try_join_all(tasks).await.unwrap() {
+                assert_eq!(to_bit_pairs(result.unwrap()), baseline);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_partition_compound_over_16_partitions_matches_with_compute_concurrency() {
+        let num_partitions = 20usize;
+        let part_docs: Vec<Vec<&str>> = (0..num_partitions)
+            .map(|p| {
+                if p % 2 == 0 {
+                    vec!["alpha beta gamma", "alpha beta delta"]
+                } else {
+                    vec!["alpha beta", "alpha beta gamma gamma"]
+                }
+            })
+            .collect();
+        let part_ids: Vec<Vec<u64>> = (0..num_partitions)
+            .map(|p| vec![(p * 2) as u64, (p * 2 + 1) as u64])
+            .collect();
+        let specs: Vec<(&[&str], &[u64])> = part_docs
+            .iter()
+            .zip(part_ids.iter())
+            .map(|(d, ids)| (d.as_slice(), ids.as_slice()))
+            .collect();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_multi_partition_segment(&specs, config).await;
+        assert_eq!(index.partition_count(), num_partitions);
+
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Must, match_leaf("beta", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("gamma", Operator::Or, 1.0)),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(10));
+        let baseline = to_bit_pairs(
+            compound_search(
+                std::slice::from_ref(&index),
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(baseline.len(), 10);
+
+        // With `num_partitions = 20 > DEFAULT_FTS_SEARCH_CHUNK (16)` and
+        // `workers = 1`, `compound_scheduling` returns `(16, 1)` and executes
+        // two chunks sequentially via `buffer_unordered(1)`.
+        let constrained = to_bit_pairs(
+            lance_core::utils::tokio::with_compute_concurrency(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                compound_search(
+                    std::slice::from_ref(&index),
+                    &query,
+                    &params,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(constrained, baseline);
+    }
 }

@@ -316,7 +316,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
             assert_eq!(current.fragment_bitmap, original.fragment_bitmap);
             assert!(
                 current
-                    .effective_fragment_bitmap(dataset.table_state.fragment_bitmap.as_ref())
+                    .effective_fragment_bitmap(dataset.fragment_bitmap().as_ref())
                     .unwrap()
                     .is_empty()
             );
@@ -341,7 +341,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(
             indices[0].fragment_bitmap.as_ref(),
-            Some(dataset.table_state.fragment_bitmap.as_ref())
+            Some(dataset.fragment_bitmap().as_ref())
         );
     }
 }

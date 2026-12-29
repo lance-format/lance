@@ -117,7 +117,7 @@ pub struct SnapshotRowIdRoute {
     /// Covered fragments that have a deletion file in this snapshot, keyed by
     /// `fragment.id as u32` -> `(manifest_fragment_index, deletion_identity)`.
     group_deletions: HashMap<u32, (usize, InternalCacheKey)>,
-    /// Indices into `dataset.manifest.fragments` not covered by `group`.
+    /// Indices into the snapshot's loaded fragment list not covered by `group`.
     uncovered_indices: Vec<usize>,
 }
 
@@ -169,7 +169,7 @@ pub(super) async fn try_resolve_cached_group(
             })
             .await
     {
-        return resolve_with_route(dataset, &route, &group, row_ids)
+        return resolve_with_route(dataset, None, &route, &group, row_ids)
             .await
             .map(Some);
     }
@@ -197,12 +197,12 @@ async fn try_resolve_with_threshold(
             })
             .await
     {
-        return resolve_with_route(dataset, &route, &group, row_ids)
+        return resolve_with_route(dataset, None, &route, &group, row_ids)
             .await
             .map(Some);
     }
 
-    let fragments = dataset.manifest.fragments.as_ref();
+    let fragments = dataset.table_view().load_all_fragments().await?;
     if fragments.len() <= min_candidates {
         return Ok(None);
     }
@@ -216,13 +216,15 @@ async fn try_resolve_with_threshold(
         .live_groups(dataset.index_cache.namespace())?;
     let mut source_keys: Option<Vec<InternalCacheKey>> = None;
     if !live.is_empty() {
-        let keys = compute_source_keys(dataset, fragments).await?;
+        let keys = compute_source_keys(dataset, &fragments).await?;
         if let Some((group_key, group)) =
             find_reusable_group_from_live(dataset, live, &keys, min_candidates).await?
         {
-            let route = Arc::new(build_snapshot_route(dataset, &keys, group_key, &group)?);
+            let route = Arc::new(build_snapshot_route(
+                dataset, &fragments, &keys, group_key, &group,
+            )?);
             route_cache.insert_with_key(&route_key, route.clone()).await;
-            return resolve_with_route(dataset, &route, &group, row_ids)
+            return resolve_with_route(dataset, Some(&fragments), &route, &group, row_ids)
                 .await
                 .map(Some);
         }
@@ -232,6 +234,7 @@ async fn try_resolve_with_threshold(
     // Step 2: Check whether this snapshot qualifies for building a new shared group.
     let Some((group_key, group)) = maybe_build_group(
         dataset,
+        &fragments,
         &mut source_keys,
         min_candidates,
         sample_overlap_trigger,
@@ -243,9 +246,11 @@ async fn try_resolve_with_threshold(
     let keys = source_keys
         .as_deref()
         .ok_or_else(|| Error::internal("group build completed without source keys"))?;
-    let route = Arc::new(build_snapshot_route(dataset, keys, group_key, &group)?);
+    let route = Arc::new(build_snapshot_route(
+        dataset, &fragments, keys, group_key, &group,
+    )?);
     route_cache.insert_with_key(&route_key, route.clone()).await;
-    resolve_with_route(dataset, &route, &group, row_ids)
+    resolve_with_route(dataset, Some(&fragments), &route, &group, row_ids)
         .await
         .map(Some)
 }
@@ -303,6 +308,7 @@ async fn find_reusable_group_from_live(
 
 fn build_snapshot_route(
     dataset: &Dataset,
+    fragments: &[Fragment],
     source_keys: &[InternalCacheKey],
     group_key: InternalCacheKey,
     group: &Arc<MergedSourceGroup>,
@@ -310,13 +316,7 @@ fn build_snapshot_route(
     let covered: HashSet<InternalCacheKey> = group.sources.iter().copied().collect();
     let mut group_deletions = HashMap::new();
     let mut uncovered_indices = Vec::new();
-    for (idx, (fragment, source)) in dataset
-        .manifest
-        .fragments
-        .iter()
-        .zip(source_keys)
-        .enumerate()
-    {
+    for (idx, (fragment, source)) in fragments.iter().zip(source_keys).enumerate() {
         if covered.contains(source) {
             if let Some(del_key) = deletion_identity(dataset, fragment, true)? {
                 let frag_id = u32::try_from(fragment.id).map_err(|_| {
@@ -338,6 +338,7 @@ fn build_snapshot_route(
 
 async fn maybe_build_group(
     dataset: &Dataset,
+    fragments: &[Fragment],
     source_keys: &mut Option<Vec<InternalCacheKey>>,
     min_candidates: usize,
     sample_overlap_trigger: usize,
@@ -353,7 +354,6 @@ async fn maybe_build_group(
         return Ok(None);
     }
 
-    let fragments = dataset.manifest.fragments.as_ref();
     let mut candidate_indices: Vec<usize> = Vec::new();
     let mut total_physical_rows: u64 = 0;
     let mut total_deleted_rows: u64 = 0;
@@ -426,7 +426,7 @@ async fn maybe_build_group(
     let loaded_sample: Vec<(usize, InternalCacheKey, Arc<RowIdSequence>)> =
         futures::stream::iter(sample_indices)
             .map(|(frag_idx, source)| async move {
-                let fragment = &dataset.manifest.fragments[frag_idx];
+                let fragment = &fragments[frag_idx];
                 let seq = Arc::new(read_row_id_sequence(dataset, fragment).await?);
                 let span = seq.row_id_range();
                 dataset
@@ -479,10 +479,11 @@ async fn maybe_build_group(
         .collect();
 
     let lookup = if let Some(len) = dense_len {
-        build_dense_lookup(dataset, &candidates, preloaded, len).await?
+        build_dense_lookup(dataset, fragments, &candidates, preloaded, len).await?
     } else {
         build_sparse_lookup(
             dataset,
+            fragments,
             &candidates,
             preloaded,
             total_physical_rows as usize,
@@ -513,6 +514,7 @@ async fn maybe_build_group(
 
 async fn build_dense_lookup(
     dataset: &Dataset,
+    fragments: &[Fragment],
     candidates: &[(usize, InternalCacheKey)],
     mut preloaded: HashMap<usize, Arc<RowIdSequence>>,
     len: usize,
@@ -529,10 +531,10 @@ async fn build_dense_lookup(
     let mut remaining = Vec::with_capacity(candidates.len().saturating_sub(preloaded.len()));
     for &(frag_idx, source) in candidates {
         if let Some(seq) = preloaded.remove(&frag_idx) {
-            let frag_id = u32::try_from(dataset.manifest.fragments[frag_idx].id).map_err(|_| {
+            let frag_id = u32::try_from(fragments[frag_idx].id).map_err(|_| {
                 Error::invalid_input(format!(
                     "fragment id {} exceeds u32",
-                    dataset.manifest.fragments[frag_idx].id
+                    fragments[frag_idx].id
                 ))
             })?;
             initial.push((frag_id, seq));
@@ -556,7 +558,7 @@ async fn build_dense_lookup(
     let batch_size = io_par.clamp(1, 32);
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
-            let fragment = &dataset.manifest.fragments[frag_idx];
+            let fragment = &fragments[frag_idx];
             let frag_id = u32::try_from(fragment.id).map_err(|_| {
                 Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
             })?;
@@ -676,6 +678,7 @@ fn insert_dense_slot(
 
 async fn build_sparse_lookup(
     dataset: &Dataset,
+    fragments: &[Fragment],
     candidates: &[(usize, InternalCacheKey)],
     mut preloaded: HashMap<usize, Arc<RowIdSequence>>,
     expected_rows: usize,
@@ -684,10 +687,10 @@ async fn build_sparse_lookup(
     let mut remaining = Vec::with_capacity(candidates.len().saturating_sub(preloaded.len()));
     for &(frag_idx, source) in candidates {
         if let Some(seq) = preloaded.remove(&frag_idx) {
-            let frag_id = u32::try_from(dataset.manifest.fragments[frag_idx].id).map_err(|_| {
+            let frag_id = u32::try_from(fragments[frag_idx].id).map_err(|_| {
                 Error::invalid_input(format!(
                     "fragment id {} exceeds u32",
-                    dataset.manifest.fragments[frag_idx].id
+                    fragments[frag_idx].id
                 ))
             })?;
             append_pairs(frag_id, &seq, &mut pairs)?;
@@ -699,7 +702,7 @@ async fn build_sparse_lookup(
     let io_par = dataset.table_state.storage.io_parallelism();
     let mut stream = futures::stream::iter(remaining)
         .map(|(frag_idx, source)| async move {
-            let fragment = &dataset.manifest.fragments[frag_idx];
+            let fragment = &fragments[frag_idx];
             let frag_id = u32::try_from(fragment.id).map_err(|_| {
                 Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
             })?;
@@ -778,6 +781,7 @@ fn append_pairs(frag_id: u32, seq: &RowIdSequence, out: &mut Vec<(u64, u64)>) ->
 
 async fn resolve_with_route(
     dataset: &Dataset,
+    fragments: Option<&[Fragment]>,
     route: &SnapshotRowIdRoute,
     group: &MergedSourceGroup,
     row_ids: &[u64],
@@ -833,7 +837,8 @@ async fn resolve_with_route(
         }
         tracing::debug!(
             event = "row_id_fragment_resolution",
-            total_fragments = dataset.manifest.fragments.len(),
+            total_fragments =
+                fragments.map_or_else(|| dataset.count_fragments(), <[Fragment]>::len),
             grouped_fragments = group.sources.len(),
             cached_fragments = 0usize,
             loaded_fragments = 0usize,
@@ -924,11 +929,21 @@ async fn resolve_with_route(
         }
     }
 
+    let loaded_all_fragments = if fragments.is_none()
+        && (!needed_del_frags.is_empty() || !route.uncovered_indices.is_empty())
+    {
+        Some(dataset.table_view().load_all_fragments().await?)
+    } else {
+        None
+    };
+    let resolved_fragments =
+        fragments.or_else(|| loaded_all_fragments.as_deref().map(Vec::as_slice));
+
     // Load deletion vectors only for hit fragments that actually have deletions.
     let loaded_deletions: HashMap<u32, Arc<DeletionVector>> = if needed_del_frags.is_empty() {
         HashMap::new()
     } else {
-        let fragments = dataset.manifest.fragments.as_ref();
+        let fragments = resolved_fragments.expect("loaded when deletion fragments are needed");
         futures::stream::iter(needed_del_frags)
             .map(|frag_id| {
                 let (frag_idx, del_key) = route.group_deletions[&frag_id];
@@ -975,17 +990,20 @@ async fn resolve_with_route(
         if route.uncovered_indices.is_empty() {
             (0, 0, 0, 0, 1)
         } else {
+            let fragments =
+                resolved_fragments.expect("loaded when uncovered fragments are present");
             let uncovered: Vec<&Fragment> = route
                 .uncovered_indices
                 .iter()
-                .map(|&idx| &dataset.manifest.fragments[idx])
+                .map(|&idx| &fragments[idx])
                 .collect();
             resolve_fragments(dataset, &uncovered, &unique_ids, &mut found).await?
         };
 
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments = dataset.manifest.fragments.len(),
+        total_fragments =
+            resolved_fragments.map_or_else(|| dataset.count_fragments(), <[Fragment]>::len),
         grouped_fragments = group.sources.len(),
         cached_fragments,
         loaded_fragments,

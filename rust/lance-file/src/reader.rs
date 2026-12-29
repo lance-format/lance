@@ -485,6 +485,16 @@ pub struct FileReaderOptions {
     /// Size of chunks when reading large pages. Pages larger than this
     /// will be read in multiple chunks to control memory usage.
     /// Default: 8MB (DEFAULT_READ_CHUNK_SIZE)
+    ///
+    /// On a whole-page backend (`file+direct://` or a backend configured with
+    /// `with_whole_page_reads(true)`), the effective read chunk size is
+    /// `read_chunk_size.max(max_iop_size)`. Raising smaller values to the
+    /// backend's `max_iop_size` avoids splitting adjacent chunks that the
+    /// scheduler immediately re-coalesces into one physical read and then
+    /// reassembles with an extra `concat_chunks` memory copy. The per-request
+    /// physical I/O size remains capped by the backend's `max_iop_size`;
+    /// values larger than `max_iop_size` are honored as the logical chunk
+    /// size. On other backends the explicit value is used as-is.
     pub read_chunk_size: u64,
     /// If set, the reader will produce batches whose total size in bytes
     /// is approximately this value. The row-based `batch_size` remains an
@@ -849,6 +859,26 @@ impl FileReader {
             reader.core.cache.clone(),
         ));
         Ok(Some(reader))
+    }
+
+    /// Reserve caller-sized workspace from the file's payload pool.
+    #[doc(hidden)]
+    pub fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.core.scheduler.reserve_payload_workspace(bytes)
+    }
+
+    /// Reserve scratch and retained output overhead before assembling a fresh
+    /// Arrow batch for a flat admitted read. The caller keeps all source batches
+    /// live while the copy runs. The read-wide lease covers row-proportional
+    /// copies and indices.
+    #[doc(hidden)]
+    pub fn assemble_decode_batch(
+        &self,
+        inputs: usize,
+        assemble: impl FnOnce() -> Result<RecordBatch>,
+    ) -> Result<RecordBatch> {
+        let reservation = self.core.scheduler.reserve_decode_batch(inputs)?;
+        reservation.finish(assemble()?)
     }
 
     /// Attach the read's pre-admitted decode reservation to an assembled batch.
@@ -2697,10 +2727,18 @@ impl DecodeEngine {
             ));
         }
         let mut selected_rows = 0u64;
+        let mut previous_end = 0;
         for range in ranges {
             if range.is_empty() {
                 continue;
             }
+            // Admission sizes the union of selected rows within each page.
+            if range.start < previous_end {
+                return Err(Error::backpressure(
+                    "admitted flat index reader requires sorted, non-overlapping ranges",
+                ));
+            }
+            previous_end = range.end;
             selected_rows = selected_rows
                 .checked_add(range.end - range.start)
                 .ok_or_else(|| {
@@ -2890,9 +2928,11 @@ impl DecodeEngine {
                 && ranges.len() == 1
                 && let Some(single_get_index) = plan.single_get_index()
             {
-                let max_span = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
-                    .min(self.options.read_chunk_size)
-                    .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
+                let max_span = single_get::max_span_bytes(
+                    self.scheduler.supports_whole_page_reads(),
+                    self.options.read_chunk_size,
+                    self.scheduler.max_iop_size(),
+                );
                 if let Some(span) = single_get_index.plan_span(
                     ranges[0].clone(),
                     max_span,

@@ -2551,7 +2551,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 let mut exact_params = params.clone();
                 // This collector rejects an unbounded limit, so bound the
                 // replay by every row the dataset holds instead.
-                exact_params.limit = Some(exhaustive_limit(&dataset));
+                exact_params.limit = Some(exhaustive_limit(&dataset).await?);
                 run_cross_column_compound_search(
                     &search_columns,
                     &query,

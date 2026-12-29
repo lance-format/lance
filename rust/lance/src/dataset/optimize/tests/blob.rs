@@ -92,6 +92,97 @@ async fn test_compact_blob_v1_preserves_null_empty_and_payload_order() {
 
     Box::pin(assert_compaction_preserves_blob_values(dataset, &expected)).await;
 }
+
+/// File version 2.1 cannot store a list of blobs. Compacting good rows into it must
+/// fail and leave the dataset as it was; the other versions keep the lists.
+#[rstest]
+#[case::v2_0(LanceFileVersion::V2_0, false)]
+#[case::v2_1(LanceFileVersion::V2_1, true)]
+#[case::v2_2(LanceFileVersion::V2_2, false)]
+#[tokio::test]
+async fn test_compact_list_of_blobs_into_file_version(
+    #[case] target: LanceFileVersion,
+    #[case] refused: bool,
+) {
+    use arrow_array::builder::{LargeBinaryBuilder, ListBuilder};
+    use lance_core::datatypes::BlobHandling;
+
+    async fn read(dataset: &Dataset) -> Vec<Option<Vec<Option<Vec<u8>>>>> {
+        let mut scan = dataset.scan();
+        scan.blob_handling(BlobHandling::AllBinary);
+        let batch = scan.try_into_batch().await.unwrap();
+        batch["w"]
+            .as_list::<i32>()
+            .iter()
+            .map(|row| {
+                row.map(|row| {
+                    let blobs = row.as_binary::<i64>();
+                    blobs.iter().map(|blob| blob.map(<[u8]>::to_vec)).collect()
+                })
+            })
+            .collect()
+    }
+
+    let item = Arc::new(
+        Field::new("item", DataType::LargeBinary, true).with_metadata(
+            std::collections::HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+        ),
+    );
+    let mut lists = ListBuilder::new(LargeBinaryBuilder::new()).with_field(item.clone());
+    lists.append_value([Some(b"a"), Some(b"b")]);
+    lists.append_value([None::<&[u8]>; 0]);
+    lists.append_null();
+    lists.append_value([None, Some(b"c")]);
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "w",
+        DataType::List(item),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(lists.finish())]).unwrap();
+    let test_dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_0),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let expected = vec![
+        Some(vec![Some(b"a".to_vec()), Some(b"b".to_vec())]),
+        Some(vec![]),
+        None,
+        Some(vec![None, Some(b"c".to_vec())]),
+    ];
+    assert_eq!(read(&dataset).await, expected);
+    let version = dataset.version_id();
+
+    let options = CompactionOptions {
+        data_storage_version: Some(target),
+        ..Default::default()
+    };
+    let result = compact_files(&mut dataset, options, None).await;
+
+    let dataset = Dataset::open(&test_dir).await.unwrap();
+    if refused {
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Field 'w' holds blobs inside a list"),
+            "{error}"
+        );
+        assert_eq!(dataset.version_id(), version);
+    } else {
+        result.unwrap();
+        assert_eq!(dataset.get_fragments().len(), 1);
+    }
+    assert_eq!(read(&dataset).await, expected);
+}
+
 #[tokio::test]
 async fn test_compact_blob_v2_preserves_null_empty_and_payload_order() {
     use crate::BlobArrayBuilder;

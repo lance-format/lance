@@ -14,6 +14,7 @@
 package org.lance.file;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 import org.lance.Utils;
 import org.lance.util.Range;
 
@@ -38,6 +39,7 @@ public class LanceFileReader implements AutoCloseable {
   }
 
   private long nativeFileReaderHandle;
+  private final LockManager lockManager = new LockManager();
 
   private BufferAllocator allocator;
   private Schema schema;
@@ -96,7 +98,19 @@ public class LanceFileReader implements AutoCloseable {
    */
   @Override
   public void close() throws Exception {
-    closeNative(nativeFileReaderHandle);
+    if (lockManager.isReadLockedByCurrentThread()) {
+      throw new IllegalStateException(
+          "FileReader cannot be closed while an operation is in progress");
+    }
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeFileReaderHandle != 0) {
+        try {
+          closeNative(nativeFileReaderHandle);
+        } finally {
+          nativeFileReaderHandle = 0;
+        }
+      }
+    }
   }
 
   /**
@@ -105,8 +119,9 @@ public class LanceFileReader implements AutoCloseable {
    * @return the number of rows in the Lance file
    */
   public long numRows() throws IOException {
-    long numRows = numRowsNative();
-    return numRows;
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return numRowsNative();
+    }
   }
 
   /**
@@ -159,14 +174,22 @@ public class LanceFileReader implements AutoCloseable {
       int batchSize,
       FileReadOptions options)
       throws IOException {
+    int blobReadMode = options.getBlobReadMode().getValue();
     try (ArrowArrayStream ffiArrowArrayStream = ArrowArrayStream.allocateNew(allocator)) {
-      readAllNative(
-          batchSize,
-          projectedNames,
-          ranges,
-          ffiArrowArrayStream.memoryAddress(),
-          options.getBlobReadMode().getValue());
+      try (LockManager.ReadLock readLock = acquireReadLock()) {
+        readAllNative(
+            batchSize, projectedNames, ranges, ffiArrowArrayStream.memoryAddress(), blobReadMode);
+      }
       return Data.importArrayStream(allocator, ffiArrowArrayStream);
     }
+  }
+
+  private LockManager.ReadLock acquireReadLock() throws IOException {
+    LockManager.ReadLock readLock = lockManager.acquireReadLock();
+    if (nativeFileReaderHandle == 0) {
+      readLock.close();
+      throw new IOException("FileReader has already been closed");
+    }
+    return readLock;
   }
 }

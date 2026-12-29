@@ -35,6 +35,7 @@ use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_fie
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::write::merge_insert::MergeInsertBuilder;
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use arrow::array::as_struct_array;
 use arrow::compute::concat_batches;
@@ -3231,9 +3232,10 @@ async fn test_deep_clone_allows_repeated_source_paths() {
     fragments.push(repeated);
 
     let paths = source
-        .collect_paths(&source.table_state.storage)
+        .plan_deep_clone(&source.table_state.storage)
         .await
-        .unwrap();
+        .unwrap()
+        .paths;
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[0], paths[1]);
 }
@@ -4370,6 +4372,80 @@ async fn test_shallow_clone_multiple_times(
     // Verify original dataset row count, fragment count, base_path count
     let original = Dataset::open(&test_uri).await.unwrap();
     validate_dataset(&original, 36, 1, 0).await;
+}
+
+/// A clone or branch registers its source as base ID 0, which writes reserve
+/// for primary storage. Targeting it used to commit files that no reader finds.
+#[rstest]
+#[tokio::test]
+async fn test_write_rejects_clone_source_as_target_base(
+    #[values(false, true)] is_branch: bool,
+    #[values("append", "overwrite", "merge")] operation: &str,
+) {
+    let source_dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let reader = |ids: Vec<i32>| {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let mut source = Dataset::write(reader(vec![1, 2]), source_dir.as_str(), None)
+        .await
+        .unwrap();
+    let version = source.version().version;
+    let target = if is_branch {
+        source.create_branch("dev", version, None).await.unwrap()
+    } else {
+        source
+            .shallow_clone(clone_dir.as_str(), version, None)
+            .await
+            .unwrap()
+    };
+    let source_path = target.manifest.base_paths[&0].path.clone();
+    let target_uri = target.uri().to_string();
+    let count_source_files = || {
+        std::fs::read_dir(std::path::Path::new(source_dir.as_str()).join("data"))
+            .unwrap()
+            .count()
+    };
+    let source_files = count_source_files();
+
+    let result = if operation == "merge" {
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(target), vec!["id".to_string()]).unwrap();
+        builder.target_base_names_or_paths(vec![source_path.clone()]);
+        let job = builder.try_build().unwrap();
+        job.execute_reader(reader(vec![3])).await.map(|_| ())
+    } else {
+        let mode = if operation == "append" {
+            WriteMode::Append
+        } else {
+            WriteMode::Overwrite
+        };
+        let params = WriteParams {
+            mode,
+            ..Default::default()
+        }
+        .with_target_base_names_or_paths(vec![source_path.clone()]);
+        Dataset::write(reader(vec![3]), Arc::new(target), Some(params))
+            .await
+            .map(|_| ())
+    };
+
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains(&source_path), "{error}");
+    assert_eq!(count_source_files(), source_files);
+    let reopened = Dataset::open(&target_uri).await.unwrap();
+    assert_eq!(
+        reopened.scan().try_into_batch().await.unwrap().num_rows(),
+        2
+    );
 }
 
 /// A chained shallow clone (A -> B -> C) must not restamp an index entry that
@@ -6232,15 +6308,8 @@ async fn test_get_fragment_by_id() {
 fn install_fragments(dataset: &mut Dataset, fragments: Vec<Fragment>) {
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    dataset.manifest = Arc::new(manifest);
-    dataset.table_state.fragment_bitmap = Arc::new(
-        dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-    );
+    let location = dataset.manifest_location().clone();
+    dataset.set_manifest(Arc::new(manifest), location);
 }
 
 /// Manifests written before fragments were forced into id order (Lance 0.10 and
@@ -6322,7 +6391,7 @@ async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest
     install_fragments(&mut dataset, fragments);
 
     let rank_misses = ids.iter().any(|id| {
-        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        let index = dataset.fragment_bitmap().rank(*id as u32) as usize - 1;
         dataset
             .manifest
             .fragments

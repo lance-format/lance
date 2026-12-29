@@ -206,10 +206,10 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
                 return false;
             };
-            if !dataset.table_state.fragment_bitmap.contains(fragment_id) {
+            if !dataset.fragment_bitmap().contains(fragment_id) {
                 return false;
             }
-            let fragment_index = dataset.table_state.fragment_bitmap.rank(fragment_id) as usize - 1;
+            let fragment_index = dataset.fragment_bitmap().rank(fragment_id) as usize - 1;
             dataset.fragments().get(fragment_index) == Some(fragment)
         });
         if has_duplicate_fragments || !descriptors_are_current {
@@ -363,8 +363,7 @@ fn build_scan_branch(
 ) -> DFResult<Arc<dyn ExecutionPlan>> {
     let dataset = filtered_read.dataset().clone();
     let uncovered_fragments: Vec<_> = dataset
-        .manifest()
-        .fragments
+        .fragments()
         .iter()
         .filter(|f| uncovered.contains(f.id as u32))
         .cloned()
@@ -716,6 +715,91 @@ mod tests {
             "a stale fragment descriptor must retain the original scan plan: {}",
             displayable(plan.as_ref()).indent(true)
         );
+    }
+
+    #[tokio::test]
+    async fn partial_coverage_count_matches_scan_with_stale_fragments_after_delete() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(10),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut dataset = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let old_frags: Vec<_> = dataset
+            .get_fragments()
+            .into_iter()
+            .map(|f| f.metadata().clone())
+            .collect();
+        dataset.delete("ordered = 0 OR ordered = 15").await.unwrap();
+        let dataset = Arc::new(dataset);
+
+        let mut scan = dataset.scan();
+        scan.with_fragments(old_frags.clone());
+        scan.filter("ordered < 100").unwrap();
+        let scanned_rows = scan.try_into_batch().await.unwrap().num_rows() as i64;
+
+        let mut count_scan = dataset.scan();
+        count_scan.with_fragments(old_frags);
+        count_scan.filter("ordered < 100").unwrap();
+        let (plan, count) = run_count(&mut count_scan).await;
+
+        assert_eq!(count, scanned_rows);
+        assert!(
+            !plan_contains_pushdown(&plan),
+            "stale fragments after delete must not fire count pushdown: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn count_sees_appended_fragment_after_manifest_replacement() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let mut old_ds = fixture.dataset.as_ref().clone();
+
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(10),
+                lance_datagen::BatchCount::from(1),
+            );
+        let new_ds = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Replacing the pub manifest field directly leaves table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+        let old_ds = Arc::new(old_ds);
+
+        let mut scan = old_ds.scan();
+        scan.filter("ordered < 100").unwrap();
+        let scanned_rows = scan.try_into_batch().await.unwrap().num_rows() as i64;
+        assert_eq!(scanned_rows, 50);
+
+        let mut count_scan = old_ds.scan();
+        count_scan.filter("ordered < 100").unwrap();
+        let (_plan, count) = run_count(&mut count_scan).await;
+        assert_eq!(count, scanned_rows);
     }
 
     #[tokio::test]

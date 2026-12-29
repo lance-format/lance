@@ -215,16 +215,18 @@ fn ranked(mut hits: RankedHits) -> RankedHits {
 /// the seeks that find the group split.
 fn with_member_split_probe(index: &InvertedIndex, probe: &Arc<AtomicUsize>) -> Arc<InvertedIndex> {
     let mut probed = index.clone();
-    probed.partitions = index
-        .partitions
-        .iter()
-        .map(|partition| {
-            Arc::new(InvertedPartition {
-                member_split_probe: Some(probe.clone()),
-                ..partition.as_ref().clone()
+    probed.partitions = Arc::new(
+        index
+            .partitions
+            .iter()
+            .map(|partition| {
+                Arc::new(InvertedPartition {
+                    member_split_probe: Some(probe.clone()),
+                    ..partition.as_ref().clone()
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
     Arc::new(probed)
 }
 

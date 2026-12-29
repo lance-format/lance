@@ -1,35 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Which lists need a value that a list side without items does not have.
+//! Which rows need a value for a required field that one side does not have.
 
 use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, cast::AsArray};
 use arrow_schema::{DataType, Fields};
 
 use crate::{adjust_child_validity, trim_list};
 
-/// The type of the items of the list at `path`, which names it as
-/// [`ListMergeCheck`](super::ListMergeCheck) does.
-pub(super) fn list_items_type<'a>(fields: &'a Fields, path: &[String]) -> Option<&'a DataType> {
-    fn items(list: &DataType) -> Option<&DataType> {
-        match list {
-            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
-                Some(item.data_type())
-            }
-            _ => None,
+/// The type of the items if `list` is a list.
+fn items_type(list: &DataType) -> Option<&DataType> {
+    match list {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            Some(item.data_type())
         }
+        _ => None,
     }
+}
+
+/// The type of the field at `path`, which names it as
+/// [`ListMergeCheck`](super::ListMergeCheck) does.
+fn type_at<'a>(fields: &'a Fields, path: &[String]) -> Option<&'a DataType> {
     let (column, below) = path.split_first()?;
     let mut data_type = fields.find(column)?.1.data_type();
     for name in below {
-        let holder = items(data_type).unwrap_or(data_type);
+        let holder = items_type(data_type).unwrap_or(data_type);
         data_type = match holder {
             DataType::Struct(fields) => fields.find(name)?.1.data_type(),
             // A list of lists adds the name of the item field.
             nested => nested,
         };
     }
-    items(data_type)
+    Some(data_type)
+}
+
+/// The type of the items of the list at `path`.
+pub(super) fn list_items_type<'a>(fields: &'a Fields, path: &[String]) -> Option<&'a DataType> {
+    items_type(type_at(fields, path)?)
+}
+
+/// The fields of the struct at `path`, or of the struct items of the list there.
+pub(super) fn struct_fields<'a>(fields: &'a Fields, path: &[String]) -> Option<&'a Fields> {
+    let data_type = type_at(fields, path)?;
+    match items_type(data_type).unwrap_or(data_type) {
+        DataType::Struct(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+/// Whether a struct in `data_type` has a required field.
+pub(super) fn holds_required_field(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| !field.is_nullable() || holds_required_field(field.data_type())),
+        _ => items_type(data_type).is_some_and(holds_required_field),
+    }
 }
 
 /// Whether merging `items` with nulls of type `absent` shows a null in a required

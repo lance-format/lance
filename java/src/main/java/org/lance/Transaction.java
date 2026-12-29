@@ -133,7 +133,7 @@ public class Transaction implements AutoCloseable {
     }
     Transaction that = (Transaction) o;
     return readVersion == that.readVersion
-        && uuid.equals(that.uuid)
+        && Objects.equals(uuid, that.uuid)
         && Objects.equals(operation, that.operation)
         && Objects.equals(tag, that.tag)
         && Objects.equals(transactionProperties, that.transactionProperties);

@@ -765,7 +765,7 @@ resolving stable row IDs to physical addresses when needed.
 Searches, limits, offsets, pagination, ordering, aggregates, existing
 physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
-manifests from Lance 0.16 and earlier can contain. A plan holds at most
+manifests written before 11.0.0 can contain. A plan holds at most
 100,000 splits.
 
 ### Size splits by scalar index coverage
@@ -923,9 +923,41 @@ columns and filter of the planning scan.
     .await?;
     ```
 
+=== "Java"
+
+    `LanceScanner.scanPartialState` takes the storage options, base store
+    parameters and session of a `ReadOptions`, and read options in a
+    `PartialScanOptions`. It returns an `ArrowReader`. Any version or ref
+    on the `ReadOptions` is replaced by the encoded snapshot.
+
+    ```java
+    import org.lance.ipc.PartialScanOptions;
+
+    // On the coordinator:
+    byte[] state = dataset.serializePartialState(split);
+
+    // On a worker:
+    ReadOptions readOptions = new ReadOptions.Builder().setStorageOptions(options).build();
+    PartialScanOptions scanOptions = new PartialScanOptions.Builder().batchSize(1024).build();
+    try (ArrowReader reader =
+        LanceScanner.scanPartialState(
+            allocator,
+            uri,
+            state,
+            Collections.singletonList("image"),
+            Optional.of("label = 2"),
+            readOptions,
+            scanOptions)) {
+        while (reader.loadNextBatch()) {
+            consume(reader.getVectorSchemaRoot());
+        }
+    }
+    ```
+
 The worker sends no request for the manifest file. Filters use no
-scalar indices, the session caches are neither read nor filled, and
-`_rowoffset` is rejected.
+scalar indices and `_rowoffset` is rejected. Workers that share a session
+cache the metadata of data files, as full opens of the table do. Deletion
+files, row ID sequences and the partial manifest are not cached.
 The bytes are not a stable format: use them only with the same Lance
 version and the table they came from. Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
@@ -2253,8 +2285,11 @@ native reconstruction checks, not total heap, candidate batches or tie replay.
 
 External engines can evaluate a SQL predicate over explicitly assigned segments
 of one logical scalar index without executing a complete scan. The supported
-families are B-tree, Bitmap, and LabelList, for predicates with a complete exact native
-index plan. Segment assignment and output fragment scope are
+families are B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter. B-tree,
+Bitmap, and LabelList require a complete exact native index plan; ZoneMap and
+BloomFilter return conservative pruning bounds (and exact standalone `IS NULL`,
+plus ZoneMap `IS NOT NULL`, when a null bitmap is stored). Segment assignment
+and output fragment scope are
 separate: disjoint UUID lists do not establish disjoint row ownership, and every
 contributor to an evaluated fragment may be required.
 
@@ -2334,7 +2369,6 @@ Scalar equality, ranges, non-NULL literal `IN`, NULL tests and fully indexable
 Boolean combinations reuse the native planner. Unsupported expressions, partial
 coverage and omitted contributors require external residual completion; a
 missing match in a fully evaluated scope is instead an exact-empty result.
-
 LabelList uses the same API and exact-result contract for supported membership
 predicates over compatible segments (format version 1 or newer, which carry
 list-null metadata; legacy version 0 segments are rejected):
@@ -2380,7 +2414,18 @@ Boolean combinations (`AND`, `OR`, `NOT`) over non-nested `List` or
 `LargeList` item types. Whole-list equality, NULL literals, empty query arrays,
 and unsupported expressions return conservative unknown bounds requiring
 residual evaluation. Partial contributor assignments likewise remain unknown.
-Conservative scalar families remain unsupported by this operation.
+
+ZoneMap and BloomFilter use the same API and return pruned `AtMost` candidate
+bounds with `evaluated_fragments == scope_fragments` and
+`requires_residual == True` when contributor coverage and overlays are valid.
+When an index stores a null bitmap, standalone `IS NULL` (and ZoneMap
+`IS NOT NULL`) predicates return exact bounds; mixed conjuncts with unindexed
+filters clamp to `AtMost` so unverified rows are never returned as exact
+matches; external engines must recheck the full predicate against the candidate
+rows to filter out false positives. Unsupported predicates (such as ranges on
+BloomFilter, disjunctions with unindexed filters, and `NOT` over non-exact
+predicates) return conservative unknown bounds (`evaluated_fragments` empty).
+Other conservative scalar families remain unsupported by this operation.
 
 `ScalarIndexEvaluation` retains native lower/upper membership bounds and index
 evaluation coverage. Its `Bitmap` scope/coverage properties are independent COW

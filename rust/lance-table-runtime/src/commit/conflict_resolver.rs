@@ -277,13 +277,7 @@ fn is_ordered_subsequence(sub: &[FragReuseVersion], sup: &[FragReuseVersion]) ->
 /// Whether two segments describe the same logical index: the same keyed and
 /// covering fields and the same index type.
 fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
-    let type_url = |index: &IndexMetadata| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.clone())
-    };
-    a.declares_same_fields(b) && type_url(a) == type_url(b)
+    a.declares_same_fields(b) && a.declares_same_type(b)
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a

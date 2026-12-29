@@ -308,7 +308,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
-        let mut soa_scratch = MaxScoreSoaScratch::new();
+        let mut soa_scratch = MaxScoreSoaScratch::with_query_terms(num_query_terms);
         let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
         if let Some(scratch) = &self.scratch {
             scratch.shrink(head_bytes);
@@ -338,18 +338,29 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut num_windows = 0u64;
         let mut prev_first_essential = 0usize;
 
+        let max_doc_inclusive = match self.max_doc_id_exclusive {
+            Some(0) => return Ok(vec![]),
+            Some(max) => Some(max - 1),
+            None => None,
+        };
         let mut window_min = clauses
             .iter()
             .filter_map(|clause| clause.posting.current_doc_id())
             .min()
             .unwrap_or(TERMINATED_DOC_ID);
 
-        while window_min < TERMINATED_DOC_ID {
+        'outer: while window_min < TERMINATED_DOC_ID {
+            if max_doc_inclusive.is_some_and(|max| window_min > max) {
+                break;
+            }
             clauses.retain(|clause| clause.posting.current_doc_id().is_some());
             if clauses.is_empty() {
                 break;
             }
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
 
             // Window boundary from the previous window's essential clauses
             // only: dense non-essential clauses must not fragment the window.
@@ -374,6 +385,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     min_window_size = 1;
                 }
                 window_max = window_max.max(window_min.saturating_add(min_window_size - 1));
+            }
+            if let Some(max_doc) = max_doc_inclusive {
+                window_max = window_max.min(max_doc);
             }
 
             for clause in &mut clauses {
@@ -447,10 +461,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // skip runs, and walking from it re-scans the same
                         // blocks on every dead window.
                         let first_docs = list.block_first_docs();
+                        let block_limit = match max_doc_inclusive {
+                            Some(max_doc) => first_docs
+                                .partition_point(|&first| u64::from(first) <= max_doc)
+                                .min(bounds.len()),
+                            None => bounds.len(),
+                        };
                         let mut block_idx = first_docs
                             .partition_point(|&first| u64::from(first) <= window_min)
                             .saturating_sub(1);
-                        while block_idx < bounds.len()
+                        while block_idx < block_limit
                             && self.floor_mode.rejects_upper_bound(
                                 f64::from(query_weight * bounds[block_idx]),
                                 self.threshold,
@@ -458,7 +478,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         {
                             block_idx += 1;
                         }
-                        window_min = if block_idx < bounds.len() {
+                        window_min = if block_idx < block_limit {
                             window_min.max(u64::from(list.block_least_doc_id(block_idx)))
                         } else {
                             TERMINATED_DOC_ID
@@ -497,7 +517,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             .posting
                             .next_doc_id(window_min, true);
                     }
-                    self.score_single_essential_upto(
+                    if self.score_single_essential_upto(
                         &mut clauses,
                         first_essential,
                         first_essential,
@@ -506,7 +526,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         essential_term,
                         essential_weight,
                         essential_window_bound,
-                        num_query_terms,
                         total_non_essential_bound,
                         total_sum_upper_bound_factor,
                         norm_k_ref,
@@ -515,7 +534,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &mut candidates,
                         &mut num_comparisons,
                         params.wand_factor,
-                    )?;
+                    )? {
+                        break 'outer;
+                    }
                     window_min = match window_max {
                         TERMINATED_DOC_ID => TERMINATED_DOC_ID,
                         max => max + 1,
@@ -531,6 +552,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let essential_term = posting.term_index();
                 let essential_weight = posting.query_weight;
                 let sole_query_clause = non_essential.is_empty();
+                let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
 
                 macro_rules! consider_candidate {
                     ($doc:expr, $freq:expr) => {{
@@ -566,9 +588,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 self.documents.document_key_for_doc_id(doc as u32)
                             {
                                 let mut total = score;
-                                let mut scores_by_query_rank = SmallVec::<[f32; 8]>::new();
                                 if !sole_query_clause {
-                                    scores_by_query_rank.resize(num_query_terms, 0.0);
+                                    scores_by_query_rank.fill(0.0);
                                     scores_by_query_rank[essential_query_rank] = score;
                                 }
                                 let mut rejected = false;
@@ -619,7 +640,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                         score
                                     } else {
                                         scores_by_query_rank
-                                            .into_iter()
+                                            .iter()
+                                            .copied()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
                                     if self.threshold <= 0.0
@@ -645,9 +667,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                                     })
                                                 }),
                                             ),
-                                        )? && let Some(kth) = candidates.kth_score_if_full()
+                                        )? && self
+                                            .on_candidate_inserted(&candidates, params.wand_factor)
                                         {
-                                            self.update_threshold(kth, params.wand_factor);
+                                            break 'outer;
                                         }
                                     }
                                 }
@@ -793,7 +816,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.maxscore_single_essential_windows += 1;
                         self.maxscore_top2_gap_windows += 1;
                     }
-                    self.score_single_essential_upto(
+                    if self.score_single_essential_upto(
                         &mut clauses,
                         first_essential,
                         ess_idx,
@@ -802,7 +825,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         essential_term,
                         essential_weight,
                         essential_window_bound,
-                        num_query_terms,
                         total_non_essential_bound,
                         total_sum_upper_bound_factor,
                         norm_k_ref,
@@ -811,7 +833,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &mut candidates,
                         &mut num_comparisons,
                         params.wand_factor,
-                    )?;
+                    )? {
+                        break 'outer;
+                    }
                     inner_min = match upto {
                         TERMINATED_DOC_ID => TERMINATED_DOC_ID,
                         max => max + 1,
@@ -841,6 +865,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
                 // Drain candidates in doc order, completing them with the
                 // non-essential clauses ordered by descending bound.
+                let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
                 for word_idx in 0..acc.words.len() {
                     let mut word = acc.words[word_idx];
                     if word == 0 {
@@ -882,9 +907,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         let mut doc_length_cell: Option<u32> = None;
                         let needs_canonical_rescore =
                             first_essential != 0 || !clauses_in_query_order;
-                        let mut scores_by_query_rank = SmallVec::<[f32; 8]>::new();
                         if needs_canonical_rescore {
-                            scores_by_query_rank.resize(num_query_terms, 0.0);
+                            scores_by_query_rank.fill(0.0);
                         }
                         let mut rejected = false;
                         for i in (0..first_essential).rev() {
@@ -953,6 +977,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 }
                                 scores_by_query_rank
                                     .iter()
+                                    .copied()
                                     .fold(0.0_f32, |sum, contribution| sum + contribution)
                             };
                             if self.threshold > 0.0
@@ -976,9 +1001,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 doc_length,
                                 doc,
                                 non_essential_freqs.chain(essential_freqs),
-                            )? && let Some(kth) = candidates.kth_score_if_full()
+                            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
                             {
-                                self.update_threshold(kth, params.wand_factor);
+                                acc.clear_slot(slot);
+                                break 'outer;
                             }
                         }
                         acc.clear_slot(slot);
@@ -1062,7 +1088,28 @@ fn bulk_bm25_tf(
     }
 }
 
-/// Lucene `DocAndScoreAccBuffer`: SoA vectors reused across essential blocks.
+/// Sum 1..=3 `(query_rank, score)` pairs with distinct `query_rank`s in
+/// canonical ascending `query_rank` order, folding from `+0.0_f32` so the
+/// IEEE-754 result is bit-identical to zero-initializing a
+/// `num_query_terms`-wide buffer and folding left-to-right.
+#[inline]
+fn canonical_small_score_sum(terms: &mut [(usize, f32)]) -> f32 {
+    for i in 1..terms.len() {
+        let mut j = i;
+        while j > 0 && terms[j - 1].0 > terms[j].0 {
+            terms.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    debug_assert!(
+        terms.windows(2).all(|w| w[0].0 < w[1].0),
+        "canonical_small_score_sum requires distinct query_rank entries"
+    );
+    terms.iter().fold(0.0_f32, |sum, &(_, score)| sum + score)
+}
+
+/// Lucene `DocAndScoreAccBuffer`: SoA vectors reused across essential blocks,
+/// plus `scores_by_query_rank` reused by `maxscore_search` canonical rescoring.
 pub(super) struct MaxScoreSoaScratch {
     docs: Vec<u64>,
     ess_scores: Vec<f32>,
@@ -1073,6 +1120,7 @@ pub(super) struct MaxScoreSoaScratch {
     opt_s: [Vec<f32>; 2],
     opt_f: [Vec<u32>; 2],
     partial: Vec<f32>,
+    scores_by_query_rank: SmallVec<[f32; 16]>,
 }
 
 impl MaxScoreSoaScratch {
@@ -1087,9 +1135,14 @@ impl MaxScoreSoaScratch {
                 + self.opt_s.iter().map(Vec::capacity).sum::<usize>()
                 + self.opt_f.iter().map(Vec::capacity).sum::<usize>())
                 * size_of::<u32>()
+            + if self.scores_by_query_rank.spilled() {
+                self.scores_by_query_rank.capacity() * size_of::<f32>()
+            } else {
+                0
+            }
     }
 
-    pub(super) fn new() -> Self {
+    pub(super) fn with_query_terms(num_query_terms: usize) -> Self {
         // One decompressed posting block is the largest chunk
         // `take_docs_one_block_upto` can hand over, so sizing to it keeps the
         // dense case off the allocator's path.
@@ -1109,6 +1162,7 @@ impl MaxScoreSoaScratch {
                 Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             ],
             partial: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
+            scores_by_query_rank: SmallVec::from_elem(0.0, num_query_terms),
         }
     }
 }
@@ -1327,7 +1381,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         essential_term: u32,
         essential_weight: f32,
         essential_window_bound: f32,
-        num_query_terms: usize,
         total_non_essential_bound: f64,
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
@@ -1336,7 +1389,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Deleted rows are still named by the posting list and are only
         // rejected when the hit is inserted, so on a partition with deletions
         // this path would merge and score the optionals for documents it is
@@ -1420,14 +1473,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
             let (non_essential, _) = clauses.split_at_mut(first_essential);
-            self.complete_maxscore_single_essential(
+            if self.complete_maxscore_single_essential(
                 essential_chunk,
                 non_essential,
                 essential_query_rank,
                 essential_term,
                 essential_weight,
                 essential_window_bound,
-                num_query_terms,
                 total_non_essential_bound,
                 total_sum_upper_bound_factor,
                 norm_k_ref,
@@ -1435,9 +1487,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 candidates,
                 num_comparisons,
                 wand_factor,
-            )?;
+            )? {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1449,7 +1503,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         essential_term: u32,
         essential_weight: f32,
         essential_window_bound: f32,
-        num_query_terms: usize,
         total_non_essential_bound: f64,
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
@@ -1457,7 +1510,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         debug_assert!(non_essential.len() <= 2);
         scratch.docs.clear();
         scratch.ess_scores.clear();
@@ -1492,7 +1545,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             scratch.ess_freqs.push(hit.1);
         }
         if scratch.docs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut opt_term = 0u32;
@@ -1617,7 +1670,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     scratch.opt_f[0].truncate(w);
                     scratch.opt_f[1].truncate(w);
                     if scratch.docs.is_empty() {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 let n = scratch.docs.len();
@@ -1664,20 +1717,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 scratch.opt_f[0].truncate(w);
                 scratch.opt_f[1].truncate(w);
                 if scratch.docs.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             for i in 0..scratch.docs.len() {
-                let mut by_rank = SmallVec::<[f32; 8]>::from_elem(0.0, num_query_terms);
-                by_rank[essential_query_rank] = scratch.ess_scores[i];
+                let mut active = [(essential_query_rank, scratch.ess_scores[i]); 3];
+                let mut active_len = 1usize;
                 for (o, &rank) in opt_rank.iter().enumerate() {
                     if scratch.opt_f[o][i] > 0 {
-                        by_rank[rank] = scratch.opt_s[o][i];
+                        active[active_len] = (rank, scratch.opt_s[o][i]);
+                        active_len += 1;
                     }
                 }
-                let canonical = by_rank
-                    .into_iter()
-                    .fold(0.0_f32, |sum, contribution| sum + contribution);
+                let canonical = canonical_small_score_sum(&mut active[..active_len]);
                 if (self.threshold > 0.0
                     && !self.floor_mode.accepts_score(canonical, self.threshold))
                     || candidates.rejects_score(canonical)
@@ -1703,12 +1755,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     doc_length,
                     scratch.docs[i],
                     freqs.into_iter(),
-                )? && let Some(kth) = candidates.kth_score_if_full()
+                )? && self.on_candidate_inserted(candidates, wand_factor)
                 {
-                    self.update_threshold(kth, wand_factor);
+                    return Ok(true);
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         for i in 0..scratch.docs.len() {
@@ -1719,15 +1771,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             };
             let canonical = if non_essential.is_empty() {
                 scratch.ess_scores[i]
+            } else if opt_freq > 0 {
+                let mut active = [
+                    (essential_query_rank, scratch.ess_scores[i]),
+                    (opt_rank, scratch.opt_scores[i]),
+                ];
+                canonical_small_score_sum(&mut active)
             } else {
-                let mut by_rank = SmallVec::<[f32; 8]>::from_elem(0.0, num_query_terms);
-                by_rank[essential_query_rank] = scratch.ess_scores[i];
-                if opt_freq > 0 {
-                    by_rank[opt_rank] = scratch.opt_scores[i];
-                }
-                by_rank
-                    .into_iter()
-                    .fold(0.0_f32, |sum, contribution| sum + contribution)
+                0.0_f32 + scratch.ess_scores[i]
             };
             if (self.threshold > 0.0 && !self.floor_mode.accepts_score(canonical, self.threshold))
                 || candidates.rejects_score(canonical)
@@ -1751,12 +1802,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 doc_length,
                 scratch.docs[i],
                 freqs.into_iter(),
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(candidates, wand_factor)
             {
-                self.update_threshold(kth, wand_factor);
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1905,5 +1956,109 @@ mod tests {
             }
             assert_eq!(pool.reserved(), 0);
         }
+    }
+
+    #[test]
+    fn test_canonical_small_score_sum_bit_exact() {
+        let num_query_terms = 64usize;
+        let reference = |entries: &[(usize, f32)]| -> f32 {
+            let mut by_rank = vec![0.0_f32; num_query_terms];
+            for &(rank, score) in entries {
+                by_rank[rank] = score;
+            }
+            by_rank.into_iter().fold(0.0_f32, |sum, c| sum + c)
+        };
+
+        let subnormal = f32::from_bits(1);
+        let cases: &[&[(usize, f32)]] = &[
+            &[(0, -0.0_f32)],
+            &[(42, 1.25_f32)],
+            &[(15, subnormal)],
+            &[(50, 1.0e-7_f32), (3, 1.0_f32)],
+            &[(3, 1.0_f32), (50, 1.0e-7_f32)],
+            &[(10, -0.5_f32), (2, 1.25_f32), (31, -0.0_f32)],
+            &[(1, 1.0_f32), (5, -1.0_f32), (20, -0.0_f32)],
+            &[(63, subnormal), (17, -0.0_f32), (1, subnormal)],
+            &[(40, f32::INFINITY), (2, 1.0_f32), (19, -5.0_f32)],
+            &[(40, f32::NEG_INFINITY), (2, 1.0_f32)],
+        ];
+        for &case in cases {
+            let mut buf = case.to_vec();
+            let actual = canonical_small_score_sum(&mut buf);
+            let expected = reference(case);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "mismatch for case {case:?}: actual={actual} expected={expected}"
+            );
+        }
+
+        // NaN propagates as NaN.
+        let mut nan_case = vec![(20, 1.0_f32), (3, f32::NAN), (11, 2.0_f32)];
+        assert!(canonical_small_score_sum(&mut nan_case).is_nan());
+
+        // Genuinely non-associative triples across all 6 permutations:
+        // ((1e7 + 0.4) + 0.4) = 0x4b18_9680 != ((0.4 + 0.4) + 1e7) = 0x4b18_9681.
+        let perms = [
+            [0usize, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let low_rank_large = [(1, 1.0e7_f32), (17, 0.4_f32), (63, 0.4_f32)];
+        let high_rank_large = [(1, 0.4_f32), (17, 0.4_f32), (63, 1.0e7_f32)];
+        let expected_low = reference(&low_rank_large);
+        let expected_high = reference(&high_rank_large);
+        assert_ne!(expected_low.to_bits(), expected_high.to_bits());
+
+        let mut saw_unsorted_mismatch = false;
+        for base in [
+            low_rank_large,
+            high_rank_large,
+            [
+                (1, 0.002_972_301_6_f32),
+                (17, 0.001_982_450_7_f32),
+                (63, 0.001_882_293_f32),
+            ],
+            [
+                (1, 0.001_882_293_f32),
+                (17, 0.002_972_301_6_f32),
+                (63, 0.001_982_450_7_f32),
+            ],
+        ] {
+            let expected = reference(&base);
+            for p in perms {
+                let mut permuted = [base[p[0]], base[p[1]], base[p[2]]];
+                let unsorted = permuted.iter().fold(0.0_f32, |sum, &(_, s)| sum + s);
+                if unsorted.to_bits() != expected.to_bits() {
+                    saw_unsorted_mismatch = true;
+                }
+                let actual = canonical_small_score_sum(&mut permuted);
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        assert!(
+            saw_unsorted_mismatch,
+            "expected at least one out-of-order permutation to differ from canonical fold"
+        );
+    }
+
+    #[test]
+    fn test_maxscore_soa_scratch_retained_bytes_tracks_spill() {
+        let base = MaxScoreSoaScratch::with_query_terms(0).retained_bytes();
+        // Up to 16 query terms fit inline without heap allocation.
+        let inline_16 = MaxScoreSoaScratch::with_query_terms(16);
+        assert!(!inline_16.scores_by_query_rank.spilled());
+        assert_eq!(inline_16.retained_bytes(), base);
+
+        // Beyond 16 terms spills once and is reflected in retained_bytes().
+        let spilled_24 = MaxScoreSoaScratch::with_query_terms(24);
+        assert!(spilled_24.scores_by_query_rank.spilled());
+        assert_eq!(
+            spilled_24.retained_bytes(),
+            base + spilled_24.scores_by_query_rank.capacity() * size_of::<f32>()
+        );
     }
 }

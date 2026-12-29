@@ -1000,27 +1000,7 @@ pub async fn read_bloomfilter_scan_summary(
 /// }
 /// ```
 pub async fn read_bloomfilter_zone_fragments(store: &dyn IndexStore) -> Result<RoaringBitmap> {
-    let index_file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-    let zones = index_file
-        .read_range(0..index_file.num_rows(), Some(&["fragment_id"]))
-        .await?;
-    let fragment_ids = zones
-        .column_by_name("fragment_id")
-        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| {
-            Error::invalid_input("BloomFilterIndex: missing UInt64 'fragment_id' column")
-        })?;
-    fragment_ids
-        .values()
-        .iter()
-        .map(|&fragment_id| {
-            u32::try_from(fragment_id).map_err(|_| {
-                Error::invalid_input(format!(
-                    "BloomFilterIndex: zone fragment id {fragment_id} does not fit a fragment id"
-                ))
-            })
-        })
-        .collect()
+    super::zoned::read_zone_file_fragments(store, BLOOMFILTER_FILENAME, "BloomFilterIndex").await
 }
 
 /// Whether `filter` keeps the zone at `bound`: a fragment filter keeps the
@@ -1440,10 +1420,7 @@ static BLOOMFILTER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 // NumberOfItems: 8192 + Probability: 0.00057(1 in 1754) -> NumberOfBytes: 16384(16KiB) + 8 SALT values
 // reference: https://hur.st/bloomfilter/?n=8192&p=&m=16KiB&k=8
 static DEFAULT_NUMBER_OF_ITEMS: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
-        .unwrap_or_else(|_| "8192".to_string())
-        .parse()
-        .expect("failed to parse Lance_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS", 8192, 0)
 });
 
 #[allow(clippy::manual_inspect)]

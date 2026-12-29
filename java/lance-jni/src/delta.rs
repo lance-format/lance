@@ -78,8 +78,37 @@ pub extern "system" fn Java_org_lance_delta_DatasetDeltaBuilder_nativeBuildWithD
             compared_against_obj,
             begin_version_obj,
             end_version_obj,
-            Some(&begin_date_obj),
-            Some(&end_date_obj),
+            Some((&begin_date_obj, &end_date_obj)),
+            None,
+        )
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_delta_DatasetDeltaBuilder_nativeBuildWithDateChecks<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _obj: JObject<'local>,
+    java_dataset: JObject<'local>,
+    compared_against_obj: JObject<'local>,
+    begin_version_obj: JObject<'local>,
+    end_version_obj: JObject<'local>,
+    begin_date_obj: JObject<'local>,
+    end_date_obj: JObject<'local>,
+    expected_begin: JObject<'local>,
+    expected_end: JObject<'local>,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_native_build(
+            &mut env,
+            java_dataset,
+            compared_against_obj,
+            begin_version_obj,
+            end_version_obj,
+            Some((&begin_date_obj, &end_date_obj)),
+            Some((&expected_begin, &expected_end)),
         )
     )
 }
@@ -144,20 +173,23 @@ fn inner_native_build<'local>(
     compared_against_obj: JObject<'local>,
     begin_version_obj: JObject<'local>,
     end_version_obj: JObject<'local>,
-    begin_date_obj: Option<&JObject<'local>>,
-    end_date_obj: Option<&JObject<'local>>,
+    dates: Option<(&JObject<'local>, &JObject<'local>)>,
+    expected: Option<(&JObject<'local>, &JObject<'local>)>,
 ) -> Result<JObject<'local>> {
     let compared_against = env.get_u64_bits_opt(&compared_against_obj)?;
     let begin_version = env.get_u64_bits_opt(&begin_version_obj)?;
     let end_version = env.get_u64_bits_opt(&end_version_obj)?;
-    let begin_date = begin_date_obj
-        .map(|obj| optional_instant_from_java(env, obj, "beginDate"))
-        .transpose()?
-        .flatten();
-    let end_date = end_date_obj
-        .map(|obj| optional_instant_from_java(env, obj, "endDate"))
-        .transpose()?
-        .flatten();
+    let (begin_date, end_date) = match dates {
+        Some((begin, end)) => (
+            optional_instant_from_java(env, begin, "beginDate")?,
+            optional_instant_from_java(env, end, "endDate")?,
+        ),
+        None => (None, None),
+    };
+    let (expected_begin, expected_end) = match expected {
+        Some((begin, end)) => (env.get_u64_bits_opt(begin)?, env.get_u64_bits_opt(end)?),
+        None => (None, None),
+    };
 
     let delta = {
         let dataset_guard =
@@ -174,6 +206,12 @@ fn inner_native_build<'local>(
         }
         if let Some(end) = end_version {
             builder = builder.with_end_version(end);
+        }
+        if let Some(version) = expected_begin {
+            builder = builder.with_expected_begin_version(version);
+        }
+        if let Some(version) = expected_end {
+            builder = builder.with_expected_end_version(version);
         }
         if let Some(begin) = begin_date {
             builder = builder.with_begin_date(begin);

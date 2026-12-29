@@ -35,6 +35,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
 use lance_arrow::DataTypeExt;
+use lance_arrow::dictionary::addressable_dictionary_values;
 
 use lance_core::{Error, Result};
 
@@ -2118,18 +2119,8 @@ impl DictionaryDataBlock {
             .dictionary
             .into_arrow_impl((*value_type).clone(), true)?;
         // A writer stores every entry it is given, so a page can hold more of them
-        // than the keys address.  No key points at the rest, and arrow panics when it
-        // concatenates arrays that share such a dictionary, or filters or takes from a
-        // list of them.  A key type that is not an integer is reported by the builder.
-        let addressable = key_type
-            .is_dictionary_key_type()
-            .then(|| max_index_val(&key_type).saturating_add(1));
-        let dictionary = match addressable {
-            Some(addressable) if dictionary.len() as u64 > addressable => {
-                dictionary.slice(0, addressable as usize)
-            }
-            _ => dictionary,
-        };
+        // than the keys address, and arrow panics when it rebuilds such an array.
+        let dictionary = addressable_dictionary_values(&key_type, dictionary);
 
         let builder = indices
             .into_builder()
@@ -2758,6 +2749,10 @@ fn arrow_binary_array_data_to_data_block(
     let offsets = data_vec
         .iter()
         .map(|d| {
+            // Empty ArrayData may omit the terminal offset.
+            if d.is_empty() && d.buffers()[0].is_empty() {
+                return LanceBuffer::from(d.buffers()[0].clone());
+            }
             LanceBuffer::from(d.buffers()[0].slice_with_length(
                 d.offset() * bytes_per_offset,
                 (d.len() + 1) * bytes_per_offset,
@@ -2794,7 +2789,9 @@ fn encode_flat_data(arrays: &[ArrayRef], num_values: u64) -> LanceBuffer {
     let mut buffer = Vec::with_capacity(num_values as usize * bytes_per_value);
     for arr in arrays {
         let data = arr.to_data();
-        buffer.extend_from_slice(data.buffers()[0].as_slice());
+        let start = data.offset() * bytes_per_value;
+        let len = data.len() * bytes_per_value;
+        buffer.extend_from_slice(&data.buffers()[0][start..start + len]);
     }
     LanceBuffer::from(buffer)
 }
@@ -3323,27 +3320,50 @@ impl DataBlock {
         }
 
         let mut encoded = match data_type {
-            DataType::Binary | DataType::Utf8 => arrow_binary_to_data_block(arrays, num_values, 32),
-            // View types have no Lance disk representation; cast to the classic offset layout.
-            DataType::Utf8View => {
-                let casted: Vec<ArrayRef> = arrays
+            // View types have no Lance disk representation; cast any view chunks
+            // to the classic offset layout (including when mixed with plain arrays
+            // in the same flushed page).
+            DataType::Binary | DataType::BinaryView => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Utf8)
-                            .expect("Utf8View to Utf8 cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::BinaryView))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::BinaryView) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Binary)
+                                    .expect("BinaryView to Binary cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
-            DataType::BinaryView => {
-                let casted: Vec<ArrayRef> = arrays
+            DataType::Utf8 | DataType::Utf8View => {
+                if arrays
                     .iter()
-                    .map(|a| {
-                        arrow_cast::cast(a.as_ref(), &DataType::Binary)
-                            .expect("BinaryView to Binary cast is always valid")
-                    })
-                    .collect();
-                arrow_binary_to_data_block(&casted, num_values, 32)
+                    .any(|a| matches!(a.data_type(), DataType::Utf8View))
+                {
+                    let casted: Vec<ArrayRef> = arrays
+                        .iter()
+                        .map(|a| {
+                            if matches!(a.data_type(), DataType::Utf8View) {
+                                arrow_cast::cast(a.as_ref(), &DataType::Utf8)
+                                    .expect("Utf8View to Utf8 cast is always valid")
+                            } else {
+                                a.clone()
+                            }
+                        })
+                        .collect();
+                    arrow_binary_to_data_block(&casted, num_values, 32)
+                } else {
+                    arrow_binary_to_data_block(arrays, num_values, 32)
+                }
             }
             DataType::LargeBinary | DataType::LargeUtf8 => {
                 arrow_binary_to_data_block(arrays, num_values, 64)
@@ -3558,8 +3578,9 @@ mod tests {
     use std::{cell::Cell, sync::Arc};
 
     use arrow_array::{
-        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Int8Array,
-        LargeBinaryArray, LargeStringArray, StringArray, StringViewArray, UInt8Array, UInt16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
+        FixedSizeBinaryArray, Int8Array, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray, UInt8Array, UInt16Array,
         cast::AsArray,
         make_array, new_null_array,
         types::{Int8Type, Int32Type, UInt8Type, UInt16Type},
@@ -3624,6 +3645,16 @@ mod tests {
 
         let nullable = data.as_nullable().unwrap();
         assert_eq!(nullable.nulls, LanceBuffer::from(vec![0b00000010]));
+    }
+
+    #[test]
+    fn test_fixed_size_binary_ignores_trailing_bytes_between_arrays() {
+        let first = FixedSizeBinaryArray::try_new(2, Buffer::from(b"ab!"), None).unwrap();
+        let second = FixedSizeBinaryArray::try_new(2, Buffer::from(b"cd"), None).unwrap();
+        let arrays: [ArrayRef; 2] = [Arc::new(first), Arc::new(second)];
+        DataBlock::validate_arrays(&arrays, "binary").unwrap();
+        let data = DataBlock::from_arrays(&arrays, 2).as_fixed_width().unwrap();
+        assert_eq!(data.data, LanceBuffer::copy_slice(b"abcd"));
     }
 
     #[test]
@@ -3793,6 +3824,11 @@ mod tests {
         #[case] bits_per_offset: u8,
         #[case] expected_offsets: LanceBuffer,
     ) {
+        let empty = ArrayData::builder(data_type.clone())
+            .add_buffer(Buffer::default())
+            .add_buffer(Buffer::default())
+            .build()
+            .unwrap();
         let array_data = ArrayData::builder(data_type)
             .len(1)
             .offset(1)
@@ -3801,8 +3837,10 @@ mod tests {
             .build()
             .unwrap();
 
-        DataBlock::validate_array_data(&array_data, "text", 0).unwrap();
-        let data = super::arrow_binary_array_data_to_data_block(&[array_data], 1, bits_per_offset);
+        DataBlock::validate_array_data(&empty, "text", 0).unwrap();
+        DataBlock::validate_array_data(&array_data, "text", 1).unwrap();
+        let data =
+            super::arrow_binary_array_data_to_data_block(&[empty, array_data], 1, bits_per_offset);
 
         let data = data.as_variable_width().unwrap();
         assert_eq!(data.offsets, expected_offsets);

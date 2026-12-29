@@ -3,7 +3,6 @@
 
 use futures::{StreamExt, TryStreamExt};
 use lance_io::storage::{Storage, StorageParams};
-use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table_runtime::blob::locate::join_base_and_relative_path;
 
 use super::{Dataset, refs};
@@ -58,9 +57,7 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<StorageParams>,
     ) -> Result<DeepClonePreview> {
-        let source = self.checkout_version(version).await?;
-        refs::ensure_clone_source_attached(source.manifest.version)?;
-        ensure_can_write_manifest(&source.manifest)?;
+        let source = self.checkout_clone_source(version).await?;
         let (target_store, _) = Storage::from_uri_and_params(
             self.session.store_registry(),
             target_path,
@@ -68,7 +65,7 @@ impl Dataset {
         )
         .await?;
 
-        let paths = source.collect_paths(&target_store).await?;
+        let paths = source.plan_deep_clone(&target_store).await?.paths;
         let concurrency = source.table_state.storage.io_parallelism().max(1);
         let mut preview = DeepClonePreview {
             version: source.version().version,

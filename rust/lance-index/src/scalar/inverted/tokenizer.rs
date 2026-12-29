@@ -817,6 +817,7 @@ impl InvertedIndexParams {
     /// (`with_position`, `block_size`, worker/memory/format settings) are ignored:
     /// two columns can differ there yet still be safe to combine in a
     /// `combined_fields` (BM25F) query. Used by cross-field FTS validation.
+    /// An unset `lance_tokenizer` counts as `"text"`.
     ///
     /// ```
     /// use lance_index::scalar::InvertedIndexParams;
@@ -857,7 +858,8 @@ impl InvertedIndexParams {
             // than merely required to match its siblings.
             document_granularity: _,
         } = self;
-        lance_tokenizer == &other.lance_tokenizer
+        lance_tokenizer.as_deref().unwrap_or("text")
+            == other.lance_tokenizer.as_deref().unwrap_or("text")
             && base_tokenizer == &other.base_tokenizer
             && language == &other.language
             && max_token_length == &other.max_token_length
@@ -1588,6 +1590,8 @@ mod tests {
 
         // Storage/layout-only differences keep the same tokenization.
         assert!(base.same_tokenization(&base.clone().with_position(true)));
+        assert!(base.same_tokenization(&base.clone().lance_tokenizer("text".to_string())));
+        assert!(!base.same_tokenization(&base.clone().lance_tokenizer("json".to_string())));
 
         // Tokenizer-affecting differences are detected.
         assert!(!base.same_tokenization(&base.clone().stem(!base.stem)));

@@ -215,24 +215,28 @@ if _PANDAS_AVAILABLE:
         def take(self, indices, *, allow_fill=False, fill_value=None):
             indices = np.asarray(indices, dtype=np.intp)
             n = len(self)
+            minimum = indices.min(initial=0)
+            maximum = indices.max(initial=-1)
             if allow_fill:
                 if not isna(fill_value):
                     raise ValueError(
                         "PandasBFloat16Array only supports null as fill_value"
                     )
-                if (indices < -1).any():
+                if minimum < -1:
                     raise ValueError(
                         "Invalid value in 'indices'. Must be all >= -1 "
                         "when allow_fill is True"
                     )
-                mask = indices == -1
-                if (indices >= n).any():
+                if maximum >= n:
                     raise IndexError("indices are out-of-bounds")
+                mask = indices == -1 if minimum < 0 else None
                 take_indices = pa.array(indices, mask=mask)
             else:
-                if ((indices < -n) | (indices >= n)).any():
+                if minimum < -n or maximum >= n:
                     raise IndexError("indices are out-of-bounds")
-                take_indices = pa.array(np.where(indices < 0, indices + n, indices))
+                if minimum < 0:
+                    indices = np.where(indices < 0, indices + n, indices)
+                take_indices = pa.array(indices)
             return PandasBFloat16Array(self.data.take(take_indices))
 
         def copy(self):
@@ -259,13 +263,17 @@ if _PANDAS_AVAILABLE:
                 and dtype in (np.float32, np.float64)
             ):
                 try:
-                    # Scalar conversion quiets signaling NaNs. Only use the bulk
-                    # result when all its NaNs came from Arrow nulls.
                     with np.errstate(invalid="ignore"):
                         result = self.to_numpy(dtype=dtype)
-                        if np.count_nonzero(np.isnan(result)) == self.data.null_count:
-                            return result
-                        del result
+                        nans = np.isnan(result)
+                        num_nans = np.count_nonzero(nans)
+                        if num_nans != self.data.null_count:
+                            # Scalar conversion quiets signaling NaNs. Keep the
+                            # bulk result for the other feature values.
+                            result[nans] = np.fromiter(
+                                self[nans], dtype, count=num_nans
+                            )
+                        return result
                 except ImportError:
                     # pandas casts also work without the optional ml_dtypes.
                     pass
@@ -310,7 +318,7 @@ if _PANDAS_AVAILABLE:
                     is_nan = isinstance(na_value, float) and np.isnan(na_value)
                     dtype = bfloat16 if is_nan else object
             if dtype is not None:
-                values = values.astype(dtype, copy=False)
+                return values.astype(dtype, copy=copy)
             if copy:
                 values = values.copy()
             return values

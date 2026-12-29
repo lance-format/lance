@@ -70,6 +70,7 @@ use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
+use super::utils::trim_source_dictionaries;
 
 pub(in crate::dataset) mod accounting;
 pub(in crate::dataset) mod spill;
@@ -996,6 +997,7 @@ async fn run_external_merge(
     options: MergeJoinOptions,
     preparation_stats: RhsPreparationStats,
 ) -> Result<Vec<Fragment>> {
+    let right_stream = trim_source_dictionaries(right_stream);
     // Run the single-partition external sort-merge pipeline on an isolated `current_thread`
     // Tokio runtime (with at most 2 blocking threads) so all DataFusion/Arrow allocations stay
     // concentrated in 1-2 glibc arenas instead of scattering across every host worker thread.

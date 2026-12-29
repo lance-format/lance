@@ -88,6 +88,46 @@ def test_ground_truth(tmp_path: Path):
     np.testing.assert_array_equal(np.stack(expected), gt.cpu().numpy())
 
 
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_ground_truth_low_precision_l2(tmp_path, dtype, reverse, batch_size):
+    from lance.arrow import bfloat16_array
+
+    # 1 and 1 + (1/64)**2 round to the same half-precision value;
+    # 300**2 and 400**2 both overflow float16.
+    values = np.array([[400, 0], [300, 0], [1, 1 / 64], [1, 0]], dtype=np.float32)
+    if reverse:
+        values = values[::-1]
+    if dtype == "bfloat16":
+        flat = bfloat16_array(values.ravel().tolist())
+    else:
+        flat = pa.array(values.ravel().astype(np.float16))
+    column = pa.FixedSizeListArray.from_arrays(flat, 2)
+    ds = lance.write_dataset(
+        pa.table({"vec": column}), tmp_path, max_rows_per_file=batch_size
+    )
+    query = torch.tensor([[0, 0], [0, 1 / 64]], dtype=getattr(torch, dtype))
+
+    ids = ground_truth(ds, "vec", query, k=3, batch_size=batch_size, device="cpu")
+
+    # Compute the reference directly from differences, not the pairwise kernel.
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_numpy()
+    diff = values.astype(np.float64) - query.double().numpy()[:, None, :]
+    expected = np.argsort(np.sum(diff**2, axis=2), axis=1)[:, :3]
+    np.testing.assert_array_equal(ids.numpy(), row_ids[expected])
+
+
+def test_ground_truth_half_l2_under_autocast(tmp_path):
+    values = np.array([[64], [65], [67]], dtype=np.float16)
+    vec = pa.FixedSizeListArray.from_arrays(values.ravel(), 1)
+    ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        ids = ground_truth(ds, "vec", torch.from_numpy(values[1:2]), k=1, device="cpu")
+
+    assert ids.tolist() == [[1]]
+
+
 @pytest.mark.parametrize("metric", ["L2", "cosine"])
 def test_ground_truth_does_not_save_batches_for_backward(tmp_path, metric):
     vec = pa.array([[1, 0], [1, 1], [0, 1]], type=pa.list_(pa.float32(), 2))

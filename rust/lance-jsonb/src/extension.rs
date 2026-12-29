@@ -14,9 +14,15 @@ use jiff::fmt::strtime;
 use jiff::tz::Offset;
 
 const MICROS_PER_SEC: i64 = 1_000_000;
-const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SEC;
-const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
+const MICROS_PER_SEC_U64: u64 = 1_000_000;
+const MICROS_PER_MINUTE_U64: u64 = 60 * MICROS_PER_SEC_U64;
+const MICROS_PER_HOUR_U64: u64 = 60 * MICROS_PER_MINUTE_U64;
 const MONTHS_PER_YEAR: i32 = 12;
+
+pub const MIN_DATE_DAYS: i32 = -4_371_587;
+pub const MAX_DATE_DAYS: i32 = 2_932_896;
+pub const MIN_TZ_OFFSET_SECS: i32 = -93_599;
+pub const MAX_TZ_OFFSET_SECS: i32 = 93_599;
 
 const TIMESTAMP_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f";
 const TIMESTAMP_TIMEZONE_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.6f %z";
@@ -110,7 +116,8 @@ pub struct Interval {
 
 impl Display for Date {
     fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
-        let dur = SignedDuration::from_hours(self.value as i64 * 24);
+        let days = self.value.clamp(MIN_DATE_DAYS, MAX_DATE_DAYS);
+        let dur = SignedDuration::from_hours(i64::from(days) * 24);
         let date = date(1970, 1, 1).checked_add(dur).unwrap();
         write!(f, "{}", date)
     }
@@ -155,7 +162,8 @@ impl Display for TimestampTz {
             nanos = 0;
         }
         let ts = jiff::Timestamp::new(secs, nanos as i32).unwrap();
-        let tz_offset = Offset::from_seconds(self.offset).expect("invalid timezone offset seconds");
+        let offset = self.offset.clamp(MIN_TZ_OFFSET_SECS, MAX_TZ_OFFSET_SECS);
+        let tz_offset = Offset::from_seconds(offset).unwrap();
         let tz = tz_offset.to_time_zone();
         let zoned = ts.to_zoned(tz);
 
@@ -178,7 +186,7 @@ impl Display for Interval {
                 if wrote_date_part {
                     write!(f, " ")?;
                 }
-                let abs_val = value.abs();
+                let abs_val = value.unsigned_abs();
                 let unit = if abs_val == 1 { singular } else { plural };
                 if value < 0 {
                     write!(f, "-{} {}", abs_val, unit)?;
@@ -198,17 +206,16 @@ impl Display for Interval {
             if wrote_date_part {
                 write!(f, " ")?;
             }
-            let mut micros = self.micros;
-            if micros < 0 {
+            if self.micros < 0 {
                 write!(f, "-")?;
-                micros = -micros;
             }
-            let hour = micros / MICROS_PER_HOUR;
-            micros -= hour * MICROS_PER_HOUR;
-            let min = micros / MICROS_PER_MINUTE;
-            micros -= min * MICROS_PER_MINUTE;
-            let sec = micros / MICROS_PER_SEC;
-            micros -= sec * MICROS_PER_SEC;
+            let mut micros = self.micros.unsigned_abs();
+            let hour = micros / MICROS_PER_HOUR_U64;
+            micros -= hour * MICROS_PER_HOUR_U64;
+            let min = micros / MICROS_PER_MINUTE_U64;
+            micros -= min * MICROS_PER_MINUTE_U64;
+            let sec = micros / MICROS_PER_SEC_U64;
+            micros -= sec * MICROS_PER_SEC_U64;
 
             if hour < 100 {
                 write!(f, "{:02}:{:02}:{:02}", hour, min, sec)?;

@@ -29,7 +29,7 @@ pub(super) const PREWARM_DIRECT_POSITION_THRESHOLD_BYTES: u64 = 4 << 20;
 const PREWARM_MIN_ESTIMATED_TOKEN_BYTES: u64 = 64;
 
 /// Cap on token rows per chunk, bounding the built `Vec` when posting lists are tiny.
-pub(super) const POSTING_READ_MAX_CHUNK_TOKENS: usize = 256 * 1024;
+pub(in super::super) const POSTING_READ_MAX_CHUNK_TOKENS: usize = 256 * 1024;
 
 /// Floor on token rows per chunk, so a partition always makes progress.
 pub(super) const POSTING_READ_MIN_CHUNK_TOKENS: usize = 1;

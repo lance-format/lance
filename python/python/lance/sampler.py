@@ -9,6 +9,7 @@ import gc
 import math
 import operator
 import random
+import re
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -34,6 +35,7 @@ from lance._dataset.scanner import _is_blob_field
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
 from lance.log import LOGGER
+from lance.udf import _quoted
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -125,6 +127,10 @@ _COMPACT_SHARD_ORDER_MIN = 1 << 20
 _SHARD_UINT_BITS = array("I").itemsize * 8
 
 
+# The path of a nested field with every name quoted, such as "`item`.`vector`".
+_QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+
+
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
     shards: Union[list[int], array[int]]
     if num_shards < _COMPACT_SHARD_ORDER_MIN:
@@ -143,13 +149,26 @@ def _filtered_efficient_sample(
     batch_size: int,
     target_takes: int,
     filter: str,
-    with_row_id: bool,
+    with_row_id: Optional[bool],
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
     if isinstance(columns, dict):
-        raise NotImplementedError(
-            f"Partial filtered sampling requires column names, got {columns!r}"
+        # A nested column is read as an expression that only names its path.
+        source = next(iter(columns.values())) if len(columns) == 1 else None
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            raise NotImplementedError(
+                f"Partial filtered sampling requires column names, got {columns!r}"
+            )
+        # Names that differ only by case are different fields.
+        drop_null = (
+            filter.startswith(source)
+            and filter[len(source) :].lower() == " is not null"
+        )
+    else:
+        drop_null = len(columns) == 1 and filter.lower() in (
+            f"{columns[0]} is not null".lower(),
+            f"{_quoted(columns[0])} is not null".lower(),
         )
 
     # Explicit shard offsets and limits replace scanner defaults. Keep the
@@ -184,12 +203,9 @@ def _filtered_efficient_sample(
             offset=offset + start,
             limit=(end - start),
             batch_size=shard_size,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
-        if len(columns) == 1 and filter.lower() in (
-            f"{columns[0]} is not null".lower(),
-            f"`{columns[0]}` is not null".lower(),
-        ):
+        if drop_null:
             table = pc.drop_null(table)
         elif filter is not None:
             raise NotImplementedError(f"Can't yet run filter <{filter}> in-memory")
@@ -410,6 +426,44 @@ def _sample_saved_scan(
     return selected
 
 
+def _take_columns(
+    dataset: lance.LanceDataset,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    with_row_id: Optional[bool],
+) -> Optional[Union[List[str], Dict[str, str]]]:
+    """Resolve saved columns, ``with_row_id`` and ``with_row_address`` for take."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if columns is None:
+        columns = defaults.get("columns")
+    add_row_id = (
+        bool(defaults.get("with_row_id")) if with_row_id is None else bool(with_row_id)
+    )
+    add_row_addr = bool(defaults.get("with_row_address"))
+    if not add_row_id and not add_row_addr:
+        return columns
+
+    if columns is None:
+        raw_names = dataset._ds.schema.names
+        extras = [
+            name
+            for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+            if enabled and name not in raw_names
+        ]
+        if not extras:
+            return None
+        return [*(_quoted(name) for name in raw_names), *extras]
+    extras = [
+        name
+        for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+        if enabled and name not in columns
+    ]
+    if not extras:
+        return columns
+    if isinstance(columns, dict):
+        return {**columns, **{name: name for name in extras}}
+    return [*columns, *extras]
+
+
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     """Whether the default scan options select a subset of the dataset's rows."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
@@ -439,7 +493,7 @@ def maybe_sample(
     max_takes: int = 2048,
     filt: Optional[str] = None,
     *,
-    with_row_id: bool = False,
+    with_row_id: Optional[bool] = None,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Sample n records from the dataset.
 
@@ -466,7 +520,9 @@ def maybe_sample(
     with_row_id : bool, optional
         Include the dataset row ID. For example,
         ``maybe_sample(dataset, 10, "value", with_row_id=True)`` yields
-        batches with ``value`` and ``_rowid`` columns.
+        batches with ``value`` and ``_rowid`` columns. By default, None uses the
+        dataset's saved ``with_row_id``. False leaves the row ID out, unless the
+        dataset saves ``include_deleted_rows``, which needs it.
 
     Returns
     -------
@@ -503,6 +559,12 @@ def maybe_sample(
     full_scan = n >= live_rows
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     include_deleted = defaults.get("include_deleted_rows", False)
+    if with_row_id is not None:
+        with_row_id = bool(with_row_id)
+    if not with_row_id and (include_deleted or not defaults.get("with_row_id")):
+        # A scan of deleted rows needs its saved row ID. With nothing saved, leave
+        # the option out: a dataset subclass may not accept it.
+        with_row_id = None
     scoped_sample = filt is None and (
         include_deleted or _has_saved_row_selection(dataset)
     )
@@ -511,7 +573,7 @@ def maybe_sample(
             columns=columns,
             batch_size=batch_size,
             filter=filt,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
         # A scan including deleted rows can exceed the live row count even
         # when the requested sample covers every live row.
@@ -529,11 +591,7 @@ def maybe_sample(
         )
         return
 
-    if with_row_id and "_rowid" not in columns:
-        if isinstance(columns, dict):
-            columns = {**columns, "_rowid": "_rowid"}
-        else:
-            columns = [*columns, "_rowid"]
+    columns = _take_columns(dataset, columns, with_row_id)
     if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
@@ -1098,6 +1156,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
+            include_deleted_rows=False,
         )["_rowid"].to_numpy()
         if self._randomize:
             # NumPy requires a non-negative seed, including for negative epochs.
@@ -1196,15 +1255,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
-        if with_row_id:
-            if columns is None:
-                columns = dataset.schema.names
-            if "_rowid" not in columns:
-                if isinstance(columns, dict):
-                    columns = {**columns, "_rowid": "_rowid"}
-                else:
-                    columns = [*columns, "_rowid"]
-
+        columns = _take_columns(dataset, columns, with_row_id)
         if filter is not None:
             return self._sample_by_row_id(
                 dataset, batch_size, columns, batch_readahead, filter

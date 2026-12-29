@@ -152,6 +152,7 @@ pub struct IndexBuildResources {
     options: IndexBuildOptions,
     pool: Arc<dyn MemoryPool>,
     scratch: Arc<dyn SpillStore>,
+    writer_resources: Arc<dyn SpillResources>,
     runtime: Arc<RuntimeEnv>,
     grant: Option<Arc<IndexBuildGrant>>,
 }
@@ -266,8 +267,8 @@ impl IndexBuildResources {
             tasks: tasks.clone(),
         });
         let (scratch, spill) = if options.is_bounded() {
-            let (scratch, metrics) =
-                scratch.scope_with_resources(options.spill_limit_bytes, scratch_resources)?;
+            let (scratch, metrics) = scratch
+                .scope_with_resources(options.spill_limit_bytes, scratch_resources.clone())?;
             (scratch, Some(metrics))
         } else {
             (scratch, None)
@@ -304,6 +305,7 @@ impl IndexBuildResources {
             options,
             pool,
             scratch,
+            writer_resources: scratch_resources,
             runtime,
         }))
     }
@@ -428,6 +430,13 @@ impl IndexBuildResources {
     /// Scratch shared by native index stages throughout this operation.
     pub fn spill_store(&self) -> &Arc<dyn SpillStore> {
         &self.scratch
+    }
+
+    /// Allocation and dispatch owner for resource-aware writers. It is the
+    /// same owner installed on this invocation's bounded scratch scope.
+    #[doc(hidden)]
+    pub fn writer_resources(&self) -> Arc<dyn SpillResources> {
+        self.writer_resources.clone()
     }
 
     /// One DataFusion runtime for this operation. Forward it to every execution
