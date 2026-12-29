@@ -285,14 +285,7 @@ async fn test_deferred_compaction_recognizes_ambiguous_commit_as_own() {
         .clone()
         .join(crate::dataset::TRANSACTIONS_DIR)
         .join(transaction_file);
-    assert!(
-        dataset
-            .table_state
-            .object_store
-            .exists(&path)
-            .await
-            .unwrap()
-    );
+    assert!(dataset.table_state.storage.exists(&path).await.unwrap());
 }
 #[rstest]
 #[case::address_style(false, true)]
@@ -1225,7 +1218,7 @@ async fn test_distributed_compact_concurrent_delete_no_resurrection() {
 async fn test_compaction_data_files_after_commit_failure(#[case] in_process: bool) {
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
 
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
@@ -1266,8 +1259,8 @@ async fn test_compaction_data_files_after_commit_failure(#[case] in_process: boo
 
     let mut dataset = DatasetBuilder::from_uri(&routed_uri)
         .with_read_params(crate::dataset::ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing.clone()),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1340,7 +1333,7 @@ async fn assert_blob_compaction_after_commit_failure(
 ) {
     use crate::dataset::builder::DatasetBuilder;
     use crate::utils::test::FailingProxyStore;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
 
     let source = Arc::new(Dataset::open(uri).await.unwrap());
     let expected = read_blob_bytes_by_index(&source, "blob").await;
@@ -1360,8 +1353,8 @@ async fn assert_blob_compaction_after_commit_failure(
     );
     let mut dataset = DatasetBuilder::from_uri(format!("file-object-store://{path_prefix}{uri}"))
         .with_read_params(crate::dataset::ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1918,8 +1911,8 @@ impl CommitHandler for LandThenFail {
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
-        object_store: &ObjectStore,
+        base_path: &lance_io::storage::Path,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -1933,7 +1926,7 @@ impl CommitHandler for LandThenFail {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -1955,9 +1948,9 @@ impl CommitHandler for LandThenFail {
 
     async fn resolve_version_location(
         &self,
-        base_path: &object_store::path::Path,
+        base_path: &lance_io::storage::Path,
         version: u64,
-        object_store: &dyn object_store::ObjectStore,
+        storage: &lance_io::storage::Storage,
     ) -> lance_core::Result<ManifestLocation> {
         match &self.action {
             AfterRewrite::DropIndex { fail_resolve: true }
@@ -1986,7 +1979,7 @@ impl CommitHandler for LandThenFail {
             _ => {}
         }
         ConditionalPutCommitHandler
-            .resolve_version_location(base_path, version, object_store)
+            .resolve_version_location(base_path, version, storage)
             .await
     }
 }

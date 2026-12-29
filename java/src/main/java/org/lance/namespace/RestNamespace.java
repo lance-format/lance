@@ -24,6 +24,10 @@ import org.lance.namespace.model.AlterTableDropColumnsResponse;
 import org.lance.namespace.model.AlterTransactionRequest;
 import org.lance.namespace.model.AlterTransactionResponse;
 import org.lance.namespace.model.AnalyzeTableQueryPlanRequest;
+import org.lance.namespace.model.BatchCommitTablesRequest;
+import org.lance.namespace.model.BatchCommitTablesResponse;
+import org.lance.namespace.model.BatchCreateTableVersionsRequest;
+import org.lance.namespace.model.BatchCreateTableVersionsResponse;
 import org.lance.namespace.model.BatchDeleteTableVersionsRequest;
 import org.lance.namespace.model.BatchDeleteTableVersionsResponse;
 import org.lance.namespace.model.CountTableRowsRequest;
@@ -32,6 +36,8 @@ import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateMaterializedViewResponse;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableBranchRequest;
+import org.lance.namespace.model.CreateTableBranchResponse;
 import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableIndexResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -45,6 +51,8 @@ import org.lance.namespace.model.DeclareTableRequest;
 import org.lance.namespace.model.DeclareTableResponse;
 import org.lance.namespace.model.DeleteFromTableRequest;
 import org.lance.namespace.model.DeleteFromTableResponse;
+import org.lance.namespace.model.DeleteTableBranchRequest;
+import org.lance.namespace.model.DeleteTableBranchResponse;
 import org.lance.namespace.model.DeleteTableTagRequest;
 import org.lance.namespace.model.DeleteTableTagResponse;
 import org.lance.namespace.model.DeregisterTableRequest;
@@ -74,6 +82,8 @@ import org.lance.namespace.model.InsertIntoTableRequest;
 import org.lance.namespace.model.InsertIntoTableResponse;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableBranchesRequest;
+import org.lance.namespace.model.ListTableBranchesResponse;
 import org.lance.namespace.model.ListTableIndicesRequest;
 import org.lance.namespace.model.ListTableIndicesResponse;
 import org.lance.namespace.model.ListTableTagsRequest;
@@ -450,6 +460,22 @@ public class RestNamespace implements LanceNamespace, Closeable {
   }
 
   @Override
+  public BatchCreateTableVersionsResponse batchCreateTableVersions(
+      BatchCreateTableVersionsRequest request) {
+    String requestJson = toJson(request);
+    String responseJson =
+        withNativeHandle(handle -> batchCreateTableVersionsNative(handle, requestJson));
+    return fromJson(responseJson, BatchCreateTableVersionsResponse.class);
+  }
+
+  @Override
+  public BatchCommitTablesResponse batchCommitTables(BatchCommitTablesRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> batchCommitTablesNative(handle, requestJson));
+    return fromJson(responseJson, BatchCommitTablesResponse.class);
+  }
+
+  @Override
   public CreateTableScalarIndexResponse createTableScalarIndex(CreateTableIndexRequest request) {
     String requestJson = toJson(request);
     String responseJson =
@@ -564,6 +590,27 @@ public class RestNamespace implements LanceNamespace, Closeable {
     String requestJson = toJson(request);
     String responseJson = withNativeHandle(handle -> updateTableTagNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableTagResponse.class);
+  }
+
+  @Override
+  public CreateTableBranchResponse createTableBranch(CreateTableBranchRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> createTableBranchNative(handle, requestJson));
+    return fromJson(responseJson, CreateTableBranchResponse.class);
+  }
+
+  @Override
+  public ListTableBranchesResponse listTableBranches(ListTableBranchesRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> listTableBranchesNative(handle, requestJson));
+    return fromJson(responseJson, ListTableBranchesResponse.class);
+  }
+
+  @Override
+  public DeleteTableBranchResponse deleteTableBranch(DeleteTableBranchRequest request) {
+    String requestJson = toJson(request);
+    String responseJson = withNativeHandle(handle -> deleteTableBranchNative(handle, requestJson));
+    return fromJson(responseJson, DeleteTableBranchResponse.class);
   }
 
   @Override
@@ -764,6 +811,10 @@ public class RestNamespace implements LanceNamespace, Closeable {
 
   private native String batchDeleteTableVersionsNative(long handle, String requestJson);
 
+  private native String batchCreateTableVersionsNative(long handle, String requestJson);
+
+  private native String batchCommitTablesNative(long handle, String requestJson);
+
   private native String createTableScalarIndexNative(long handle, String requestJson);
 
   private native String dropTableIndexNative(long handle, String requestJson);
@@ -795,6 +846,12 @@ public class RestNamespace implements LanceNamespace, Closeable {
   private native String deleteTableTagNative(long handle, String requestJson);
 
   private native String updateTableTagNative(long handle, String requestJson);
+
+  private native String createTableBranchNative(long handle, String requestJson);
+
+  private native String listTableBranchesNative(long handle, String requestJson);
+
+  private native String deleteTableBranchNative(long handle, String requestJson);
 
   private native String createMaterializedViewNative(long handle, String requestJson);
 

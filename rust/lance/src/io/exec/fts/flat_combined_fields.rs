@@ -177,7 +177,7 @@ impl FlatCombinedFieldsExec {
     /// `scanned_fragments` includes fragments read whole and those supplying
     /// overlay-stale rows. A [`FlatStatsScope::PerColumn`] entry describes only
     /// rows missing from that column's index statistics, in query column order;
-    /// its stale rows retain the dataset's row-id domain. Neither this scope nor
+    /// its stale rows are physical row addresses. Neither this scope nor
     /// the corpus input may be narrowed to the emission prefilter.
     ///
     /// Paths crossing lists read the complete list root; other paths require a

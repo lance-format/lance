@@ -940,6 +940,22 @@ pub(in super::super) fn inspect_miniblock_frames(
     read: &impl Fn(Range<u64>) -> Result<Bytes>,
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    inspect_miniblock_values(layout, buffers, ranges, read, |_, values| {
+        let frame = values.first().ok_or_else(|| {
+            Error::corrupt_file_named("miniblock_metadata", "compressed chunk has no values")
+        })?;
+        visit(frame.as_ref())
+    })
+}
+
+/// Visit the encoded value buffers and row span of each touched flat mini-block.
+pub(in super::super) fn inspect_miniblock_values(
+    layout: &metadata::MiniBlockLayout,
+    buffers: MiniBlockBuffers,
+    ranges: &[Range<u64>],
+    read: &impl Fn(Range<u64>) -> Result<Bytes>,
+    mut visit: impl FnMut(Range<u64>, Vec<LanceBuffer>) -> Result<()>,
+) -> Result<()> {
     let (meta_start, meta_size) = buffers.chunk_metadata;
     let words = Words::from_bytes(
         read(meta_start..meta_start + meta_size)?,
@@ -948,17 +964,16 @@ pub(in super::super) fn inspect_miniblock_frames(
     let (data_start, data_size) = buffers.chunk_data;
     let index = build_chunk_index(&words, layout.num_items, data_start, data_size, None)?;
 
-    let mut chunks = Vec::new();
+    let mut selected = vec![false; index.num_chunks()];
     for rows in ranges {
         if rows.start < rows.end {
-            for chunk in index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1) {
-                chunks.push(chunk);
-            }
+            selected[index.find_chunk(rows.start)..=index.find_chunk(rows.end - 1)].fill(true);
         }
     }
-    chunks.sort_unstable();
-    chunks.dedup();
-    for chunk in chunks {
+    for (chunk, selected) in selected.into_iter().enumerate() {
+        if !selected {
+            continue;
+        }
         let range = index.byte_range(chunk);
         let buffer = LanceBuffer::from_bytes(read(range)?, 1);
         let sections = DecodeMiniBlockTask::split_miniblock_chunk(
@@ -968,10 +983,11 @@ pub(in super::super) fn inspect_miniblock_frames(
             layout.num_buffers,
             layout.has_large_chunk,
         )?;
-        let first = sections.value_buffers.first().ok_or_else(|| {
-            Error::corrupt_file_named("miniblock_metadata", "compressed chunk has no values")
-        })?;
-        visit(first.as_ref())?;
+        let start = index.first_row(chunk);
+        visit(
+            start..start + index.rows_in_chunk(chunk),
+            sections.value_buffers,
+        )?;
     }
     Ok(())
 }
@@ -1131,11 +1147,30 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
-    pub(in super::super) fn enable_sharding_for(&mut self, leaf: &arrow_schema::DataType) {
-        // List schedulers pass the item type here. Keep variable-width leaves
-        // in one decoder: concatenating their partial buffers can exceed the
-        // byte estimate, especially when reading disjoint string ranges.
-        self.allow_sharding = leaf.primitive_width().is_some();
+    pub(in super::super) fn enable_sharding_for(&mut self, mut leaf: &arrow_schema::DataType) {
+        let mut inside_fixed_size_list = false;
+        // A physical fixed-size list is one item in the chunk index, so its
+        // dimension does not affect where a page can be split.
+        while let arrow_schema::DataType::FixedSizeList(item, 1..) = leaf {
+            inside_fixed_size_list = true;
+            leaf = item.data_type();
+        }
+        let is_fixed_width = leaf.primitive_width().is_some()
+            || matches!(
+                leaf,
+                arrow_schema::DataType::Boolean | arrow_schema::DataType::FixedSizeBinary(1..)
+            );
+        let is_variable_width = matches!(
+            leaf,
+            arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Binary
+                | arrow_schema::DataType::LargeBinary
+        );
+        // Variable-width leaves shard only when not wrapped in a FixedSizeList.
+        // Dictionary, View, Struct, and zero-width FixedSizeList/FixedSizeBinary
+        // stay in a single decoder.
+        self.allow_sharding = is_fixed_width || (!inside_fixed_size_list && is_variable_width);
     }
 
     pub(super) fn schedule_ranges_with_policy(

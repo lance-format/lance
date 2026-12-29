@@ -1971,7 +1971,7 @@ mod integration {
         seg2.fragment_bitmap = Some(RoaringBitmap::from_iter([42u32]));
         seg2.local_fragment_aliases = BTreeMap::from([(17, 42)]);
 
-        let err = crate::index::vector::ivf::merge_segments(&ds, vec![seg1, seg2])
+        let err = crate::index::vector::ivf::merge_segments(&ds, vec![seg1, seg2], false)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");

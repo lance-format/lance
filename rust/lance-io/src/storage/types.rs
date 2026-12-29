@@ -87,9 +87,13 @@ pub struct GetOptions {
     /// Read only if the ETag does not match (or `*` for any existing object).
     /// A match returns [`Error::NotModified`](super::Error::NotModified).
     pub if_none_match: Option<String>,
+    /// Read a specific backend object version, when supported.
+    pub version: Option<String>,
     /// An exclusive-end byte range. An end past EOF returns the remaining bytes.
     /// Empty or reversed ranges, and starts at or past EOF, return an error.
     pub range: Option<Range<u64>>,
+    /// Read up to the last `n` bytes of the object when `range` is `None`.
+    pub suffix: Option<u64>,
     /// Fetch metadata without an object body.
     pub head: bool,
     /// Backend-specific context, forwarded by wrappers and provider adapters.

@@ -22,7 +22,6 @@ pub mod filtered_read;
 #[cfg(feature = "substrait")]
 pub mod filtered_read_proto;
 pub mod fts;
-#[cfg(test)]
 pub(crate) mod index_join;
 pub(crate) mod knn;
 pub mod minhash;
@@ -53,6 +52,7 @@ pub use lance_index::scalar::expression::FilterPlan;
 pub(crate) use lance_table_runtime::read_budget;
 pub use minhash::{FlatMinHashExec, MinHashSearchExec};
 pub use optimizer::get_physical_optimizer;
+pub(crate) use optimizer::{optimizer_config, physical_optimizer};
 pub use prefilter_union::PrefilterUnionExec;
 pub use projection::project;
 pub(crate) use projection::{

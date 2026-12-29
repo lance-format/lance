@@ -3,13 +3,13 @@
 
 use std::{ops::Range, sync::Arc};
 
-use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation};
+use crate::storage::{Error as StorageError, Path, Result as StorageResult};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_derive::async_trait;
-use object_store::path::Path;
 use prost::Message;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -21,35 +21,95 @@ pub trait ProtoStruct {
     type Proto: Message;
 }
 
-pub type ByteStream = BoxStream<'static, object_store::Result<Bytes>>;
+pub type ByteStream = BoxStream<'static, StorageResult<Bytes>>;
 
-pub(crate) fn checked_usize(value: u64) -> object_store::Result<usize> {
-    usize::try_from(value).map_err(|_| object_store::Error::Generic {
+/// Default chunk size for bounded streaming reads.
+pub const DEFAULT_BOUNDED_STREAM_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+/// Stream `range` from `reader` in bounded sequential chunks.
+///
+/// At most one chunk is in flight at a time. Each chunk is validated against
+/// the requested length; a short or oversized read terminates the stream with
+/// an error.
+pub fn stream_reader_range_u64(
+    reader: Arc<dyn Reader>,
+    range: Range<u64>,
+    chunk_size: usize,
+) -> StorageResult<ByteStream> {
+    if chunk_size == 0 {
+        return Err(StorageError::InvalidInput {
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "chunk_size must be greater than 0",
+            )),
+        });
+    }
+    if range.start > range.end {
+        return Err(StorageError::InvalidInput {
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid byte range {range:?}: start exceeds end"),
+            )),
+        });
+    }
+    if range.is_empty() {
+        return Ok(futures::stream::empty::<StorageResult<Bytes>>().boxed());
+    }
+    let chunk_size = chunk_size as u64;
+    Ok(futures::stream::try_unfold(
+        (reader, range.start, range.end),
+        move |(reader, start, end)| async move {
+            if start >= end {
+                return Ok(None);
+            }
+            let next = start.saturating_add(chunk_size).min(end);
+            let bytes = reader.get_range_u64(start..next).await?;
+            let expected = next - start;
+            if bytes.len() as u64 != expected {
+                return Err(StorageError::Generic {
+                    store: "stream_reader_range_u64",
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "short or mismatched read for range {start}..{next}: expected {expected} bytes, got {}",
+                            bytes.len()
+                        ),
+                    )),
+                });
+            }
+            Ok(Some((bytes, (reader, next, end))))
+        },
+    )
+    .boxed())
+}
+
+pub(crate) fn checked_usize(value: u64) -> StorageResult<usize> {
+    usize::try_from(value).map_err(|_| StorageError::Generic {
         store: "Reader",
         source: format!("byte offset or size {value} exceeds usize::MAX").into(),
     })
 }
 
-pub(crate) fn range_length(range: &Range<u64>) -> object_store::Result<u64> {
+pub(crate) fn range_length(range: &Range<u64>) -> StorageResult<u64> {
     range
         .end
         .checked_sub(range.start)
-        .ok_or_else(|| object_store::Error::Generic {
+        .ok_or_else(|| StorageError::Generic {
             store: "Reader",
             source: format!("invalid byte range {range:?}: start exceeds end").into(),
         })
 }
 
-fn usize_range(range: Range<u64>) -> object_store::Result<Range<usize>> {
+fn usize_range(range: Range<u64>) -> StorageResult<Range<usize>> {
     Ok(checked_usize(range.start)?..checked_usize(range.end)?)
 }
 
 /// A contiguous allocation is limited by isize::MAX even on a 64-bit host.
-pub(crate) fn buffer_length(range: &Range<u64>) -> object_store::Result<usize> {
+pub(crate) fn buffer_length(range: &Range<u64>) -> StorageResult<usize> {
     let len = range_length(range)?;
     isize::try_from(len)
         .map(|len| len as usize)
-        .map_err(|_| object_store::Error::Generic {
+        .map_err(|_| StorageError::Generic {
             store: "Reader",
             source: format!("byte range {range:?} cannot be read into a single buffer").into(),
         })
@@ -249,13 +309,13 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
 
     /// Object/File Size.
     #[deprecated(note = "Use `size_u64` for 64-bit file positions and sizes")]
-    fn size(&self) -> BoxFuture<'_, object_store::Result<usize>>;
+    fn size(&self) -> BoxFuture<'_, StorageResult<usize>>;
 
     /// Read a range of bytes from the object.
     ///
     /// TODO: change to read_at()?
     #[deprecated(note = "Use `get_range_u64` for 64-bit file positions and sizes")]
-    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, object_store::Result<Bytes>>;
+    fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>>;
 
     /// Read a range while reporting Lance-visible transport attempts.
     ///
@@ -265,7 +325,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         &self,
         range: Range<usize>,
         _stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range.start as u64..range.end as u64)
     }
 
@@ -274,7 +334,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         deprecated,
         reason = "Adapt existing implementations of the pointer-sized API"
     )]
-    fn size_u64(&self) -> BoxFuture<'_, object_store::Result<u64>> {
+    fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
         self.size()
             .map(|result| result.map(|size| size as u64))
             .boxed()
@@ -284,7 +344,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     ///
     /// ```
     /// # use lance_io::traits::Reader;
-    /// # async fn example(reader: &dyn Reader) -> object_store::Result<()> {
+    /// # async fn example(reader: &dyn Reader) -> lance_io::storage::Result<()> {
     /// let offset = 1u64 << 32;
     /// let bytes = reader.get_range_u64(offset..offset + 16).await?;
     /// # Ok(()) }
@@ -293,7 +353,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         deprecated,
         reason = "Adapt existing implementations of the pointer-sized API"
     )]
-    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
         match buffer_length(&range).and_then(|_| usize_range(range)) {
             Ok(range) => self.get_range(range),
             Err(error) => futures::future::ready(Err(error)).boxed(),
@@ -307,7 +367,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// example from an in-memory store or a Linux page-cache hit via
     /// `preadv2(RWF_NOWAIT)`), and `None` when the caller should fall back to
     /// asynchronous I/O.
-    fn try_get_range_sync(&self, _range: Range<u64>) -> Option<object_store::Result<Bytes>> {
+    fn try_get_range_sync(&self, _range: Range<u64>) -> Option<StorageResult<Bytes>> {
         None
     }
 
@@ -319,7 +379,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     fn get_range_after_sync_miss_u64(
         &self,
         range: Range<u64>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_u64(range)
     }
 
@@ -329,7 +389,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         &self,
         range: Range<u64>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         self.get_range_with_stats_u64(range, stats)
     }
 
@@ -342,7 +402,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         &self,
         range: Range<u64>,
         stats: Arc<dyn IoStatsRecorder>,
-    ) -> BoxFuture<'static, object_store::Result<Bytes>> {
+    ) -> BoxFuture<'static, StorageResult<Bytes>> {
         if let Err(error) = buffer_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
@@ -359,10 +419,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
         deprecated,
         reason = "Adapt existing implementations of the pointer-sized API"
     )]
-    fn get_range_stream_u64(
-        &self,
-        range: Range<u64>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         if let Err(error) = range_length(&range) {
             return futures::future::ready(Err(error)).boxed();
         }
@@ -379,7 +436,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     ///
     /// By default this reads the size in a separate IOP but some implementations
     /// may not need the size beforehand.
-    fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>>;
+    fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>>;
 
     /// Read the entire object as a byte stream.
     ///
@@ -389,7 +446,7 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// object version using a condition supported by the provider. Without a
     /// supported condition and identifier, the original body error propagates
     /// instead of risking a read that combines different objects.
-    fn get_stream(&self) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_stream(&self) -> BoxFuture<'_, StorageResult<ByteStream>> {
         Box::pin(async move {
             let bytes = self.get_all().await?;
             Ok(futures::stream::once(async move { Ok(bytes) }).boxed())
@@ -401,15 +458,138 @@ pub trait Reader: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Cloud readers use the same retry behavior as [`Self::get_stream`], with
     /// resumed requests bounded by the original response range.
     #[deprecated(note = "Use `get_range_stream_u64` for 64-bit file positions and sizes")]
-    fn get_range_stream(
-        &self,
-        range: Range<usize>,
-    ) -> BoxFuture<'_, object_store::Result<ByteStream>> {
+    fn get_range_stream(&self, range: Range<usize>) -> BoxFuture<'_, StorageResult<ByteStream>> {
         Box::pin(async move {
             let bytes = self
                 .get_range_u64(range.start as u64..range.end as u64)
                 .await?;
             Ok(futures::stream::once(async move { Ok(bytes) }).boxed())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use futures::StreamExt;
+    use lance_core::deepsize::DeepSizeOf;
+
+    use super::*;
+
+    type RecordedRequests = Arc<Mutex<Vec<Range<u64>>>>;
+
+    #[derive(Debug)]
+    struct RecordingReader {
+        path: Path,
+        data: Bytes,
+        requests: RecordedRequests,
+        fail_mode: Option<(u64, &'static str)>,
+    }
+
+    impl DeepSizeOf for RecordingReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for RecordingReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            self.data.len().max(1)
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            let data = self.data.clone();
+            Box::pin(async move { Ok(data.slice(range)) })
+        }
+        fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            self.requests.lock().unwrap().push(range.clone());
+            let data = self.data.clone();
+            let fail_mode = self.fail_mode;
+            Box::pin(async move {
+                if let Some((offset, mode)) = fail_mode
+                    && range.start == offset
+                {
+                    return Ok(match mode {
+                        "short" => data.slice(range.start as usize..range.end as usize - 1),
+                        "zero" => Bytes::new(),
+                        "long" => Bytes::from(vec![0u8; (range.end - range.start + 1) as usize]),
+                        _ => unreachable!(),
+                    });
+                }
+                Ok(data.slice(range.start as usize..range.end as usize))
+            })
+        }
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    fn reader(
+        data: &[u8],
+        fail_mode: Option<(u64, &'static str)>,
+    ) -> (Arc<dyn Reader>, RecordedRequests) {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let r = RecordingReader {
+            path: Path::from("test"),
+            data: Bytes::copy_from_slice(data),
+            requests: requests.clone(),
+            fail_mode,
+        };
+        (Arc::new(r), requests)
+    }
+
+    #[tokio::test]
+    async fn test_stream_reader_range_u64_validation() {
+        let (r, _) = reader(b"abcdefgh", None);
+        let err = stream_reader_range_u64(r.clone(), 0..4, 0).err().unwrap();
+        assert!(matches!(err, StorageError::InvalidInput { .. }));
+        let err = stream_reader_range_u64(r.clone(), Range { start: 5, end: 4 }, 2)
+            .err()
+            .unwrap();
+        assert!(matches!(err, StorageError::InvalidInput { .. }));
+        let mut stream = stream_reader_range_u64(r, 3..3, 2).unwrap();
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_stream_reader_range_u64_chunks_and_reassembles() {
+        let data: Vec<u8> = (0..25u8).collect();
+        let (r, requests) = reader(&data, None);
+        let mut stream = stream_reader_range_u64(r, 3..23, 7).unwrap();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(out, data[3..23]);
+        assert_eq!(*requests.lock().unwrap(), vec![3..10, 10..17, 17..23]);
+    }
+
+    #[tokio::test]
+    async fn test_stream_reader_range_u64_rejects_short_zero_and_long() {
+        for (mode, offset) in [("short", 0u64), ("zero", 0), ("long", 0)] {
+            let (r, requests) = reader(b"abcdefgh", Some((offset, mode)));
+            let mut stream = stream_reader_range_u64(r, 0..8, 4).unwrap();
+            let first = stream.next().await.unwrap();
+            assert!(first.is_err(), "mode {mode} must fail the stream");
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+        // A failure in a later chunk is also reported.
+        let (r, _) = reader(b"abcdefgh", Some((4, "short")));
+        let mut stream = stream_reader_range_u64(r, 0..8, 4).unwrap();
+        assert!(stream.next().await.unwrap().is_ok());
+        assert!(stream.next().await.unwrap().is_err());
     }
 }

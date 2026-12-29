@@ -345,11 +345,17 @@ impl LanceTokenizer for JsonTokenizer {
     }
 
     fn token_streams_for_doc(&mut self, text: &str) -> lance_core::Result<Vec<Vec<Token>>> {
-        let value: Value = serde_json::from_slice(text.as_bytes()).map_err(|err| {
-            Error::invalid_input(format!(
-                "failed to parse JSON document for FTS indexing: {err}"
-            ))
-        })?;
+        // A NULL JSON value reaches the tokenizer as empty text, as a NULL text
+        // value does. Like an empty object, it has no tokens.
+        let value: Value = if text.is_empty() {
+            Value::Object(Default::default())
+        } else {
+            serde_json::from_slice(text.as_bytes()).map_err(|err| {
+                Error::invalid_input(format!(
+                    "failed to parse JSON document for FTS indexing: {err}"
+                ))
+            })?
+        };
 
         match self.mode {
             JsonTokenizerMode::SingleDocument => {

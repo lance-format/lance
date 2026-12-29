@@ -30,7 +30,6 @@ from .dependencies import (
     _check_for_polars,
     _is_pydantic_base_model,
     _validate_pydantic_list,
-    model_to_dict,
 )
 from .dependencies import pandas as pd
 from .dependencies import polars as pl
@@ -135,7 +134,13 @@ def _rebase_array(array: pa.Array) -> pa.Array:
     return array
 
 
-def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
+def _nested_struct_indices(schema: pa.Schema) -> list[int]:
+    return [i for i, field in enumerate(schema) if _nests_struct(field.type)]
+
+
+def _rebase_nested_structs(
+    batch: pa.RecordBatch, indices: Optional[list[int]] = None
+) -> pa.RecordBatch:
     """Rebuild sliced nested structs without offsets, so that Rust can import them.
 
     Arrow Rust before version 60 applies the offset of a slice twice to the
@@ -143,13 +148,29 @@ def _rebase_nested_structs(batch: pa.RecordBatch) -> pa.RecordBatch:
     (https://github.com/apache/arrow-rs/issues/7750). ``Table.slice``,
     ``to_batches(max_chunksize=...)`` and Parquet scans produce such slices.
     """
-    if not any(_nests_struct(field.type) for field in batch.schema):
+    if indices is None:
+        indices = _nested_struct_indices(batch.schema)
+    if not indices:
         return batch
-    columns = [
-        _rebase_array(column) if _nests_struct(column.type) else column
-        for column in batch.columns
-    ]
+    if len(indices) == 1 and hasattr(batch, "set_column"):
+        # Avoid wrapping every other column in Python on wide batches.
+        i = indices[0]
+        return batch.set_column(
+            i, batch.schema.field(i), _rebase_array(batch.column(i))
+        )
+    columns = batch.columns
+    for i in indices:
+        columns[i] = _rebase_array(columns[i])
     return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
+
+
+def _rebase_reader(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    indices = _nested_struct_indices(reader.schema)
+    if not indices:
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        reader.schema, (_rebase_nested_structs(batch, indices) for batch in reader)
+    )
 
 
 @dataclass(frozen=True)
@@ -203,11 +224,7 @@ class _WriteSource:
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
                 )
-            if any(_nests_struct(field.type) for field in schema):
-                return pa.RecordBatchReader.from_batches(
-                    schema, (_rebase_nested_structs(batch) for batch in reader)
-                )
-            return reader
+            return _rebase_reader(reader)
 
         object.__setattr__(self, "open_reader", checked_open_reader)
 
@@ -366,16 +383,10 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
     if data_obj and _is_pydantic_base_model(data_obj[0]):
         model_class = type(data_obj[0])
         _validate_pydantic_list(data_obj, model_class)
-        from .pydantic import _use_declared_names, pydantic_to_schema
+        from .pydantic import _pydantic_table
 
-        use_names = schema is None or _use_declared_names(model_class, schema)
-        if schema is None:
-            schema = pydantic_to_schema(model_class)
-        dicts = [model_to_dict(item, use_field_names=use_names) for item in data_obj]
-        batch = pa.RecordBatch.from_pylist(dicts, schema=schema)
-        return _WriteSource.from_reader(
-            pa.RecordBatchReader.from_batches(batch.schema, [batch])
-        )
+        table = _pydantic_table(model_class, data_obj, schema)
+        return _WriteSource.from_reader(table.to_reader())
     return _iterable_source(data_obj, schema)
 
 
@@ -486,7 +497,8 @@ def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
     becomes ``inf`` in a float32 column. Compare every converted value with the
     row's own value, and fail if a field was dropped or a value changed.
     """
-    new = list(dict.fromkeys(k for row in rows for k in row if k not in schema.names))
+    field_names = set(schema.names)
+    new = list(dict.fromkeys(k for row in rows for k in row if k not in field_names))
     columns = []
     unfit = None
     for field in schema:
@@ -585,6 +597,19 @@ def _same_scalar(value, converted) -> bool:
                 and converted.time() == datetime.time()
                 and converted.date() == value
             )
+        if isinstance(value, datetime.datetime) and isinstance(
+            converted, datetime.datetime
+        ):
+            if value.tzinfo is converted.tzinfo:
+                # Datetime equality ignores the fold when the timezone is shared.
+                return value == converted and (
+                    value.fold == converted.fold
+                    or value.utcoffset() == converted.utcoffset()
+                )
+            if value.utcoffset() is not None and converted.utcoffset() is not None:
+                # Equality across timezones rejects repeated hours even at the same
+                # instant. Subtraction accounts for both UTC offsets.
+                return value - converted == datetime.timedelta(0)
         return isinstance(value, datetime.datetime) and value == converted
     if isinstance(value, (bytes, bytearray, memoryview)):
         return isinstance(converted, bytes) and bytes(value) == converted

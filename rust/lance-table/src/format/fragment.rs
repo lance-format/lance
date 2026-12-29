@@ -9,9 +9,9 @@ use bytes::Bytes;
 use lance_core::Error;
 use lance_core::deepsize::DeepSizeOf;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
-use object_store::path::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::overlay::{DataOverlayFile, TOMBSTONE_FIELD_ID, sort_overlays_newest_last};
@@ -131,13 +131,13 @@ impl<'de> Deserialize<'de> for DataFile {
 impl DataFile {
     /// Resolve this manifest path in its data directory using the file's backing store.
     #[doc(hidden)]
-    pub fn path_in(&self, directory: Path, store: &ObjectStore) -> Path {
+    pub fn path_in(&self, directory: Path, store: &Storage) -> Path {
         Self::resolve_path(directory, &self.path, store)
     }
 
     /// Resolve a path using the same rules as manifest data files.
     #[doc(hidden)]
-    pub fn resolve_path(mut directory: Path, path: &str, store: &ObjectStore) -> Path {
+    pub fn resolve_path(mut directory: Path, path: &str, store: &Storage) -> Path {
         if path.contains('/') && store.uses_opendal_path_encoding() {
             // Older OpenDAL adapters decoded a slash in the joined part as
             // a separator. Use those same nested keys without encoding it.
@@ -1296,7 +1296,7 @@ mod tests {
         DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema,
     };
     use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
-    use object_store::path::Path;
+    use lance_io::storage::Path;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use serde_json::{Value, json};

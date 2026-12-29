@@ -28,9 +28,10 @@ pub use lance_datafusion_exec::udf::{CONTAINS_TOKENS_UDF, json};
 mod element;
 #[cfg(feature = "geo")]
 mod geo;
+mod nvl;
 
-pub(crate) use element::rewrite_element_lambdas;
 pub use element::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
+pub(crate) use element::{read_columns_in_expr, rewrite_element_lambdas};
 
 #[derive(Default)]
 struct RegisteredFunctions {
@@ -213,6 +214,7 @@ pub fn is_builtin_higher_order_udf(func: &HigherOrderUDF) -> bool {
 
 fn register_builtin_functions(ctx: &SessionContext) {
     ctx.register_udf(CONTAINS_TOKENS_UDF.clone());
+    ctx.register_udf(nvl::nvl_udf());
     // JSON functions (cached once so every SessionContext shares identical UDF instances)
     for udf in builtin_json_udfs() {
         ctx.register_udf(udf.clone());

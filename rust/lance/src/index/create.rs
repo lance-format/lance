@@ -14,7 +14,8 @@ use crate::{
         field_dependencies::{fields_with_dependencies, input_field_ids},
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
-            ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
+            ensure_index_allowed_with_frag_reuse,
+            ensure_vector_build_allowed_with_frag_reuse_for_dataset,
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
@@ -28,9 +29,14 @@ use crate::{
     },
 };
 use futures::{FutureExt, future::BoxFuture};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+use lance_index::resources::{
+    FtsMemoryLimit, IndexBuildOptions,
+    admission::{process_index_build_coordinator, resolve_index_build_options},
+};
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
@@ -44,7 +50,7 @@ use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_datafusion::utils::reader_to_stream;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -73,7 +79,9 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
     Ok(serde_json::from_value(provided)?)
 }
 
-fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
+pub(super) fn scalar_params_from_inverted(
+    params: &InvertedIndexParams,
+) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
 }
 
@@ -85,7 +93,7 @@ struct ResolvedSegmentTarget {
 }
 
 /// Shared build configuration for [`CreateIndexBuilder`] and [`IndexSegmentBuilder`].
-struct IndexBuildOptions<'a> {
+struct IndexBuildRequest<'a> {
     columns: Vec<String>,
     index_type: IndexType,
     params: &'a dyn IndexParams,
@@ -94,6 +102,7 @@ struct IndexBuildOptions<'a> {
     index_uuid: Option<Uuid>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
+    resource_options: IndexBuildOptions,
     /// `None` when the build is part of an operation it would misreport.
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
@@ -103,7 +112,7 @@ struct IndexBuildOptions<'a> {
     vector_address_domain: Option<bool>,
 }
 
-impl<'a> IndexBuildOptions<'a> {
+impl<'a> IndexBuildRequest<'a> {
     fn new(columns: &[&str], index_type: IndexType, params: &'a dyn IndexParams) -> Self {
         lance_index::registry::ensure_table_details_capabilities_registered();
         Self {
@@ -115,15 +124,57 @@ impl<'a> IndexBuildOptions<'a> {
             index_uuid: None,
             preprocessed_data: None,
             progress: Arc::new(NoopIndexBuildProgress),
+            resource_options: IndexBuildOptions::default(),
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
             vector_address_domain: None,
         }
     }
 
+    fn check_build_resources(&self) -> Result<()> {
+        self.resource_options.validate()?;
+        let coordinator = process_index_build_coordinator();
+        if !self.resource_options.is_bounded() && coordinator.is_none() {
+            return Ok(());
+        }
+        let params = self.params.as_any();
+        let memory_limit_mb = if self.index_type == IndexType::Inverted
+            && let Some(params) = params.downcast_ref::<InvertedIndexParams>()
+        {
+            params
+                .explicit_memory_limit_mb()
+                .map(|limit| {
+                    usize::try_from(limit).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "FTS memory_limit_mb={limit} does not fit usize"
+                        ))
+                    })
+                })
+                .transpose()?
+        } else if let Some(params) = params.downcast_ref::<ScalarIndexParams>()
+            && (self.index_type == IndexType::Inverted
+                || (self.index_type == IndexType::Scalar
+                    && scalar_plugin_name(&params.index_type).eq_ignore_ascii_case("inverted")))
+        {
+            FtsMemoryLimit::parse(params.params.as_deref().unwrap_or("{}"))?.memory_limit_mb
+        } else {
+            None
+        };
+        let options = self
+            .resource_options
+            .clone()
+            .with_fts_memory_limit_mb(memory_limit_mb)?;
+        resolve_index_build_options(options, coordinator.as_deref())?
+            .require_unbounded(&format!("{} create", self.index_type))
+    }
+
     fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
+        // Arrow panics on a dictionary with more entries than its keys address when a trainer
+        // combines or sorts the rows.
+        let schema = reader.schema();
+        let batches = reader.map(|batch| batch.map(trim_batch_dictionaries));
         self.with_preprocessed_stream(
-            reader_to_stream(reader),
+            reader_to_stream(Box::new(RecordBatchIterator::new(batches, schema))),
             TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
         )
     }
@@ -223,11 +274,11 @@ fn resolve_segment_target(
     };
     let lookup_column = resolved_fts_field
         .as_ref()
-        .map(|resolved| resolved.root_column.as_str())
-        .unwrap_or(column_input);
+        .map(|resolved| format_field_path(&[&resolved.root_column]))
+        .unwrap_or_else(|| column_input.to_string());
     // Use case-insensitive lookup for both simple and nested paths.
     // resolve_case_insensitive tries exact match first, then falls back to case-insensitive.
-    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
+    let Some(field_path) = schema.resolve_case_insensitive(&lookup_column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column_input}' does not exist"
         )));
@@ -246,6 +297,13 @@ fn resolve_segment_target(
             ))
         })?
     };
+    if let Some(params) = params.as_any().downcast_ref::<VectorIndexParams>() {
+        super::vector::utils::validate_vector_index(
+            params.index_type(),
+            params.metric_type,
+            &field.data_type(),
+        )?;
+    }
     // Reconstruct the column path with correct case from schema
     // Use quoted format for SQL parsing (special chars are quoted)
     let names: Vec<&str> = field_path.iter().map(|f| f.name.as_str()).collect();
@@ -280,7 +338,7 @@ fn resolve_segment_target(
 /// index metadata or opening the fragment reuse index.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name_hint: Option<String>,
 }
 
@@ -293,7 +351,7 @@ impl<'a> IndexSegmentBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name_hint: None,
         }
     }
@@ -346,19 +404,43 @@ impl<'a> IndexSegmentBuilder<'a> {
         self
     }
 
+    /// Set operation limits in bytes. Staged segment builds currently refuse
+    /// configured limits before beginning training.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::DatasetIndexExt;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let segment = dataset
+    ///     .index_segment_builder(&["id"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
+    }
+
     /// Build the uncommitted physical [`IndexSegment`] without mutating or
     /// committing to the dataset.
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
+            let target = self.options.resolve_target(self.dataset.schema())?;
             let (segment, observed) = execute_segment(
                 &mut self.options,
                 self.dataset,
                 self.name_hint.as_deref(),
                 &mut artifacts,
-                None,
+                Some(target),
             )
             .await?;
             if can_record_build {
@@ -370,7 +452,7 @@ impl<'a> IndexSegmentBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -382,7 +464,7 @@ impl<'a> IndexSegmentBuilder<'a> {
 }
 
 fn execute_segment<'a>(
-    options: &'a mut IndexBuildOptions<'_>,
+    options: &'a mut IndexBuildRequest<'_>,
     dataset: &'a Dataset,
     name_hint: Option<&'a str>,
     artifacts: &'a mut CommitArtifacts,
@@ -399,12 +481,12 @@ fn execute_segment<'a>(
                 let address_domain = options
                     .vector_address_domain
                     .unwrap_or_else(|| vector_build_stores_row_addrs(dataset, params));
-                ensure_vector_build_allowed_with_frag_reuse(
+                ensure_vector_build_allowed_with_frag_reuse_for_dataset(
                     dataset,
-                    &load_all_indices(dataset).await?,
                     address_domain,
                     column,
-                )?;
+                )
+                .await?;
                 address_domain
             } else {
                 false
@@ -438,7 +520,7 @@ fn execute_segment<'a>(
         // silently train a different model later.
         if !train
             && options.train
-            && !dataset.table_state.fragment_bitmap.is_empty()
+            && !dataset.fragment_bitmap().is_empty()
             && let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>()
             && vector_params_have_precomputed_ivf(params)
         {
@@ -485,7 +567,7 @@ fn execute_segment<'a>(
             artifacts.push_minted_index_dir(index_dir);
         } else if dataset
             .table_state
-            .object_store
+            .storage
             .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
             .await?
         {
@@ -702,8 +784,7 @@ fn execute_segment<'a>(
                 }
                 let index_dir = dataset.indices_dir().join(index_id.to_string());
                 let files =
-                    list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir)
-                        .await?;
+                    list_index_files_with_sizes(&dataset.table_state.storage, &index_dir).await?;
                 (
                     vector_index_details_default(),
                     // An extension writes its own files and this build cannot
@@ -732,12 +813,7 @@ fn execute_segment<'a>(
         let fragment_bitmap: Vec<u32> = if train {
             match &options.fragments {
                 Some(fragment_ids) => fragment_ids.clone(),
-                None => dataset
-                    .table_state
-                    .fragment_bitmap
-                    .as_ref()
-                    .iter()
-                    .collect(),
+                None => dataset.fragment_bitmap().as_ref().iter().collect(),
             }
         } else {
             Vec::new()
@@ -774,7 +850,7 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
 
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name: Option<String>,
     replace: bool,
     /// Transaction properties to store with this commit.
@@ -790,11 +866,36 @@ impl<'a> CreateIndexBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name: None,
             replace: false,
             transaction_properties: None,
         }
+    }
+
+    /// Set execution limits in bytes for the entire build.
+    ///
+    /// Dataset build routes currently refuse these limits before starting work.
+    /// The FTS worker memory setting in MiB conflicts with an explicit operation
+    /// memory limit. With no operation limits or process policy, that setting
+    /// continues to tune the existing FTS worker.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::CreateIndexBuilder;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &mut Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let builder = CreateIndexBuilder::new(dataset, &["value"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
     }
 
     /// Mark the parameters as copied from an existing index, skipping the checks
@@ -880,6 +981,7 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -893,7 +995,7 @@ impl<'a> CreateIndexBuilder<'a> {
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -990,13 +1092,14 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         self.dataset.ensure_published()?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
             artifacts
                 .reclaim(
-                    &self.dataset.table_state.object_store,
+                    &self.dataset.table_state.storage,
                     &self.dataset.table_state.base,
                 )
                 .await;
@@ -1187,13 +1290,7 @@ impl<'a> CreateIndexBuilder<'a> {
             )));
         }
 
-        let all_fragment_ids: Vec<u32> = self
-            .dataset
-            .table_state
-            .fragment_bitmap
-            .as_ref()
-            .iter()
-            .collect();
+        let all_fragment_ids: Vec<u32> = self.dataset.fragment_bitmap().as_ref().iter().collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
             artifacts
@@ -1434,7 +1531,7 @@ async fn should_train_index(
         return Ok(false);
     }
 
-    if dataset.table_state.fragment_bitmap.is_empty() {
+    if dataset.fragment_bitmap().is_empty() {
         return Ok(false);
     }
 
@@ -1464,7 +1561,7 @@ fn vector_params_have_precomputed_ivf(params: &VectorIndexParams) -> bool {
 fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> Option<Vec<u32>> {
     let fragments = Dataset::normalize_fragment_ids(fragments?);
     let fragment_bitmap: roaring::RoaringBitmap = fragments.iter().copied().collect();
-    (fragment_bitmap != *dataset.table_state.fragment_bitmap).then_some(fragments)
+    (fragment_bitmap != **dataset.fragment_bitmap()).then_some(fragments)
 }
 
 /// Validate that a user-supplied `index_uuid` is permitted for this build.
@@ -1535,12 +1632,16 @@ mod tests {
 
     use super::*;
     use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
-    use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
+    use crate::index::{
+        DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment, MergeIndexSegmentsOptions,
+    };
+    use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
     use crate::utils::test::{
         DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
     };
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
+    use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::{
         Array, FixedSizeListArray, ListArray, RecordBatchIterator, RecordBatchReader,
@@ -1548,7 +1649,7 @@ mod tests {
     use arrow_array::{Int32Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use datafusion::common::ScalarValue;
-    use lance_arrow::FixedSizeListArrayExt;
+    use lance_arrow::{FixedSizeListArrayExt, RecordBatchExt};
     use lance_core::utils::{address::RowAddress, tempfile::TempStrDir};
     use lance_datagen::{self, ArrayGeneratorExt, gen_batch};
     use lance_index::optimize::OptimizeOptions;
@@ -1562,7 +1663,10 @@ mod tests {
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
-    use lance_io::object_store::WrappingObjectStore;
+    use lance_io::storage::{
+        BackendWrapper, CopyEvent, CopyObserver, Path,
+        copy_diagnostics::{CopyOperation, CopyOperationEvent, CopyOperationObserver},
+    };
     use lance_linalg::distance::{DistanceType, MetricType};
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -1574,7 +1678,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         },
     };
-    use tracing_subscriber::{Layer, layer::SubscriberExt};
+    use tracing_subscriber::layer::SubscriberExt;
     use uuid::Uuid;
 
     /// Names of the immediate children of `_indices`, i.e. one entry per
@@ -1582,7 +1686,7 @@ mod tests {
     async fn index_dir_names(dataset: &Dataset) -> HashSet<String> {
         dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.indices_dir())
             .await
             .unwrap()
@@ -1757,7 +1861,7 @@ mod tests {
         let sentinel = directory.clone().join("other-worker");
         dataset
             .table_state
-            .object_store
+            .storage
             .put(&sentinel, b"keep")
             .await
             .unwrap();
@@ -1783,19 +1887,12 @@ mod tests {
         let staged = builder.execute_uncommitted().await.unwrap();
         assert_eq!(staged.uuid, uuid);
         assert_eq!(staged.name, "retry_idx");
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .exists(&sentinel)
-                .await
-                .unwrap()
-        );
+        assert!(dataset.table_state.storage.exists(&sentinel).await.unwrap());
         for file in staged.files.as_ref().unwrap() {
             assert!(
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .exists(&directory.clone().join(file.path.as_str()))
                     .await
                     .unwrap()
@@ -1835,8 +1932,7 @@ mod tests {
         } else {
             faults.fail_after_n("put", "_indices/", 1, "injected index write failure");
         }
-        let mut dataset =
-            dataset.with_object_store_wrappers(vec![faults as Arc<dyn WrappingObjectStore>]);
+        let mut dataset = dataset.with_backend_wrappers(vec![faults as Arc<dyn BackendWrapper>]);
         let params = ScalarIndexParams::default();
         let mut builder = dataset.create_index_builder(&["id"], IndexType::BTree, &params);
         if delete_error {
@@ -2068,60 +2164,139 @@ mod tests {
     #[tokio::test]
     async fn test_index_on_nested_field_not_an_identifier(
         #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
-        #[values("1st", "null", "TRUE")] name: &str,
+        #[values(
+            &["s", "1st"],
+            &["s", "null"],
+            &["s", "TRUE"],
+            &["1h", "val"],
+            &["null", "val"],
+            &["True", "val"],
+            &["interval", "val"],
+            &["payload", "user", "id"]
+        )]
+        names: &[&str],
     ) {
-        // `s.1st` and `s.null` do not parse as field paths in SQL: the
-        // training scan must quote the field name.
-        let values = Arc::new(Int32Array::from_iter_values(0..100));
-        let other = Arc::new(Int32Array::from_iter_values(100..200));
-        let struct_array = arrow_array::StructArray::from(vec![
-            (
-                Arc::new(ArrowField::new(name, DataType::Int32, false)),
-                values as arrow_array::ArrayRef,
-            ),
-            (
-                Arc::new(ArrowField::new("other", DataType::Int32, false)),
-                other as arrow_array::ArrayRef,
-            ),
-        ]);
-        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
-            "s",
-            struct_array.data_type().clone(),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(struct_array)]).unwrap();
+        // Paths such as `s.1st`, `null.val` and `payload.user.id` do not parse
+        // as field paths in SQL: the training scan must quote every name.
+        let values = Arc::new(Int32Array::from_iter_values(0..100)) as arrow_array::ArrayRef;
+        let column = names[1..].iter().rev().fold(values, |child, name| {
+            let field = ArrowField::new(*name, child.data_type().clone(), true);
+            Arc::new(arrow_array::StructArray::from(vec![(
+                Arc::new(field),
+                child,
+            )]))
+        });
+        let batch = RecordBatch::try_from_iter([(names[0], column)]).unwrap();
+        let schema = batch.schema();
         let mut dataset = Dataset::write(
             RecordBatchIterator::new(vec![Ok(batch)], schema),
-            &format!("memory://nested_{name}"),
+            "memory://",
             None,
         )
         .await
         .unwrap();
 
+        let path = format!("`{}`", names.join("`.`"));
         let params = ScalarIndexParams::default();
         dataset
-            .create_index(
-                &[format!("s.`{name}`").as_str()],
-                index_type,
-                None,
-                &params,
-                false,
-            )
+            .create_index(&[path.as_str()], index_type, None, &params, false)
+            .await
+            .unwrap();
+
+        for (filter, expected) in [("= 7", 1), ("IS NULL", 0)] {
+            let mut scan = dataset.scan();
+            scan.filter(&format!("{path} {filter}")).unwrap();
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {filter}");
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_next_to_column_named_like_its_quoted_path(
+        #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+        #[values(("a", "`a`"), ("`a`", "a"))] (indexed, other): (&str, &str),
+    ) {
+        // `a` in backticks can mean the column `a`, or be the whole name of
+        // another column. The index must hold the values of the right one.
+        let batch = RecordBatch::try_from_iter([
+            (
+                indexed,
+                Arc::new(Int32Array::from(vec![3, 1, 4, 2])) as arrow_array::ArrayRef,
+            ),
+            (other, Arc::new(Int32Array::from(vec![101, 104, 102, 103]))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = ScalarIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], index_type, None, &params, false)
             .await
             .unwrap();
 
         let mut scan = dataset.scan();
-        scan.filter(&format!("s.`{name}` = 7")).unwrap();
-        assert!(
-            scan.explain_plan(true)
-                .await
-                .unwrap()
-                .contains("ScalarIndexQuery")
-        );
-        let batch = scan.try_into_batch().await.unwrap();
-        assert_eq!(batch.num_rows(), 1);
-        let s = batch["s"].as_struct();
-        assert_eq!(s[name].as_primitive::<Int32Type>().value(0), 7);
+        scan.filter(&format!("{path} = 2")).unwrap();
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+
+        dataset.delete(&format!("{path} >= 100")).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+    }
+
+    #[rstest]
+    #[case("tags", "`tags`")]
+    #[case("`tags`", "tags")]
+    #[case("tag`s", "tags")]
+    #[tokio::test]
+    async fn test_fts_index_on_list_next_to_similar_name(
+        #[case] indexed: &str,
+        #[case] other: &str,
+    ) {
+        let list = |word: &str| {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            builder.append_value([Some(word), Some("both")]);
+            Arc::new(builder.finish()) as arrow_array::ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([(other, list("wrong")), (indexed, list("right"))]).unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = InvertedIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+
+        for (word, expected) in [("right", 1), ("wrong", 0)] {
+            let query = FullTextSearchQuery::new(word.to_string())
+                .with_column(path.clone())
+                .unwrap();
+            let mut scan = dataset.scan();
+            scan.full_text_search(query).unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {word}");
+        }
     }
 
     #[tokio::test]
@@ -2675,6 +2850,116 @@ mod tests {
         }
     }
 
+    // Casting the item of an indexed list gives only the item a new field id:
+    // the list keeps its id and its logical type, and still must conflict.
+    #[rstest]
+    #[case::cast_indexed("value", "value", true)]
+    #[case::cast_unrelated("value", "other", false)]
+    #[case::cast_item_of_indexed_list("labels", "labels.item", true)]
+    #[case::cast_next_to_indexed_list("labels", "other", false)]
+    #[tokio::test]
+    async fn test_alter_columns_cast_after_concurrent_create_index(
+        #[case] indexed: &str,
+        #[case] column: &str,
+        #[case] expect_conflict: bool,
+    ) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("value", Int32, [Some(10), None, Some(20)]),
+            ("other", Int32, [Some(100), None, Some(200)])
+        )
+        .unwrap();
+        let labels = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(1), Some(2)]),
+            None,
+            Some(vec![Some(2), None]),
+        ]);
+        let labels_field = ArrowField::new("labels", labels.data_type().clone(), true);
+        let batch = batch
+            .try_with_column(labels_field, Arc::new(labels))
+            .unwrap();
+        let reader =
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch.clone())], batch.schema());
+        let mut handle1 = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handle1.get_fragments().len(), 2);
+        let mut handle2 = handle1.clone();
+
+        let (index_type, builtin, filter) = match indexed {
+            "value" => (IndexType::BTree, BuiltinIndexType::BTree, "value = 10"),
+            "labels" => (
+                IndexType::LabelList,
+                BuiltinIndexType::LabelList,
+                "array_has_any(labels, [1])",
+            ),
+            other => panic!("no index is defined for column {other}"),
+        };
+        let params = ScalarIndexParams::for_builtin(builtin);
+        let index_name = format!("{indexed}_idx");
+        handle1
+            .create_index(
+                &[indexed],
+                index_type,
+                Some(index_name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let index_version = handle1.manifest.version;
+
+        let alteration = ColumnAlteration::new(column.to_string()).cast_to(DataType::Int64);
+        let result = handle2.alter_columns(&[alteration]).await;
+        if expect_conflict {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { .. }),
+                "{error}"
+            );
+            let message = error.to_string();
+            let expected = "Merge transaction was preempted by concurrent transaction CreateIndex";
+            assert!(message.contains(expected), "{message}");
+        } else {
+            result.unwrap();
+        }
+
+        handle1.checkout_latest().await.unwrap();
+        assert_eq!(
+            handle1.manifest.version,
+            index_version + u64::from(!expect_conflict)
+        );
+        let expected_type = if expect_conflict {
+            DataType::Int32
+        } else {
+            DataType::Int64
+        };
+        assert_eq!(
+            handle1.schema().field(column).unwrap().data_type(),
+            expected_type
+        );
+        let indices = handle1.load_indices_by_name(&index_name).await.unwrap();
+        assert_eq!(indices.len(), 1);
+
+        let mut indexed_scan = handle1.scan();
+        indexed_scan.filter(filter).unwrap();
+        let plan = indexed_scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let indexed = indexed_scan.try_into_batch().await.unwrap();
+        let mut scanner = handle1.scan();
+        scanner.use_scalar_index(false);
+        scanner.filter(filter).unwrap();
+        assert_eq!(indexed, scanner.try_into_batch().await.unwrap());
+        assert_eq!(indexed.num_rows(), 2);
+    }
+
     #[tokio::test]
     async fn test_concurrent_replace_index_same_name_returns_retryable_conflict() {
         let tmpdir = TempStrDir::default();
@@ -2958,7 +3243,7 @@ mod tests {
             .indices_dir()
             .join(live.uuid.to_string())
             .join(lance_index::scalar::inverted::METADATA_FILE);
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let before = store.read_one_all(&root_metadata).await.unwrap();
 
         let scalar_params = ScalarIndexParams::new("fts".into());
@@ -2980,7 +3265,7 @@ mod tests {
         );
         let after = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&root_metadata)
             .await
             .unwrap();
@@ -2991,7 +3276,7 @@ mod tests {
     /// object store has done by then.
     #[derive(Debug)]
     struct IoRecordingProgress {
-        store: Arc<lance_io::object_store::ObjectStore>,
+        store: Arc<lance_io::storage::Storage>,
         events: std::sync::Mutex<Vec<(String, String, u64, u64)>>,
     }
 
@@ -3047,7 +3332,7 @@ mod tests {
         expected: &[(&str, StageIo)],
     ) {
         let progress = Arc::new(IoRecordingProgress {
-            store: dataset.table_state.object_store.clone(),
+            store: dataset.table_state.storage.clone(),
             events: Default::default(),
         });
         let mut builder = CreateIndexBuilder::new(&mut dataset, &[column], index_type, params)
@@ -3330,7 +3615,7 @@ mod tests {
     /// shard files. Locks the "every segment has exactly one lookup" invariant.
     async fn assert_canonical_btree_segment(dataset: &Dataset, uuid: &Uuid) {
         let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let files = list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir)
+        let files = list_index_files_with_sizes(&dataset.table_state.storage, &index_dir)
             .await
             .unwrap();
         let names: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
@@ -3520,7 +3805,7 @@ mod tests {
             .join(BITMAP_LOOKUP_NAME);
         let artifact_before = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&artifact_path)
             .await
             .unwrap();
@@ -3550,7 +3835,7 @@ mod tests {
         assert_eq!(dataset.version().version, version_before);
         let artifact_after = dataset
             .table_state
-            .object_store
+            .storage
             .read_one_all(&artifact_path)
             .await
             .unwrap();
@@ -4140,7 +4425,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let mut trimmed = staged.clone();
@@ -4181,16 +4466,12 @@ mod tests {
             "unexpected merge error: {err}"
         );
 
-        let expected_dataset_version = staged
-            .iter()
-            .map(|segment| segment.dataset_version)
-            .min()
-            .unwrap();
+        let merge_version = dataset.manifest.version;
         let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
-        assert_eq!(merged.dataset_version, expected_dataset_version);
+        assert_eq!(merged.dataset_version, merge_version);
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert!(
             merged
@@ -4208,7 +4489,7 @@ mod tests {
             .load_indices_by_name("value_bloom_merged")
             .await
             .unwrap();
-        assert_eq!(committed[0].dataset_version, expected_dataset_version);
+        assert_eq!(committed[0].dataset_version, merge_version);
         let merged_logical = crate::index::scalar_logical::open_named_scalar_index(
             &dataset,
             "value",
@@ -4296,7 +4577,7 @@ mod tests {
             assert!(
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .as_ref()
                     .exists(&segment_index)
                     .await
@@ -4374,7 +4655,7 @@ mod tests {
 
         assert_eq!(
             segment.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
     }
 
@@ -5153,7 +5434,7 @@ mod tests {
         .unwrap();
 
         let staged_coverage = staged.fragment_bitmap.clone().unwrap();
-        let live = dataset.table_state.fragment_bitmap.as_ref();
+        let live = dataset.fragment_bitmap().as_ref();
         assert!(
             !staged_coverage.is_subset(live) && !staged_coverage.is_disjoint(live),
             "precondition: the staged coverage must be partly retired, staged {staged_coverage:?} live {live:?}"
@@ -5184,7 +5465,7 @@ mod tests {
             .expect("a merged segment records its coverage");
         assert_eq!(
             coverage,
-            &(&staged_coverage & dataset.table_state.fragment_bitmap.as_ref()),
+            &(&staged_coverage & dataset.fragment_bitmap().as_ref()),
             "with no applicable mapping the claim is exactly the staged fragments still live"
         );
         assert!(
@@ -5303,7 +5584,7 @@ mod tests {
             .as_ref()
             .expect("a merged segment records its coverage");
         assert!(
-            coverage.is_disjoint(dataset.table_state.fragment_bitmap.as_ref()),
+            coverage.is_disjoint(dataset.fragment_bitmap().as_ref()),
             "a merge with no applicable mapping must not claim live fragments, got {coverage:?}"
         );
         assert!(
@@ -5421,43 +5702,6 @@ mod tests {
             "losing the group to a straddle must be reported, got {:?}",
             warnings.messages()
         );
-    }
-
-    /// Collects warning messages emitted while it is the default subscriber.
-    #[derive(Clone, Default)]
-    struct CapturedWarnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
-
-    impl CapturedWarnings {
-        fn messages(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
-        }
-
-        fn contains(&self, needle: &str) -> bool {
-            self.messages()
-                .iter()
-                .any(|message| message.contains(needle))
-        }
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for CapturedWarnings {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if *event.metadata().level() != tracing::Level::WARN {
-                return;
-            }
-            let mut message = String::new();
-            event.record(
-                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    if field.name() == "message" {
-                        message = format!("{value:?}");
-                    }
-                },
-            );
-            self.0.lock().unwrap().push(message);
-        }
     }
 
     #[rstest]
@@ -5638,45 +5882,97 @@ mod tests {
             );
             assert!(
                 row_addrs.iter().all(|row_addr| dataset
-                    .table_state
-                    .fragment_bitmap
+                    .fragment_bitmap()
                     .contains(RowAddress::from(u64::from(*row_addr)).fragment_id())),
                 "{index_type:?} merge returned retired row addresses (compacted: {compact})"
             );
         }
     }
 
-    #[tokio::test]
-    async fn test_merge_existing_index_segments_supports_fts_segments() {
-        let tmpdir = TempStrDir::default();
-        let dataset_uri = format!("file://{}", tmpdir.as_str());
+    #[derive(Debug, Default)]
+    struct MergeProgress {
+        block_after_partition: Option<tokio::sync::Notify>,
+        transferred: std::sync::Mutex<HashSet<Path>>,
+        validated: Arc<std::sync::Mutex<HashSet<Path>>>,
+    }
 
-        let batches = RecordBatchIterator::new(
-            vec![
-                Ok(create_text_batch(0, 10)),
-                Ok(create_text_batch(10, 20)),
-                Ok(create_text_batch(20, 30)),
-            ],
-            create_text_batch(0, 1).schema(),
-        );
+    impl CopyObserver for MergeProgress {
+        fn observe(&self, destination: &Path, total: u64, event: CopyEvent) {
+            if total > 0 && event == CopyEvent::Transferring(total) {
+                self.transferred.lock().unwrap().insert(destination.clone());
+            }
+        }
+
+        fn operation_observer(
+            &self,
+            _: &Path,
+            destination: &Path,
+        ) -> Option<CopyOperationObserver> {
+            let validated = self.validated.clone();
+            let destination = destination.clone();
+            Some(Arc::new(move |observation| {
+                if matches!(observation.operation, CopyOperation::DestinationMetadata)
+                    && matches!(
+                        observation.event,
+                        CopyOperationEvent::Returned { success: true }
+                    )
+                {
+                    validated.lock().unwrap().insert(destination.clone());
+                }
+            }))
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexBuildProgress for MergeProgress {
+        fn copy_observer(&self) -> Option<&dyn CopyObserver> {
+            Some(self)
+        }
+
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, stage: &str, _: u64) -> Result<()> {
+            if stage == "merge_fts_partitions"
+                && let Some(entered) = &self.block_after_partition
+            {
+                entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn staged_fts_segments(text: &str) -> (Dataset, Vec<IndexMetadata>) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, [text, "other", "another", text])
+        )
+        .unwrap();
+        let batches = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
         let mut dataset = Dataset::write(
             batches,
-            &dataset_uri,
+            // In-memory storage streams copies and reports accepted bytes.
+            "memory://",
             Some(WriteParams {
-                max_rows_per_file: 10,
-                max_rows_per_group: 5,
-                mode: WriteMode::Overwrite,
+                max_rows_per_file: 2,
+                max_rows_per_group: 2,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
 
-        let params = InvertedIndexParams::default();
+        let params = InvertedIndexParams::default()
+            .num_workers(1)
+            .memory_limit_mb(64);
         let mut input_segments = Vec::new();
-        let mut expected_fragments = roaring::RoaringBitmap::new();
         for fragment in dataset.get_fragments() {
-            expected_fragments.insert(fragment.id() as u32);
             let segment =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("text_idx".to_string())
@@ -5687,10 +5983,79 @@ mod tests {
             input_segments.push(segment);
         }
 
+        (dataset, input_segments)
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_cancellation() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let blocked = Arc::new(MergeProgress {
+            block_after_partition: Some(tokio::sync::Notify::new()),
+            ..Default::default()
+        });
+        let weak = Arc::downgrade(&blocked);
+        {
+            let options = MergeIndexSegmentsOptions::default().with_progress(blocked.clone());
+            let mut merge =
+                dataset.merge_existing_index_segments_with_options(input_segments, &options);
+            tokio::select! {
+                result = &mut merge => panic!("merge returned before cancellation: {result:?}"),
+                _ = blocked.block_after_partition.as_ref().unwrap().notified() => {}
+            }
+            assert!(futures::poll!(&mut merge).is_pending());
+        }
+        drop(blocked);
+        assert!(
+            weak.upgrade().is_none(),
+            "cancelled merge retained its callback"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fts_segment_merge_callback_error() {
+        let (dataset, input_segments) = staged_fts_segments("document").await;
+        let failure =
+            MergeIndexSegmentsOptions::default().with_progress(Arc::new(FailAfterStage {
+                stage: "merge_fts_partitions",
+                skip: 0,
+                completed: AtomicUsize::new(0),
+            }));
+        let error = dataset
+            .merge_existing_index_segments_with_options(input_segments, &failure)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_merge_existing_index_segments_supports_fts_segments() {
+        // Build with a larger budget, then merge unchanged partitions above
+        // the 1 MiB rewrite threshold. Isolate the process-wide setting.
+        if crate::utils::test::rerun_in_child_process(&[("LANCE_FTS_PARTITION_SIZE", Some("1"))]) {
+            return;
+        }
+        let mut text = String::from("document");
+        for i in 0..16_384 {
+            text.push_str(&format!(" term{i}"));
+        }
+        let (mut dataset, input_segments) = staged_fts_segments(&text).await;
+        let expected_fragments = RoaringBitmap::from_iter(0..2);
+        let progress = Arc::new(MergeProgress::default());
+        let options = MergeIndexSegmentsOptions::default().with_progress(progress.clone());
         let merged = dataset
-            .merge_existing_index_segments(input_segments)
+            .merge_existing_index_segments_with_options(input_segments, &options)
             .await
             .unwrap();
+        {
+            let transferred = progress.transferred.lock().unwrap();
+            assert!(transferred.len() > 1);
+            assert_eq!(*transferred, *progress.validated.lock().unwrap());
+        }
         assert_eq!(
             merged
                 .fragment_bitmap
@@ -5722,7 +6087,9 @@ mod tests {
             .try_into_batch()
             .await
             .unwrap();
-        assert_eq!(results.num_rows(), 20);
+        let mut ids = results["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4]);
     }
 
     #[tokio::test]
@@ -6191,7 +6558,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !dataset.table_state.fragment_bitmap.contains(0),
+            !dataset.fragment_bitmap().contains(0),
             "compaction should retire fragment 0"
         );
 
@@ -6381,7 +6748,7 @@ mod tests {
                 "vector",
                 vec![IndexSegment::new(
                     uuid,
-                    dataset.table_state.fragment_bitmap.as_ref().clone(),
+                    dataset.fragment_bitmap().as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
                     Arc::new(vector_index_details(&params, None)),
                     IndexType::IvfHnswFlat.version(),
@@ -6397,7 +6764,7 @@ mod tests {
         assert_eq!(indices[0].uuid, uuid);
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert_eq!(indices[0].dataset_version, source_dataset_version);
 
@@ -6407,7 +6774,7 @@ mod tests {
                 "vector",
                 vec![IndexSegment::new(
                     Uuid::new_v4(),
-                    dataset.table_state.fragment_bitmap.as_ref().clone(),
+                    dataset.fragment_bitmap().as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
                     Arc::new(vector_index_details(&params, None)),
                     IndexType::IvfHnswFlat.version(),

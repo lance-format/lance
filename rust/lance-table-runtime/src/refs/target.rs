@@ -7,6 +7,7 @@ use chrono::Utc;
 use lance_table::format::is_detached_version;
 use lance_table::io::manifest::read_manifest_with_size;
 
+use super::Selector;
 use super::{
     BranchIdentifier, Error, Ref, Refs, Result, TagContents, TagSnapshot, standardize_branch,
 };
@@ -63,9 +64,9 @@ impl TagSnapshot {
 impl Refs {
     async fn verify_tag_target(&self, target: TableView<'_>) -> Result<usize> {
         let manifest = target.manifest();
-        let store = &self.object_store;
+        let store = &self.storage;
         if !self.base_location.same_root(&target.refs.base_location)?
-            || store.store_prefix != target.state.object_store.store_prefix
+            || store.store_prefix != target.state.storage.store_prefix
         {
             return Err(Error::invalid_input(
                 "tag target belongs to a different table",
@@ -113,7 +114,7 @@ impl Refs {
         };
         let current = self
             .commit_handler
-            .resolve_version_location(&location.path, manifest.version, &store.inner)
+            .resolve_version_location(&location.path, manifest.version, store)
             .await
             .map_err(missing)?;
         if current.path != target.manifest_location().path || current.version != manifest.version {
@@ -131,7 +132,8 @@ impl Refs {
 
 /// Keep the selector until its branch generation has been established.
 /// A reservation may have to wait for other writers after reading a tag.
-pub(super) struct Target {
+pub(super) struct Target<'a> {
+    checkout: Option<TableView<'a>>,
     pub branch: Option<String>,
     pub version: Option<u64>,
     tag: Option<(String, TagContents)>,
@@ -144,8 +146,53 @@ pub(super) struct Snapshot {
     pub manifest_size: usize,
 }
 
+impl TableView<'_> {
+    async fn checked_manifest_size(&self) -> Result<usize> {
+        let held = self.manifest();
+        let changed = || Error::RefConflict {
+            message: format!("checked-out snapshot at version {} changed", held.version),
+        };
+        if self.state.is_manifest_view() || !self.state.is_same_manifest(held) {
+            return Err(changed());
+        }
+        // The same branch and version can name a different table after
+        // replacement. Avoid both the session cache and a latest lookup.
+        let (stored, location) =
+            crate::commit::read_rebase_parent_manifest(&self.to_table(), held.version)
+                .await
+                .map_err(|error| {
+                    if error.is_not_found() {
+                        changed()
+                    } else {
+                        error
+                    }
+                })?;
+        let identity = &self.manifest_location().identity;
+        if (identity.is_some() && *identity != location.identity)
+            || !same_read_snapshot(held, &stored)
+        {
+            return Err(changed());
+        }
+
+        Ok(location
+            .size
+            .ok_or_else(|| Error::internal("missing verified manifest size"))? as usize)
+    }
+}
+
 impl Refs {
-    pub(super) async fn target(&self, reference: Ref) -> Result<Target> {
+    pub(super) async fn target<'a>(&self, reference: Selector<'a>) -> Result<Target<'a>> {
+        let reference = match reference {
+            Selector::Checkout(view) => {
+                return Ok(Target {
+                    branch: view.manifest.branch.clone(),
+                    version: Some(view.version_id()),
+                    tag: None,
+                    checkout: Some(view),
+                });
+            }
+            Selector::Explicit(reference) => reference,
+        };
         let (branch, version, tag) = match reference {
             Ref::Version(branch, version) => (branch, version, None),
             Ref::VersionNumber(version) => (self.base_location.branch.clone(), Some(version), None),
@@ -159,14 +206,16 @@ impl Refs {
             }
         };
         Ok(Target {
+            checkout: None,
             branch: branch.as_deref().and_then(standardize_branch),
             version,
             tag,
         })
     }
 
-    pub(super) async fn resolve_target(&self, target: Target) -> Result<Snapshot> {
+    pub(super) async fn resolve_target(&self, target: Target<'_>) -> Result<Snapshot> {
         let Target {
+            checkout,
             branch,
             version,
             tag,
@@ -186,24 +235,32 @@ impl Refs {
         {
             self.tags().confirm_checkout(&name, &contents).await?;
         }
+        if let Some(view) = checkout {
+            return Ok(Snapshot {
+                branch,
+                identifier,
+                version: view.version_id(),
+                manifest_size: Box::pin(view.checked_manifest_size()).await?,
+            });
+        }
         let location = self.base_location.find_branch(branch.as_deref())?;
         let manifest = if let Some(version) = version {
             self.commit_handler
-                .resolve_version_location(&location.path, version, &self.object_store.inner)
+                .resolve_version_location(&location.path, version, &self.storage)
                 .await?
         } else {
             self.commit_handler
-                .resolve_latest_location(&location.path, &self.object_store)
+                .resolve_latest_location(&location.path, &self.storage)
                 .await?
         };
-        if !self.object_store.exists(&manifest.path).await? {
+        if !self.storage.exists(&manifest.path).await? {
             return Err(Error::VersionNotFound {
                 message: format!("version {} does not exist", Ref::Version(branch, version)),
             });
         }
         let manifest_size = match manifest.size {
             Some(size) => size as usize,
-            None => self.object_store.size(&manifest.path).await? as usize,
+            None => self.storage.size(&manifest.path).await? as usize,
         };
         Ok(Snapshot {
             branch,

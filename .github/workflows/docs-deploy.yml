@@ -17,6 +17,14 @@ on:
     branches:
       - main
 
+# Serialize gh-pages pushes so back-to-back merges to main do not race on
+# `mkdocs gh-deploy --force` (`cannot lock ref 'refs/heads/gh-pages'`).
+# Keep `cancel-in-progress: false` so an active deploy finishes cleanly while
+# GitHub collapses queued runs to the newest commit on main.
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: false
+
 permissions:
   contents: write
 

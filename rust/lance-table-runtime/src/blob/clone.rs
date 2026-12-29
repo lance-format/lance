@@ -16,11 +16,11 @@ use arrow_schema::DataType;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field};
 use lance_core::{Error, ROW_ADDR, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::{Fragment, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
-use object_store::path::Path;
 use uuid::Uuid;
 
 use super::BlobV2BatchRewritePlan;
@@ -247,14 +247,14 @@ async fn rewrite_blob_columns(
 #[doc(hidden)]
 pub async fn copy_blob_columns(
     source: &Table,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
     references: impl IntoIterator<Item = (Option<u32>, String)>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
 ) -> Result<()> {
-    let copy_parallelism = source.state.object_store.io_parallelism();
+    let copy_parallelism = source.state.storage.io_parallelism();
     copy_blob_columns_with_initial_lock(
         source,
         store,
@@ -273,7 +273,7 @@ pub async fn copy_blob_columns(
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_blob_columns_with_initial_lock(
     source: &Table,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
@@ -302,7 +302,7 @@ pub async fn copy_blob_columns_with_initial_lock(
 #[allow(clippy::too_many_arguments)]
 pub async fn copy_blob_columns_with_requirements(
     source: &Table,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     uri: &str,
     manifest: &mut Manifest,
@@ -312,10 +312,10 @@ pub async fn copy_blob_columns_with_requirements(
     copy_parallelism: usize,
 ) -> Result<()> {
     let mut target = source.clone();
-    target.state.object_store = store;
+    target.state.storage = store;
     target.state.base = base;
     target.state.uri = uri.to_string();
-    target.state.clear_base_object_stores();
+    target.state.clear_base_stores();
     target.manifest = Arc::new(manifest.clone());
     let target = &target;
     let copies: BlobCopies = stream::iter(requirements)
@@ -330,13 +330,13 @@ pub async fn copy_blob_columns_with_requirements(
                 format!("{BLOBS_DIR}/{}.blob", Uuid::new_v4())
             };
             let target_path = join_base_and_relative_path(&target.state.base, &target_uri)?;
-            let source_store = source.object_store(id).await?;
+            let source_store = source.storage(id).await?;
             if required || source_store.exists(&path).await? {
                 InitialHistoryLock::copy_file(
                     initial_lock,
                     &source_store,
                     &path,
-                    &target.state.object_store,
+                    &target.state.storage,
                     &target_path,
                 )
                 .await?;

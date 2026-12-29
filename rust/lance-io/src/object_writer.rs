@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -9,14 +10,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
 
-use crate::object_store::ObjectStore as LanceObjectStore;
-use crate::object_store::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
+use crate::storage::Storage;
+use crate::storage::copy_diagnostics::{CopyDiagnostics, CopyOperation, Operation};
+use crate::storage::{Error as StorageError, MultipartUpload, Path, PutMode, StorageBackend};
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_derive::async_trait;
-use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
-use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -308,11 +308,11 @@ impl UploadFailure {
     /// than a local copy of its mapping, and the error itself is kept as the
     /// source, so both callers matching on the kind and `Error::is_not_found`
     /// (which downcasts along the source chain) keep working.
-    fn new(context: String, source: object_store::Error) -> Self {
+    fn new(context: String, source: StorageError) -> Self {
         let mapped = io::Error::from(source);
         let kind = mapped.kind();
         let source: Box<dyn std::error::Error + Send + Sync> =
-            match mapped.downcast::<object_store::Error>() {
+            match mapped.downcast::<StorageError>() {
                 Ok(source) => Box::new(source),
                 Err(mapped) => Box::new(mapped),
             };
@@ -384,7 +384,7 @@ fn upload_settings() -> String {
 enum UploadState {
     /// The writer has been opened but no data has been written yet. Will be in
     /// this state until the buffer is full or the writer is shut down.
-    Started(Arc<dyn ObjectStore>),
+    Started(Arc<dyn StorageBackend>),
     /// The writer is in the process of creating a multipart upload.
     CreatingUpload(BoxFuture<'static, UploadResult<Box<dyn MultipartUpload>>>),
     /// The writer is in the process of uploading parts.
@@ -400,6 +400,33 @@ enum UploadState {
     Completing(BoxFuture<'static, UploadResult<WriteResult>>),
     /// The writer has been shut down and all data has been written.
     Done(WriteResult),
+}
+
+/// Owns the upload until completion or the explicit error-path abort finishes.
+struct PendingMultipartCompletion {
+    upload: Option<Box<dyn MultipartUpload>>,
+    path: Arc<Path>,
+}
+
+impl Drop for PendingMultipartCompletion {
+    fn drop(&mut self) {
+        if let Some(mut upload) = self.upload.take()
+            && let Ok(handle) = Handle::try_current()
+        {
+            let path = self.path.clone();
+            handle.spawn(async move {
+                if let Err(error) = upload.abort().await
+                    && !matches!(error, StorageError::NotFound { .. })
+                {
+                    tracing::warn!(
+                        path = %path,
+                        error = %error,
+                        "Failed to abort multipart upload after cancelled completion"
+                    );
+                }
+            });
+        }
+    }
 }
 
 /// Methods for state transitions.
@@ -456,19 +483,31 @@ impl UploadState {
         let this = std::mem::replace(self, Self::Done(WriteResult::default()));
         *self = match this {
             Self::InProgress {
-                mut upload,
+                upload,
                 futures,
                 part_idx,
             } => {
                 debug_assert!(futures.is_empty());
                 tracing::Span::current().record("part_count", part_idx as u64);
                 let started_at = Instant::now();
+                let completion = PendingMultipartCompletion {
+                    upload: Some(upload),
+                    path: path.clone(),
+                };
                 let fut = async move {
-                    let res = match diagnostics
+                    let mut completion = completion;
+                    let upload = completion
+                        .upload
+                        .as_mut()
+                        .expect("pending multipart upload");
+                    let result = match diagnostics
                         .run(CopyOperation::CompleteMultipart, upload.complete())
                         .await
                     {
-                        Ok(result) => result,
+                        Ok(result) => Ok(WriteResult {
+                            size: 0, // This will be set properly later.
+                            e_tag: result.e_tag,
+                        }),
                         Err(source) => {
                             let elapsed = started_at.elapsed();
                             if let Err(error) = upload.abort().await {
@@ -478,7 +517,7 @@ impl UploadState {
                                     "Failed to abort multipart upload after completion error"
                                 );
                             }
-                            return Err(UploadFailure::new(
+                            Err(UploadFailure::new(
                                 format!(
                                     "completing multipart upload of {path} failed after {:?} \
                                  ({part_idx} parts, {bytes_written} bytes, {})",
@@ -486,13 +525,11 @@ impl UploadState {
                                     upload_settings()
                                 ),
                                 source,
-                            ));
+                            ))
                         }
                     };
-                    Ok(WriteResult {
-                        size: 0, // This will be set properly later.
-                        e_tag: res.e_tag,
-                    })
+                    drop(completion.upload.take());
+                    result
                 };
                 Self::Completing(Box::pin(fut))
             }
@@ -523,21 +560,26 @@ fn effective_upload_parallelism(
     configured.min(in_flight)
 }
 
+/// Upload parallelism used by ObjectWriter and callers admitting its buffers.
+#[doc(hidden)]
+pub fn resolved_upload_parallelism() -> usize {
+    effective_upload_parallelism(
+        max_upload_parallelism(),
+        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        initial_upload_size(),
+    )
+}
+
 impl ObjectWriter {
     /// Creates a writer, rejecting `LANCE_UPLOAD_CONCURRENCY=0` before allocating
     /// an upload buffer or issuing any requests.
-    pub async fn new(object_store: &LanceObjectStore, path: &Path) -> Result<Self> {
-        let parallelism = effective_upload_parallelism(
-            max_upload_parallelism(),
-            std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
-            lance_core::memory::cgroup_memory_limit_bytes(),
-            initial_upload_size(),
-        );
-        Self::with_upload_parallelism(object_store, path, parallelism)
+    pub async fn new(storage: &Storage, path: &Path) -> Result<Self> {
+        Self::with_upload_parallelism(storage, path, resolved_upload_parallelism())
     }
 
     fn with_upload_parallelism(
-        object_store: &LanceObjectStore,
+        storage: &Storage,
         path: &Path,
         upload_parallelism: usize,
     ) -> Result<Self> {
@@ -547,7 +589,7 @@ impl ObjectWriter {
             ))
         })?;
         Ok(Self {
-            state: UploadState::Started(object_store.inner.clone()),
+            state: UploadState::Started(storage.backend()),
             diagnostics: CopyDiagnostics::default(),
             cursor: 0,
             upload_parallelism,
@@ -558,7 +600,7 @@ impl ObjectWriter {
             buffer: Vec::new(),
             single_put_mode: PutMode::Overwrite,
             pending_single_puts: None,
-            use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
+            use_constant_size_upload_parts: storage.use_constant_size_upload_parts,
         })
     }
 
@@ -1052,6 +1094,27 @@ impl Writer for ObjectWriter {
     }
 }
 
+mod staged;
+pub use staged::StagedLocalOutput;
+
+/// Writes to a local file, staged and then persisted on [`Writer::shutdown`].
+///
+/// By default writes go through `tokio::fs::File`. The `local_writer_thread` storage option
+/// switches to a dedicated writer thread, which is much faster for large sequential writes.
+///
+/// # Completion and error timing with the writer thread
+///
+/// With the writer thread enabled, `poll_flush` (and so `flush().await`) only means the data has
+/// been queued for the thread, not that it has been written. A write error can therefore be
+/// reported by a later `write`, `flush` or `shutdown` rather than by the call that queued the
+/// data. The file is published only after `shutdown` has waited for the thread and synced, so
+/// callers that finish with `Writer::shutdown` (as Lance's file writers, the Python writer's
+/// `finish` and the Java writer's `close` all do) need no changes. Code that treats a successful
+/// `flush` as proof the data reached the file must call `shutdown` to learn of failures.
+///
+/// Memory held per writer is bounded by the channel depth times the size of the caller's
+/// writes, plus the chunk being filled and the one being written. Each chunk is a fresh
+/// allocation that is freed once written, so an idle writer holds nothing beyond that.
 pub struct LocalWriter {
     path: Path,
     state: LocalWriteState,
@@ -1120,7 +1183,7 @@ enum LocalWriteState {
 }
 
 struct WritingState {
-    writer: tokio::io::BufWriter<tokio::fs::File>,
+    writer: LocalFileSink,
     cursor: usize,
     /// Temp path that auto-deletes on drop. Set to `None` after `persist()`.
     temp_path: tempfile::TempPath,
@@ -1135,6 +1198,246 @@ struct WritingState {
 /// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
 const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
 
+/// Locks a mutex, ignoring poisoning: the guarded data is plain state that stays valid even if
+/// a holder panicked.
+fn lock_ignore_poison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum LocalFileSink {
+    Tokio(tokio::io::BufWriter<tokio::fs::File>),
+    Threaded(Box<ThreadedFile>),
+}
+
+impl LocalFileSink {
+    fn new(file: tokio::fs::File, threaded: bool) -> Self {
+        if threaded {
+            match file.try_into_std() {
+                Ok(std_file) => match ThreadedFile::new(std_file) {
+                    Ok(t) => return Self::Threaded(Box::new(t)),
+                    Err(std_file) => {
+                        return Self::tokio(tokio::fs::File::from_std(std_file));
+                    }
+                },
+                Err(file) => return Self::tokio(file),
+            }
+        }
+        Self::tokio(file)
+    }
+
+    fn tokio(file: tokio::fs::File) -> Self {
+        Self::Tokio(tokio::io::BufWriter::with_capacity(
+            LOCAL_WRITER_BUFFER_CAPACITY,
+            file,
+        ))
+    }
+
+    /// The underlying file once the sink has been shut down.
+    fn into_inner(self) -> io::Result<tokio::fs::File> {
+        match self {
+            Self::Tokio(w) => Ok(w.into_inner()),
+            Self::Threaded(t) => t
+                .finished
+                .map(tokio::fs::File::from_std)
+                .ok_or_else(|| io::Error::other("local writer sink was not shut down")),
+        }
+    }
+}
+
+impl AsyncWrite for LocalFileSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Threaded(t) => t.poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Threaded(t) => {
+                let first = bufs
+                    .iter()
+                    .find(|b| !b.is_empty())
+                    .map_or(&[][..], |b| &**b);
+                t.poll_write(cx, first)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tokio(w) => w.is_write_vectored(),
+            Self::Threaded(_) => false,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_flush(cx),
+            Self::Threaded(t) => t.poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Threaded(t) => t.poll_shutdown(cx),
+        }
+    }
+}
+
+/// Number of chunks that may be queued for the writer thread. Together with the chunk being
+/// filled and the one being written this bounds the memory held by a writer to a few multiples
+/// of the chunk size.
+const THREADED_CHANNEL_DEPTH: usize = 8;
+
+/// A write failure recorded by the writer thread. `io::Error` is not `Clone`, so keep the kind
+/// and message and rebuild an error for every later call.
+type ThreadError = Option<(io::ErrorKind, String)>;
+
+/// Writes buffers to a file on a dedicated thread, so the async caller only copies each
+/// buffer into a `Vec` and sends it through a bounded channel.
+///
+/// `poll_flush` only guarantees the data has been handed to the thread. `poll_shutdown` waits for
+/// the thread to write everything and return the file, so a later `sync_all` covers all data.
+/// Dropping the sink without shutting it down closes the channel; the thread discards nothing
+/// already queued, then exits and closes the file.
+struct ThreadedFile {
+    tx: tokio_util::sync::PollSender<Vec<u8>>,
+    error: Arc<std::sync::Mutex<ThreadError>>,
+    buf: Vec<u8>,
+    done: Option<tokio::sync::oneshot::Receiver<std::fs::File>>,
+    finished: Option<std::fs::File>,
+}
+
+impl ThreadedFile {
+    /// Starts the writer thread. On failure to start it, gives the file back.
+    fn new(file: std::fs::File) -> std::result::Result<Self, std::fs::File> {
+        // The thread owns `file`; keep a duplicate so it can be handed back if spawning fails.
+        let Ok(spare) = file.try_clone() else {
+            return Err(file);
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(THREADED_CHANNEL_DEPTH);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let error: Arc<std::sync::Mutex<ThreadError>> = Arc::default();
+        let thread_error = error.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lance-local-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut file = file;
+                let mut failed = false;
+                while let Some(chunk) = rx.blocking_recv() {
+                    if !failed && let Err(e) = file.write_all(&chunk) {
+                        *lock_ignore_poison(&thread_error) = Some((e.kind(), e.to_string()));
+                        failed = true;
+                    }
+                }
+                let _ = done_tx.send(file);
+            });
+        if spawned.is_err() {
+            return Err(spare);
+        }
+        drop(spare);
+        Ok(Self {
+            tx: tokio_util::sync::PollSender::new(tx),
+            error,
+            buf: Vec::new(),
+            done: Some(done_rx),
+            finished: None,
+        })
+    }
+
+    fn check_error(&self) -> io::Result<()> {
+        match lock_ignore_poison(&self.error).as_ref() {
+            Some((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn stopped_err(&self) -> io::Error {
+        self.check_error()
+            .err()
+            .unwrap_or_else(|| io::Error::other("local writer thread stopped"))
+    }
+
+    /// Sends the coalescing buffer to the writer thread, waiting for a free channel slot.
+    fn poll_send_buf(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.check_error()?;
+        if self.buf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => return Poll::Ready(Err(self.stopped_err())),
+            Poll::Ready(Ok(())) => {}
+        }
+        let chunk = std::mem::take(&mut self.buf);
+        if self.tx.send_item(chunk).is_err() {
+            return Poll::Ready(Err(self.stopped_err()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // Send a full buffer first. Waiting here is what bounds the memory: `buf` never
+        // holds more than one chunk plus a single caller write.
+        if self.buf.len() >= LOCAL_WRITER_BUFFER_CAPACITY {
+            match self.poll_send_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        } else {
+            self.check_error()?;
+        }
+        self.buf.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_send_buf(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_send_buf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        self.tx.close();
+        if let Some(done) = self.done.as_mut() {
+            match Pin::new(done).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(file)) => {
+                    self.finished = Some(file);
+                    self.done = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::other("local writer thread panicked")));
+                }
+            }
+        }
+        Poll::Ready(self.check_error())
+    }
+}
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -1142,11 +1445,21 @@ impl LocalWriter {
         temp_path: tempfile::TempPath,
         io_tracker: Arc<IOTracker>,
     ) -> Self {
+        Self::new_with_thread(file, path, temp_path, io_tracker, false)
+    }
+
+    pub(crate) fn new_with_thread(
+        file: tokio::fs::File,
+        path: Path,
+        temp_path: tempfile::TempPath,
+        io_tracker: Arc<IOTracker>,
+        threaded: bool,
+    ) -> Self {
         Self {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
+                writer: LocalFileSink::new(file, threaded),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),
@@ -1201,12 +1514,20 @@ impl LocalWriter {
                     ))
                 })?;
 
-                temp_path.persist(&local_path).map_err(|e| {
+                let persist_error = |e| {
                     Error::io(format!(
                         "failed to persist temp file to {}: {}",
-                        local_path, e.error
+                        local_path, e
                     ))
-                })?;
+                };
+                #[cfg(windows)]
+                let persist_path = crate::local::tempfile_path(std::path::Path::new(&local_path))
+                    .map_err(persist_error)?;
+                #[cfg(not(windows))]
+                let persist_path = std::path::Path::new(&local_path);
+                temp_path
+                    .persist(persist_path)
+                    .map_err(|e| persist_error(e.error))?;
 
                 #[cfg(unix)]
                 if fsync {
@@ -1332,10 +1653,14 @@ impl AsyncWrite for LocalWriter {
                         unreachable!()
                     };
                     let size = state.cursor;
+                    let file = match state.writer.into_inner() {
+                        Ok(file) => file,
+                        Err(err) => return Poll::Ready(Err(err)),
+                    };
                     mut_self.state = LocalWriteState::Finishing {
                         size,
                         future: Box::pin(Self::persist(
-                            state.writer.into_inner(),
+                            file,
                             state.temp_path,
                             mut_self.path.clone(),
                             size,
@@ -1420,12 +1745,11 @@ fn get_inode(_metadata: &std::fs::Metadata) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use futures::stream::BoxStream;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, ObjectStoreExt,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
-        UploadPart,
+    use crate::storage::{
+        CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, RenameOptions, Result as StorageResult, UploadPart,
     };
+    use futures::stream::BoxStream;
     use rstest::rstest;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -1467,8 +1791,8 @@ mod tests {
         }
     }
 
-    fn rejected(stage: &'static str) -> object_store::Error {
-        object_store::Error::Generic {
+    fn rejected(stage: &'static str) -> StorageError {
+        StorageError::Generic {
             store: "FailingUploadStore",
             source: format!("{stage} rejected by test").into(),
         }
@@ -1511,7 +1835,7 @@ mod tests {
             })
         }
 
-        async fn complete(&mut self) -> OSResult<PutResult> {
+        async fn complete(&mut self) -> StorageResult<PutResult> {
             if self.fail_at == FailAt::Complete {
                 Err(rejected("complete"))
             } else {
@@ -1523,7 +1847,7 @@ mod tests {
             }
         }
 
-        async fn abort(&mut self) -> OSResult<()> {
+        async fn abort(&mut self) -> StorageResult<()> {
             Ok(())
         }
     }
@@ -1566,13 +1890,13 @@ mod tests {
     }
 
     #[async_trait]
-    impl ObjectStore for FailingUploadStore {
+    impl StorageBackend for FailingUploadStore {
         async fn put_opts(
             &self,
             _location: &Path,
             _bytes: PutPayload,
             _opts: PutOptions,
-        ) -> OSResult<PutResult> {
+        ) -> StorageResult<PutResult> {
             if self.fail_at == FailAt::SinglePut {
                 Err(rejected("single put"))
             } else {
@@ -1588,7 +1912,7 @@ mod tests {
             &self,
             _location: &Path,
             _opts: PutMultipartOptions,
-        ) -> OSResult<Box<dyn MultipartUpload>> {
+        ) -> StorageResult<Box<dyn MultipartUpload>> {
             if self.fail_at == FailAt::CreateMultipart {
                 Err(rejected("create multipart"))
             } else {
@@ -1601,18 +1925,30 @@ mod tests {
             }
         }
 
-        async fn get_opts(&self, _location: &Path, _options: GetOptions) -> OSResult<GetResult> {
+        async fn get_opts(
+            &self,
+            _location: &Path,
+            _options: GetOptions,
+        ) -> StorageResult<GetResult> {
+            unimplemented!()
+        }
+
+        async fn get_ranges(
+            &self,
+            _location: &Path,
+            _ranges: &[std::ops::Range<u64>],
+        ) -> StorageResult<Vec<Bytes>> {
             unimplemented!()
         }
 
         fn delete_stream(
             &self,
-            _locations: BoxStream<'static, OSResult<Path>>,
-        ) -> BoxStream<'static, OSResult<Path>> {
+            _locations: BoxStream<'static, StorageResult<Path>>,
+        ) -> BoxStream<'static, StorageResult<Path>> {
             unimplemented!()
         }
 
-        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        fn list(&self, _prefix: Option<&Path>) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
@@ -1620,15 +1956,28 @@ mod tests {
             &self,
             _prefix: Option<&Path>,
             _offset: &Path,
-        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        ) -> BoxStream<'static, StorageResult<ObjectMeta>> {
             unimplemented!()
         }
 
-        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> OSResult<ListResult> {
+        async fn list_with_delimiter(&self, _prefix: Option<&Path>) -> StorageResult<ListResult> {
             unimplemented!()
         }
 
-        async fn copy_opts(&self, _from: &Path, _to: &Path, _opts: CopyOptions) -> OSResult<()> {
+        async fn list_paginated(
+            &self,
+            _prefix: Option<&str>,
+            _options: crate::storage::PaginatedListOptions,
+        ) -> StorageResult<crate::storage::PaginatedListResult> {
+            unimplemented!()
+        }
+
+        async fn copy_opts(
+            &self,
+            _from: &Path,
+            _to: &Path,
+            _opts: CopyOptions,
+        ) -> StorageResult<()> {
             unimplemented!()
         }
 
@@ -1637,7 +1986,7 @@ mod tests {
             _from: &Path,
             _to: &Path,
             _opts: RenameOptions,
-        ) -> OSResult<()> {
+        ) -> StorageResult<()> {
             unimplemented!()
         }
     }
@@ -1655,8 +2004,7 @@ mod tests {
     /// error. The failure can surface either from a write or from shutdown
     /// depending on when the rejected request is reaped, so both are checked.
     async fn failing_upload(fail_at: FailAt, num_bytes: usize) -> io::Error {
-        let mut store = LanceObjectStore::memory();
-        store.inner = Arc::new(FailingUploadStore::new(fail_at));
+        let store = Storage::memory().with_test_backend(Arc::new(FailingUploadStore::new(fail_at)));
 
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1760,17 +2108,17 @@ mod tests {
         let source = std::error::Error::source(failure)
             .expect("upload failure should expose the object store error");
         assert!(
-            source.downcast_ref::<object_store::Error>().is_some(),
-            "source should still be the object store error, got: {source}"
+            source.downcast_ref::<StorageError>().is_some(),
+            "source should still be the storage error, got: {source}"
         );
     }
 
-    /// Adding context must not flatten the `io::ErrorKind` that `object_store`
-    /// maps an error to, since that kind is observable to callers.
+    /// Adding context must not flatten the `io::ErrorKind` that storage errors
+    /// map to, since that kind is observable to callers.
     #[test]
     fn test_upload_failure_preserves_error_kind() {
-        fn not_found() -> object_store::Error {
-            object_store::Error::NotFound {
+        fn not_found() -> StorageError {
+            StorageError::NotFound {
                 path: FAILING_UPLOAD_PATH.to_string(),
                 source: "not found".into(),
             }
@@ -1784,13 +2132,13 @@ mod tests {
         assert_eq!(wrapped.kind(), unwrapped.kind());
     }
 
-    /// `Writer::shutdown` is the public boundary most callers see. The object
-    /// store error has to remain reachable through it, not be flattened into a
+    /// `Writer::shutdown` is the public boundary most callers see. The storage
+    /// error has to remain reachable through it, not be flattened into a
     /// message.
     #[tokio::test]
-    async fn test_writer_shutdown_preserves_object_store_source() {
-        let mut store = LanceObjectStore::memory();
-        store.inner = Arc::new(FailingUploadStore::new(FailAt::SinglePut));
+    async fn test_writer_shutdown_preserves_storage_source() {
+        let store = Storage::memory()
+            .with_test_backend(Arc::new(FailingUploadStore::new(FailAt::SinglePut)));
         let mut writer = ObjectWriter::new(&store, &Path::from(FAILING_UPLOAD_PATH))
             .await
             .unwrap();
@@ -1798,15 +2146,15 @@ mod tests {
         let err = Writer::shutdown(&mut writer).await.unwrap_err();
 
         let mut current: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-        let mut found_object_store = false;
+        let mut found_storage = false;
         while let Some(source) = current {
-            if source.downcast_ref::<object_store::Error>().is_some() {
-                found_object_store = true;
+            if source.downcast_ref::<StorageError>().is_some() {
+                found_storage = true;
                 break;
             }
             current = source.source();
         }
-        assert!(found_object_store, "source chain was flattened: {err:?}");
+        assert!(found_storage, "source chain was flattened: {err:?}");
 
         assert!(
             err.to_string().contains(FAILING_UPLOAD_PATH),
@@ -1900,8 +2248,7 @@ mod tests {
     async fn test_flush_does_not_wait_for_in_flight_parts() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from("gated.lance"))
             .await
@@ -1941,8 +2288,7 @@ mod tests {
     async fn test_part_failure_after_flush_surfaces_at_shutdown() {
         let (store, gate) = FailingUploadStore::gated(FailAt::PutPart);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
 
         let mut writer = ObjectWriter::new(&lance_store, &Path::from(FAILING_UPLOAD_PATH))
             .await
@@ -1970,7 +2316,7 @@ mod tests {
 
     #[test]
     fn test_zero_upload_parallelism_rejected() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("zero-concurrency.lance");
         let error = ObjectWriter::with_upload_parallelism(&store, &path, 0)
             .err()
@@ -1993,7 +2339,7 @@ mod tests {
         #[case] tail: isize,
         #[values(Some(1), None)] upload_parallelism: Option<usize>,
     ) {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("round-trip.lance");
         let mut writer = match upload_parallelism {
             Some(upload_parallelism) => {
@@ -2013,7 +2359,7 @@ mod tests {
         .await
         .expect("valid concurrency must not stall writes or shutdown");
         assert_eq!(result.size, payload.len());
-        let persisted = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let persisted = store.read_one_all(&path).await.unwrap();
         assert_eq!(persisted.as_ref(), payload.as_slice());
     }
 
@@ -2023,7 +2369,7 @@ mod tests {
     #[case::multipart_exact_multiple(initial_upload_size())]
     #[tokio::test]
     async fn test_write_after_shutdown(#[case] size: usize) {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("closed.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
         let payload = vec![0x5a; size];
@@ -2044,7 +2390,7 @@ mod tests {
         let repeated = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(repeated.size, size);
         assert_eq!(repeated.e_tag, finalized.e_tag);
-        let persisted = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let persisted = store.read_one_all(&path).await.unwrap();
         assert_eq!(persisted.as_ref(), payload.as_slice());
     }
 
@@ -2052,8 +2398,7 @@ mod tests {
     async fn test_shutdown_waits_for_tail_at_concurrency_one() {
         let (store, gate) = FailingUploadStore::gated(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
         let mut writer =
             ObjectWriter::with_upload_parallelism(&lance_store, &Path::from("gated-tail.lance"), 1)
                 .unwrap();
@@ -2082,7 +2427,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_write() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
 
         let mut object_writer = ObjectWriter::new(&store, &Path::from("/foo"))
             .await
@@ -2122,12 +2467,11 @@ mod tests {
     async fn test_poll_write_progresses_after_uploads_drain() {
         let store = FailingUploadStore::new(FailAt::Nothing);
         let observations = store.observations.clone();
-        let mut lance_store = LanceObjectStore::memory();
-        lance_store.inner = Arc::new(store);
+        let lance_store = Storage::memory().with_test_backend(Arc::new(store));
         let path = Path::from("drained.lance");
         let mut writer = ObjectWriter::new(&lance_store, &path).await.unwrap();
         let upload = lance_store
-            .inner
+            .backend()
             .put_multipart_opts(&path, PutMultipartOptions::default())
             .await
             .unwrap();
@@ -2167,7 +2511,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_poll_write_empty_input() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("empty.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
         let waker = futures::task::noop_waker();
@@ -2179,7 +2523,7 @@ mod tests {
         assert_eq!(writer.cursor, 0);
 
         let upload = store
-            .inner
+            .backend()
             .put_multipart_opts(&path, PutMultipartOptions::default())
             .await
             .unwrap();
@@ -2202,7 +2546,7 @@ mod tests {
 
     #[tokio::test]
     async fn writer_rejects_unrepresentable_destination_before_accepting_bytes() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let mut writer = ObjectWriter::new(&store, &Path::from("too-large"))
             .await
             .unwrap();
@@ -2232,7 +2576,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_abort_write() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
 
         let mut object_writer = ObjectWriter::new(&store, &Path::from("/foo"))
             .await
@@ -2427,7 +2771,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_etag_matches_local_object_store_if_match() {
+    async fn get_etag_matches_local_storage_if_match() {
         let dir = tempfile::tempdir().unwrap();
         let file_path = dir.path().join("manifest.bin");
         std::fs::write(&file_path, b"hello lance").unwrap();
@@ -2436,20 +2780,22 @@ mod tests {
         let computed = get_etag(&metadata);
 
         let store = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
-        let path = Path::from("manifest.bin");
-        let meta = store.head(&path).await.unwrap();
-        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
-
-        let res = store
-            .get_opts(
-                &path,
-                object_store::GetOptions {
-                    if_match: Some(computed),
-                    ..Default::default()
-                },
-            )
+        let path = object_store::path::Path::from("manifest.bin");
+        let meta = object_store::ObjectStoreExt::head(&store, &path)
             .await
             .unwrap();
+        assert_eq!(meta.e_tag.as_deref(), Some(computed.as_str()));
+
+        let res = object_store::ObjectStore::get_opts(
+            &store,
+            &path,
+            object_store::GetOptions {
+                if_match: Some(computed),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(res.bytes().await.unwrap().as_ref(), b"hello lance");
     }
 
@@ -2552,7 +2898,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_object_writer_grows_initial_buffer_lazily() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("small-object.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
 
@@ -2572,13 +2918,13 @@ mod tests {
         let result = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(result.size, payload.len());
 
-        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let stored = store.read_one_all(&path).await.unwrap();
         assert_eq!(stored.as_ref(), payload.as_slice());
     }
 
     #[tokio::test]
     async fn test_object_writer_lazy_buffer_caps_at_initial_upload_size_for_multipart() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("multipart-lazy.lance");
         let mut writer = ObjectWriter::new(&store, &path).await.unwrap();
 
@@ -2603,7 +2949,7 @@ mod tests {
         let result = Writer::shutdown(&mut writer).await.unwrap();
         assert_eq!(result.size, expected_len);
 
-        let stored = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+        let stored = store.read_one_all(&path).await.unwrap();
         assert_eq!(stored.len(), expected_len);
         assert!(stored[..written].iter().all(|&b| b == 0x3c));
         assert!(stored[written..].iter().all(|&b| b == 0x7e));
@@ -2611,7 +2957,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_deferred_upload_respects_aggregate_memory_budget() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let pending = PendingSinglePutCollector::new();
         let bytes = vec![0xab_u8; 1024 * 1024];
 
@@ -2652,8 +2998,7 @@ mod tests {
 
         for i in 0..32 {
             let meta = store
-                .inner
-                .head(&Path::from(format!("data/{i}.lance")))
+                .stat(&Path::from(format!("data/{i}.lance")))
                 .await
                 .unwrap();
             assert_eq!(meta.size, bytes.len() as u64);
@@ -2662,7 +3007,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_deferred_upload_falls_back_to_awaited_put_when_budget_exhausted() {
-        let store = LanceObjectStore::memory();
+        let store = Storage::memory();
         let pending = PendingSinglePutCollector::with_budget(2048);
         let payload = vec![0xcd_u8; 1024];
 
@@ -2681,7 +3026,7 @@ mod tests {
         // Because the budget was exhausted, the write must have fallen back
         // to a synchronous awaited PUT instead of spawning a deferred task.
         assert!(pending.is_empty());
-        let meta = store.inner.head(&path).await.unwrap();
+        let meta = store.stat(&path).await.unwrap();
         assert_eq!(meta.size, payload.len() as u64);
 
         // Releasing the reservation restores deferred capacity for future writes.
@@ -2698,7 +3043,7 @@ mod tests {
 
         pending.wait_all().await.unwrap();
         assert_eq!(pending.reserved_bytes(), 0);
-        let meta = store.inner.head(&path2).await.unwrap();
+        let meta = store.stat(&path2).await.unwrap();
         assert_eq!(meta.size, payload.len() as u64);
     }
 
@@ -2732,5 +3077,130 @@ mod tests {
                 .to_string()
                 .contains("injected deferred upload failure")
         );
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn local_writer_in(dir: &std::path::Path, threaded: bool) -> (LocalWriter, std::path::PathBuf) {
+        let temp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        let final_path = dir.join("out.bin");
+        let path = Path::from_absolute_path(&final_path).unwrap();
+        let (file, temp_path) = temp.into_parts();
+        let writer = LocalWriter::new_with_thread(
+            tokio::fs::File::from_std(file),
+            path,
+            temp_path,
+            Arc::default(),
+            threaded,
+        );
+        (writer, final_path)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_local_writer_sink_roundtrip(#[values(false, true)] threaded: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), threaded);
+
+        // Mix tiny writes, writes around the coalescing capacity, and multi-chunk writes.
+        let sizes = [
+            0,
+            1,
+            7,
+            LOCAL_WRITER_BUFFER_CAPACITY - 1,
+            LOCAL_WRITER_BUFFER_CAPACITY,
+            LOCAL_WRITER_BUFFER_CAPACITY + 1,
+            5 * LOCAL_WRITER_BUFFER_CAPACITY + 3,
+            3,
+        ];
+        let mut expected = Vec::new();
+        for size in sizes {
+            let data = pattern(size);
+            writer.write_all(&data).await.unwrap();
+            expected.extend_from_slice(&data);
+            // `tell` counts every accepted byte, even if still queued for the thread.
+            assert_eq!(writer.tell().await.unwrap(), expected.len());
+        }
+        // Many small writes exercise coalescing.
+        for i in 0..2000usize {
+            let data = [(i % 251) as u8; 13];
+            writer.write_all(&data).await.unwrap();
+            expected.extend_from_slice(&data);
+        }
+        writer.flush().await.unwrap();
+        assert_eq!(writer.tell().await.unwrap(), expected.len());
+        Writer::shutdown(&mut writer).await.unwrap();
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), expected);
+        assert_eq!(writer.tell().await.unwrap(), expected.len());
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_thread_vectored_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), true);
+        let (a, b) = (pattern(10), pattern(20));
+        let mut expected = Vec::new();
+        for bufs in [[&a[..], &b[..]], [&[][..], &a[..]]] {
+            let slices = [io::IoSlice::new(bufs[0]), io::IoSlice::new(bufs[1])];
+            let n = writer.write_vectored(&slices).await.unwrap();
+            let mut joined = bufs[0].to_vec();
+            joined.extend_from_slice(bufs[1]);
+            expected.extend_from_slice(&joined[..n]);
+            assert_eq!(writer.tell().await.unwrap(), expected.len());
+        }
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_thread_propagates_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let (_file, temp_path) = temp.into_parts();
+        // A read-only handle makes every write(2) fail with EBADF.
+        let read_only = std::fs::File::open(&temp_path).unwrap();
+        let path = Path::from_absolute_path(dir.path().join("out.bin")).unwrap();
+        let mut writer = LocalWriter::new_with_thread(
+            tokio::fs::File::from_std(read_only),
+            path,
+            temp_path,
+            Arc::default(),
+            true,
+        );
+
+        // The failure happens on the writer thread, so it surfaces on a later call at the
+        // latest on shutdown. It must never be swallowed.
+        let data = pattern(2 * LOCAL_WRITER_BUFFER_CAPACITY);
+        let mut failed = false;
+        for _ in 0..64 {
+            if writer.write_all(&data).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        let shutdown = Writer::shutdown(&mut writer).await;
+        assert!(failed || shutdown.is_err());
+        assert!(!dir.path().join("out.bin").exists());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_local_writer_drop_before_persist_removes_temp_file(
+        #[values(false, true)] threaded: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), threaded);
+        writer
+            .write_all(&pattern(3 * LOCAL_WRITER_BUFFER_CAPACITY))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        assert!(!final_path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

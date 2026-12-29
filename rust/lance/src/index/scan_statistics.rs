@@ -20,7 +20,8 @@ use lance_index::scalar::{
     zonemap::ZONEMAP_INDEX_FILENAME,
 };
 use lance_index::{INDEX_FILE_NAME, Index, IndexType, metrics::NoOpMetricsCollector};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::overlay::staleness::{
     collect_overlay_stale_rows_for_segment, overlaid_fragments,
@@ -28,7 +29,6 @@ use lance_table::format::overlay::staleness::{
 use lance_table::format::{DataFile, Fragment, IndexMetadata};
 use lance_table::system_index::is_system_index;
 use lance_table_runtime::commit::load_all_indices_from_metadata;
-use object_store::path::Path;
 use prost::Message;
 use roaring::RoaringBitmap;
 use serde_json::Value;
@@ -77,8 +77,9 @@ pub struct IndexScanStatisticsOptions {
 }
 
 impl IndexScanStatisticsOptions {
-    /// Allow fragment-reuse resolution, legacy FTS, JSON and vector coverage
-    /// verification, and IVF model inspection.
+    /// Allow fragment-reuse resolution, FTS, legacy JSON, v0 ZoneMap,
+    /// BloomFilter, and legacy vector coverage verification, and IVF model
+    /// inspection.
     ///
     /// This may read index files and open a handle per eligible segment.
     /// The layout occupies space proportional to the sum of their partition counts.
@@ -273,7 +274,8 @@ impl Dataset {
     ///
     /// By default, only the pinned manifest may be read. Missing facts remain
     /// absent. This includes current coverage on fragment-reuse snapshots,
-    /// some legacy JSON indices, and legacy vector segments with overlapping
+    /// some legacy JSON indices, v0 ZoneMap and BloomFilter indices on
+    /// stable-row-ID tables, and legacy vector segments with overlapping
     /// declared coverage. Coverage for overlapping legacy vector segments
     /// that store stable row IDs also remains unavailable in detailed mode.
     /// [IndexScanStatisticsOptions::with_segment_stats] permits additional
@@ -725,6 +727,27 @@ async fn collect_manifest_statistics(
         {
             if options.include_segment_stats && reuse_coverage.is_none() {
                 dataset.verified_legacy_json_query_fragments(stored).await
+            } else {
+                None
+            }
+        } else if dataset.manifest().uses_stable_row_ids()
+            && stored.zone_coverage_requires_verification()
+            && participates_in_domain_agreement
+        {
+            if reuse_coverage.is_some() {
+                registered
+            } else if options.include_segment_stats {
+                let (verified, unverifiable, _) =
+                    Box::pin(dataset.verify_zone_coverage_in_listing(
+                        Arc::new(vec![(**stored).clone()]),
+                        None,
+                        None,
+                    ))
+                    .await?;
+                unverifiable
+                    .is_empty()
+                    .then(|| verified[0].effective_fragment_bitmap(dataset.fragment_bitmap()))
+                    .flatten()
             } else {
                 None
             }
@@ -1279,7 +1302,7 @@ async fn resolve_missing_sizes<'a>(
     files: &mut DataFiles<'a>,
     context: &str,
 ) -> Result<()> {
-    type Requests = HashMap<usize, (Arc<ObjectStore>, Vec<(usize, Path)>)>;
+    type Requests = HashMap<usize, (Arc<Storage>, Vec<(usize, Path)>)>;
     let mut groups = Requests::new();
     let mut keys = Vec::new();
     for (&key, (file, size)) in files.iter() {

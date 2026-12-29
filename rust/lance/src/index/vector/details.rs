@@ -523,6 +523,24 @@ pub fn vector_index_distance_scales<'a>(
     }
 }
 
+/// Whether `lower_bound` must not be applied to the scores of an index with
+/// these physical `index_types`.
+///
+/// An RQ score is an estimate, which can be below zero. No exact L2 or cosine
+/// distance is, so a lower bound of zero or less excludes no row by its exact
+/// distance and must not exclude one by its estimate.
+pub fn rq_ignores_lower_bound(
+    metric: DistanceType,
+    lower_bound: Option<f32>,
+    index_types: impl IntoIterator<Item = IndexType>,
+) -> bool {
+    lower_bound.is_some_and(|lower| lower <= 0.0)
+        && matches!(metric, DistanceType::L2 | DistanceType::Cosine)
+        && index_types
+            .into_iter()
+            .any(|ty| matches!(ty, IndexType::IvfRq | IndexType::IvfHnswRq))
+}
+
 /// Serialize VectorIndexDetails as a JSON string.
 pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
     let Some(details) = decode_vector_details(details)? else {
@@ -600,7 +618,7 @@ pub async fn infer_vector_index_details(
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
     let file_sizes = index.file_size_map();
     let reader: Arc<dyn Reader> = super::open_index_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &index_file,
         INDEX_FILE_NAME,
         &file_sizes,
@@ -659,7 +677,7 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
-    file_dir: &object_store::path::Path,
+    file_dir: &lance_io::storage::Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::pb::vector_index_details::*;
@@ -806,11 +824,11 @@ enum CompressionKind {
 
 async fn open_lance_file(
     dataset: &Dataset,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
 ) -> Result<lance_file::reader::FileReader> {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
@@ -1165,6 +1183,27 @@ mod tests {
         );
         assert_eq!(
             vector_index_distance_scales(metric, index_types.iter().copied(), [&metadata]),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::rq_zero(DistanceType::L2, Some(0.0), IndexType::IvfRq, true)]
+    #[case::rq_negative_zero(DistanceType::Cosine, Some(-0.0), IndexType::IvfRq, true)]
+    #[case::hnsw_rq_negative(DistanceType::Cosine, Some(-1.0), IndexType::IvfHnswRq, true)]
+    #[case::rq_unbounded(DistanceType::L2, None, IndexType::IvfRq, false)]
+    #[case::rq_positive(DistanceType::L2, Some(f32::MIN_POSITIVE), IndexType::IvfRq, false)]
+    #[case::rq_nan(DistanceType::L2, Some(f32::NAN), IndexType::IvfRq, false)]
+    #[case::rq_dot(DistanceType::Dot, Some(0.0), IndexType::IvfRq, false)]
+    #[case::pq(DistanceType::L2, Some(0.0), IndexType::IvfPq, false)]
+    fn test_rq_ignores_lower_bound(
+        #[case] metric: DistanceType,
+        #[case] lower_bound: Option<f32>,
+        #[case] index_type: IndexType,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            rq_ignores_lower_bound(metric, lower_bound, [index_type]),
             expected
         );
     }

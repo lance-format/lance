@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+use lance_arrow::BLOB_META_KEY;
 use lance_core::{Error, Result, datatypes::Field, error::LanceOptionExt};
 
 pub use crate::encodings::logical::primitive::PrimitivePageEncoding;
@@ -126,7 +127,14 @@ impl PrimitiveFieldEncoding {
         column_index: &mut ColumnIndexSequence,
         context: &FieldEncodingContext<'_>,
     ) -> Result<Option<Box<dyn FieldEncoder>>> {
-        if field.is_blob() {
+        let logical = &field.logical_type;
+        if field.is_blob()
+            || logical.is_list()
+            || logical.is_large_list()
+            || logical.is_map()
+            || logical.is_fixed_size_list_struct()
+            || (logical.is_struct() && !field.children.is_empty() && !field.is_packed_struct())
+        {
             return Ok(None);
         }
 
@@ -173,6 +181,28 @@ impl PrimitiveFieldEncoding {
     }
 }
 
+/// Whether `field` is stored in the original blob page layout.
+fn is_binary_blob(field: &Field) -> bool {
+    field.is_blob() && matches!(field.data_type(), DataType::Binary | DataType::LargeBinary)
+}
+
+/// Refuse a list or map with a binary blob at any depth. The original blob page
+/// layout has no place for repetition levels, so its lists could never be read back.
+fn reject_repeated_binary_blob(field: &Field) -> Result<()> {
+    fn holds_binary_blob(field: &Field) -> bool {
+        is_binary_blob(field) || field.children.iter().any(holds_binary_blob)
+    }
+    if holds_binary_blob(field) {
+        return Err(Error::not_supported(format!(
+            "Field '{}' holds blobs inside a list or map, and the legacy blob layout cannot keep \
+             track of which row each blob belongs to. Write the dataset with data file version 2.2 \
+             or later, which stores lists of blobs as Blob v2, or remove the '{}' metadata",
+            field.name, BLOB_META_KEY
+        )));
+    }
+    Ok(())
+}
+
 /// Create the original binary blob descriptor when `field` matches.
 pub fn try_create_binary_blob(
     primitive: &PrimitiveFieldEncoding,
@@ -180,7 +210,7 @@ pub fn try_create_binary_blob(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    if !field.is_blob() || !matches!(field.data_type(), DataType::Binary | DataType::LargeBinary) {
+    if !is_binary_blob(field) {
         return Ok(None);
     }
     let descriptor_column_index = column_index.next_column_index(field.id as u32);
@@ -213,12 +243,10 @@ pub fn try_create_list(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    if !matches!(
-        field.data_type(),
-        DataType::List(_) | DataType::LargeList(_)
-    ) {
+    if !field.logical_type.is_list() && !field.logical_type.is_large_list() {
         return Ok(None);
     }
+    reject_repeated_binary_blob(field)?;
     let child = field.children.first().expect_ok()?;
     let child_encoder = context
         .strategy
@@ -235,10 +263,7 @@ pub fn try_create_structural_fixed_size_list(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    if !matches!(
-        field.data_type(),
-        DataType::FixedSizeList(inner, _) if matches!(inner.data_type(), DataType::Struct(_))
-    ) {
+    if !field.logical_type.is_fixed_size_list_struct() {
         return Ok(None);
     }
     let child = field.children.first().expect_ok()?;
@@ -257,9 +282,13 @@ pub fn try_create_map(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
+    if !field.logical_type.is_map() {
+        return Ok(None);
+    }
     let DataType::Map(_, keys_sorted) = field.data_type() else {
         return Ok(None);
     };
+    reject_repeated_binary_blob(field)?;
     if keys_sorted {
         return Err(Error::not_supported_source(
             format!(
@@ -306,10 +335,11 @@ pub fn try_create_struct(
     column_index: &mut ColumnIndexSequence,
     context: &FieldEncodingContext<'_>,
 ) -> Result<Option<Box<dyn FieldEncoder>>> {
-    let DataType::Struct(fields) = field.data_type() else {
-        return Ok(None);
-    };
-    if field.is_blob() || field.is_packed_struct() || fields.is_empty() {
+    if !field.logical_type.is_struct()
+        || field.is_blob()
+        || field.is_packed_struct()
+        || field.children.is_empty()
+    {
         return Ok(None);
     }
     let children_encoders = field

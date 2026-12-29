@@ -12,6 +12,7 @@ pub(crate) mod index;
 mod lineage;
 mod migration;
 mod publish;
+mod read_snapshot;
 mod transaction;
 mod transactions;
 
@@ -35,7 +36,7 @@ pub use hooks::{CommitHooks, CommitLifecycleHook};
 #[doc(hidden)]
 pub use index::{load_all_indices, load_all_indices_from_metadata};
 #[doc(hidden)]
-pub use lineage::load_last_updated_at_lineage_for_rewrites;
+pub use lineage::{load_last_updated_at_lineage_for_rewrites, load_rewrite_row_lineage};
 #[doc(hidden)]
 pub use migration::{
     BadFragmentBitmapError, detect_overlapping_fragments, fix_schema, manifest_needs_migration,
@@ -46,6 +47,7 @@ pub use publish::{
     MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
     write_transaction_file,
 };
+pub use read_snapshot::ReadSnapshot;
 pub(crate) use transaction::ManifestPublication;
 #[doc(hidden)]
 pub use transaction::{
@@ -53,9 +55,9 @@ pub use transaction::{
     check_versions_since_read, commit_attempt_budget, commit_transaction,
     commit_transaction_with_stats,
 };
-#[doc(hidden)]
-pub(crate) use transactions::same_read_snapshot;
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
+#[doc(hidden)]
+pub(crate) use transactions::{read_rebase_parent_manifest, same_read_snapshot};
 
 #[cfg(feature = "dynamodb")]
 pub use lance_table::io::commit::dynamodb;

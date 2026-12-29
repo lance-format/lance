@@ -5,12 +5,14 @@
 //!
 //! DataFusion optimizer rules are synchronous, but whether an index can serve
 //! a join depends on metadata loaded asynchronously, so [`load_lookup_index`]
-//! loads it before optimization.
+//! loads it before optimization and [`IndexJoinRule`](super::index_join::IndexJoinRule)
+//! holds the result.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::new_empty_array;
+use lance_core::datatypes::format_field_path;
 use lance_index::IndexCriteria;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::ScalarIndex;
@@ -28,7 +30,12 @@ use crate::io::exec::column_width;
 /// one column.
 #[derive(Debug)]
 pub struct LookupIndex {
+    // Coverage and stale rows are valid only for the snapshot used during discovery.
+    dataset: Arc<Dataset>,
+    /// Literal top-level name used in Arrow batches and DataFusion joins.
     pub column: String,
+    /// Escaped field path used for schema and index resolution.
+    pub column_path: String,
     pub index_name: String,
     pub index: Arc<dyn ScalarIndex>,
     /// Number of index segments the lookups search.
@@ -44,17 +51,25 @@ pub struct LookupIndex {
     pub measured_key_bytes: Option<f64>,
 }
 
+impl LookupIndex {
+    /// The snapshot whose index segments and overlay metadata were loaded together.
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+}
+
 pub async fn load_lookup_index(
     dataset: &Arc<Dataset>,
     column: &str,
 ) -> Result<Option<LookupIndex>> {
-    let Some(field) = dataset.schema().field(column) else {
+    let column_path = format_field_path(&[column]);
+    let Some(field) = dataset.schema().field(&column_path) else {
         return Ok(None);
     };
     let Some(metadata) = dataset
         .load_scalar_index(
             IndexCriteria::default()
-                .for_column(column)
+                .for_column(&column_path)
                 .supports_exact_equality(),
         )
         .await?
@@ -70,12 +85,13 @@ pub async fn load_lookup_index(
     {
         return Ok(None);
     }
-    let segments = load_named_scalar_segments(dataset, column, &metadata.name).await?;
+    let segments = load_named_scalar_segments(dataset, &column_path, &metadata.name).await?;
     if segments.is_empty() {
         return Ok(None);
     }
     let index =
-        open_named_scalar_index(dataset, column, &metadata.name, &NoOpMetricsCollector).await?;
+        open_named_scalar_index(dataset, &column_path, &metadata.name, &NoOpMetricsCollector)
+            .await?;
     // Exact-equality indices do not all implement lookup, and the trait has no
     // capability flag. A failed probe only rules out this optimization.
     if let Err(err) = index.lookup(new_empty_array(&field.data_type()), &NoOpMetricsCollector) {
@@ -115,7 +131,9 @@ pub async fn load_lookup_index(
     .get(&key_field);
 
     Ok(Some(LookupIndex {
+        dataset: dataset.clone(),
         column: column.to_string(),
+        column_path,
         index_name: metadata.name,
         index,
         segments: segments.len(),

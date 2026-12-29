@@ -274,7 +274,7 @@ pub fn validate_global_buffers(buffers: &[BufferDescriptor]) -> Result<()> {
     Ok(())
 }
 
-fn field_column_shape(field: &Field) -> (bool, bool) {
+pub fn field_column_shape(field: &Field) -> (bool, bool) {
     if field.is_blob() || field.is_packed_struct() {
         return (true, false);
     }
@@ -291,12 +291,23 @@ pub fn physical_column_count(field: &Field) -> usize {
 }
 
 fn visit_physical_fields<'a>(fields: &'a [Field], visit: &mut impl FnMut(&'a Field)) {
+    visit_column_fields(fields, field_column_shape, visit);
+}
+
+/// Visit the fields that own a physical column, in column order. `shape` returns
+/// whether a field has its own column and whether its children have columns.
+fn visit_column_fields<'a>(
+    fields: &'a [Field],
+    shape: fn(&Field) -> (bool, bool),
+    visit: &mut impl FnMut(&'a Field),
+) {
     for field in fields {
-        let (_, recurse) = field_column_shape(field);
-        if recurse {
-            visit_physical_fields(&field.children, visit);
-        } else {
+        let (contributes, recurse) = shape(field);
+        if contributes {
             visit(field);
+        }
+        if recurse {
+            visit_column_fields(&field.children, shape, visit);
         }
     }
 }
@@ -320,6 +331,208 @@ fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
     stored
         .child(&child.name)
         .is_some_and(|source| source.data_type() == child.data_type())
+}
+
+/// Field metadata key that a projection built from column names puts on every
+/// field inside a packed struct: the child's name, its field id and its
+/// parent's field id in the schema the projection was built from, written as
+/// `<parent id>:<id>:<name>`. The marker travels with the child when a caller
+/// later renames, reorders or drops children or reassigns field ids, so the
+/// stored child does not depend on the output names or ids. It names the stored
+/// child rather than giving a position, because the schema the projection is
+/// built from may already be projected and then its positions are not the
+/// stored ones. The reader removes it before decoding; it never reaches the
+/// output schema.
+pub const PACKED_SOURCE_CHILD_KEY: &str = "lance-file:packed-source-child";
+
+/// Record, on every field inside a non-Blob packed struct of `fields`, the
+/// child it selects (see [`PACKED_SOURCE_CHILD_KEY`]).
+pub fn mark_packed_child_sources(fields: &mut [Field]) {
+    fn mark_children(field: &mut Field) {
+        let parent_id = field.id;
+        for child in &mut field.children {
+            child.metadata.insert(
+                PACKED_SOURCE_CHILD_KEY.to_string(),
+                format!("{parent_id}:{}:{}", child.id, child.name),
+            );
+            mark_children(child);
+        }
+    }
+    for field in fields {
+        if field.is_packed_struct() && !field.is_blob() {
+            mark_children(field);
+        } else {
+            mark_packed_child_sources(&mut field.children);
+        }
+    }
+}
+
+/// Remove [`PACKED_SOURCE_CHILD_KEY`] from `fields` and their children.
+/// Returns whether any field had it.
+fn strip_packed_child_sources(fields: &mut [Field]) -> bool {
+    let mut stripped = false;
+    for field in fields {
+        stripped |= field.metadata.remove(PACKED_SOURCE_CHILD_KEY).is_some();
+        stripped |= strip_packed_child_sources(&mut field.children);
+    }
+    stripped
+}
+
+/// Whether `child` carries a [`PACKED_SOURCE_CHILD_KEY`] marker.
+fn is_marked(child: &Field) -> bool {
+    child.metadata.contains_key(PACKED_SOURCE_CHILD_KEY)
+}
+
+/// The stored child named by the marker on `child` (see
+/// [`PACKED_SOURCE_CHILD_KEY`]): the child of `stored` with the recorded name,
+/// or the one with the recorded id if the recorded parent id is `stored`'s.
+/// `None` when neither identifies a stored child, or when the name and the id
+/// identify two different stored children, so the caller reports it instead of
+/// decoding by position. The marker alone cannot tell which of the two is
+/// meant: a schema whose child names were swapped before the projection was
+/// built and a projected schema whose ids were reassigned can record the same
+/// name and id for different stored children. That holds whatever the recorded
+/// parent id is: swapping the child names and giving the parent a new id
+/// records what reassigning ids that overlap the stored ones records, so a
+/// parent id other than `stored`'s does not make the name authoritative.
+fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
+    let mut parts = marker.splitn(3, ':');
+    let parent_id = parts.next()?.parse::<i32>().ok()?;
+    let id = parts.next()?.parse::<i32>().ok()?;
+    let name = parts.next()?;
+    let by_name = stored.child(name);
+    let by_id = (id >= 0)
+        .then(|| stored.children.iter().find(|source| source.id == id))
+        .flatten();
+    match (by_name, by_id) {
+        (Some(by_name), Some(by_id)) if !std::ptr::eq(by_name, by_id) => None,
+        (by_name, by_id) if parent_id >= 0 && parent_id == stored.id => by_name.or(by_id),
+        (by_name, _) => by_name,
+    }
+}
+
+/// Whether the children of `projected` and `stored` can be matched by field
+/// id: both structs have the same id, both sides' children carry ids and every
+/// projected child's id is one of the stored children's. A metadata-only rename
+/// keeps the ids, so after swapping the names of `s.a` and `s.b` the ids still
+/// say which child is which. When the projection comes from a schema with other
+/// ids (for example one whose ids were reassigned), the ids say nothing about
+/// the file and the names do. Reassigned ids can still overlap the stored ones
+/// (`s`, `a`, `b` renumbered from 0, 1, 2 to 1, 2, 3 gives `a` the stored id of
+/// `b`), so the struct's own id must match before its children's ids are used.
+fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
+    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
+    projected.id >= 0
+        && projected.id == stored.id
+        && has_ids(projected)
+        && has_ids(stored)
+        && projected
+            .children
+            .iter()
+            .all(|child| stored.children.iter().any(|source| source.id == child.id))
+}
+
+/// The stored child that `child` (a child of `projected`) reads: the one named
+/// by its marker (see [`marked_stored_child`]) when it has one, otherwise the
+/// one matched as in [`children_match_by_id`].
+fn stored_child<'a>(child: &Field, stored: &'a Field, by_id: bool) -> Option<&'a Field> {
+    if let Some(marker) = child.metadata.get(PACKED_SOURCE_CHILD_KEY) {
+        return marked_stored_child(marker, stored);
+    }
+    if by_id {
+        stored.children.iter().find(|source| source.id == child.id)
+    } else {
+        stored.child(&child.name)
+    }
+}
+
+/// Whether decoding `stored` by position would not give `projected`: it leaves
+/// out children that `stored` has, or asks for them in another order, at any
+/// depth. A child that carries a marker (see [`mark_packed_child_sources`])
+/// reads the stored child the marker names.
+/// Otherwise children are matched as in [`children_match_by_id`]; without ids,
+/// children that are all stored under their names are matched by name, and any
+/// others by position.
+fn needs_stored_children(projected: &Field, stored: &Field) -> bool {
+    if projected.children.len() != stored.children.len() {
+        return true;
+    }
+    let by_id = children_match_by_id(projected, stored);
+    let sources = projected
+        .children
+        .iter()
+        .map(|child| stored_child(child, stored, by_id))
+        .collect::<Option<Vec<_>>>();
+    let Some(sources) = sources else {
+        // A marker that names no stored child must be reported, not decoded
+        // by position. Unmatched names or ids without a marker keep the
+        // positional read.
+        return projected.children.iter().any(is_marked)
+            || projected
+                .children
+                .iter()
+                .zip(&stored.children)
+                .any(|(projected, stored)| needs_stored_children(projected, stored));
+    };
+    sources
+        .iter()
+        .zip(&stored.children)
+        .any(|(source, stored)| !std::ptr::eq(*source, stored))
+        || projected
+            .children
+            .iter()
+            .zip(sources)
+            .any(|(projected, source)| needs_stored_children(projected, source))
+}
+
+/// The children to decode for `projected` when it must read all of `stored`'s
+/// children: the stored children in their stored order, each under the name of
+/// the projected child that reads it, so the requested children are then
+/// selected by name from the decoded struct. Stored children that nothing
+/// projects get a name no projected child has. Returns `None` when a projected
+/// child is not stored with the same type.
+fn stored_children_for(projected: &Field, stored: &Field) -> Option<Vec<Field>> {
+    let by_id = children_match_by_id(projected, stored);
+    let mut sources = Vec::with_capacity(projected.children.len());
+    for child in &projected.children {
+        let source = stored_child(child, stored, by_id)?;
+        if source.logical_type != child.logical_type
+            || sources
+                .iter()
+                .any(|(_, s): &(&Field, &Field)| std::ptr::eq(*s, source))
+        {
+            return None;
+        }
+        sources.push((child, source));
+    }
+    let mut unread = 0;
+    stored
+        .children
+        .iter()
+        .map(
+            |source| match sources.iter().find(|(_, s)| std::ptr::eq(*s, source)) {
+                Some((child, _)) => {
+                    let mut decoded = source.clone();
+                    decoded.name.clone_from(&child.name);
+                    if !source.children.is_empty() {
+                        decoded.children = stored_children_for(child, source)?;
+                    }
+                    Some(decoded)
+                }
+                None => {
+                    let mut decoded = source.clone();
+                    loop {
+                        decoded.name = format!("__lance_unprojected_{unread}");
+                        unread += 1;
+                        if projected.child(&decoded.name).is_none() {
+                            break;
+                        }
+                    }
+                    Some(decoded)
+                }
+            },
+        )
+        .collect()
 }
 
 pub fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
@@ -431,18 +644,24 @@ fn validate_indexed_opaque_fields(
 }
 
 impl ReaderProjection {
-    /// A packed Blob descriptor occupies one physical column. Its decoder consumes
-    /// children in physical order, even when only a subset is requested by name.
+    /// A packed struct or packed Blob descriptor occupies one physical column. Its
+    /// decoder consumes children in physical order, even when only a subset is
+    /// requested by name. Blob descriptors are expanded only if `expand_blobs`.
+    /// `shape` describes how the file version maps fields to physical columns, and
+    /// `num_columns` is the number of physical columns the file stores.
     /// Return the requested schema for projection after decoding if expansion was needed.
-    pub(super) fn expand_blob_descriptors(
+    pub(super) fn expand_packed_fields(
         &mut self,
         file_schema: &Schema,
+        num_columns: usize,
+        shape: fn(&Field) -> (bool, bool),
+        expand_blobs: bool,
     ) -> Result<Option<Arc<arrow_schema::Schema>>> {
-        if !self
-            .schema
-            .fields_pre_order()
-            .any(is_partial_blob_descriptor)
-        {
+        let is_candidate = |field: &Field| {
+            (expand_blobs && is_partial_blob_descriptor(field))
+                || (field.is_packed_struct() && !field.is_blob())
+        };
+        if !self.schema.fields_pre_order().any(is_candidate) {
             return Ok(None);
         }
 
@@ -452,11 +671,26 @@ impl ReaderProjection {
             fields: &mut [Field],
             indices: &mut std::slice::Iter<'_, u32>,
             stored_fields: &[&Field],
-        ) -> Result<()> {
+            file_schema: &Schema,
+            layout_matches: bool,
+            shape: fn(&Field) -> (bool, bool),
+            expand_blobs: bool,
+        ) -> Result<bool> {
+            let mut expanded = false;
             for field in fields {
-                let (_, recurse) = field_column_shape(field);
-                if recurse {
-                    expand(&mut field.children, indices, stored_fields)?;
+                let (contributes, recurse) = shape(field);
+                if !contributes {
+                    if recurse {
+                        expanded |= expand(
+                            &mut field.children,
+                            indices,
+                            stored_fields,
+                            file_schema,
+                            layout_matches,
+                            shape,
+                            expand_blobs,
+                        )?;
+                    }
                     continue;
                 }
                 let index = indices.next().ok_or_else(|| {
@@ -465,7 +699,7 @@ impl ReaderProjection {
                         field.name
                     ))
                 })?;
-                if is_partial_blob_descriptor(field) {
+                if expand_blobs && is_partial_blob_descriptor(field) {
                     let stored = stored_fields
                         .get(*index as usize)
                         .filter(|f| f.is_blob_v2() && f.is_packed_struct())
@@ -484,20 +718,78 @@ impl ReaderProjection {
                         }
                     }
                     field.children.clone_from(&stored.children);
+                    expanded = true;
+                } else if field.is_packed_struct() && !field.is_blob() {
+                    let stored = if layout_matches {
+                        stored_fields.get(*index as usize).copied()
+                    } else {
+                        file_schema.field_by_id(field.id)
+                    }
+                    .filter(|f| f.is_packed_struct() && !f.is_blob());
+                    match stored {
+                        Some(stored) if needs_stored_children(field, stored) => {
+                            field.children = stored_children_for(field, stored).ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "Projected children of packed struct '{}' do not match the children stored in physical column {index} (a child is missing, has another type, or its name and field id refer to different stored children)",
+                                    field.name
+                                ))
+                            })?;
+                            expanded = true;
+                        }
+                        Some(_) => {}
+                        // Positions do not describe this file, so without the
+                        // stored field its children would decode by position.
+                        None if !layout_matches => {
+                            return Err(Error::invalid_input(format!(
+                                "Cannot find packed struct '{}' (field id {}) in the file schema to read its children",
+                                field.name, field.id
+                            )));
+                        }
+                        None => {}
+                    }
+                }
+                if recurse {
+                    expanded |= expand(
+                        &mut field.children,
+                        indices,
+                        stored_fields,
+                        file_schema,
+                        layout_matches,
+                        shape,
+                        expand_blobs,
+                    )?;
                 }
             }
-            Ok(())
+            Ok(expanded)
         }
 
-        let requested = Arc::new(arrow_schema::Schema::from(self.schema.as_ref()));
+        let mut requested_schema = self.schema.as_ref().clone();
+        let marked = strip_packed_child_sources(&mut requested_schema.fields);
+        let requested = Arc::new(arrow_schema::Schema::from(&requested_schema));
         let mut stored_fields = Vec::new();
-        visit_physical_fields(&file_schema.fields, &mut |field| stored_fields.push(field));
-        expand(
+        visit_column_fields(&file_schema.fields, shape, &mut |field| {
+            stored_fields.push(field);
+        });
+        // Files written by v11 can flag a struct as packed while storing its
+        // children in separate columns. The footer's flags then describe fewer
+        // columns than the file holds, and positions after that struct point at
+        // other fields, so resolve packed structs by field id instead.
+        let layout_matches = stored_fields.len() == num_columns;
+        let expanded = expand(
             &mut Arc::make_mut(&mut self.schema).fields,
             &mut self.column_indices.iter(),
             &stored_fields,
+            file_schema,
+            layout_matches,
+            shape,
+            expand_blobs,
         )?;
-        Ok(Some(requested))
+        if marked {
+            strip_packed_child_sources(&mut Arc::make_mut(&mut self.schema).fields);
+        }
+        // Without expansion the decoder's schema (now without markers) is the
+        // output schema, so no projection after decoding is needed.
+        Ok(expanded.then_some(requested))
     }
 }
 
@@ -568,7 +860,9 @@ pub fn projection_from_column_names(
     column_names: &[&str],
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> Result<ReaderProjection> {
-    let projected = schema.project(column_names)?;
+    let mut marked = schema.clone();
+    mark_packed_child_sources(&mut marked.fields);
+    let projected = marked.project(column_names)?;
     Ok(projection_from_field_ids(
         &projected,
         field_id_to_column_index,

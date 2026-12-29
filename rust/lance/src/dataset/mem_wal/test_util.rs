@@ -3,7 +3,7 @@
 
 //! Test-only object store that injects WAL and SSTable write failures and
 //! records the paths it serves (for
-//! asserting which opens actually resolved through a given `ObjectStoreParams`).
+//! asserting which opens actually resolved through a given `StorageParams`).
 
 use std::fmt::{Debug, Display, Formatter};
 use std::ops::Range;
@@ -13,17 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-    RenameOptions, Result as OSResult,
+use lance_io::storage::{
+    BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
+    MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use tokio::sync::{Notify, oneshot};
-
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
-};
 
 #[derive(Debug)]
 struct HeadBarrier {
@@ -130,7 +127,7 @@ impl FailControls {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
-            return Err(object_store::Error::Generic {
+            return Err(StorageError::Generic {
                 store: "failing-test-store",
                 source: "injected SSTable write failure".into(),
             });
@@ -234,27 +231,18 @@ impl FailControls {
     }
 }
 
-/// Wraps the inner store with [`FailingObjectStore`] at construction.
+/// Wraps the inner store with [`FailingStorage`] at construction.
 #[derive(Debug)]
 struct FailingWrapper {
     controls: Arc<FailControls>,
 }
 
-impl WrappingObjectStore for FailingWrapper {
-    fn wrap(&self, _prefix: &str, original: Arc<dyn OSObjectStore>) -> Arc<dyn OSObjectStore> {
-        Arc::new(FailingObjectStore {
+impl BackendWrapper for FailingWrapper {
+    fn wrap(&self, _prefix: &str, original: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+        Arc::new(FailingStorage {
             inner: original,
             controls: self.controls.clone(),
         })
-    }
-
-    // Injects behaviour into every request, so a listing must not go around it.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
     }
 }
 
@@ -267,34 +255,34 @@ struct HeldPut {
 
 /// Delegates everything to `inner`, failing WAL-entry PUTs per [`FailControls`].
 #[derive(Debug)]
-struct FailingObjectStore {
-    inner: Arc<dyn OSObjectStore>,
+struct FailingStorage {
+    inner: Arc<dyn StorageBackend>,
     controls: Arc<FailControls>,
 }
 
-impl FailingObjectStore {
+impl FailingStorage {
     /// WAL entries live under `.../wal/`; manifests (`.../manifest/`) are never
     /// failed so `ShardWriter::open`/`claim_epoch` still work.
     fn is_wal_entry(location: &Path) -> bool {
         location.as_ref().contains("/wal/")
     }
 
-    fn injected_error() -> object_store::Error {
-        object_store::Error::Generic {
+    fn injected_error() -> StorageError {
+        StorageError::Generic {
             store: "failing-test-store",
             source: "injected transient WAL put failure".to_string().into(),
         }
     }
 }
 
-impl Display for FailingObjectStore {
+impl Display for FailingStorage {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "FailingObjectStore({})", self.inner)
+        write!(f, "FailingStorage({})", self.inner)
     }
 }
 
 #[lance_derive::async_trait]
-impl OSObjectStore for FailingObjectStore {
+impl StorageBackend for FailingStorage {
     async fn put_opts(
         &self,
         location: &Path,
@@ -396,9 +384,7 @@ impl OSObjectStore for FailingObjectStore {
                 barriers
                     .iter()
                     .position(|barrier| match (&barrier.request, &options.range) {
-                        (HeldGet::RangeStart(start), Some(GetRange::Bounded(range))) => {
-                            *start == range.start
-                        }
+                        (HeldGet::RangeStart(start), Some(range)) => *start == range.start,
                         (HeldGet::FullObject(path), None) => path == location,
                         _ => false,
                     })
@@ -446,6 +432,14 @@ impl OSObjectStore for FailingObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.inner.copy_opts(from, to, opts).await
     }
@@ -455,31 +449,28 @@ impl OSObjectStore for FailingObjectStore {
     }
 }
 
-/// `ObjectStoreParams` carrying the observable store wrapper, plus the controls
+/// `StorageParams` carrying the observable store wrapper, plus the controls
 /// to drive and inspect it. Open a dataset with these and every store resolved
 /// *from these params* — the base and any derived URI they are threaded to —
 /// reports its traffic back through the controls.
-pub fn observable_store_params() -> (ObjectStoreParams, Arc<FailControls>) {
+pub fn observable_store_params() -> (StorageParams, Arc<FailControls>) {
     let controls = Arc::new(FailControls::default());
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(FailingWrapper {
+    let params = StorageParams {
+        backend_wrappers: vec![Arc::new(FailingWrapper {
             controls: controls.clone(),
-        })),
+        })],
         ..Default::default()
     };
     (params, controls)
 }
 
-/// Build an in-memory `ObjectStore` whose WAL-entry writes can be failed on
+/// Build an in-memory `Storage` whose WAL-entry writes can be failed on
 /// demand. Returns the store, its base path, and the shared controls.
-pub async fn failing_memory_store() -> (Arc<ObjectStore>, Path, Arc<FailControls>) {
+pub async fn failing_memory_store() -> (Arc<Storage>, Path, Arc<FailControls>) {
     let (params, controls) = observable_store_params();
-    let (store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        "memory:///",
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), "memory:///", &params)
+            .await
+            .unwrap();
     (store, base, controls)
 }

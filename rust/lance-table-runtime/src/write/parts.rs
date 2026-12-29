@@ -217,7 +217,7 @@ impl Table {
         let mut resolver = None;
         let mut preprocessor = if has_blob || blob_ids.is_some() {
             let data_dir = self.view().data_file_dir_for_base(target.base_id)?;
-            let object_store = self.object_store(target.base_id).await?;
+            let storage = self.storage(target.base_id).await?;
             resolver = blob_v2_external_base_resolver(
                 Some(self),
                 &WriteParams::default(),
@@ -226,7 +226,7 @@ impl Table {
             .await?;
             Some(
                 BlobPreprocessor::new(
-                    object_store.as_ref().clone(),
+                    storage.as_ref().clone(),
                     data_dir,
                     target.data_file_key().to_string(),
                     target.schema.as_ref(),
@@ -251,7 +251,7 @@ impl Table {
         let path = target
             .parts_dir(&self.view().data_file_dir_for_base(target.base_id)?)
             .join(file_name.as_str());
-        let store = self.object_store(target.base_id).await?;
+        let store = self.storage(target.base_id).await?;
         let mut writer = V2WriterAdapter::new(
             file_versions::create_writer(
                 target.version,
@@ -333,7 +333,7 @@ impl Table {
         let opened = DataFilePart::open_all(self, target, ordered_parts).await?;
         let data_dir = self.view().data_file_dir_for_base(target.base_id)?;
         let output_path = target.object_path(&data_dir);
-        let object_store = self.object_store(target.base_id).await?;
+        let storage = self.storage(target.base_id).await?;
         let mut concat_target = FileConcatTarget::new(target.version, target.schema.clone());
         if let Some(blob_target_id) = target.blob_target_id() {
             concat_target = concat_target.with_blob_target_id(blob_target_id);
@@ -342,9 +342,9 @@ impl Table {
             &concat_target,
             &opened,
             {
-                let object_store = object_store.clone();
+                let storage = storage.clone();
                 let output_path = output_path.clone();
-                move || async move { object_store.create(&output_path).await }
+                move || async move { storage.create(&output_path).await.map_err(Into::into) }
             },
             FileConcatOptions::default(),
         )

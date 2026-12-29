@@ -81,6 +81,7 @@ impl PartitionSearchMemory {
             }),
             read: Mutex::default(),
             resident: OnceLock::new(),
+            admitted: OnceLock::new(),
         }))
     }
 
@@ -107,6 +108,8 @@ pub struct PartitionReservation {
     /// Pin fully resident quantized inputs so eviction after a zero-byte
     /// admission cannot force a reload.
     resident: OnceLock<ResidentInputs>,
+    /// The segment search and partition that admitted this reservation.
+    admitted: OnceLock<(Arc<()>, usize)>,
 }
 
 /// Type-erased cache entries for the loader of the same index and partition.
@@ -127,6 +130,7 @@ impl PartitionReservation {
             pool: None,
             read: Mutex::default(),
             resident: OnceLock::new(),
+            admitted: OnceLock::new(),
         })
     }
 
@@ -181,6 +185,8 @@ enum PartitionLoad {
 #[derive(Clone)]
 pub struct SegmentSearchMemory {
     search: Arc<PartitionSearchMemory>,
+    /// Shared by the clones of one segment's search to identify its admissions.
+    segment: Arc<()>,
     partition_bytes: Option<Arc<[u64]>>,
     index: Option<(Arc<dyn VectorIndex>, PartitionLoad)>,
 }
@@ -218,6 +224,7 @@ impl SegmentSearchMemory {
         };
         Self {
             search,
+            segment: Arc::default(),
             partition_bytes,
             index: Some((index.clone(), load)),
         }
@@ -257,19 +264,34 @@ impl SegmentSearchMemory {
     pub(crate) async fn try_reserve(&self, partition: usize) -> Option<Arc<PartitionReservation>> {
         let (bytes, resident) = self.inputs(partition).await;
         let reservation = self.search.try_reserve(bytes)?;
-        if let Some(resident) = resident {
-            let _ = reservation.resident.set(resident);
-        }
-        Some(reservation)
+        Some(self.admit(reservation, partition, resident))
     }
 
     pub(crate) async fn reserve(&self, partition: usize) -> Arc<PartitionReservation> {
         let (bytes, resident) = self.inputs(partition).await;
         let reservation = self.search.reserve(bytes).await;
+        self.admit(reservation, partition, resident)
+    }
+
+    fn admit(
+        &self,
+        reservation: Arc<PartitionReservation>,
+        partition: usize,
+        resident: Option<ResidentInputs>,
+    ) -> Arc<PartitionReservation> {
         if let Some(resident) = resident {
             let _ = reservation.resident.set(resident);
         }
+        let _ = reservation.admitted.set((self.segment.clone(), partition));
         reservation
+    }
+
+    /// Whether this segment's search admitted `reservation` for `partition`.
+    pub(crate) fn admitted(&self, reservation: &PartitionReservation, partition: usize) -> bool {
+        reservation
+            .admitted
+            .get()
+            .is_some_and(|(segment, id)| Arc::ptr_eq(segment, &self.segment) && *id == partition)
     }
 }
 
@@ -278,6 +300,7 @@ impl SegmentSearchMemory {
     pub(crate) fn with_partition_bytes(search: Arc<PartitionSearchMemory>, bytes: &[u64]) -> Self {
         Self {
             search,
+            segment: Arc::default(),
             partition_bytes: Some(Arc::from(bytes)),
             index: None,
         }
@@ -466,6 +489,19 @@ mod tests {
         drop(preparing);
         assert_eq!(pool.reserved(), 0);
         assert!(search.try_reserve(Some(4)).is_some());
+    }
+
+    #[tokio::test]
+    async fn ivf_admission_identifies_its_segment_and_partition() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+        let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+        let segment = SegmentSearchMemory::with_partition_bytes(search.clone(), &[2, 4]);
+        let other = SegmentSearchMemory::with_partition_bytes(search, &[2, 4]);
+        let admitted = segment.try_reserve(0).await.unwrap();
+        assert!(segment.clone().admitted(&admitted, 0));
+        assert!(!segment.admitted(&admitted, 1));
+        assert!(!other.admitted(&admitted, 0));
+        assert!(!segment.admitted(&PartitionReservation::unpooled(), 0));
     }
 
     #[tokio::test]

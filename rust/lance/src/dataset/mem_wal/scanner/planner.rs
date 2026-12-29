@@ -37,7 +37,7 @@ use super::projection::{
 };
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// Sort `plan` by `ordering`, keeping the top `offset + limit` rows.
 ///
@@ -114,7 +114,7 @@ pub struct LsmScanPlanner {
     /// Session threaded into SSTable opens (shared caches).
     session: Option<Arc<Session>>,
     /// Store params for opening SSTables, reusing the base dataset's store.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
     /// Optional warmer fired on first open of an SSTable.
@@ -184,7 +184,7 @@ impl LsmScanPlanner {
     }
 
     /// Set the store params used to open SSTables.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(store_params);
         self
     }
@@ -259,8 +259,9 @@ impl LsmScanPlanner {
         // Cross-generation block-list keyed by source: a hit drops any row
         // whose PK lives in a newer generation, applied before the union.
         // `Box::pin` keeps the future off `clippy::large_futures`.
-        let block_lists = Box::pin(super::block_list::compute_source_block_lists(
+        let block_lists = Box::pin(super::block_list::source_block_lists(
             &sources,
+            &self.pk_columns,
             self.session.as_ref(),
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
@@ -672,6 +673,9 @@ impl LsmScanPlanner {
                 let cols =
                     build_scanner_projection(projection, &self.base_schema, &self.pk_columns);
 
+                // Before the projection, which may name no column at all.
+                scanner.with_row_address();
+
                 let mut generation = self.memtable_generation(schema, cols.clone());
                 let (stored_filter, above) = match &mut generation {
                     Some(generation) => generation.split_filter(filter),
@@ -686,7 +690,6 @@ impl LsmScanPlanner {
                         scanner.project(&cols.iter().map(|s| s.as_str()).collect::<Vec<_>>())?;
                     }
                 }
-                scanner.with_row_address();
 
                 // Filter after dedup: filtering the raw scan would bring back an
                 // older version of a key whose newest version fails the filter.

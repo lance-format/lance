@@ -17,7 +17,7 @@ async fn test_subset_scan_row_offset_reads_scanned_deletions() {
         .project_preserve_system_columns(&["i", ROW_OFFSET])
         .unwrap();
     let fragment = table.manifest().fragments[2].clone();
-    table.state.object_store.io_stats_incremental();
+    table.state.storage.io_stats_incremental();
 
     let stream = scan_fragments(
         &table.read_context(),

@@ -632,6 +632,35 @@ mod tests {
     }
 
     #[test]
+    fn test_padded_legacy_primary_key_marker_stays_inactive_on_metadata_update() {
+        let mut manifest = backed_manifest();
+        let field = manifest.schema.field_by_id_mut(0).unwrap();
+        field
+            .metadata
+            .insert(LANCE_UNENFORCED_PRIMARY_KEY.into(), " true ".into());
+        refresh_reserved_key_positions(field);
+        assert_eq!(field.unenforced_primary_key_position, None);
+
+        let next = apply(
+            &manifest,
+            vec![Action::ConfigUpdate(
+                ConfigUpdate::default().with_field_metadata(
+                    FieldRef::Committed(0),
+                    merge(&[("comment", Some("unrelated"))]),
+                ),
+            )],
+        )
+        .unwrap();
+
+        let field = next.schema.field_by_id(0).unwrap();
+        assert_eq!(field.unenforced_primary_key_position, None);
+        assert_eq!(
+            field.metadata.get(LANCE_UNENFORCED_PRIMARY_KEY),
+            Some(&" true ".to_string())
+        );
+    }
+
+    #[test]
     fn test_config_update_rejects_an_invalid_primary_key() {
         let error = apply(
             &backed_manifest(),

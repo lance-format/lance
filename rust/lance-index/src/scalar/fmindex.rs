@@ -31,6 +31,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion_execution::SendableRecordBatchStream;
+use futures::stream::FuturesOrdered;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
@@ -143,29 +144,25 @@ fn contains_query_support(pattern: &str) -> ContainsQuerySupport {
 const SA_SAMPLE_RATE: usize = 32;
 
 static LANCE_FMINDEX_NUM_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_NUM_WORKERS")
-        .unwrap_or_else(|_| get_global_num_compute_intensive_cpus().to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_NUM_WORKERS")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_NUM_WORKERS",
+        get_global_num_compute_intensive_cpus(),
+        0,
+    )
 });
 static LANCE_FMINDEX_PARTITION_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_ROWS")
-        .unwrap_or_else(|_| PARTITION_SIZE.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_ROWS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PARTITION_ROWS", PARTITION_SIZE, 0)
 });
 static LANCE_FMINDEX_PARTITION_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_BYTES")
-        .unwrap_or_else(|_| DEFAULT_PARTITION_SIZE_BYTES.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_BYTES")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_PARTITION_BYTES",
+        DEFAULT_PARTITION_SIZE_BYTES,
+        0,
+    )
 });
 static LANCE_FMINDEX_WRITE_QUEUE_SIZE: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_WRITE_QUEUE_SIZE")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_WRITE_QUEUE_SIZE")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_WRITE_QUEUE_SIZE", 1, 0)
     });
 static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| {
@@ -175,17 +172,15 @@ static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_BYTES: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
-            .unwrap_or_else(|_| DEFAULT_PREWARM_CHUNK_TARGET_BYTES.to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
+        lance_core::utils::parse::parse_env_int_or(
+            "LANCE_FMINDEX_PREWARM_CHUNK_BYTES",
+            DEFAULT_PREWARM_CHUNK_TARGET_BYTES,
+            0,
+        )
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY", 1, 0)
     });
 
 static GLOBAL_FM_BUDGET: LazyLock<Arc<FMWorkingSetBudget>> =
@@ -440,6 +435,40 @@ impl FMWorkingSetBudget {
         let chunk_bytes = fmindex_prewarm_chunk_rows() * BLOCK_BYTES;
         Self::metadata_and_doc_map_bytes(file_size_bytes, 0)
             .saturating_add(chunk_bytes.saturating_mul(2))
+    }
+
+    /// Conservative reservation for partition rewrite maintenance paths (`merge_segments`
+    /// and `remap_with`).
+    ///
+    /// Covers two non-overlapping phases (because `remap_partition` drops the translator
+    /// map and original address buffer before calling `write_partition_addresses`):
+    /// - Translation phase (when `with_translator` is true): 2x reader schema metadata +
+    ///   stored & translated `u64` arrays (<= 0.5x) + worst-case `Batch` `RowAddrTranslatorRef`
+    ///   deduped vectors & `HashMap` (~2x) = 4.5x `file_size_bytes` + metadata overhead.
+    /// - Write phase (`write_partition_addresses`): 2x reader schema metadata + `addresses`
+    ///   (<= 0.25x) + hex-encoded `row_ids` (<= 0.5x) + cloned output metadata (<= 1.0x)
+    ///   + 64-row streaming read/write buffers (4 MiB) <= 4x `file_size_bytes` + 4 MiB.
+    fn rewrite_reservation_bytes(file_size_bytes: u64, with_translator: bool) -> usize {
+        const REWRITE_STREAM_BUFFER_BYTES: usize = 64 * BLOCK_BYTES * 2; // 4 MiB
+        let base = FM_READER_METADATA_OVERHEAD_BYTES.saturating_add(REWRITE_STREAM_BUFFER_BYTES);
+        if file_size_bytes == 0 {
+            return base;
+        }
+        let file_bytes = file_size_bytes as usize;
+        let write_phase = file_bytes
+            .saturating_mul(4)
+            .saturating_add(REWRITE_STREAM_BUFFER_BYTES)
+            .max(base);
+        if with_translator {
+            let translate_phase = file_bytes
+                .saturating_mul(4)
+                .saturating_add(file_bytes / 2)
+                .saturating_add(FM_READER_METADATA_OVERHEAD_BYTES)
+                .max(base);
+            write_phase.max(translate_phase)
+        } else {
+            write_phase
+        }
     }
 }
 
@@ -700,34 +729,26 @@ impl Ord for HuffNode {
     }
 }
 
-impl HuffmanWaveletTree {
-    fn build(data: &[u8]) -> Self {
-        let n = data.len();
-        if n == 0 {
-            return Self {
-                nodes: Vec::new(),
-                codes: std::array::from_fn(|_| HuffmanCode::default()),
-                children: Vec::new(),
-                len: 0,
-            };
+impl HuffNode {
+    fn depth(&self) -> u32 {
+        match self {
+            Self::Leaf(_) => 0,
+            Self::Internal { left, right } => 1 + left.depth().max(right.depth()),
         }
+    }
 
-        let mut freq = [0u64; 256];
-        for &b in data {
-            freq[b as usize] += 1;
-        }
-
-        let mut heap: BinaryHeap<(Reverse<u64>, Reverse<usize>, Box<HuffNode>)> = BinaryHeap::new();
+    fn build(freq: &[u64; 256]) -> Box<Self> {
+        let mut heap: BinaryHeap<(Reverse<u64>, Reverse<usize>, Box<Self>)> = BinaryHeap::new();
         let mut tie = 0;
         for (v, &f) in freq.iter().enumerate() {
             if f > 0 {
-                heap.push((Reverse(f), Reverse(tie), Box::new(HuffNode::Leaf(v as u8))));
+                heap.push((Reverse(f), Reverse(tie), Box::new(Self::Leaf(v as u8))));
                 tie += 1;
             }
         }
         if heap.len() == 1 {
             let (f, _, node) = heap.pop().unwrap();
-            heap.push((Reverse(0), Reverse(tie), Box::new(HuffNode::Leaf(255))));
+            heap.push((Reverse(0), Reverse(tie), Box::new(Self::Leaf(255))));
             tie += 1;
             heap.push((f, Reverse(tie), node));
             tie += 1;
@@ -738,11 +759,26 @@ impl HuffmanWaveletTree {
             heap.push((
                 Reverse(f1 + f2),
                 Reverse(tie),
-                Box::new(HuffNode::Internal { left: l, right: r }),
+                Box::new(Self::Internal { left: l, right: r }),
             ));
             tie += 1;
         }
-        let root = heap.pop().unwrap().2;
+        heap.pop().unwrap().2
+    }
+}
+
+impl HuffmanWaveletTree {
+    fn build_codes(
+        mut freq: [u64; 256],
+    ) -> ([HuffmanCode; 256], Vec<(WaveletChild, WaveletChild)>) {
+        let mut root = HuffNode::build(&freq);
+        // Both partition metadata and cached headers store each code in a u32.
+        // Rounding up preserves every symbol and converges to equal weights,
+        // which need at most eight bits for the byte alphabet.
+        while root.depth() > u32::BITS {
+            freq = freq.map(|weight| weight.div_ceil(2));
+            root = HuffNode::build(&freq);
+        }
 
         let mut codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
         let mut node_count = 0;
@@ -789,6 +825,26 @@ impl HuffmanWaveletTree {
             &mut children_map,
         );
 
+        (codes, children_map)
+    }
+
+    fn build(data: &[u8]) -> Self {
+        let n = data.len();
+        if n == 0 {
+            return Self {
+                nodes: Vec::new(),
+                codes: std::array::from_fn(|_| HuffmanCode::default()),
+                children: Vec::new(),
+                len: 0,
+            };
+        }
+
+        let mut freq = [0u64; 256];
+        for &b in data {
+            freq[b as usize] += 1;
+        }
+        let (codes, children_map) = Self::build_codes(freq);
+        let node_count = children_map.len();
         let mut node_sizes = vec![0usize; node_count];
         for &b in data {
             for &nid in &codes[b as usize].node_path {
@@ -1122,10 +1178,7 @@ impl FMPartitionHeader {
                 c_table.len()
             )));
         }
-        let huffman_codes = FMIndex::deserialize_huffman_codes(&hex_decode(
-            md.get("huffman_codes")
-                .ok_or_else(|| Error::invalid_input("missing huffman_codes"))?,
-        )?);
+        let huffman_codes = FMIndex::huffman_codes_from_metadata(md)?;
         let children = FMIndex::deserialize_tree_topology(&hex_decode(
             md.get("tree_topology")
                 .ok_or_else(|| Error::invalid_input("missing tree_topology"))?,
@@ -1230,22 +1283,7 @@ impl CacheCodecImpl for FMPartitionHeader {
             c_table.push(read_u64_le(&mut cur)? as usize);
         }
 
-        let mut huffman_codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
-        for code in &mut huffman_codes {
-            let bits = read_u32_le(&mut cur)?;
-            let length = read_u8_le(&mut cur)?;
-            let plen_bytes = read_bytes_slice(&mut cur, 2)?;
-            let plen = u16::from_le_bytes(plen_bytes.try_into().unwrap()) as usize;
-            let mut node_path = Vec::with_capacity(plen);
-            for _ in 0..plen {
-                node_path.push(read_u32_le(&mut cur)? as usize);
-            }
-            *code = HuffmanCode {
-                bits,
-                length,
-                node_path,
-            };
-        }
+        let huffman_codes = FMIndex::deserialize_huffman_codes(&mut cur)?;
 
         let child_count = read_u32_le(&mut cur)? as usize;
         let mut children = Vec::with_capacity(child_count);
@@ -1917,20 +1955,29 @@ impl FMIndex {
         buf
     }
 
-    fn deserialize_huffman_codes(data: &[u8]) -> [HuffmanCode; 256] {
-        let mut codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
-        let mut cur = 0;
-        for code in &mut codes {
-            let bits = u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap());
-            cur += 4;
-            let length = data[cur];
-            cur += 1;
-            let plen = u16::from_le_bytes(data[cur..cur + 2].try_into().unwrap()) as usize;
-            cur += 2;
+    fn huffman_codes_from_metadata(md: &HashMap<String, String>) -> Result<[HuffmanCode; 256]> {
+        let bytes = hex_decode(
+            md.get("huffman_codes")
+                .ok_or_else(|| Error::invalid_input("missing huffman_codes"))?,
+        )?;
+        Self::deserialize_huffman_codes(&mut bytes.as_slice())
+    }
+
+    fn deserialize_huffman_codes(cur: &mut &[u8]) -> Result<[HuffmanCode; 256]> {
+        let mut huffman_codes: [HuffmanCode; 256] = std::array::from_fn(|_| HuffmanCode::default());
+        for code in &mut huffman_codes {
+            let bits = read_u32_le(cur)?;
+            let length = read_u8_le(cur)?;
+            let plen_bytes = read_bytes_slice(cur, 2)?;
+            let plen = u16::from_le_bytes(plen_bytes.try_into().unwrap()) as usize;
+            if u32::from(length) > u32::BITS || plen != usize::from(length) {
+                return Err(Error::invalid_input(format!(
+                    "invalid FMIndex Huffman code length {length} with path length {plen}, expected matching lengths up to 32 bits. Rebuild the index"
+                )));
+            }
             let mut node_path = Vec::with_capacity(plen);
             for _ in 0..plen {
-                node_path.push(u32::from_le_bytes(data[cur..cur + 4].try_into().unwrap()) as usize);
-                cur += 4;
+                node_path.push(read_u32_le(cur)? as usize);
             }
             *code = HuffmanCode {
                 bits,
@@ -1938,7 +1985,7 @@ impl FMIndex {
                 node_path,
             };
         }
-        codes
+        Ok(huffman_codes)
     }
 
     fn serialize_tree_topology(&self) -> Vec<u8> {
@@ -3310,23 +3357,17 @@ impl FMIndexScalarIndex {
             .metadata
             .get("row_ids")
             .ok_or_else(|| Error::invalid_input("FMIndex partition is missing row_ids"))?;
-        let bytes = hex_decode(encoded)?;
-        let (addresses, remainder) = bytes.as_chunks::<8>();
-        if !remainder.is_empty() {
-            return Err(Error::invalid_input(
-                "FMIndex partition contains a truncated row address",
-            ));
-        }
-        Ok(addresses
+        let bytes = decode_hex_u64_box(
+            encoded,
+            "FMIndex partition contains a truncated row address",
+        )?;
+        Ok(bytes
             .iter()
-            .map(|bytes| {
-                let address = u64::from_le_bytes(*bytes);
-                match &self.fri {
-                    Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
-                        .remap_row_id(address)
-                        .unwrap_or(RowAddress::TOMBSTONE_ROW),
-                    _ => address,
-                }
+            .map(|&address| match &self.fri {
+                Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
+                    .remap_row_id(address)
+                    .unwrap_or(RowAddress::TOMBSTONE_ROW),
+                _ => address,
             })
             .collect())
     }
@@ -3387,6 +3428,7 @@ impl FMIndexScalarIndex {
         filters: &[Option<OldIndexDataFilter>],
         progress: &dyn IndexBuildProgress,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FM index segment merge")?;
         if indices.len() != filters.len() {
             return Err(Error::invalid_input(format!(
                 "FMIndex merge requires one filter per index: indices={}, filters={}",
@@ -3408,47 +3450,148 @@ impl FMIndexScalarIndex {
             .stage_start(stage, Some(total), "partitions")
             .await?;
         let mut completed = 0;
-        for (index, filter) in indices.iter().zip(filters) {
-            for partition in index.partitions.iter() {
-                let reader = index.store.open_index_file(&partition.path).await?;
-                let row_addrs = index.row_addresses(reader.as_ref())?;
-                let row_addrs = if let Some(filter) = filter {
-                    let addresses = arrow_array::UInt64Array::from(row_addrs);
-                    let keep = filter.filter_row_ids(&addresses);
-                    addresses
-                        .values()
-                        .iter()
-                        .zip(keep.values().iter())
-                        .map(|(&addr, keep)| {
-                            if keep {
-                                addr
-                            } else {
-                                RowAddress::TOMBSTONE_ROW
-                            }
-                        })
-                        .collect()
-                } else {
-                    row_addrs
-                };
-                if row_addrs
-                    .iter()
-                    .any(|&address| address != RowAddress::TOMBSTONE_ROW)
-                {
-                    let dest_path = fmindex_partition_path(files.len() as u64);
-                    files.push(
-                        index
-                            .write_partition_addresses(
-                                &partition.path,
-                                &dest_path,
-                                reader,
-                                &row_addrs,
-                                dest,
-                            )
-                            .await?,
-                    );
+        let min_io_parallelism = indices
+            .iter()
+            .map(|index| index.io_parallelism)
+            .min()
+            .unwrap_or(1)
+            .min(dest.io_parallelism())
+            .max(1);
+        let concurrency = (min_io_parallelism / 2).max(1).min((total as usize).max(1));
+        let read_conc = concurrency;
+        let write_conc = concurrency;
+        let mut next_part_id = files.len() as u64;
+        let mut idx_pos = 0usize;
+        let mut part_pos = 0usize;
+        let mut readers = FuturesOrdered::new();
+        let mut writers = FuturesOrdered::new();
+
+        loop {
+            if writers.len() >= write_conc || (readers.is_empty() && !writers.is_empty()) {
+                if let Some(write_res) = writers.next().await {
+                    if let Some(file) = write_res? {
+                        files.push(file);
+                    }
+                    completed += 1;
+                    progress.stage_progress(stage, completed).await?;
                 }
-                completed += 1;
-                progress.stage_progress(stage, completed).await?;
+                continue;
+            }
+
+            while readers.len() < read_conc {
+                let next_item = loop {
+                    if idx_pos >= indices.len() {
+                        break None;
+                    }
+                    let index = indices[idx_pos];
+                    if part_pos < index.partitions.len() {
+                        let partition = &index.partitions[part_pos];
+                        let filter = filters[idx_pos].as_ref();
+                        part_pos += 1;
+                        break Some((index, filter, partition));
+                    }
+                    idx_pos += 1;
+                    part_pos = 0;
+                };
+                let Some((index, filter, partition)) = next_item else {
+                    break;
+                };
+                readers.push_back(async move {
+                    let permit = index
+                        .budget
+                        .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
+                            partition.size_bytes,
+                            false,
+                        ))
+                        .await?;
+                    let reader = index.store.open_index_file(&partition.path).await?;
+                    let row_addrs = index.row_addresses(reader.as_ref())?;
+                    let row_addrs = if let Some(filter) = filter {
+                        let addresses = arrow_array::UInt64Array::from(row_addrs);
+                        let keep = filter.filter_row_ids(&addresses);
+                        addresses
+                            .values()
+                            .iter()
+                            .zip(keep.values().iter())
+                            .map(|(&addr, keep)| {
+                                if keep {
+                                    addr
+                                } else {
+                                    RowAddress::TOMBSTONE_ROW
+                                }
+                            })
+                            .collect()
+                    } else {
+                        row_addrs
+                    };
+                    Ok::<_, Error>((permit, index, partition.path.as_str(), reader, row_addrs))
+                });
+            }
+
+            if readers.is_empty() && writers.is_empty() {
+                break;
+            }
+
+            let reader_res = if writers.is_empty() {
+                readers.next().await
+            } else {
+                tokio::select! {
+                    Some(write_res) = writers.next() => {
+                        if let Some(file) = write_res? {
+                            files.push(file);
+                        }
+                        completed += 1;
+                        progress.stage_progress(stage, completed).await?;
+                        continue;
+                    }
+                    res = readers.next() => res,
+                }
+            };
+
+            if let Some(res) = reader_res {
+                match res {
+                    Ok((permit, index, source_path, reader, row_addrs)) => {
+                        let write_job = if row_addrs
+                            .iter()
+                            .any(|&address| address != RowAddress::TOMBSTONE_ROW)
+                        {
+                            let dest_path = fmindex_partition_path(next_part_id);
+                            next_part_id += 1;
+                            Some((permit, index, source_path, dest_path, reader, row_addrs))
+                        } else {
+                            drop(reader);
+                            drop(permit);
+                            None
+                        };
+                        writers.push_back(async move {
+                            let Some((_permit, index, source_path, dest_path, reader, row_addrs)) =
+                                write_job
+                            else {
+                                return Ok::<Option<IndexFile>, Error>(None);
+                            };
+                            index
+                                .write_partition_addresses(
+                                    source_path,
+                                    &dest_path,
+                                    reader,
+                                    &row_addrs,
+                                    dest,
+                                )
+                                .await
+                                .map(Some)
+                        });
+                    }
+                    Err(read_err) => {
+                        while let Some(write_res) = writers.next().await {
+                            if let Some(file) = write_res? {
+                                files.push(file);
+                            }
+                            completed += 1;
+                            progress.stage_progress(stage, completed).await?;
+                        }
+                        return Err(read_err);
+                    }
+                }
             }
         }
         if files.is_empty() {
@@ -3462,50 +3605,74 @@ impl FMIndexScalarIndex {
         })
     }
 
+    async fn remap_partition(
+        &self,
+        partition: &FMIndexPartitionMeta,
+        translator: RowAddrTranslatorRef<'_>,
+        dest: &dyn IndexStore,
+    ) -> Result<Option<IndexFile>> {
+        let _permit = self
+            .budget
+            .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
+                partition.size_bytes,
+                true,
+            ))
+            .await?;
+        let tombstone = RowAddress::TOMBSTONE_ROW;
+        let reader = self.store.open_index_file(&partition.path).await?;
+        let stored = self.row_addresses(reader.as_ref())?;
+        let mapping = translator
+            .resolve(
+                stored
+                    .iter()
+                    .copied()
+                    .filter(|&address| address != tombstone),
+            )
+            .await?;
+        let addresses = stored
+            .iter()
+            .map(|&address| {
+                if address == tombstone {
+                    tombstone
+                } else {
+                    mapping
+                        .get(address)
+                        .unwrap_or(Some(address))
+                        .unwrap_or(tombstone)
+                }
+            })
+            .collect::<Vec<_>>();
+        // Release the per-partition translator map and original row-address buffer
+        // before cloning metadata and buffering writes so translation and write peaks
+        // do not overlap.
+        drop(mapping);
+        drop(stored);
+        if addresses.iter().all(|&address| address == tombstone) {
+            return Ok(None);
+        }
+        self.write_partition_addresses(&partition.path, &partition.path, reader, &addresses, dest)
+            .await
+            .map(Some)
+    }
+
     async fn remap_with(
         &self,
         translator: RowAddrTranslatorRef<'_>,
         dest: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
-        let tombstone = RowAddress::TOMBSTONE_ROW;
+        crate::resources::admission::check_unscoped_index_build("FMIndex remap")?;
+        let io_parallelism = self.io_parallelism.min(dest.io_parallelism()).max(1);
+        let concurrency = (io_parallelism / 2)
+            .max(1)
+            .min(self.partitions.len().max(1));
         let mut files = Vec::with_capacity(self.partitions.len());
-        for partition in self.partitions.iter() {
-            let reader = self.store.open_index_file(&partition.path).await?;
-            let stored = self.row_addresses(reader.as_ref())?;
-            let mapping = translator
-                .resolve(
-                    stored
-                        .iter()
-                        .copied()
-                        .filter(|&address| address != tombstone),
-                )
-                .await?;
-            let addresses = stored
-                .iter()
-                .map(|&address| {
-                    if address == tombstone {
-                        tombstone
-                    } else {
-                        mapping
-                            .get(address)
-                            .unwrap_or(Some(address))
-                            .unwrap_or(tombstone)
-                    }
-                })
-                .collect::<Vec<_>>();
-            if addresses.iter().all(|&address| address == tombstone) {
-                continue;
+        let mut stream = futures::stream::iter(0..self.partitions.len())
+            .map(|i| self.remap_partition(&self.partitions[i], translator, dest))
+            .buffered(concurrency);
+        while let Some(res) = stream.next().await {
+            if let Some(file) = res? {
+                files.push(file);
             }
-            files.push(
-                self.write_partition_addresses(
-                    &partition.path,
-                    &partition.path,
-                    reader,
-                    &addresses,
-                    dest,
-                )
-                .await?,
-            );
         }
         if files.is_empty() {
             files.push(write_empty_fmindex_partition(dest).await?);
@@ -3515,6 +3682,27 @@ impl FMIndexScalarIndex {
             index_version: FMINDEX_INDEX_VERSION,
             files,
         })
+    }
+
+    async fn load_partition_frags(
+        &self,
+        partition: &FMIndexPartitionMeta,
+    ) -> Result<RoaringBitmap> {
+        let _permit = self
+            .budget
+            .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
+                partition.size_bytes,
+                0,
+            ))
+            .await?;
+        let reader = self.store.open_index_file(&partition.path).await?;
+        let mut part_frags = RoaringBitmap::new();
+        for address in self.row_addresses(reader.as_ref())? {
+            if address != RowAddress::TOMBSTONE_ROW {
+                part_frags.insert(RowAddress::from(address).fragment_id());
+            }
+        }
+        Ok(part_frags)
     }
 
     fn partition_parallelism(&self) -> usize {
@@ -4045,14 +4233,13 @@ impl Index for FMIndexScalarIndex {
         IndexType::Fm
     }
     async fn calculate_included_frags(&self) -> Result<RoaringBitmap> {
+        let concurrency = self.partition_parallelism();
         let mut frags = RoaringBitmap::new();
-        for partition in self.partitions.iter() {
-            let reader = self.store.open_index_file(&partition.path).await?;
-            for address in self.row_addresses(reader.as_ref())? {
-                if address != RowAddress::TOMBSTONE_ROW {
-                    frags.insert(RowAddress::from(address).fragment_id());
-                }
-            }
+        let mut stream = futures::stream::iter(0..self.partitions.len())
+            .map(|i| self.load_partition_frags(&self.partitions[i]))
+            .buffered(concurrency);
+        while let Some(part_frags) = stream.next().await {
+            frags |= part_frags?;
         }
         Ok(frags)
     }
@@ -4108,6 +4295,7 @@ impl ScalarIndex for FMIndexScalarIndex {
         dest: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FM index update")?;
         Self::merge_segments(
             &[self],
             Some(new_data),
@@ -4426,11 +4614,11 @@ async fn fmindex_partition_matches(
     expected_fingerprint: &str,
 ) -> Result<bool> {
     let reader = store.open_index_file(&file.path).await?;
-    Ok(reader
-        .schema()
-        .metadata
+    let metadata = &reader.schema().metadata;
+    Ok(metadata
         .get(FMINDEX_PARTITION_FINGERPRINT_KEY)
-        .is_some_and(|fingerprint| fingerprint == expected_fingerprint))
+        .is_some_and(|fingerprint| fingerprint == expected_fingerprint)
+        && FMIndex::huffman_codes_from_metadata(metadata).is_ok())
 }
 
 fn sanitize_text_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -4738,6 +4926,7 @@ impl BasicTrainer for FMIndexPlugin {
         _fids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("fmindex trainer")?;
         let files = write_partitioned_fmindex_stream(data, store, progress.as_ref()).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pb::FmIndexDetails {}).unwrap(),
@@ -4890,8 +5079,8 @@ mod tests {
     use futures::stream;
     use lance_core::utils::tokio::with_compute_concurrency;
     use lance_core::{ROW_ADDR, cache::LanceCache};
-    use lance_io::object_store::ObjectStore;
-    use object_store::path::Path;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use std::{num::NonZeroUsize, sync::Arc};
 
     use crate::scalar::lance_format::LanceIndexStore;
@@ -5042,6 +5231,66 @@ mod tests {
     }
 
     #[test]
+    fn test_fm_huffman_code_width() {
+        // One ASCII document plus the terminator and separator gives F1..F34.
+        // Use the histogram directly to avoid building a 14 MiB suffix array.
+        let mut freq = [0u64; 256];
+        freq[0] = 1;
+        freq[SENTINEL_BYTE as usize] = 1;
+        let (mut a, mut b) = (1, 1);
+        for weight in &mut freq[65..97] {
+            (a, b) = (b, a + b);
+            *weight = b;
+        }
+        assert_eq!(HuffNode::build(&freq).depth(), 33);
+
+        let (codes, children) = HuffmanWaveletTree::build_codes(freq);
+        for (byte, code) in codes.iter().enumerate() {
+            if freq[byte] == 0 {
+                continue;
+            }
+            assert!(u32::from(code.length) <= u32::BITS);
+            assert_eq!(code.node_path.len(), usize::from(code.length));
+            let mut child = &WaveletChild::Node(0);
+            for (&node, shift) in code.node_path.iter().zip((0..code.length).rev()) {
+                assert!(matches!(child, WaveletChild::Node(id) if *id == node));
+                let (left, right) = &children[node];
+                child = if (code.bits >> shift) & 1 == 0 {
+                    left
+                } else {
+                    right
+                };
+            }
+            assert!(matches!(child, WaveletChild::Leaf(b) if *b as usize == byte));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reject_truncated_huffman_code() {
+        let mut fm = FMIndex::build(&[(0, b"abc")]).unwrap();
+        let code = &mut fm.wavelet.codes[0];
+        code.length = 33;
+        code.node_path.resize(33, 0);
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            Path::from_filesystem_path(tempdir.path()).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let file = write_fmindex(&fm, &store, &fmindex_partition_path(0), Some("same-input"))
+            .await
+            .unwrap();
+        let reader = store.open_index_file(&file.path).await.unwrap();
+        let err = FMPartitionHeader::from_metadata(&reader.schema().metadata).unwrap_err();
+        assert!(err.to_string().contains("Huffman code length 33"));
+        assert!(
+            !fmindex_partition_matches(&store, &file, "same-input")
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn test_serialization_roundtrip() {
         let texts: Vec<(u64, &[u8])> = vec![
             (10, b"alpha beta gamma"),
@@ -5052,7 +5301,7 @@ mod tests {
 
         // Test huffman codes roundtrip
         let hc_bytes = fm.serialize_huffman_codes();
-        let hc = FMIndex::deserialize_huffman_codes(&hc_bytes);
+        let hc = FMIndex::deserialize_huffman_codes(&mut hc_bytes.as_slice()).unwrap();
         for (i, (loaded, original)) in hc.iter().zip(fm.wavelet.codes.iter()).enumerate() {
             assert_eq!(loaded.bits, original.bits, "bits mismatch at {i}");
             assert_eq!(loaded.length, original.length, "length mismatch at {i}");
@@ -5119,7 +5368,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5206,7 +5455,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let store = |name: &str| {
             Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::local()),
+                Arc::new(Storage::local()),
                 Path::from_filesystem_path(tempdir.path())
                     .unwrap()
                     .join(name),
@@ -5315,7 +5564,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5383,7 +5632,7 @@ mod tests {
     ) {
         let tempdir = tempfile::tempdir().unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5447,10 +5696,10 @@ mod tests {
     async fn test_fmindex_remap_writes_physical_addresses() {
         let dir = tempfile::tempdir().unwrap();
         let root = Path::from_filesystem_path(dir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let make_store = |subdir| {
             LanceIndexStore::new(
-                Arc::clone(&object_store),
+                Arc::clone(&storage),
                 root.clone().join(subdir),
                 Arc::new(LanceCache::with_capacity(1024 * 1024)),
             )
@@ -5487,11 +5736,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let fm = FMIndexScalarIndex::load(source, None, &LanceCache::no_cache())
             .await
             .unwrap();
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
         let alpha = u64::from(RowAddress::new_from_parts(10, 0));
         let gamma = u64::from(RowAddress::new_from_parts(10, 1));
         let mapping = RowAddrRemap::direct(HashMap::from([
@@ -5541,9 +5790,9 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            Arc::clone(&object_store),
+            Arc::clone(&storage),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5561,8 +5810,8 @@ mod tests {
         assert!(total_blocks > 0);
         assert_eq!(loaded_wavelet_blocks(index.as_ref()).await, total_blocks);
 
-        // Once prewarmed in cache, search must serve completely from RAM with 0 ObjectStore reads.
-        object_store.io_stats_incremental();
+        // Once prewarmed in cache, search must serve completely from RAM with 0 Storage reads.
+        storage.io_stats_incremental();
         let r = index
             .search(
                 &TextQuery::StringContains("hello world".to_string()),
@@ -5570,7 +5819,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(object_store.io_stats_incremental().read_bytes, 0);
+        assert_eq!(storage.io_stats_incremental().read_bytes, 0);
         match r {
             SearchResult::AtMost(set) => {
                 assert_eq!(set.len(), Some(30));
@@ -5585,7 +5834,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5649,7 +5898,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5710,7 +5959,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5814,7 +6063,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5880,7 +6129,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5978,7 +6227,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6092,7 +6341,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let inner = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -6123,7 +6372,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let inner = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;
@@ -6185,7 +6434,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6300,7 +6549,7 @@ mod tests {
                 let tempdir = tempfile::tempdir().unwrap();
                 let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
                 let store = Arc::new(LanceIndexStore::new(
-                    Arc::new(ObjectStore::local()),
+                    Arc::new(Storage::local()),
                     index_dir,
                     Arc::new(LanceCache::no_cache()),
                 ));
@@ -6362,7 +6611,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6403,9 +6652,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_store_rewrap_hits_shared_index_cache() {
-        // ENT-5259 regression: Sophon PE wraps ObjectStore per ExecutePlan request.
-        // Re-opening via FMIndexPlugin with a distinct Arc<ObjectStore> must reuse
-        // the cached FMIndexState and partition entries with 0 ObjectStore reads.
+        // ENT-5259 regression: Sophon PE wraps Storage per ExecutePlan request.
+        // Re-opening via FMIndexPlugin with a distinct Arc<Storage> must reuse
+        // the cached FMIndexState and partition entries with 0 Storage reads.
         let docs: Vec<(u64, Vec<u8>)> = (0..100)
             .map(|i| {
                 (
@@ -6418,7 +6667,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let writer_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -6436,7 +6685,7 @@ mod tests {
                 LanceCache::with_capacity(64 * 1024 * 1024)
             };
 
-            let os1 = Arc::new(ObjectStore::local());
+            let os1 = Arc::new(Storage::local());
             let store1: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
                 Arc::clone(&os1),
                 index_dir.clone(),
@@ -6469,8 +6718,8 @@ mod tests {
             };
             assert_eq!(r1.len(), Some(100));
 
-            // Second request uses a brand-new Arc<ObjectStore> (Arc::ptr_eq == false).
-            let os2 = Arc::new(ObjectStore::local());
+            // Second request uses a brand-new Arc<Storage> (Arc::ptr_eq == false).
+            let os2 = Arc::new(Storage::local());
             assert!(!Arc::ptr_eq(&os1, &os2));
             let store2: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
                 Arc::clone(&os2),
@@ -6483,7 +6732,7 @@ mod tests {
                     Arc::clone(&store2),
                     None,
                     &index_cache,
-                    Box::pin(async { panic!("rewrapped ObjectStore must hit FMIndexState cache") }),
+                    Box::pin(async { panic!("rewrapped Storage must hit FMIndexState cache") }),
                 )
                 .await
                 .unwrap();
@@ -6501,7 +6750,7 @@ mod tests {
             let stats = os2.io_stats_incremental();
             assert_eq!(
                 stats.read_iops, 0,
-                "rewrapped hot search (quick_cache={use_quick_cache}) must perform 0 ObjectStore reads, got {stats:?}"
+                "rewrapped hot search (quick_cache={use_quick_cache}) must perform 0 Storage reads, got {stats:?}"
             );
         }
     }
@@ -6519,9 +6768,9 @@ mod tests {
 
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            Arc::clone(&object_store),
+            Arc::clone(&storage),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6624,7 +6873,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6670,14 +6919,14 @@ mod tests {
         // queries, and future cancellation.
         let tempdir = tempfile::tempdir().unwrap();
         let root = Path::from_filesystem_path(tempdir.path()).unwrap();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
 
         let budget_bytes = 16 * 1024 * 1024;
         let budget = Arc::new(FMWorkingSetBudget::new(budget_bytes));
         let mut indices = Vec::new();
         for seg in 0..3u64 {
             let store = Arc::new(LanceIndexStore::new(
-                Arc::clone(&object_store),
+                Arc::clone(&storage),
                 root.clone().join(format!("seg_{seg}")),
                 Arc::new(LanceCache::no_cache()),
             ));
@@ -6798,7 +7047,7 @@ mod tests {
     async fn test_fri_remapping_isolated_with_shared_raw_doc_map_cache() {
         let tempdir = tempfile::tempdir().unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             Path::from_filesystem_path(tempdir.path()).unwrap(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6951,7 +7200,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7004,7 +7253,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7082,7 +7331,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7225,7 +7474,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7356,6 +7605,27 @@ mod tests {
             "250k-row IO concurrency {max_concurrent_io} * 30 MiB exceeds budget (res={io_res})"
         );
 
+        let merge_rewrite_res =
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, false);
+        let remap_rewrite_res =
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, true);
+        let max_concurrent_merge =
+            (budget.max_permits / budget.permits_for_bytes(merge_rewrite_res)) as usize;
+        let max_concurrent_remap =
+            (budget.max_permits / budget.permits_for_bytes(remap_rewrite_res)) as usize;
+        assert!(
+            merge_rewrite_res > FMWorkingSetBudget::metadata_and_doc_map_bytes(file_250k_short, 0),
+            "rewrite reservation must exceed read-only metadata_and_doc_map_bytes"
+        );
+        assert!(
+            max_concurrent_merge * (36 * 1024 * 1024) <= FM_WORKING_SET_BUDGET_BYTES,
+            "250k-row merge rewrite concurrency {max_concurrent_merge} * 36 MiB exceeds budget (res={merge_rewrite_res})"
+        );
+        assert!(
+            max_concurrent_remap * (38 * 1024 * 1024) <= FM_WORKING_SET_BUDGET_BYTES,
+            "250k-row remap rewrite concurrency {max_concurrent_remap} * 38 MiB exceeds budget (res={remap_rewrite_res})"
+        );
+
         let file_1m1_one_byte: u64 = 36_000_000;
         let io_res_1m1 = FMWorkingSetBudget::io_reservation_bytes(file_1m1_one_byte, 1_100_000);
         let prewarm_res_1m1 = FMWorkingSetBudget::prewarm_reservation_bytes(file_1m1_one_byte);
@@ -7421,7 +7691,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7487,7 +7757,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7618,7 +7888,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7695,7 +7965,7 @@ mod tests {
         let tempdir = tempfile::tempdir().unwrap();
         let index_dir = Path::from_filesystem_path(tempdir.path()).unwrap();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7764,5 +8034,649 @@ mod tests {
             max_conc_85 >= 64,
             "typical 85-block hot partitions must sustain >= 64x concurrency, got {max_conc_85}"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct InFlightTracker {
+        current: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+    }
+
+    impl InFlightTracker {
+        fn enter(&self) -> InFlightGuard<'_> {
+            let now = self
+                .current
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            InFlightGuard { tracker: self }
+        }
+
+        fn reset(&self) {
+            self.current.store(0, std::sync::atomic::Ordering::SeqCst);
+            self.peak.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    struct InFlightGuard<'a> {
+        tracker: &'a InFlightTracker,
+    }
+
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.tracker
+                .current
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct InstrumentedMaintenanceStore {
+        inner: Arc<dyn IndexStore>,
+        io_parallelism: usize,
+        tracker: Arc<InFlightTracker>,
+        open_delay: std::time::Duration,
+        write_delay: std::time::Duration,
+        fail_open: Arc<HashMap<String, (std::time::Duration, String)>>,
+        fail_write: Arc<HashMap<String, (std::time::Duration, String)>>,
+    }
+
+    impl InstrumentedMaintenanceStore {
+        fn new(
+            inner: Arc<dyn IndexStore>,
+            io_parallelism: usize,
+            tracker: Arc<InFlightTracker>,
+        ) -> Self {
+            Self {
+                inner,
+                io_parallelism,
+                tracker,
+                open_delay: std::time::Duration::ZERO,
+                write_delay: std::time::Duration::ZERO,
+                fail_open: Arc::new(HashMap::new()),
+                fail_write: Arc::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl DeepSizeOf for InstrumentedMaintenanceStore {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            0
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl IndexStore for InstrumentedMaintenanceStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(self.clone())
+        }
+
+        fn io_parallelism(&self) -> usize {
+            self.io_parallelism
+        }
+
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                ..self.clone()
+            })
+        }
+
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                ..self.clone()
+            })
+        }
+
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<arrow_schema::Schema>,
+        ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+            let _guard = self.tracker.enter();
+            if let Some((delay, msg)) = self.fail_write.get(name) {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !self.write_delay.is_zero() {
+                tokio::time::sleep(self.write_delay).await;
+            }
+            self.inner.new_index_file(name, schema).await
+        }
+
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn crate::scalar::IndexReader>> {
+            let _guard = self.tracker.enter();
+            if let Some((delay, msg)) = self.fail_open.get(name) {
+                if !delay.is_zero() {
+                    tokio::time::sleep(*delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !self.open_delay.is_zero() {
+                tokio::time::sleep(self.open_delay).await;
+            }
+            self.inner.open_index_file(name).await
+        }
+
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            let _guard = self.tracker.enter();
+            if !self.open_delay.is_zero() {
+                tokio::time::sleep(self.open_delay).await;
+            }
+            self.inner.copy_index_file(name, dest_store).await
+        }
+
+        async fn copy_index_file_to(
+            &self,
+            name: &str,
+            dest_name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            let _guard = self.tracker.enter();
+            let dest_wrapped = dest_store.as_any().downcast_ref::<Self>();
+            let delay = dest_wrapped
+                .map(|d| d.write_delay)
+                .unwrap_or(self.write_delay)
+                .max(self.open_delay);
+            if let Some((fail_delay, msg)) = dest_wrapped
+                .and_then(|d| d.fail_write.get(dest_name))
+                .or_else(|| self.fail_write.get(dest_name))
+            {
+                if !fail_delay.is_zero() {
+                    tokio::time::sleep(*fail_delay).await;
+                }
+                return Err(Error::execution(msg.clone()));
+            }
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let target: &dyn IndexStore =
+                dest_wrapped.map(|d| d.inner.as_ref()).unwrap_or(dest_store);
+            self.inner.copy_index_file_to(name, dest_name, target).await
+        }
+
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+
+        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+            self.inner.list_files_with_sizes().await
+        }
+    }
+
+    fn offset_row_remap(num_parts: usize, offset: u64) -> RowAddrRemap {
+        let map = (0..num_parts)
+            .flat_map(|part_id| {
+                let frag = (part_id as u32) + 1;
+                [0u32, 1].into_iter().map(move |row| {
+                    let addr = u64::from(RowAddress::new_from_parts(frag, row));
+                    (addr, Some(addr + offset))
+                })
+            })
+            .collect();
+        RowAddrRemap::direct(map)
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_maintenance_concurrency_and_equivalence() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+
+        // 4 partitions with distinct fragment IDs and searchable tokens.
+        let src_raw = make_store("src");
+        let num_parts = 4usize;
+        for part_id in 0..num_parts {
+            let frag = (part_id as u32) + 1;
+            let addr0 = u64::from(RowAddress::new_from_parts(frag, 0));
+            let addr1 = u64::from(RowAddress::new_from_parts(frag, 1));
+            let doc0 = format!("part{part_id}_alpha common");
+            let doc1 = format!("part{part_id}_beta common");
+            let fm = FMIndex::build(&[(addr0, doc0.as_bytes()), (addr1, doc1.as_bytes())]).unwrap();
+            write_fmindex(
+                &fm,
+                src_raw.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let delay = std::time::Duration::from_millis(12);
+
+        // 1. calculate_included_frags: concurrency=1 vs concurrency=4
+        let t_seq = Arc::new(InFlightTracker::default());
+        let mut s_seq = InstrumentedMaintenanceStore::new(src_raw.clone(), 1, t_seq.clone());
+        s_seq.open_delay = delay;
+        let idx_seq = FMIndexScalarIndex::load(Arc::new(s_seq), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let frags_seq = idx_seq.calculate_included_frags().await.unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        let t_par = Arc::new(InFlightTracker::default());
+        let mut s_par = InstrumentedMaintenanceStore::new(src_raw.clone(), 4, t_par.clone());
+        s_par.open_delay = delay;
+        let idx_par = FMIndexScalarIndex::load(Arc::new(s_par), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let frags_par = idx_par.calculate_included_frags().await.unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 4,
+            "expected calculate_included_frags peak in 2..=4, got {}",
+            t_par.peak()
+        );
+        assert_eq!(frags_seq, frags_par);
+        assert_eq!(frags_par.len(), num_parts as u64);
+
+        // 2. remap_with: concurrency=1 vs concurrency=4 (remap shifts every address by 100)
+        let remap_seq_raw = make_store("remap_seq");
+        let remap_par_raw = make_store("remap_par");
+        let remap = offset_row_remap(num_parts, 100);
+        t_seq.reset();
+        let mut dest_seq =
+            InstrumentedMaintenanceStore::new(remap_seq_raw.clone(), 1, t_seq.clone());
+        dest_seq.write_delay = delay;
+        let created_remap_seq = idx_seq
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_seq)
+            .await
+            .unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        t_par.reset();
+        let mut dest_par =
+            InstrumentedMaintenanceStore::new(remap_par_raw.clone(), 4, t_par.clone());
+        dest_par.write_delay = delay;
+        let created_remap_par = idx_par
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_par)
+            .await
+            .unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 2,
+            "expected remap_with peak in 2..=2, got {}",
+            t_par.peak()
+        );
+        assert_eq!(
+            created_remap_seq
+                .files
+                .iter()
+                .map(|f| (&f.path, f.size_bytes))
+                .collect::<Vec<_>>(),
+            created_remap_par
+                .files
+                .iter()
+                .map(|f| (&f.path, f.size_bytes))
+                .collect::<Vec<_>>(),
+        );
+        let remapped_idx = FMIndexScalarIndex::load(remap_par_raw, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let SearchResult::Exact(rows) = remapped_idx
+            .search(
+                &TextQuery::StringContains("common".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact result");
+        };
+        assert_eq!(rows.len(), Some((num_parts * 2) as u64));
+
+        // 3. merge_segments: filter out partition 1 completely, verify contiguous renaming
+        //    and bounded concurrency.
+        let keep_ids: Vec<u64> = [0, 2, 3]
+            .into_iter()
+            .flat_map(|part_id| {
+                let frag = (part_id as u32) + 1;
+                [
+                    u64::from(RowAddress::new_from_parts(frag, 0)),
+                    u64::from(RowAddress::new_from_parts(frag, 1)),
+                ]
+            })
+            .collect();
+        let merge_seq_raw = make_store("merge_seq");
+        let merge_par_raw = make_store("merge_par");
+        let filter_seq = Some(OldIndexDataFilter::RowIds(
+            keep_ids.iter().copied().collect(),
+        ));
+        let filter_par = Some(OldIndexDataFilter::RowIds(
+            keep_ids.iter().copied().collect(),
+        ));
+
+        t_seq.reset();
+        let mut mdest_seq =
+            InstrumentedMaintenanceStore::new(merge_seq_raw.clone(), 1, t_seq.clone());
+        mdest_seq.write_delay = delay;
+        let created_merge_seq = FMIndexScalarIndex::merge_segments(
+            &[&idx_seq],
+            None,
+            &mdest_seq,
+            &[filter_seq],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t_seq.peak(), 1);
+
+        t_par.reset();
+        let mut mdest_par =
+            InstrumentedMaintenanceStore::new(merge_par_raw.clone(), 4, t_par.clone());
+        mdest_par.write_delay = delay;
+        let created_merge_par = FMIndexScalarIndex::merge_segments(
+            &[&idx_par],
+            None,
+            &mdest_par,
+            &[filter_par],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert!(
+            t_par.peak() > 1 && t_par.peak() <= 4,
+            "expected merge_segments peak in 2..=4, got {}",
+            t_par.peak()
+        );
+        let expected_paths = vec!["part_0_fm.lance", "part_1_fm.lance", "part_2_fm.lance"];
+        assert_eq!(
+            created_merge_seq
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            expected_paths
+        );
+        assert_eq!(
+            created_merge_par
+                .files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            expected_paths
+        );
+        assert_eq!(
+            created_merge_seq
+                .files
+                .iter()
+                .map(|f| f.size_bytes)
+                .collect::<Vec<_>>(),
+            created_merge_par
+                .files
+                .iter()
+                .map(|f| f.size_bytes)
+                .collect::<Vec<_>>()
+        );
+        let merged_idx = FMIndexScalarIndex::load(merge_par_raw, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        for (pat, expected_len) in [("common", 6), ("part1_alpha", 0), ("part3_beta", 1)] {
+            let SearchResult::Exact(rows) = merged_idx
+                .search(
+                    &TextQuery::StringContains(pat.into()),
+                    &crate::metrics::NoOpMetricsCollector,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected exact result");
+            };
+            assert_eq!(rows.len(), Some(expected_len), "pattern={pat}");
+        }
+
+        // 4. Destination io_parallelism=1 caps remap_with concurrency even when source has 4.
+        t_par.reset();
+        let remap_capped_raw = make_store("remap_capped");
+        let mut dest_capped = InstrumentedMaintenanceStore::new(remap_capped_raw, 1, t_par.clone());
+        dest_capped.write_delay = delay;
+        idx_par
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), &dest_capped)
+            .await
+            .unwrap();
+        assert_eq!(t_par.peak(), 1);
+
+        // 5. Mixed io_parallelism caps merge concurrency at min(indices.io_parallelism, dest).
+        let t_mixed = Arc::new(InFlightTracker::default());
+        let mut s_low = InstrumentedMaintenanceStore::new(src_raw.clone(), 1, t_mixed.clone());
+        s_low.open_delay = delay;
+        let idx_low = FMIndexScalarIndex::load(Arc::new(s_low), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let mut s_high = InstrumentedMaintenanceStore::new(src_raw.clone(), 8, t_mixed.clone());
+        s_high.open_delay = delay;
+        let idx_high = FMIndexScalarIndex::load(Arc::new(s_high), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let mdest_mixed_raw = make_store("merge_mixed");
+        let mut mdest_mixed =
+            InstrumentedMaintenanceStore::new(mdest_mixed_raw, 8, t_mixed.clone());
+        mdest_mixed.write_delay = delay;
+        FMIndexScalarIndex::merge_segments(
+            &[&idx_low, &idx_high],
+            None,
+            &mdest_mixed,
+            &[None, None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        assert_eq!(t_mixed.peak(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_maintenance_error_precedence() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+        let src_raw = make_store("src");
+        for part_id in 0..4usize {
+            let addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 1, 0));
+            let fm = FMIndex::build(&[(addr, b"needle")]).unwrap();
+            write_fmindex(
+                &fm,
+                src_raw.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Later partition (part 2) fails immediately; earlier partition (part 1) fails slower.
+        let mut fail_open = HashMap::new();
+        fail_open.insert(
+            "part_1_fm.lance".to_string(),
+            (
+                std::time::Duration::from_millis(40),
+                "err_part_1".to_string(),
+            ),
+        );
+        fail_open.insert(
+            "part_2_fm.lance".to_string(),
+            (std::time::Duration::ZERO, "err_part_2".to_string()),
+        );
+        let tracker = Arc::new(InFlightTracker::default());
+        let mut src = InstrumentedMaintenanceStore::new(src_raw.clone(), 6, tracker.clone());
+        src.fail_open = Arc::new(fail_open);
+        let idx = FMIndexScalarIndex::load(Arc::new(src), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+
+        let err = idx.calculate_included_frags().await.unwrap_err();
+        assert!(err.to_string().contains("err_part_1"), "got: {err}");
+
+        let dest_raw = make_store("dest");
+        let remap = offset_row_remap(4, 10);
+        let Err(err) = idx
+            .remap_with(RowAddrTranslatorRef::Sync(&remap), dest_raw.as_ref())
+            .await
+        else {
+            panic!("expected remap error");
+        };
+        assert!(err.to_string().contains("err_part_1"), "got: {err}");
+
+        // For merge_segments: Stage 2 write on earlier partition (part 0) fails slower than
+        // Stage 1 read on later partition (part 1). Earlier write error must win.
+        let mut fail_open_merge = HashMap::new();
+        fail_open_merge.insert(
+            "part_1_fm.lance".to_string(),
+            (std::time::Duration::ZERO, "read_err_part_1".to_string()),
+        );
+        let mut fail_write_merge = HashMap::new();
+        fail_write_merge.insert(
+            "part_0_fm.lance".to_string(),
+            (
+                std::time::Duration::from_millis(40),
+                "write_err_part_0".to_string(),
+            ),
+        );
+        let mut src_merge = InstrumentedMaintenanceStore::new(src_raw, 4, tracker.clone());
+        src_merge.fail_open = Arc::new(fail_open_merge);
+        let idx_merge =
+            FMIndexScalarIndex::load(Arc::new(src_merge), None, &LanceCache::no_cache())
+                .await
+                .unwrap();
+        let mut dest_merge = InstrumentedMaintenanceStore::new(dest_raw, 4, tracker);
+        dest_merge.fail_write = Arc::new(fail_write_merge);
+        let Err(err) = FMIndexScalarIndex::merge_segments(
+            &[&idx_merge],
+            None,
+            &dest_merge,
+            &[Some(OldIndexDataFilter::RowIds(
+                [u64::from(RowAddress::new_from_parts(1, 0))]
+                    .into_iter()
+                    .collect(),
+            ))],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        else {
+            panic!("expected merge error");
+        };
+        assert!(
+            err.to_string().contains("write_err_part_0"),
+            "expected earlier write error, got: {err}"
+        );
+
+        // Filtered-out partition 1 with failing stage_progress must not preempt
+        // partition 0's delayed write error.
+        #[derive(Debug)]
+        struct FailProgress;
+        #[async_trait]
+        impl IndexBuildProgress for FailProgress {
+            async fn stage_start(
+                &self,
+                _stage: &str,
+                _total: Option<u64>,
+                _unit: &str,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn stage_progress(&self, _stage: &str, _completed: u64) -> Result<()> {
+                Err(Error::execution("progress_err_part_1".to_string()))
+            }
+            async fn stage_complete(&self, _stage: &str) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut src_clean = InstrumentedMaintenanceStore::new(
+            make_store("src_clean"),
+            4,
+            Arc::new(InFlightTracker::default()),
+        );
+        for part_id in 0..2usize {
+            let addr = u64::from(RowAddress::new_from_parts((part_id as u32) + 1, 0));
+            let fm = FMIndex::build(&[(addr, b"needle")]).unwrap();
+            write_fmindex(
+                &fm,
+                src_clean.inner.as_ref(),
+                &fmindex_partition_path(part_id as u64),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        src_clean.io_parallelism = 4;
+        let idx_clean =
+            FMIndexScalarIndex::load(Arc::new(src_clean), None, &LanceCache::no_cache())
+                .await
+                .unwrap();
+        let Err(err) = FMIndexScalarIndex::merge_segments(
+            &[&idx_clean],
+            None,
+            &dest_merge,
+            &[Some(OldIndexDataFilter::RowIds(
+                [u64::from(RowAddress::new_from_parts(1, 0))]
+                    .into_iter()
+                    .collect(),
+            ))],
+            &FailProgress,
+        )
+        .await
+        else {
+            panic!("expected merge error");
+        };
+        assert!(
+            err.to_string().contains("write_err_part_0"),
+            "expected earlier write error over progress error, got: {err}"
+        );
+
+        // Non-ASCII UTF-8 hex in row_ids must return Err instead of panicking.
+        let mut bad_meta = HashMap::new();
+        bad_meta.insert("row_ids".to_string(), "a\u{00e9}0".to_string());
+        let bad_schema = Arc::new(arrow_schema::Schema::empty().with_metadata(bad_meta));
+        let bad_reader = crate::scalar::lance_format::LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            Path::from_filesystem_path(tempdir.path())
+                .unwrap()
+                .join("bad_utf8"),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut writer = bad_reader
+            .new_index_file(&fmindex_partition_path(0), bad_schema.clone())
+            .await
+            .unwrap();
+        writer
+            .finish_with_metadata(bad_schema.metadata().clone())
+            .await
+            .unwrap();
+        let bad_idx = FMIndexScalarIndex::load(Arc::new(bad_reader), None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        assert!(bad_idx.calculate_included_frags().await.is_err());
     }
 }

@@ -124,7 +124,7 @@ Common analyzer options include:
 - `lower_case`, `stem`, `remove_stop_words`, `ascii_folding`: control case normalization, stemming, stop-word removal, and accent folding.
 - `language`: selects the language for stemming and default stop words.
 - `max_token_length`: an exclusive UTF-8 byte limit; tokens whose encoded length is at least the limit are removed.
-- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options.
+- `analyzer="code"`: enables the code-analysis profile and its identifier/operator options. Older writers can remove a code index, so [upgrade every writer](migration.md#upgrade-writers-before-using-newer-indices) first.
 
 See [Tokenizers](tokenizer.md) for language models, code analysis, and token inspection with `lance.tokenize`.
 
@@ -425,6 +425,21 @@ The payload is opaque bytes. Keep it associated with the original query,
 dataset version, and snapshot identity when passing it between processes.
 Exporting statistics does not run a distributed search.
 
+### Reconstruct indexed searches across processes
+
+Pin the same snapshot on the coordinator and executors. With stable row IDs,
+the first row of a second fragment might have logical ID `4` and physical
+address `4294967296` (fragment `1`, offset `0`). Treating one as the other
+can silently discard a match.
+
+When rebuilding a Rust FTS plan, preserve the scalar mask's `mask_domain` tag
+and the identity column names of filtered batches. Pass dataset row IDs to
+`with_external_mask` and `with_overlay_block`. Indexed search nodes return
+scores with physical `_rowaddr` values. Leave those addresses intact so the
+scanner can derive `_rowid` on request. See the
+[FTS execution contract](https://github.com/lance-format/lance/blob/main/rust/lance/src/io/exec/fts.rs)
+for per-input rules and rolling upgrades.
+
 ## Phrase Queries
 
 Phrase queries require an index built with `with_position=True`:
@@ -594,6 +609,61 @@ alternative per round, starting with an exact term when one is present. For
 example, `get user name` needs at least three slots to match all three groups.
 Additional spellings of `get` can use slots left over by the other groups.
 
+
+### Minimum optional-clause matches
+
+For catalog search or long keyword queries, requiring all terms may be too
+restrictive, while a single matching term may be too permissive. Require a
+minimum number of the immediate SHOULD clauses of a root Boolean query to match.
+For example, require "headphones" and at least two of "wireless",
+"noise cancelling" and "over ear".
+
+=== "Python"
+
+    ```python
+    from lance.query import BooleanQuery, MatchQuery, Occur, PhraseQuery
+
+    query = BooleanQuery([
+        (Occur.MUST, MatchQuery("headphones", "body")),
+        (Occur.SHOULD, MatchQuery("wireless", "body")),
+        (Occur.SHOULD, PhraseQuery("noise cancelling", "body")),
+        (Occur.SHOULD, PhraseQuery("over ear", "body")),
+    ])
+    result = dataset.to_table(
+        full_text_query={"query": query, "minimum_should_match": 2},
+        limit=10,
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance_index::scalar::FullTextSearchQuery;
+    use lance_index::scalar::inverted::query::{
+        BooleanQuery, MatchQuery, Occur, PhraseQuery,
+    };
+
+    let query = BooleanQuery::new([
+        (Occur::Must, MatchQuery::new("headphones".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, MatchQuery::new("wireless".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("noise cancelling".into()).with_column(Some("body".into())).into()),
+        (Occur::Should, PhraseQuery::new("over ear".into()).with_column(Some("body".into())).into()),
+    ]);
+    let result = dataset.scan()
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+        .with_minimum_should_match(Some(2))
+        .limit(Some(10), None)?
+        .try_into_batch()
+        .await?;
+    ```
+
+Nested SHOULD children contribute one match each, including those with zero
+score. Scores are still summed in Boolean-clause order, and eligibility is
+evaluated before ranking and limiting. This option works with row-level lexical
+searches and ordinary scalar filters. It uses complete child results rather than
+bounded compound top-k scoring. Combined search queries, cursor pagination,
+total-hit metadata and list-element document granularity are not supported.
+
 ## Search Multiple Columns
 
 Use `MultiMatchQuery` when the best score from any column should win:
@@ -701,6 +771,17 @@ Use `CombinedFieldsQuery` (BM25F) when terms may be spread across columns and th
     ```
 
 Columns in a combined-fields query must use the same tokenizer and index configuration.
+
+## Inspect Common Indexed Terms
+
+To see which normalized terms occur in the most indexed documents, without having to guess the terms or tokenize the source text again:
+
+```python
+for entry in dataset.index_top_terms("body_idx", 10):
+    print(entry.term, entry.document_frequency)
+```
+
+Each indexed document contributes once per term, no matter how many times it repeats that term. If the index treats each list element as a document, the counts are per element rather than per row. Results combine all index segments before ranking; ties use ascending term order. These are **stored index counts**, so they can include stale entries and exclude rows not yet indexed. For an exact lookup of terms you already know, use `dataset.index_term_statistics("body_idx", terms)` instead.
 
 ## Maintain Full-Text Indexes
 

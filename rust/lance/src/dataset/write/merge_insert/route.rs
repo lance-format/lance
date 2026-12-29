@@ -15,7 +15,7 @@
 //! the `analyze_*` reports, and the plan's logical node) reads the same
 //! decision instead of re-deriving it.
 
-use arrow_schema::Schema;
+use arrow_schema::{DataType, Schema};
 use datafusion::logical_expr::JoinType;
 use lance_core::datatypes::{NullabilityComparison, SchemaCompareOptions};
 use lance_core::{Error, Result};
@@ -24,8 +24,8 @@ use lance_table_runtime::blob::prepared_to_logical_blob_schema;
 use lance_table_runtime::write::blob_write_comparison_schemas;
 
 use super::{
-    MergeInsertParams, MergeInsertWriteMode, MergeInsertWriteStrategy, WhenMatched,
-    WhenNotMatchedBySource, check_source_schema,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteMode,
+    MergeInsertWriteStrategy, WhenMatched, WhenNotMatchedBySource, check_source_schema,
 };
 use crate::dataset::versions;
 
@@ -105,12 +105,22 @@ pub(super) enum EngineRoute {
     Legacy(LegacyRoute),
 }
 
+/// How the plan engine finds matching rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PlanJoinStrategy {
+    /// Let DataFusion choose the physical join algorithm.
+    Default,
+    /// Probe the loaded scalar index with the budget available at routing time.
+    Index { max_uncovered_map_bytes: u64 },
+}
+
 /// How the plan engine runs a merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlanRoute {
     /// The type of `source JOIN target`. The physical planner may still swap
     /// the sides or pick another algorithm.
     pub join_type: JoinType,
+    pub join_strategy: PlanJoinStrategy,
     pub write: MergeInsertWriteStrategy,
 }
 
@@ -154,6 +164,28 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
         )
 }
 
+/// Only an unconditional, full-schema merge can restrict the target scan
+/// to a single key and row locators. Other indexed merges keep the legacy probe.
+pub(super) fn may_join_index(
+    params: &MergeInsertParams,
+    shape: &SourceShape,
+    target: &TargetFacts,
+) -> bool {
+    params.use_index_join
+        && *shape == SourceShape::Full
+        && params.on.len() == 1
+        && may_probe_index(params)
+        && target.indexed_keys.contains(&params.on[0])
+        // The plan adds these columns with DataFrame::with_column, which replaces
+        // an existing key or payload of the same name. Keep the legacy probe.
+        && top_level(target.schema, MERGE_SOURCE_SENTINEL).is_none()
+        && top_level(target.schema, MERGE_ACTION_COLUMN).is_none()
+        && !matches!(
+            params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        )
+}
+
 /// Resolve the engine, join and write strategy of a merge.
 ///
 /// Errors for an insert from a partial-schema source that leaves a non-nullable
@@ -165,9 +197,9 @@ pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
+    shape: SourceShape,
+    join_strategy: PlanJoinStrategy,
 ) -> Result<MergeRoute> {
-    let shape = classify_source(params, source, target)?;
-
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
     // instead of failing later in the writer.
@@ -221,11 +253,14 @@ pub(super) fn resolve_route(
             .iter()
             .all(|key| target.indexed_keys.contains(key));
 
-    if !probes_index && shape != SourceShape::Unplannable {
+    if (!probes_index || matches!(join_strategy, PlanJoinStrategy::Index { .. }))
+        && shape != SourceShape::Unplannable
+    {
         return Ok(MergeRoute {
             shape,
             engine: EngineRoute::Plan(PlanRoute {
                 join_type: plan_join_type(params),
+                join_strategy,
                 write: plan_write(params, source, target.schema)?,
             }),
         });
@@ -279,7 +314,7 @@ pub(super) fn resolve_route(
 }
 
 /// Classify the source for the plan engine. Columns are matched by name.
-fn classify_source(
+pub(super) fn classify_source(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
@@ -473,11 +508,21 @@ fn rewrite_columns_blockers(
     target_schema: &lance_core::datatypes::Schema,
 ) -> Vec<&'static str> {
     let mut blockers = Vec::new();
-    if !target_schema
-        .fields
-        .iter()
-        .any(|field| source.column_with_name(&field.name).is_none())
-    {
+    // A struct the source names only some fields of leaves the others stored
+    // where they are, so it skips data just as an omitted column does. A join
+    // key is matched, not written.
+    let mut omits_column = false;
+    let mut omission = Omission::Nothing;
+    for field in &target_schema.fields {
+        match source.column_with_name(&field.name) {
+            None => omits_column = true,
+            Some(_) if params.on.contains(&field.name) => {}
+            Some((_, supplied)) => {
+                omission = omission.max(omitted(supplied.data_type(), field));
+            }
+        }
+    }
+    if !omits_column && omission != Omission::StructField {
         blockers.push("the source covers every dataset column, so there is nothing to skip");
     }
     // A source of nothing but the join key has no new column values to
@@ -511,6 +556,73 @@ fn rewrite_columns_blockers(
         );
     }
     blockers
+}
+
+/// What a source leaves out of a dataset column that it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Omission {
+    Nothing,
+    /// A field of a struct that is stored one column per field. A column patch
+    /// leaves that field in place.
+    StructField,
+    /// Part of something stored whole: a packed struct, a blob, a list or a
+    /// map. A column patch cannot leave part of it in place, so such a source
+    /// is left to the top-level rule.
+    PartOfWhole,
+}
+
+/// The widest omission of `source` under `target`, at any depth.
+fn omitted(source: &DataType, target: &lance_core::datatypes::Field) -> Omission {
+    let stored_per_field = target.logical_type.is_struct()
+        && !target.is_blob()
+        && !target.is_blob_v2()
+        && !target.is_packed_struct();
+    match source {
+        DataType::Struct(source_children) if stored_per_field => target
+            .children
+            .iter()
+            .map(|child| {
+                source_children
+                    .find(&child.name)
+                    .map_or(Omission::StructField, |(_, source_child)| {
+                        omitted(source_child.data_type(), child)
+                    })
+            })
+            .max()
+            .unwrap_or(Omission::Nothing),
+        _ if names_every_field(source, &target.data_type()) => Omission::Nothing,
+        _ => Omission::PartOfWhole,
+    }
+}
+
+/// Whether `source` names every nested field of `target`, in the stored order,
+/// at any depth.
+///
+/// A packed struct is written by position, so a source that gives its fields
+/// in another order is not a copy of it that a column patch can write.
+fn names_every_field(source: &DataType, target: &DataType) -> bool {
+    match (source, target) {
+        (DataType::Struct(source_children), DataType::Struct(target_children)) => {
+            source_children.len() == target_children.len()
+                && source_children.iter().zip(target_children.iter()).all(
+                    |(source_child, child)| {
+                        source_child.name() == child.name()
+                            && names_every_field(source_child.data_type(), child.data_type())
+                    },
+                )
+        }
+        (
+            DataType::List(source_item)
+            | DataType::LargeList(source_item)
+            | DataType::FixedSizeList(source_item, _)
+            | DataType::Map(source_item, _),
+            DataType::List(target_item)
+            | DataType::LargeList(target_item)
+            | DataType::FixedSizeList(target_item, _)
+            | DataType::Map(target_item, _),
+        ) => names_every_field(source_item.data_type(), target_item.data_type()),
+        _ => true,
+    }
 }
 
 fn updates_matched(params: &MergeInsertParams) -> bool {
@@ -689,6 +801,7 @@ mod tests {
             mem_wal_dir_id: None,
             skip_auto_cleanup: false,
             use_index: true,
+            use_index_join: true,
             write_mode: MergeInsertWriteMode::Auto,
             source_dedupe_behavior: SourceDedupeBehavior::Fail,
             commit_retries: None,
@@ -718,11 +831,16 @@ mod tests {
             write_version: ConcreteFileVersion::V2_1,
             indexed_keys: indexed_keys.iter().map(|key| key.to_string()).collect(),
         };
-        resolve_route(params, source, &facts)
+        let shape = classify_source(params, source, &facts)?;
+        resolve_route(params, source, &facts, shape, PlanJoinStrategy::Default)
     }
 
     fn plan(join_type: JoinType, write: MergeInsertWriteStrategy) -> EngineRoute {
-        EngineRoute::Plan(PlanRoute { join_type, write })
+        EngineRoute::Plan(PlanRoute {
+            join_type,
+            write,
+            join_strategy: PlanJoinStrategy::Default,
+        })
     }
 
     fn legacy(join: LegacyJoin, write: MergeInsertWriteStrategy) -> EngineRoute {
@@ -947,6 +1065,31 @@ mod tests {
     }
 
     #[test]
+    fn test_index_join_route() {
+        let params = upsert();
+        let source = full_source();
+        let target = TargetFacts {
+            schema: &target_schema(),
+            write_version: ConcreteFileVersion::V2_1,
+            indexed_keys: vec!["key".into()],
+        };
+        let shape = classify_source(&params, &source, &target).unwrap();
+        assert!(may_join_index(&params, &shape, &target));
+        let join_strategy = PlanJoinStrategy::Index {
+            max_uncovered_map_bytes: 1024,
+        };
+        let route = resolve_route(&params, &source, &target, shape, join_strategy).unwrap();
+        assert_eq!(
+            route.engine,
+            EngineRoute::Plan(PlanRoute {
+                join_type: JoinType::Left,
+                write: MergeInsertWriteStrategy::RewriteRows,
+                join_strategy,
+            })
+        );
+    }
+
+    #[test]
     fn test_index_lookup_gate() {
         assert!(may_probe_index(&upsert()));
         assert!(!may_probe_index(&without_index(upsert())));
@@ -1028,6 +1171,131 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// A source that names every column but only some fields of a struct still
+    /// leaves data in place, at any depth.
+    #[rstest]
+    #[case::struct_field(DataType::Struct(struct_fields(&["x"])))]
+    #[case::nested_struct_field(DataType::Struct(Fields::from(vec![
+        Field::new("x", DataType::Int32, true),
+        Field::new("y", DataType::Struct(struct_fields(&["p"])), true),
+    ])))]
+    fn test_rewrite_columns_with_partial_struct(#[case] partial: DataType) {
+        let target = lance_core::datatypes::Schema::try_from(&Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("x", DataType::Int32, true),
+                    Field::new("y", DataType::Struct(struct_fields(&["p", "q"])), true),
+                ])),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let source = Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new("s", partial, true),
+        ]);
+        let update = with_write_mode(update(), MergeInsertWriteMode::RewriteColumns);
+        validate_source(&update, &source, &target, ConcreteFileVersion::V2_1).unwrap();
+        let route = resolve(&update, &source, &target, &[]).unwrap();
+        assert_eq!(
+            route.engine,
+            legacy(
+                LegacyJoin::FullTable,
+                MergeInsertWriteStrategy::RewriteColumns
+            )
+        );
+
+        // Another blocker is still reported, without the claim that the source
+        // covers everything.
+        let delete = with_write_mode(
+            params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep),
+            MergeInsertWriteMode::RewriteColumns,
+        );
+        let message = validate_source(&delete, &source, &target, ConcreteFileVersion::V2_1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("when_matched must update")
+                && !message.contains("covers every dataset column"),
+            "{message}"
+        );
+    }
+
+    fn pair(name: &str) -> Field {
+        Field::new(name, DataType::Struct(struct_fields(&["x", "y"])), true)
+    }
+
+    fn half(name: &str) -> Field {
+        Field::new(name, DataType::Struct(struct_fields(&["x"])), true)
+    }
+
+    fn packed(name: &str) -> Field {
+        pair(name).with_metadata(std::collections::HashMap::from([(
+            "lance-encoding:packed".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn map_of(name: &str, value: Field) -> Field {
+        let entries = Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                value,
+            ])),
+            false,
+        );
+        Field::new(
+            name,
+            DataType::Map(std::sync::Arc::new(entries), false),
+            true,
+        )
+    }
+
+    /// A packed struct and a map are each written whole, so a column patch
+    /// cannot leave part of one in place. A source that names only some of
+    /// its fields, or names them in another order, is left to the top-level
+    /// rule, whatever else it leaves out.
+    ///
+    /// The schema check refuses most of these sources before the write mode
+    /// is looked at, so this asks the rule itself.
+    #[rstest]
+    #[case::packed_alone(vec![packed("s")], vec![half("s")])]
+    #[case::packed_beside_partial_struct(vec![packed("s"), pair("t")], vec![half("s"), half("t")])]
+    #[case::packed_in_another_order_beside_partial_struct(
+        vec![packed("s"), pair("t")],
+        vec![Field::new("s", DataType::Struct(struct_fields(&["y", "x"])), true), half("t")]
+    )]
+    #[case::map_value_beside_partial_struct(
+        vec![map_of("m", pair("value")), pair("t")],
+        vec![map_of("m", half("value")), half("t")]
+    )]
+    #[case::packed_nested_beside_omitted_field(
+        vec![Field::new(
+            "o",
+            DataType::Struct(Fields::from(vec![packed("p"), Field::new("q", DataType::Int32, true)])),
+            true,
+        )],
+        vec![Field::new("o", DataType::Struct(Fields::from(vec![half("p")])), true)]
+    )]
+    fn test_rewrite_columns_with_part_of_a_whole_field(
+        #[case] target: Vec<Field>,
+        #[case] source: Vec<Field>,
+    ) {
+        let key = Field::new("key", DataType::UInt32, false);
+        let target = lance_core::datatypes::Schema::try_from(&Schema::new(
+            [vec![key.clone()], target].concat(),
+        ))
+        .unwrap();
+        let source = Schema::new([vec![key], source].concat());
+        assert_eq!(
+            rewrite_columns_blockers(&update(), &source, &target),
+            ["the source covers every dataset column, so there is nothing to skip"]
+        );
     }
 
     #[rstest]

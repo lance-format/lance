@@ -19,10 +19,14 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator,
     RecordBatchReader, StructArray, make_array,
 };
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    ExecutionPlan, SendableRecordBatchStream, displayable, execute_stream,
+};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use jni::JNIEnv;
 use jni::objects::{JClass, JMap, JObject, JString, JValueGen};
 use jni::sys::{jdouble, jint, jlong};
@@ -39,6 +43,7 @@ use lance::dataset::mem_wal::{
     arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
+use lance::io::RecordBatchStream;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_io::ffi::to_ffi_arrow_array_stream;
@@ -46,8 +51,9 @@ use lance_linalg::distance::DistanceType;
 use uuid::Uuid;
 
 use crate::arrow_compat::{
-    reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_reader_for_java,
-    widen_stream_for_java, widened_schema,
+    narrow_reader_for_lance, narrowed_batch_error, reject_java_narrow_decimals,
+    reject_java_narrow_decimals_in_type, widen_reader_for_java, widen_stream_for_java,
+    widened_schema,
 };
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::blocking_scanner::read_column_orderings;
@@ -175,7 +181,14 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativePut(
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::put)
+        inner_write(
+            &mut env,
+            this,
+            stream_addr,
+            max_bytes,
+            true,
+            ShardWriter::put
+        )
     );
 }
 
@@ -188,7 +201,14 @@ pub extern "system" fn Java_org_lance_memwal_ShardWriter_nativeDelete(
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_write(&mut env, this, stream_addr, max_bytes, ShardWriter::delete)
+        inner_write(
+            &mut env,
+            this,
+            stream_addr,
+            max_bytes,
+            false,
+            ShardWriter::delete
+        )
     );
 }
 
@@ -197,6 +217,8 @@ fn inner_write(
     this: JObject,
     stream_addr: jlong,
     max_bytes: jlong,
+    // Delete reads only primary keys, which cannot be decimals, so only rows are narrowed.
+    is_row_write: bool,
     write: impl AsyncFnOnce(&ShardWriter, Vec<RecordBatch>) -> lance::Result<WriteResult>,
 ) -> Result<()> {
     let stream_ptr = stream_addr as *mut FFI_ArrowArrayStream;
@@ -205,13 +227,21 @@ fn inner_write(
     let max_bytes = usize::try_from(max_bytes)
         .map_err(|_| Error::input_error(format!("maxBytes must be positive, got {max_bytes}")))?;
     // Do not hold the writer lock across callbacks into the Java reader.
-    let mut buffer = {
+    let (mut buffer, target) = {
         let guard =
             unsafe { env.get_rust_field::<_, _, BlockingShardWriter>(&this, NATIVE_SHARD_WRITER) }?;
-        WriteBatchBuffer::new(guard.writer.config(), max_bytes)?
+        (
+            WriteBatchBuffer::new(guard.writer.config(), max_bytes)?,
+            // The dataset the writer was opened on, so the types match the writer's.
+            is_row_write.then(|| ArrowSchema::from(guard.dataset.schema())),
+        )
+    };
+    let reader: Box<dyn RecordBatchReader + Send> = match target {
+        Some(target) => narrow_reader_for_lance(Box::new(reader), &target)?,
+        None => Box::new(reader),
     };
     for batch in reader {
-        buffer.push_copy(&batch?)?;
+        buffer.push_copy(&batch.map_err(narrowed_batch_error)?)?;
     }
     let batches = buffer.into_batches();
     if !batches.is_empty() {
@@ -680,8 +710,8 @@ fn inner_plan_import_schema(env: &mut JNIEnv, this: JObject, schema_addr: jlong)
         }?;
         guard.plan.schema()
     };
-    // Describes the stream from `toReader`, so it carries the same widening.
-    let schema = widened_schema(&schema).unwrap_or(schema);
+    // Describes the stream from `toReader`, so it carries the same conversions.
+    let schema = plan_output_schema(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(schema.as_ref())?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())
@@ -752,10 +782,14 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         }?;
         guard.plan.clone()
     };
-    let schema = plan.schema();
-    let batches = block_on(async move {
+    // Convert while collecting, so that reading the result needs no runtime. Java may read it from
+    // a progress callback, which already runs inside the runtime.
+    let (schema, batches) = block_on(async move {
         let ctx = SessionContext::new();
-        collect(plan, ctx.task_ctx()).await
+        let stream = DatasetRecordBatchStream::new(execute_stream(plan, ctx.task_ctx())?);
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await?;
+        Ok::<_, lance::Error>((schema, batches))
     })
     .map_err(|e| Error::io_error(format!("Plan execution failed: {}", e)))?;
 
@@ -766,6 +800,18 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
     let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
+}
+
+/// Schema of the stream `toReader` returns. Like dataset scans and `LsmScanner`, it gives
+/// Lance JSON columns as Arrow JSON text (`DatasetRecordBatchStream` converts them), and
+/// widens decimals for Java.
+fn plan_output_schema(schema: SchemaRef) -> SchemaRef {
+    let empty: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::empty(),
+    ));
+    let logical = DatasetRecordBatchStream::new(empty).schema();
+    widened_schema(&logical).unwrap_or(logical)
 }
 
 //////////////////////////

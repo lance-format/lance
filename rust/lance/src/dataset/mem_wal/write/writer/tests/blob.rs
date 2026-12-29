@@ -480,9 +480,8 @@ async fn test_blob_v2_keeps_field_ids_through_put_and_flush(
 }
 
 /// List generation directory names (`*_gen_*`) present directly under `shard_dir`.
-async fn generation_dirs(store: &ObjectStore, shard_dir: &Path) -> Vec<String> {
+async fn generation_dirs(store: &Storage, shard_dir: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = store
-        .inner
         .list_with_delimiter(Some(shard_dir))
         .await
         .unwrap()
@@ -506,17 +505,14 @@ async fn test_blob_v2_managed_payloads_survive_per_attempt_flushes_and_replay(
 ) {
     use crate::dataset::mem_wal::test_util::observable_store_params;
     use futures::TryStreamExt;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, base_uri, temp_dir) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let external_dir = tempfile::tempdir().unwrap();
     let external_path = external_dir.path().join("external.bin");
     std::fs::write(&external_path, b"external").unwrap();
@@ -860,25 +856,19 @@ async fn test_concurrent_blob_generation_takeover_writes_independent_dirs(
     use arrow_array::RecordBatchIterator;
     use datafusion::common::ScalarValue;
     use lance_core::utils::bloomfilter::sbbf::Sbbf;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     let (_, _, uri, temp) = create_local_store().await;
     let (first_params, first_controls) = observable_store_params();
     let (next_params, _) = observable_store_params();
-    let (first_store, base) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &first_params,
-    )
-    .await
-    .unwrap();
-    let (next_store, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &uri,
-        &next_params,
-    )
-    .await
-    .unwrap();
+    let (first_store, base) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &first_params)
+            .await
+            .unwrap();
+    let (next_store, _) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &uri, &next_params)
+            .await
+            .unwrap();
     let shard_id = Uuid::new_v4();
     let original = create_blob_v2_batch(
         0,
@@ -2255,10 +2245,10 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use chrono::TimeDelta;
     use lance_core::datatypes::BlobHandling;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::version::LanceFileVersion;
     use lance_index::mem_wal::{CompactedSsTable, ShardStatus};
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::storage::StorageParams;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use lance_table::system_index::mem_wal::new_mem_wal_index_meta;
     use mock_instant::thread_local::MockClock;
@@ -2266,33 +2256,11 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    #[derive(Debug)]
-    struct TestWrapper {
-        policy: Arc<std::sync::Mutex<ProxyObjectStorePolicy>>,
-    }
-    impl WrappingObjectStore for TestWrapper {
-        fn wrap(
-            &self,
-            _storage_prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
-    }
-
     let day = Duration::from_secs(24 * 60 * 60);
     let mut clock = Duration::from_secs(1_700_000_000);
     MockClock::set_system_time(clock);
 
-    let policy = Arc::new(std::sync::Mutex::new(ProxyObjectStorePolicy::new()));
+    let policy = Arc::new(std::sync::Mutex::new(ProxyBackendPolicy::new()));
     let times = Arc::new(std::sync::Mutex::new(HashMap::new()));
     {
         let mut p = policy.lock().unwrap();
@@ -2318,10 +2286,11 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         );
     }
 
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(TestWrapper {
-            policy: policy.clone(),
-        })),
+    let store_params = StorageParams {
+        backend_wrappers: vec![Arc::new(TestBackendWrapper::new({
+            let policy = policy.clone();
+            move |inner| Arc::new(ProxyBackend::new(inner, policy.clone()))
+        }))],
         ..Default::default()
     };
 
@@ -2358,7 +2327,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         .dir_id;
 
     // Plant an ancient orphan well before the first MemWAL write.
-    let store = base_table.table_state.object_store.clone();
+    let store = base_table.table_state.storage.clone();
     let base_path = base_table.table_state.base.clone();
     let ancient_orphan_path = base_path.clone().join("_blobs").join("ancient-orphan.blob");
     store.put(&ancient_orphan_path, b"stale").await.unwrap();
@@ -2408,7 +2377,7 @@ async fn test_mem_wal_managed_blob_end_to_end_zero_rewrite_compaction_and_gc() {
         .collect();
     assert_eq!(live_blobs.len(), 1);
     let live_blob_path = live_blobs[0].clone();
-    let live_rel_path: object_store::path::Path = live_blob_path
+    let live_rel_path: Path = live_blob_path
         .prefix_match(&base_path)
         .expect("live blob under base_path")
         .collect();
@@ -2672,38 +2641,19 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     use crate::utils::temporal::utc_now;
     use arrow_array::RecordBatchIterator;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_io::storage::StorageParams;
+    use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
     use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
     use mock_instant::thread_local::MockClock;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[derive(Debug)]
-    struct Proxy(Arc<Mutex<ProxyObjectStorePolicy>>);
-    impl WrappingObjectStore for Proxy {
-        fn wrap(
-            &self,
-            _prefix: &str,
-            original: Arc<dyn object_store::ObjectStore>,
-        ) -> Arc<dyn object_store::ObjectStore> {
-            Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-        }
-        fn wrap_paginated(
-            &self,
-            _prefix: &str,
-            _original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            None
-        }
-    }
-
     let start = Duration::from_secs(1_700_000_000);
     MockClock::set_system_time(start);
     // Date objects by the mocked clock, and stall six minutes before the WAL PUT.
-    let policy = Arc::new(Mutex::new(ProxyObjectStorePolicy::new()));
+    let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
     let times = Arc::new(Mutex::new(HashMap::new()));
     let delay_wal = Arc::new(AtomicBool::new(false));
     {
@@ -2750,8 +2700,10 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema),
         &format!("file-object-store://{}", tmp.as_str()),
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(Proxy(policy))),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |inner| {
+                    Arc::new(ProxyBackend::new(inner, policy.clone()))
+                }))],
                 ..Default::default()
             }),
             data_storage_version: Some(LanceFileVersion::V2_2),
@@ -2771,7 +2723,7 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
     delay_wal.store(true, Ordering::SeqCst);
     writer.put(vec![batch]).await.unwrap();
     assert!(!delay_wal.load(Ordering::SeqCst), "the WAL PUT must stall");
-    let store = base.table_state.object_store.clone();
+    let store = base.table_state.storage.clone();
     let payloads = blob_sidecars(&store, &base.table_state.base).await;
     let [payload] = payloads.as_slice() else {
         panic!("expected one payload, got {payloads:?}");
@@ -2792,4 +2744,218 @@ async fn test_delayed_wal_keeps_acknowledged_blob(#[case] replayed: bool) {
         store.exists(payload).await.unwrap(),
         "live MemWAL blob was deleted"
     );
+}
+
+mod lsm_read {
+    use super::*;
+    use crate::dataset::mem_wal::scanner::{
+        LsmDataSourceCollector, LsmPointLookupPlanner, LsmScanner, sstable_cache::RunOnOpen,
+    };
+    use crate::dataset::{
+        WriteParams,
+        mem_wal::{DatasetMemWalExt, util::sstable_uri},
+    };
+    use arrow_array::RecordBatchIterator;
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Field;
+    use datafusion::common::ScalarValue;
+    use lance_arrow::RecordBatchExt;
+    use lance_file::version::LanceFileVersion::V2_2;
+    use lance_index::scalar::FullTextSearchQuery;
+
+    const COLS: [&str; 4] = ["id", "blob", "meta", "blobs"];
+    const SHARD: Uuid = Uuid::from_u128(1);
+
+    fn k(i: i32) -> ScalarValue {
+        ScalarValue::Int32(Some(i))
+    }
+
+    fn fts_q() -> FullTextSearchQuery {
+        FullTextSearchQuery::new("apple".into())
+            .with_column("txt".into())
+            .unwrap()
+    }
+
+    fn blob_batch(id: i32, rows: &[&str]) -> RecordBatch {
+        let to_v = |s: &&str| match *s {
+            "" => BlobTestValue::Null,
+            v => BlobTestValue::Bytes(v.into()),
+        };
+        let b = create_blob_v2_batch(id, &rows.iter().map(to_v).collect::<Vec<_>>());
+        let (bf, bc) = (b.schema().field(1).clone(), b.column(1).clone());
+        let inner = Arc::new(bf.clone().with_name("inner"));
+        let item = Arc::new(bf.with_name("item"));
+        let meta = StructArray::new(vec![inner.clone()].into(), vec![bc.clone()], None);
+        let offs = OffsetBuffer::from_lengths(std::iter::repeat_n(1, rows.len()));
+        let blobs = ListArray::new(item.clone(), offs, bc, None);
+        let txt = StringArray::from_iter_values(rows.iter().copied());
+        let (mut fs, mut cs) = (b.schema().fields().to_vec(), b.columns().to_vec());
+        let mt = DataType::Struct(vec![inner].into());
+        fs.push(Arc::new(Field::new("meta", mt, true)));
+        fs.push(Arc::new(Field::new("blobs", DataType::List(item), true)));
+        fs.push(Arc::new(Field::new("txt", DataType::Utf8, true)));
+        cs.extend([Arc::new(meta) as ArrayRef, Arc::new(blobs), Arc::new(txt)]);
+        RecordBatch::try_new(Arc::new(ArrowSchema::new(fs)), cs).unwrap()
+    }
+
+    type ScanFn = Box<dyn Fn(&[&str]) -> LsmScanner + Send>;
+
+    async fn open_ds(rows: &[&str]) -> (tempfile::TempDir, Arc<Dataset>, String) {
+        let (tmp, seed) = (tempfile::tempdir().unwrap(), blob_batch(1, rows));
+        let uri = format!("file://{}/base", tmp.path().display());
+        let sc = seed.schema();
+        let p = WriteParams {
+            data_storage_version: Some(V2_2),
+            ..Default::default()
+        };
+        let rdr = RecordBatchIterator::new([Ok(seed)], sc);
+        let mut ds = Box::pin(Dataset::write(rdr, &uri, Some(p))).await.unwrap();
+        ds.initialize_mem_wal().unsharded().execute().await.unwrap();
+        let dir = ds.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        (tmp, Arc::new(ds), dir)
+    }
+
+    async fn put(ds: &Dataset, id: i32, rows: &[&str]) -> ShardWriter {
+        let b = ds.mem_wal_writer_builder(SHARD);
+        let w = b.with_max_wal_buffer_size(1).open().await.unwrap();
+        w.put(vec![blob_batch(id, rows)]).await.unwrap();
+        w
+    }
+
+    async fn readers(
+        ds: &Arc<Dataset>,
+        dir: &str,
+        w: &ShardWriter,
+    ) -> (ScanFn, LsmPointLookupPlanner, Arc<RunOnOpen>) {
+        let (ds, dir) = (ds.clone(), dir.to_string());
+        let snaps = ds.mem_wal_shard_snapshots().await.unwrap();
+        let mem = w.in_memory_memtable_refs().await.unwrap();
+        let col = LsmDataSourceCollector::new(ds.clone(), snaps.clone())
+            .with_mem_wal_dir_id(&dir)
+            .with_in_memory_memtables(SHARD, mem.clone());
+        let sc = Arc::new(ArrowSchema::from(ds.schema()));
+        let id = Arc::new(arrow_schema_with_field_ids(ds.schema()));
+        let c = Arc::new(RunOnOpen::new(1, || {}));
+        let p = LsmPointLookupPlanner::new(col, vec!["id".into()], sc).unwrap();
+        let p = p.with_identity_schema(id).with_sstable_cache(c.clone());
+        let lsm: ScanFn = Box::new(move |cols| {
+            LsmScanner::new(ds.clone(), snaps.clone(), vec!["id".into()])
+                .with_mem_wal_dir_id(&dir)
+                .with_in_memory_memtables(SHARD, mem.clone())
+                .project(cols)
+                .unwrap()
+        });
+        (lsm, p, c)
+    }
+
+    async fn scan_ds(ds: &Arc<Dataset>, dir: &str, sst: Option<usize>, pred: &str) -> RecordBatch {
+        let mut ds = ds.clone();
+        if let Some(i) = sst {
+            let sn = ds.mem_wal_shard_snapshot(SHARD).await.unwrap();
+            let p = &sn.as_ref().unwrap().sstables[i].path;
+            let u = sstable_uri(ds.uri(), dir, &SHARD, p);
+            let b = sstable_dataset_builder(&u, Some(ds.session()), None);
+            ds = Arc::new(Box::pin(b.load()).await.unwrap());
+        }
+        let mut s = ds.scan();
+        s.project(&COLS).unwrap().filter(pred).unwrap();
+        let b = Box::pin(s.try_into_batch()).await.unwrap();
+        b.sort_by_column(0, None).unwrap()
+    }
+
+    async fn go(s: Result<LsmScanner>) -> RecordBatch {
+        let s = s.unwrap();
+        Box::pin(s.try_into_batch()).await.unwrap()
+    }
+
+    fn not_sup<T: std::fmt::Debug>(r: Result<T>) {
+        assert!(matches!(r.unwrap_err(), Error::NotSupported { .. }));
+    }
+
+    fn eq_ds(a: &RecordBatch, e: &RecordBatch, extra: usize) {
+        let a = a.sort_by_column(0, None).unwrap();
+        let n = e.num_columns();
+        assert_eq!(a.num_columns(), n + extra);
+        assert_eq!(&a.schema().fields()[..n], &e.schema().fields()[..]);
+        assert_eq!(&a.columns()[..n], e.columns());
+    }
+
+    #[tokio::test]
+    async fn test_lsm_blob_v2_reads_match_dataset_scan() {
+        let (_tmp, ds, dir) = open_ds(&["apple 1111", "other 2222", "short"]).await;
+        let b_all = scan_ds(&ds, &dir, None, "id > 0").await;
+        let base_s = LsmScanner::latest(ds.clone()).await.unwrap();
+        eq_ds(&go(base_s.project(&COLS)).await, &b_all, 0);
+
+        put(&ds, 4, &["apple 4444"]).await.close().await.unwrap();
+        let w = put(&ds, 5, &["apple 5555", ""]).await;
+        w.delete(vec![id_only_keys(&[2])]).await.unwrap();
+
+        let (lsm, p, cache) = readers(&ds, &dir, &w).await;
+        let all = go(Ok(lsm(&COLS))).await;
+        let fb = go(lsm(&COLS).filter("blob.size > 5")).await;
+        let fm = go(lsm(&COLS).filter("meta.inner.size > 5")).await;
+        let fts = go(lsm(&COLS).full_text_search(fts_q())).await;
+        let q = Float32Array::from(vec![0.0, 1.0]);
+        let vec_b = go(lsm(&COLS).nearest("vector", &q, 3)).await;
+
+        let pr_v = COLS.map(String::from);
+        let pr = Some(pr_v.as_slice());
+        let h5 = p.lookup(&[k(5)], pr).await.unwrap().unwrap();
+        assert!(p.lookup(&[k(2)], pr).await.unwrap().is_none());
+        let m5 = p.lookup_many(&[k(5), k(2)], pr).await.unwrap();
+        assert!(!cache.has_run(), "active lookup must stay on fast path");
+        let h1 = p.lookup(&[k(1)], pr).await.unwrap().unwrap();
+        let many = p.lookup_many(&[k(1), k(2), k(4), k(5)], pr).await.unwrap();
+        assert!(cache.has_run());
+        drop((lsm, p));
+        w.close().await.unwrap();
+
+        let (b1, b3) = (b_all.slice(0, 1), b_all.slice(2, 1));
+        let g0 = scan_ds(&ds, &dir, Some(0), "id > 0").await;
+        let g1 = scan_ds(&ds, &dir, Some(1), "id >= 5").await;
+        let (g1_5, sc) = (g1.slice(0, 1), b1.schema());
+        let exp_all = arrow_select::concat::concat_batches(&sc, [&b1, &b3, &g0, &g1]).unwrap();
+        let e145 = arrow_select::concat::concat_batches(&sc, [&b1, &g0, &g1_5]).unwrap();
+        eq_ds(&all, &exp_all, 0);
+        for b in [&fb, &fm, &many] {
+            eq_ds(b, &e145, 0);
+        }
+        for (a, e) in [(&h1, &b1), (&h5, &g1_5), (&m5, &g1_5)] {
+            eq_ds(a, e, 0);
+        }
+        eq_ds(&fts, &e145, 1);
+        eq_ds(&vec_b, &e145, 1);
+    }
+
+    #[tokio::test]
+    async fn test_lsm_blob_v2_refuses_descriptor_subfield_projection() {
+        let (_tmp, ds, dir) = open_ds(&["apple 1111"]).await;
+        put(&ds, 3, &["apple 3333"]).await.close().await.unwrap();
+        let w = put(&ds, 1, &["apple 2222", "apple 4444"]).await;
+        let (lsm, lp, cache) = readers(&ds, &dir, &w).await;
+        let b = ["id", "blob.size"];
+        let q = Float32Array::from(vec![0.0, 1.0]);
+        for s in [
+            Ok(lsm(&b)),
+            Ok(lsm(&["id", "meta.inner.kind"])),
+            Ok(lsm(&["id", "blobs.item.size"])),
+            lsm(&b).nearest("vector", &q, 1),
+            lsm(&b).full_text_search(fts_q()),
+        ] {
+            let s = s.unwrap();
+            not_sup(Box::pin(s.try_into_batch()).await);
+        }
+
+        let bad = b.map(String::from);
+        let p = Some(bad.as_slice());
+        assert!(lp.lookup(&[k(1)], None).await.unwrap().is_some());
+        not_sup(lp.lookup(&[k(1)], p).await);
+        not_sup(lp.lookup_many(&[k(1), k(2)], p).await);
+        let km = [vec![k(1)], vec![k(2)]];
+        not_sup(lp.lookup_many_keep_tombstone(&km, p).await);
+        assert!(!cache.has_run(), "active lookup must stay on fast path");
+        drop((lsm, lp));
+        w.close().await.unwrap();
+    }
 }

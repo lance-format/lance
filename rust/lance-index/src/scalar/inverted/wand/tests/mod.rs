@@ -52,8 +52,10 @@ mod disjunction;
 mod maxscore;
 mod phrase;
 mod posting;
+mod posting_reuse;
 mod search;
 mod search_after;
+mod wide_window;
 
 struct CostOnlyDocuments {
     total_docs: usize,

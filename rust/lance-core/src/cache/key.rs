@@ -15,6 +15,7 @@
 //! repository's selected cache-key algorithm.
 
 use std::fmt;
+use std::mem::MaybeUninit;
 
 /// Storage namespace identifier for canonical cache keys.
 ///
@@ -26,6 +27,33 @@ const KEY_FORMAT_VERSION: u32 = 1;
 const NAMESPACE_CONTEXT: &str = "lance-format/lance 2026-07-17 cache namespace v1";
 const NAMESPACE_DOMAIN: &[u8] = b"lance-cache-namespace\0";
 const ENTRY_DOMAIN: &[u8] = b"lance-cache-entry\0";
+const KEY_BUFFER_CAPACITY: usize = 256;
+
+// Pre-framed `ENTRY_DOMAIN` length (u64 LE) + `ENTRY_DOMAIN` + `KEY_FORMAT_VERSION` (u32 LE).
+const ENTRY_PREFIX_LEN: usize = 8 + ENTRY_DOMAIN.len() + 4;
+const _: () = assert!(ENTRY_PREFIX_LEN <= KEY_BUFFER_CAPACITY);
+const ENTRY_PREFIX: [u8; ENTRY_PREFIX_LEN] = {
+    let mut prefix = [0u8; ENTRY_PREFIX_LEN];
+    let domain_len = (ENTRY_DOMAIN.len() as u64).to_le_bytes();
+    let version = KEY_FORMAT_VERSION.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        prefix[i] = domain_len[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < ENTRY_DOMAIN.len() {
+        prefix[i + j] = ENTRY_DOMAIN[j];
+        j += 1;
+    }
+    i += ENTRY_DOMAIN.len();
+    let mut k = 0;
+    while k < 4 {
+        prefix[i + k] = version[k];
+        k += 1;
+    }
+    prefix
+};
 
 /// One-byte type discriminants in the stable key encoding.
 #[derive(Clone, Copy)]
@@ -160,7 +188,18 @@ impl CacheNamespace {
 /// assert_eq!(key.as_bytes().len(), 16);
 /// ```
 pub struct KeyBuilder {
-    hasher: blake3::Hasher,
+    state: KeyBuilderState,
+}
+
+// `Buffered` is the hot zero-allocation path; boxing it would defeat the stack buffer.
+#[allow(clippy::large_enum_variant)]
+enum KeyBuilderState {
+    Buffered {
+        key: [u8; 32],
+        buf: [MaybeUninit<u8>; KEY_BUFFER_CAPACITY],
+        len: usize,
+    },
+    Streaming(Box<blake3::Hasher>),
 }
 
 impl KeyBuilder {
@@ -170,19 +209,32 @@ impl KeyBuilder {
         stable_type_id: &'static str,
         schema: CacheKeySchema,
     ) -> Self {
-        let mut hasher = blake3::Hasher::new_keyed(&namespace.0);
-        write_framed(&mut hasher, ENTRY_DOMAIN);
-        hasher.update(&KEY_FORMAT_VERSION.to_le_bytes());
-        write_framed(&mut hasher, stable_type_id.as_bytes());
-        write_framed(&mut hasher, schema.id().as_bytes());
-        hasher.update(&schema.version().to_le_bytes());
-        Self { hasher }
+        let mut buf = [MaybeUninit::uninit(); KEY_BUFFER_CAPACITY];
+        // SAFETY: ENTRY_PREFIX_LEN (30) <= KEY_BUFFER_CAPACITY (256), asserted at compile time.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                ENTRY_PREFIX.as_ptr(),
+                buf.as_mut_ptr().cast::<u8>(),
+                ENTRY_PREFIX_LEN,
+            );
+        }
+        let mut builder = Self {
+            state: KeyBuilderState::Buffered {
+                key: namespace.0,
+                buf,
+                len: ENTRY_PREFIX_LEN,
+            },
+        };
+        builder.write_framed(stable_type_id.as_bytes());
+        builder.write_framed(schema.id().as_bytes());
+        builder.update_bytes(&schema.version().to_le_bytes());
+        builder
     }
 
     /// Append a tagged, fixed-width `u8`.
     #[inline]
     pub fn write_u8(&mut self, value: u8) {
-        self.hasher.update(&[FieldTag::U8.as_u8(), value]);
+        self.update_bytes(&[FieldTag::U8.as_u8(), value]);
     }
 
     /// Append a tagged, little-endian `u16`.
@@ -191,7 +243,7 @@ impl KeyBuilder {
         let mut encoded = [0; 3];
         encoded[0] = FieldTag::U16.as_u8();
         encoded[1..].copy_from_slice(&value.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append a tagged, little-endian `u32`.
@@ -200,7 +252,7 @@ impl KeyBuilder {
         let mut encoded = [0; 5];
         encoded[0] = FieldTag::U32.as_u8();
         encoded[1..].copy_from_slice(&value.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append a tagged, little-endian `u64`.
@@ -209,7 +261,7 @@ impl KeyBuilder {
         let mut encoded = [0; 9];
         encoded[0] = FieldTag::U64.as_u8();
         encoded[1..].copy_from_slice(&value.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append a tagged, little-endian `i32`.
@@ -218,7 +270,7 @@ impl KeyBuilder {
         let mut encoded = [0; 5];
         encoded[0] = FieldTag::I32.as_u8();
         encoded[1..].copy_from_slice(&value.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append a tagged, little-endian `i64`.
@@ -227,14 +279,13 @@ impl KeyBuilder {
         let mut encoded = [0; 9];
         encoded[0] = FieldTag::I64.as_u8();
         encoded[1..].copy_from_slice(&value.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append a tagged boolean.
     #[inline]
     pub fn write_bool(&mut self, value: bool) {
-        self.hasher
-            .update(&[FieldTag::Bool.as_u8(), u8::from(value)]);
+        self.update_bytes(&[FieldTag::Bool.as_u8(), u8::from(value)]);
     }
 
     /// Append a tagged, length-prefixed UTF-8 string.
@@ -258,13 +309,13 @@ impl KeyBuilder {
     /// Append the canonical marker for an absent optional value.
     #[inline]
     pub fn write_none(&mut self) {
-        self.hasher.update(&[FieldTag::None.as_u8()]);
+        self.update_bytes(&[FieldTag::None.as_u8()]);
     }
 
     /// Append the canonical marker for a present optional value.
     #[inline]
     pub fn write_some(&mut self) {
-        self.hasher.update(&[FieldTag::Some.as_u8()]);
+        self.update_bytes(&[FieldTag::Some.as_u8()]);
     }
 
     /// Append a tagged enum variant ordinal.
@@ -273,7 +324,7 @@ impl KeyBuilder {
         let mut encoded = [0; 5];
         encoded[0] = FieldTag::Variant.as_u8();
         encoded[1..].copy_from_slice(&variant.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Append the length of a following sequence.
@@ -282,23 +333,73 @@ impl KeyBuilder {
         let mut encoded = [0; 9];
         encoded[0] = FieldTag::Sequence.as_u8();
         encoded[1..].copy_from_slice(&len.to_le_bytes());
-        self.hasher.update(&encoded);
+        self.update_bytes(&encoded);
     }
 
     /// Finalize and return the canonical 128-bit key.
     #[inline]
     pub fn finish(self) -> InternalCacheKey {
-        let hash = self.hasher.finalize();
+        let hash = match self.state {
+            KeyBuilderState::Buffered { key, buf, len } => {
+                // SAFETY: Every byte in `buf[..len]` was initialized before `len` was advanced.
+                let data = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+                blake3::keyed_hash(&key, data)
+            }
+            KeyBuilderState::Streaming(hasher) => hasher.finalize(),
+        };
         let mut bytes = [0; 16];
         bytes.copy_from_slice(&hash.as_bytes()[..16]);
         InternalCacheKey(bytes)
     }
 
     #[inline]
+    fn write_framed(&mut self, value: &[u8]) {
+        self.update_bytes(&encoded_len(value));
+        self.update_bytes(value);
+    }
+
+    #[inline]
     fn write_variable(&mut self, tag: FieldTag, value: &[u8]) {
-        self.hasher.update(&[tag.as_u8()]);
-        self.hasher.update(&encoded_len(value));
-        self.hasher.update(value);
+        let mut header = [0; 9];
+        header[0] = tag.as_u8();
+        header[1..].copy_from_slice(&encoded_len(value));
+        self.update_bytes(&header);
+        self.update_bytes(value);
+    }
+
+    #[inline]
+    fn update_bytes(&mut self, value: &[u8]) {
+        if value.is_empty() {
+            return;
+        }
+        match &mut self.state {
+            KeyBuilderState::Buffered { key, buf, len } => {
+                let remaining = KEY_BUFFER_CAPACITY - *len;
+                if value.len() <= remaining {
+                    // SAFETY: `value.len() <= KEY_BUFFER_CAPACITY - *len`, so the write stays
+                    // in bounds and initializes `buf[*len..*len + value.len()]`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            value.as_ptr(),
+                            buf.as_mut_ptr().add(*len).cast::<u8>(),
+                            value.len(),
+                        );
+                    }
+                    *len += value.len();
+                } else {
+                    let mut hasher = Box::new(blake3::Hasher::new_keyed(key));
+                    // SAFETY: Every byte in `buf[..*len]` was initialized before `*len` was advanced.
+                    let pending =
+                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), *len) };
+                    hasher.update(pending);
+                    hasher.update(value);
+                    self.state = KeyBuilderState::Streaming(hasher);
+                }
+            }
+            KeyBuilderState::Streaming(hasher) => {
+                hasher.update(value);
+            }
+        }
     }
 }
 
@@ -471,6 +572,190 @@ mod tests {
                 0xc4, 0x38, 0xff, 0x22, 0x30, 0x55, 0x30, 0xfc, 0x74, 0x16, 0x38, 0xe9, 0x7d, 0x45,
                 0xa5, 0x68,
             ]
+        );
+    }
+
+    struct ReferenceKeyBuilder(blake3::Hasher);
+
+    impl ReferenceKeyBuilder {
+        fn new(
+            namespace: CacheNamespace,
+            stable_type_id: &'static str,
+            schema: CacheKeySchema,
+        ) -> Self {
+            let mut hasher = blake3::Hasher::new_keyed(&namespace.0);
+            write_framed(&mut hasher, ENTRY_DOMAIN);
+            hasher.update(&KEY_FORMAT_VERSION.to_le_bytes());
+            write_framed(&mut hasher, stable_type_id.as_bytes());
+            write_framed(&mut hasher, schema.id().as_bytes());
+            hasher.update(&schema.version().to_le_bytes());
+            Self(hasher)
+        }
+
+        fn write_variable(&mut self, tag: FieldTag, value: &[u8]) {
+            self.0.update(&[tag.as_u8()]);
+            self.0.update(&encoded_len(value));
+            self.0.update(value);
+        }
+
+        fn write_all_types(&mut self, payload: &[u8]) {
+            self.0.update(&[FieldTag::U8.as_u8(), 0x7f]);
+            let mut u16_buf = [0; 3];
+            u16_buf[0] = FieldTag::U16.as_u8();
+            u16_buf[1..].copy_from_slice(&0x1234_u16.to_le_bytes());
+            self.0.update(&u16_buf);
+            let mut u32_buf = [0; 5];
+            u32_buf[0] = FieldTag::U32.as_u8();
+            u32_buf[1..].copy_from_slice(&0x1234_5678_u32.to_le_bytes());
+            self.0.update(&u32_buf);
+            let mut u64_buf = [0; 9];
+            u64_buf[0] = FieldTag::U64.as_u8();
+            u64_buf[1..].copy_from_slice(&0x0102_0304_0506_0708_u64.to_le_bytes());
+            self.0.update(&u64_buf);
+            let mut i32_buf = [0; 5];
+            i32_buf[0] = FieldTag::I32.as_u8();
+            i32_buf[1..].copy_from_slice(&(-42_i32).to_le_bytes());
+            self.0.update(&i32_buf);
+            let mut i64_buf = [0; 9];
+            i64_buf[0] = FieldTag::I64.as_u8();
+            i64_buf[1..].copy_from_slice(&(-999_999_i64).to_le_bytes());
+            self.0.update(&i64_buf);
+            self.0.update(&[FieldTag::Bool.as_u8(), 1]);
+            self.0.update(&[FieldTag::Bool.as_u8(), 0]);
+            self.write_variable(FieldTag::Str, b"hello");
+            self.write_variable(FieldTag::Str, b"");
+            self.write_variable(FieldTag::Bytes, payload);
+            self.write_variable(FieldTag::Bytes, b"");
+            self.write_variable(FieldTag::FixedBytes, &[0x5a; 8]);
+            self.write_variable(FieldTag::FixedBytes, b"");
+            self.0.update(&[FieldTag::None.as_u8()]);
+            self.0.update(&[FieldTag::Some.as_u8()]);
+            let mut var_buf = [0; 5];
+            var_buf[0] = FieldTag::Variant.as_u8();
+            var_buf[1..].copy_from_slice(&7_u32.to_le_bytes());
+            self.0.update(&var_buf);
+            let mut seq_buf = [0; 9];
+            seq_buf[0] = FieldTag::Sequence.as_u8();
+            seq_buf[1..].copy_from_slice(&3_u64.to_le_bytes());
+            self.0.update(&seq_buf);
+        }
+
+        fn finish(self) -> InternalCacheKey {
+            let hash = self.0.finalize();
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&hash.as_bytes()[..16]);
+            InternalCacheKey(bytes)
+        }
+    }
+
+    fn write_all_types(builder: &mut KeyBuilder, payload: &[u8]) {
+        builder.write_u8(0x7f);
+        builder.write_u16(0x1234);
+        builder.write_u32(0x1234_5678);
+        builder.write_u64(0x0102_0304_0506_0708);
+        builder.write_i32(-42);
+        builder.write_i64(-999_999);
+        builder.write_bool(true);
+        builder.write_bool(false);
+        builder.write_str("hello");
+        builder.write_str("");
+        builder.write_bytes(payload);
+        builder.write_bytes(b"");
+        builder.write_fixed_bytes(&[0x5a; 8]);
+        builder.write_fixed_bytes(b"");
+        builder.write_none();
+        builder.write_some();
+        builder.write_variant(7);
+        builder.write_sequence_len(3);
+    }
+
+    #[test]
+    fn stack_buffer_matches_reference_at_boundaries() {
+        let namespace = CacheNamespace::root().child("boundaries");
+        let type_id = "lance.scalar.bloomfilter.TransposedSlab";
+        let schema = CacheKeySchema::new("lance.scalar.bloomfilter.transposed-slab-key", 1);
+        let header_len = ENTRY_PREFIX_LEN + 8 + type_id.len() + 8 + schema.id().len() + 4;
+        assert!(header_len < KEY_BUFFER_CAPACITY);
+
+        let exact_fit = KEY_BUFFER_CAPACITY - header_len - 9;
+        let payload_sizes = [
+            0,
+            1,
+            exact_fit - 1,
+            exact_fit,
+            exact_fit + 1,
+            KEY_BUFFER_CAPACITY,
+            KEY_BUFFER_CAPACITY + 1,
+            2048,
+        ];
+
+        for size in payload_sizes {
+            let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut actual = KeyBuilder::new(namespace, type_id, schema);
+            actual.write_bytes(&payload);
+            if size <= exact_fit {
+                assert!(
+                    matches!(actual.state, KeyBuilderState::Buffered { .. }),
+                    "expected buffered state for size={size}"
+                );
+            } else {
+                assert!(
+                    matches!(actual.state, KeyBuilderState::Streaming(_)),
+                    "expected streaming state for size={size}"
+                );
+            }
+
+            let mut expected = ReferenceKeyBuilder::new(namespace, type_id, schema);
+            expected.write_variable(FieldTag::Bytes, &payload);
+
+            assert_eq!(
+                actual.finish(),
+                expected.finish(),
+                "mismatch at size={size}"
+            );
+        }
+    }
+
+    #[test]
+    fn stack_buffer_matches_reference_all_types_buffered_and_streaming() {
+        let namespace = CacheNamespace::root().child("all-types");
+        let short_schema = CacheKeySchema::new("test.short-key", 1);
+
+        for payload_len in [0, 16, 128, 512] {
+            let payload = vec![0xcd; payload_len];
+            let mut actual = KeyBuilder::new(namespace, "test.Value", short_schema);
+            write_all_types(&mut actual, &payload);
+
+            let mut expected = ReferenceKeyBuilder::new(namespace, "test.Value", short_schema);
+            expected.write_all_types(&payload);
+
+            assert_eq!(
+                actual.finish(),
+                expected.finish(),
+                "mismatch for payload_len={payload_len}"
+            );
+        }
+
+        // Force overflow during `KeyBuilder::new` itself.
+        let long_type: &'static str =
+            Box::leak("t".repeat(KEY_BUFFER_CAPACITY + 32).into_boxed_str());
+        let long_schema = CacheKeySchema::new(
+            Box::leak("s".repeat(KEY_BUFFER_CAPACITY + 16).into_boxed_str()),
+            9,
+        );
+        let mut actual = KeyBuilder::new(namespace, long_type, long_schema);
+        write_all_types(&mut actual, b"after-header-overflow");
+        let mut expected = ReferenceKeyBuilder::new(namespace, long_type, long_schema);
+        expected.write_all_types(b"after-header-overflow");
+        assert_eq!(actual.finish(), expected.finish());
+    }
+
+    #[test]
+    fn key_builder_stays_compact_on_stack() {
+        assert!(
+            std::mem::size_of::<KeyBuilder>() <= 512,
+            "KeyBuilder grew unexpectedly: {}",
+            std::mem::size_of::<KeyBuilder>()
         );
     }
 }

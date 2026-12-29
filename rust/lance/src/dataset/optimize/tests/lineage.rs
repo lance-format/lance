@@ -316,7 +316,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
             assert_eq!(current.fragment_bitmap, original.fragment_bitmap);
             assert!(
                 current
-                    .effective_fragment_bitmap(dataset.table_state.fragment_bitmap.as_ref())
+                    .effective_fragment_bitmap(dataset.fragment_bitmap().as_ref())
                     .unwrap()
                     .is_empty()
             );
@@ -341,7 +341,7 @@ async fn test_row_addrs_only_used_with_remappable_index(
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(
             indices[0].fragment_bitmap.as_ref(),
-            Some(dataset.table_state.fragment_bitmap.as_ref())
+            Some(dataset.fragment_bitmap().as_ref())
         );
     }
 }
@@ -959,9 +959,9 @@ async fn project_lineage(dataset: &Dataset) -> BTreeMap<i32, (i32, u64, u64, u64
 async fn cold_reopen(uri: &str) -> Dataset {
     use crate::dataset::builder::DatasetBuilder;
     use crate::session::Session;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
-    let session = Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())));
+    let session = Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())));
     DatasetBuilder::from_uri(uri)
         .with_session(session)
         .load()

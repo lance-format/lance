@@ -12,7 +12,7 @@ fn id_batch(id: i32) -> RecordBatch {
     record_batch!(("id", Int32, [id])).unwrap()
 }
 
-async fn open_appender() -> (Arc<ObjectStore>, Path, Arc<FailControls>, WalAppender) {
+async fn open_appender() -> (Arc<Storage>, Path, Arc<FailControls>, WalAppender) {
     let (store, base, controls) = failing_memory_store().await;
     let appender = WalAppender::open(store.clone(), base.clone(), "", Uuid::new_v4(), 0)
         .await

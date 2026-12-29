@@ -4554,7 +4554,7 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         use lance_index::scalar::lance_format::LanceIndexStore;
 
         let store = LanceIndexStore::new(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.indices_dir().join(seg.uuid.to_string()),
             Arc::new(LanceCache::no_cache()),
         );
@@ -5007,7 +5007,7 @@ async fn test_partition_scope_physical_v1_translate_fri() {
         manifest.transaction_file = None;
         manifest.transaction_section = None;
         let location = crate::dataset::write_manifest_file(
-            &ds.table_state.object_store,
+            &ds.table_state.storage,
             ds.table_state.commit_handler.as_ref(),
             &ds.table_state.base,
             manifest,
@@ -5355,7 +5355,7 @@ async fn test_open_inverted_index_partitions_session_turnover_and_cache_rebind()
 
     use lance_core::cache::{CacheBackend, QuickCacheBackend};
     use lance_index::metrics::MetricsCollector;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     use crate::dataset::builder::DatasetBuilder;
     use crate::session::{CacheSpec, Session};
@@ -5382,7 +5382,7 @@ async fn test_open_inverted_index_partitions_session_turnover_and_cache_rebind()
     let session_a = Arc::new(Session::with_cache_backends(
         CacheSpec::Backend(shared_backend.clone()),
         CacheSpec::Default,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     ));
     let ds_a = Arc::new(
         DatasetBuilder::from_uri(&tmp)
@@ -5417,7 +5417,7 @@ async fn test_open_inverted_index_partitions_session_turnover_and_cache_rebind()
     let session_b = Arc::new(Session::with_cache_backends(
         CacheSpec::Backend(shared_backend),
         CacheSpec::Default,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     ));
     let ds_b = Arc::new(
         DatasetBuilder::from_uri(&tmp)

@@ -7,6 +7,7 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{UpdateMode, UpdatedFragmentOffsets};
 use crate::index::segment::test_minor_version;
+use crate::index::tests::support::ConcurrentWriter;
 use crate::index::{CreateIndexBuilder, vector::VectorIndexParams};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 use arrow_array::cast::AsArray;
@@ -1585,10 +1586,32 @@ async fn the_format_report_leaves_segment_statistics_alone() {
 }
 
 /// A new index type fails here until `scalar_case` says how it is upgraded.
-#[test]
-fn every_registered_index_type_has_an_upgrade_case() {
+#[tokio::test]
+async fn every_registered_index_type_has_an_upgrade_case() {
+    use crate::index::scalar::segment_merge::RowMergeKind;
+
+    let mut dataset = scalar_fixture("memory://", false).await;
     for plugin in crate::index::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.plugin_names() {
-        scalar_case(plugin);
+        let Some((column, index_type, params)) = scalar_case(plugin) else {
+            continue;
+        };
+        let segment = CreateIndexBuilder::new(&mut dataset, &[column], index_type, params.as_ref())
+            .name(plugin.to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        // Upgrade may split work only if the resulting segments can be merged.
+        let can_execute = RowMergeKind::for_segment(&segment).is_some()
+            || matches!(
+                index_type,
+                IndexType::Inverted | IndexType::ZoneMap | IndexType::BloomFilter
+            );
+        assert_eq!(
+            segment_has_merge_primitive(&segment),
+            can_execute,
+            "{plugin}"
+        );
     }
 }
 
@@ -2092,13 +2115,10 @@ async fn behind_scalar_segments_are_rebuilt(
 }
 
 #[rstest]
-#[case::btree("btree", true)]
-#[case::list_element("listelement", false)]
+#[case::btree("btree")]
+#[case::list_element("listelement")]
 #[tokio::test]
-async fn a_scalar_upgrade_splits_only_where_the_type_merges(
-    #[case] plugin: &str,
-    #[case] merges: bool,
-) {
+async fn a_scalar_upgrade_splits_mergeable_segments(#[case] plugin: &str) {
     let dir = TempStrDir::default();
     let mut dataset = scalar_fixture(&dir, false).await;
     let (column, index_type, params) = scalar_case(plugin).unwrap();
@@ -2121,11 +2141,7 @@ async fn a_scalar_upgrade_splits_only_where_the_type_merges(
             .iter()
             .map(|task| task.fragments.clone())
             .collect::<Vec<_>>(),
-        if merges {
-            vec![vec![0], vec![1]]
-        } else {
-            vec![vec![0, 1]]
-        }
+        vec![vec![0], vec![1]]
     );
     dataset.optimize_indices(&options).await.unwrap();
     let statistics = scalar_statistics(&dataset).await;
@@ -2218,7 +2234,7 @@ async fn a_legacy_vector_segment_is_upgraded() {
     assert_eq!(new[0].minor_version, 1);
     assert_eq!(
         new[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     let query = Float32Array::from(vec![0.5; 8]);
     let hits = dataset
@@ -2270,4 +2286,61 @@ async fn segments_at_an_older_index_version_are_not_upgraded(#[case] plugin: &st
         new.iter().map(|segment| segment.uuid).collect::<Vec<_>>(),
         old.iter().map(|segment| segment.uuid).collect::<Vec<_>>()
     );
+}
+
+/// A consolidation that loses its first commit attempts to concurrent
+/// writers reads each table version at most once to check its outputs.
+#[tokio::test]
+async fn a_consolidation_on_a_busy_table_reads_history_once() {
+    use crate::index::provenance::WALKED_VERSIONS;
+
+    const ATTEMPTS_LOST: usize = 2;
+    const COMMITS_PER_ATTEMPT: usize = 10;
+    let dir = TempStrDir::default();
+    let dataset = fixture(&dir, false).await;
+    let options = OptimizeOptions::consolidate(512).max_rows_per_task(Some(256));
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let results = execute(&dataset, &plan).await;
+    let built = results
+        .iter()
+        .map(|result| result.segment.dataset_version)
+        .collect::<Vec<_>>();
+    let mut concurrent = Dataset::open(dir.as_str()).await.unwrap();
+    for i in 0..COMMITS_PER_ATTEMPT {
+        concurrent
+            .update_config([("before_commit", i.to_string().as_str())])
+            .await
+            .unwrap();
+    }
+    let handler = Arc::new(ConcurrentWriter::new(
+        concurrent,
+        ATTEMPTS_LOST,
+        COMMITS_PER_ATTEMPT,
+    ));
+    let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+        .with_commit_handler(handler)
+        .with_version(dataset.manifest.version)
+        .load()
+        .await
+        .unwrap();
+
+    let walked = WALKED_VERSIONS
+        .scope(
+            std::cell::Cell::new(0),
+            Box::pin(async {
+                commit_optimize_indices(&mut dataset, results, &options)
+                    .await
+                    .unwrap();
+                WALKED_VERSIONS.with(std::cell::Cell::get)
+            }),
+        )
+        .await;
+    // Every version but the consolidation's own, once per output.
+    let before_commit = dataset.manifest.version - 1;
+    let once = built
+        .iter()
+        .map(|&version| (before_commit - version) as usize)
+        .sum::<usize>();
+    assert_eq!(walked, once);
+    assert_query(&dataset, BASE + 2 * SMALL).await;
 }

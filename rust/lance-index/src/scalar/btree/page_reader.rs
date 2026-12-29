@@ -14,7 +14,7 @@ use lance_derive::async_trait;
 use lance_io::stream::RecordBatchStream;
 use rangemap::RangeInclusiveMap;
 use tokio::sync::{Mutex, OnceCell};
-use tracing::info;
+use tracing::debug;
 
 use super::{
     BTREE_IDS_COLUMN, BTREE_PAGES_NAME, BTreeLookup, Matches, PAGE_PREFETCH_CHUNK_SIZE, PageQuery,
@@ -132,7 +132,7 @@ pub(super) async fn read_ids_only_pages(
             let page_id = m.page_id();
             metrics.record_part_load();
             metrics.record_index_cache_miss();
-            info!(
+            debug!(
                 target: TRACE_IO_EVENTS,
                 r#type = IO_TYPE_LOAD_SCALAR_PART,
                 index_type = "btree",
@@ -589,9 +589,9 @@ mod tests {
     use futures::stream;
     use lance_core::{ROW_ADDR, cache::LanceCache, utils::address::RowAddress};
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
-    use object_store::path::Path;
 
     use super::super::{BTreeIndex, BTreeLookup, Matches, train_btree_index};
     use crate::metrics::LocalMetricsCollector;
@@ -600,7 +600,7 @@ mod tests {
     #[tokio::test]
     async fn test_null_heavy_range_reads_projected_pages() {
         let store = Arc::new(LanceIndexStore::with_format_version(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

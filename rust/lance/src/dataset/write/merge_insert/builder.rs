@@ -50,11 +50,10 @@ impl MergeInsertBuilder {
             primary_key
                 .iter()
                 .map(|field| {
-                    let path = schema.field_path(field.id)?;
                     if field.parent_id >= 0 {
-                        return Err(nested_key(&path));
+                        return Err(nested_key(&schema.field_path(field.id)?));
                     }
-                    Ok(path)
+                    Ok(field.name.clone())
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -63,6 +62,11 @@ impl MergeInsertBuilder {
             let mut columns = on
                 .iter()
                 .map(|path| {
+                    // A column's own name wins, as it does in a scan. As a path, a
+                    // name with a backtick is invalid or names another column.
+                    if let Some(field) = schema.fields.iter().find(|field| &field.name == path) {
+                        return Ok(field);
+                    }
                     let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Merge insert key column '{path}' does not exist in schema"
@@ -106,6 +110,7 @@ impl MergeInsertBuilder {
                 mem_wal_dir_id: None,
                 skip_auto_cleanup: false,
                 use_index: true,
+                use_index_join: true,
                 write_mode: MergeInsertWriteMode::default(),
                 source_dedupe_behavior: SourceDedupeBehavior::Fail,
                 commit_retries: None,
@@ -118,6 +123,10 @@ impl MergeInsertBuilder {
             transaction_properties: None,
             runtime_env: None,
         })
+    }
+
+    pub(in crate::dataset) fn dataset(&self) -> &Arc<Dataset> {
+        &self.dataset
     }
 
     /// Specify what should happen when a target row matches a row in the source.
@@ -209,6 +218,15 @@ impl MergeInsertBuilder {
     /// Default is true (use index if available).
     pub fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.params.use_index = use_index;
+        self
+    }
+
+    /// Allow eligible merges to use the streaming index join (default: true).
+    ///
+    /// `builder.use_index_join(false)` keeps the legacy scalar index probe.
+    /// Setting [`Self::use_index`] to false disables both index paths.
+    pub fn use_index_join(&mut self, use_index_join: bool) -> &mut Self {
+        self.params.use_index_join = use_index_join;
         self
     }
 
@@ -425,6 +443,14 @@ impl MergeInsertBuilder {
         self
     }
 
+    pub(in crate::dataset) fn params(&self) -> &MergeInsertParams {
+        &self.params
+    }
+
+    pub(in crate::dataset) fn write_params(&self) -> &WriteParams {
+        &self.write_params
+    }
+
     /// Create a merge insert job.
     pub fn try_build(&mut self) -> Result<MergeInsertJob> {
         let write_version = self.params.write_version(&self.dataset);
@@ -477,7 +503,9 @@ impl MergeInsertBuilder {
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             uses_caller_runtime,
+            staged_context: None,
             pending_data_uploads: None,
+            key_lookup_index: Default::default(),
         })
     }
 }

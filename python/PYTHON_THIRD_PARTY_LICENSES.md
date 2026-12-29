@@ -15,12 +15,12 @@
 | certifi                        | 2025.8.3    | Mozilla Public License 2.0 (MPL 2.0)              | https://github.com/certifi/python-certifi                            |
 | charset-normalizer             | 3.4.3       | MIT                                               | https://github.com/jawah/charset_normalizer/blob/master/CHANGELOG.md |
 | datafusion                     | 53.0.0      | Apache Software License                           | https://datafusion.apache.org/python                                 |
-| datasets                       | 4.1.1       | Apache Software License                           | https://github.com/huggingface/datasets                              |
+| datasets                       | 5.0.1       | Apache Software License                           | https://github.com/huggingface/datasets                              |
 | dill                           | 0.4.0       | BSD License                                       | https://github.com/uqfoundation/dill                                 |
 | duckdb                         | 1.4.0       | MIT License                                       | https://github.com/duckdb/duckdb-python                              |
 | filelock                       | 3.19.1      | Unlicense                                         | https://github.com/tox-dev/py-filelock                               |
 | frozenlist                     | 1.7.0       | Apache-2.0                                        | https://github.com/aio-libs/frozenlist                               |
-| fsspec                         | 2025.9.0    | BSD-3-Clause                                      | https://github.com/fsspec/filesystem_spec                            |
+| fsspec                         | 2026.6.0    | BSD-3-Clause                                      | https://github.com/fsspec/filesystem_spec                            |
 | geoarrow-rust-core             | 0.6.1       | UNKNOWN                                           | https://geoarrow.org/geoarrow-rs/                                    |
 | geoarrow-rust-io               | 0.6.1       | UNKNOWN                                           | https://geoarrow.org/geoarrow-rs/                                    |
 | hf-xet                         | 1.1.10      | Apache-2.0                                        | https://github.com/huggingface/xet-core                              |
@@ -39,7 +39,7 @@
 | numpy                          | 2.3.3       | BSD License                                       | https://numpy.org                                                    |
 | packaging                      | 25.0        | Apache Software License; BSD License              | https://github.com/pypa/packaging                                    |
 | pandas                         | 2.3.3       | BSD License                                       | https://pandas.pydata.org                                            |
-| pillow                         | 11.3.0      | MIT-CMU                                           | https://python-pillow.github.io                                      |
+| pillow                         | 13.0.0      | MIT-CMU                                           | https://python-pillow.github.io                                      |
 | pluggy                         | 1.6.0       | MIT License                                       | UNKNOWN                                                              |
 | polars                         | 1.34.0      | MIT License                                       | https://www.pola.rs/                                                 |
 | polars-runtime-32              | 1.34.0      | MIT License                                       | https://www.pola.rs/                                                 |

@@ -52,6 +52,7 @@ use lance_index::mem_wal::{
     MEM_WAL_INDEX_NAME, MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec,
 };
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_io::storage::Storage;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -71,12 +72,14 @@ use super::nested_btree::NestedBTree;
 use super::observer::WalObserver;
 use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
-use super::scanner::{DatasetCache, ShardSnapshot, SsTableWarmer};
+use super::scanner::{DatasetCache, InMemoryMemTables, ShardSnapshot, SsTableWarmer};
 use super::schema_with_tombstone;
 use super::util::{derived_store_params, generate_mem_wal_dir_id, mem_wal_path, sstable_uri};
+use super::wal::VerifiedReplayPrefetch;
 use super::write::{
-    BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, MAX_IN_FLIGHT_WAL_PUTS_KEY, ShardWriter,
-    WriterSchema, blob_table_settings, encode_millis,
+    BLOB_UPLOAD_DEADLINE_KEY, BackpressureController, BudgetLease, MAX_IN_FLIGHT_WAL_PUTS_KEY,
+    ShardWriter, SharedMemoryBudget, WriterSchema, blob_table_settings, encode_millis,
+    memtable_ref_accounted_bytes, recover_shard_read_only,
 };
 use super::{FreezeFence, ShardWriterConfig, WriterOptions};
 
@@ -406,13 +409,13 @@ impl<'a> InitializeMemWalBuilder<'a> {
 async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
     use futures::StreamExt;
 
-    let store = dataset.object_store(None).await?;
+    let store = dataset.storage(None).await?;
     let base_path = dataset.branch_location().path;
     loop {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
         let prefix = mem_wal_path(&base_path, &dir_id);
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -592,6 +595,7 @@ impl Dataset {
             warmer: None,
             observer: None,
             backpressure: None,
+            replay_prefetch: None,
             options: WriterOptions::default(),
         }
     }
@@ -609,6 +613,7 @@ pub struct MemWalWriterBuilder<'a> {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     observer: Option<Arc<dyn WalObserver>>,
     backpressure: Option<Arc<dyn BackpressureController>>,
+    replay_prefetch: Option<VerifiedReplayPrefetch>,
     pub(super) options: WriterOptions,
 }
 
@@ -663,6 +668,25 @@ impl MemWalWriterBuilder<'_> {
         self
     }
 
+    /// Allow startup WAL prefetch on a verified native S3 Standard storage chain.
+    ///
+    /// The caller must verify that the wrapper preserves ordered native pagination,
+    /// ranged GET response metadata, conditional reads and streaming cancellation.
+    /// This setting applies to this open only, and only when its actual backend
+    /// matches `verified_storage`.
+    ///
+    /// The caller reserves `max_bytes` for replay workspace through writer open
+    /// and accounts for recovered resident memtables separately. A budget too
+    /// small for speculation keeps replay serial.
+    pub fn with_verified_replay_prefetch(
+        mut self,
+        verified_storage: &Storage,
+        max_bytes: usize,
+    ) -> Self {
+        self.replay_prefetch = Some(VerifiedReplayPrefetch::new(verified_storage, max_bytes));
+        self
+    }
+
     fn resolve_config(self, defaults: &HashMap<String, String>) -> Result<ShardWriterConfig> {
         let mut config = ShardWriterConfig {
             shard_spec_id: self.shard_spec_id,
@@ -678,12 +702,13 @@ impl MemWalWriterBuilder<'_> {
 
     /// Resolve the table defaults, sharding spec and maintained indexes
     /// against the same dataset snapshot, then open the writer.
-    pub async fn open(self) -> Result<ShardWriter> {
+    pub async fn open(mut self) -> Result<ShardWriter> {
         let dataset = self.dataset;
+        let replay_prefetch = self.replay_prefetch.take();
         let details = require_mem_wal_details(dataset).await?;
         let config = self.resolve_config(&details.writer_config_defaults)?;
         let (config, index_specs) = prepare_shard_writer(dataset, details, config).await?;
-        ShardWriter::open_with_dataset(dataset, config, index_specs).await
+        ShardWriter::open_with_dataset(dataset, config, index_specs, replay_prefetch).await
     }
 }
 
@@ -701,6 +726,167 @@ async fn prepare_shard_writer(
         maintained_index_specs(dataset, &details, &config, IndexResolution::Open).await?;
     config.dir_id = details.dir_id;
     Ok((config, index_specs))
+}
+
+/// Options controlling read-only MemWAL shard recovery.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct ReadOnlyRecoveryOptions {
+    /// Cooperative ceiling on MemWAL's accounted resident byte metric across a
+    /// recovery call:
+    /// `batch_store_slots_bytes + retained_row_bytes + index_resident_bytes + pk_bloom_filter_bytes`.
+    ///
+    /// **Scope & guarantees** (mirroring `ShardWriterConfig::max_unflushed_memtable_bytes`):
+    /// - Every successful (`Ok`) recovery satisfies
+    ///   `sum(recovery.resident_bytes()) <= max_resident_bytes` under MemWAL's
+    ///   cooperative accounting metric (including `BatchStore` slot arrays for
+    ///   every active and frozen generation).
+    /// - Cleanly flushed shards allocate 0 bytes and succeed even when
+    ///   `max_resident_bytes == Some(0)`.
+    /// - Known-size structures (`BatchStore` slots, PK bloom filter, upfront
+    ///   HNSW `reserved_bytes`, and post-normalization WAL `RecordBatch`
+    ///   retained buffers) are admitted before allocation/storage (0 memtable
+    ///   allocations when `Some(0)`).
+    /// - Dynamic index growth (BTree arena chunks, `SupersededLog` chunks,
+    ///   HNSW neighbor lists / sampled level variance, FTS tail postings, and
+    ///   custom `MemIndexPlugin`s) allocates on the global heap without a
+    ///   fallible allocator hook. Recovery serializes plugin construction and
+    ///   single-batch indexing across shards under a shared gate, checks
+    ///   `IndexStore::resident_bytes()` after each plugin and each batch, and
+    ///   destroys the entire failed attempt (active `IndexStore`, active
+    ///   `BatchStore`/bloom filter, and all frozen generations) before
+    ///   releasing its budget lease or unlocking the gate.
+    /// - **Exclusions (not physical RSS)**: This ceiling governs MemWAL's
+    ///   cooperative accounted metric, not physical RSS. It excludes allocator
+    ///   fragmentation, container/`Arc`/SkipMap headers omitted by built-in
+    ///   index estimators (notably `FtsMemIndex::resident_bytes()` is an
+    ///   estimated heap metric), any allocations a custom `MemIndexPlugin`
+    ///   omits from `MemIndex::resident_bytes()`, and transient single-entry
+    ///   WAL IPC decode/normalization buffers scoped to one entry.
+    ///
+    /// When `None`, defaults to the resolved writer config's
+    /// `max_unflushed_memtable_bytes` (default: 1 GiB).
+    pub max_resident_bytes: Option<usize>,
+
+    /// Maximum retries when the shard manifest or WAL writer epoch advances
+    /// concurrently during read-only replay (default: 3).
+    pub max_coherence_retries: usize,
+
+    /// Registry of in-memory index plugins used to rebuild maintained indexes
+    /// on recovered memtables (default: `MemIndexRegistry::default()`).
+    pub mem_index_registry: MemIndexRegistry,
+
+    /// Optional writer options overriding table `writer_config_defaults` for
+    /// replay geometry (`max_memtable_size`, `max_memtable_rows`,
+    /// `max_memtable_batches`, `max_unflushed_memtable_bytes`,
+    /// `manifest_scan_batch_size`, `hnsw_params`, `enable_memtable`).
+    /// Resolved via `WriterOptions::resolve` and validated via
+    /// `ShardWriterConfig::validate` before use, so invalid values return
+    /// `Error::InvalidInput` rather than panicking.
+    pub writer_options: Option<WriterOptions>,
+}
+
+impl Default for ReadOnlyRecoveryOptions {
+    fn default() -> Self {
+        Self {
+            max_resident_bytes: None,
+            max_coherence_retries: 3,
+            mem_index_registry: MemIndexRegistry::default(),
+            writer_options: None,
+        }
+    }
+}
+
+impl ReadOnlyRecoveryOptions {
+    /// Override the cooperative accounted resident byte ceiling for recovery.
+    pub fn with_max_resident_bytes(mut self, bytes: usize) -> Self {
+        self.max_resident_bytes = Some(bytes);
+        self
+    }
+
+    /// Override the maximum coherence retry count on concurrent flush/takeover.
+    pub fn with_max_coherence_retries(mut self, retries: usize) -> Self {
+        self.max_coherence_retries = retries;
+        self
+    }
+
+    /// Supply the in-memory index plugin registry used to rebuild maintained indexes.
+    pub fn with_mem_index_registry(mut self, registry: MemIndexRegistry) -> Self {
+        self.mem_index_registry = registry;
+        self
+    }
+
+    /// Supply writer options overriding persisted table `writer_config_defaults`.
+    pub fn with_writer_options(mut self, options: WriterOptions) -> Self {
+        self.writer_options = Some(options);
+        self
+    }
+}
+
+/// Result of read-only recovery for a single MemWAL shard.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ReadOnlyShardRecovery {
+    /// Latest coherent shard manifest (raw, not pre-pruned by compaction
+    /// watermark, so callers can apply query-specific index catch-up watermarks).
+    pub manifest: ShardManifest,
+
+    /// Reconstructed in-memory memtables (active + frozen generations) for any
+    /// unflushed WAL tail past `manifest.replay_after_wal_entry_position`.
+    /// `None` when the shard has no unflushed rows past the manifest cursor.
+    pub in_memory: Option<InMemoryMemTables>,
+}
+
+impl ReadOnlyShardRecovery {
+    /// Total cooperative accounted resident bytes across reconstructed active
+    /// and frozen memtables:
+    /// `sum(m.resident_bytes() + BatchStore::slots_bytes(m.batch_store.capacity()))`
+    /// (0 when `in_memory` is `None`). Matches the exact metric charged against
+    /// [`ReadOnlyRecoveryOptions::max_resident_bytes`].
+    pub fn resident_bytes(&self) -> usize {
+        let Some(in_memory) = &self.in_memory else {
+            return 0;
+        };
+        let mut total = memtable_ref_accounted_bytes(&in_memory.active);
+        for frozen in &in_memory.frozen {
+            total = total.saturating_add(memtable_ref_accounted_bytes(frozen));
+        }
+        total
+    }
+}
+
+fn resolve_read_only_recovery_config(
+    details: &MemWalIndexDetails,
+    options: &ReadOnlyRecoveryOptions,
+) -> Result<(ShardWriterConfig, usize)> {
+    let mut config =
+        ShardWriterConfig::new_with_registry(Uuid::nil(), options.mem_index_registry.clone());
+    config.apply_table_defaults(&details.writer_config_defaults, false)?;
+    if let Some(writer_options) = options.writer_options.clone() {
+        config = writer_options.resolve(config);
+    }
+    config.validate()?;
+    if !config.enable_memtable {
+        return Err(Error::invalid_input(
+            "read-only MemWAL recovery requires enable_memtable = true; \
+             WAL-only shards do not reconstruct in-memory memtables",
+        ));
+    }
+    let budget_limit = options
+        .max_resident_bytes
+        .unwrap_or(config.max_unflushed_memtable_bytes);
+    Ok((config, budget_limit))
+}
+
+pub(super) async fn load_recovery_writer_schema(
+    dataset: &Dataset,
+    details: &MemWalIndexDetails,
+    config: &ShardWriterConfig,
+) -> Result<Arc<WriterSchema>> {
+    let index_specs =
+        maintained_index_specs(dataset, details, config, IndexResolution::Open).await?;
+    let schema = super::arrow_schema_with_field_ids(dataset.schema());
+    Ok(Arc::new(WriterSchema::try_new(&schema, index_specs)?))
 }
 
 /// Extension trait for Dataset to support MemWAL operations.
@@ -819,6 +1005,42 @@ pub trait DatasetMemWalExt {
     async fn mem_wal_shard_snapshot(&self, _shard_id: Uuid) -> Result<Option<ShardSnapshot>> {
         Err(Error::not_supported(
             "mem_wal_shard_snapshot on this dataset type",
+        ))
+    }
+
+    /// Recover a single MemWAL shard strictly read-only, returning its latest
+    /// coherent [`ShardManifest`] together with reconstructed in-memory
+    /// memtables for any durable unflushed WAL tail.
+    ///
+    /// Performs zero writes, claims no writer epoch, writes no fence sentinel,
+    /// and never fences live peer writers. Returns `Ok(None)` if MemWAL is not
+    /// initialized on this dataset or the shard has no manifest yet.
+    ///
+    /// The default implementation returns [`Error::NotSupported`].
+    async fn recover_mem_wal_shard_read_only(
+        &self,
+        _shard_id: Uuid,
+        _options: ReadOnlyRecoveryOptions,
+    ) -> Result<Option<ReadOnlyShardRecovery>> {
+        Err(Error::not_supported(
+            "recover_mem_wal_shard_read_only on this dataset type",
+        ))
+    }
+
+    /// Recover multiple MemWAL shards strictly read-only under one shared
+    /// cooperative memory ceiling (`options.max_resident_bytes`).
+    ///
+    /// Shards with no manifest yet are omitted. Returns an empty `Vec` if
+    /// MemWAL is not initialized on this dataset or `shard_ids` is empty.
+    ///
+    /// The default implementation returns [`Error::NotSupported`].
+    async fn recover_mem_wal_shards_read_only(
+        &self,
+        _shard_ids: &[Uuid],
+        _options: ReadOnlyRecoveryOptions,
+    ) -> Result<Vec<ReadOnlyShardRecovery>> {
+        Err(Error::not_supported(
+            "recover_mem_wal_shards_read_only on this dataset type",
         ))
     }
 
@@ -967,9 +1189,8 @@ impl DatasetMemWalExt for Dataset {
             return Ok(Vec::new());
         };
         let prefix = mem_wal_path(&self.branch_location().path, &details.dir_id);
-        let object_store = self.object_store(None).await?;
-        let list_result = object_store
-            .inner
+        let storage = self.storage(None).await?;
+        let list_result = storage
             .list_with_delimiter(Some(&prefix))
             .await
             .map_err(|e| {
@@ -995,13 +1216,13 @@ impl DatasetMemWalExt for Dataset {
             return Ok(Vec::new());
         };
         let shard_ids = self.list_mem_wal_latest_shard_ids().await?;
-        let object_store = self.object_store(None).await?;
+        let storage = self.storage(None).await?;
         let base_path = self.branch_location().path;
         let manifest_scan_batch_size = ShardWriterConfig::default().manifest_scan_batch_size;
         let manifests: Vec<Option<ShardManifest>> = stream::iter(shard_ids)
             .map(|shard_id| {
                 let store = ShardManifestStore::new(
-                    object_store.clone(),
+                    storage.clone(),
                     &base_path,
                     &details.dir_id,
                     shard_id,
@@ -1009,7 +1230,7 @@ impl DatasetMemWalExt for Dataset {
                 );
                 async move { store.latest().await }
             })
-            .buffered(object_store.io_parallelism())
+            .buffered(storage.io_parallelism())
             .try_collect()
             .await?;
         Ok(manifests
@@ -1023,9 +1244,9 @@ impl DatasetMemWalExt for Dataset {
         let Some(details) = self.mem_wal_index_details().await? else {
             return Ok(None);
         };
-        let object_store = self.object_store(None).await?;
+        let storage = self.storage(None).await?;
         let store = ShardManifestStore::new(
-            object_store,
+            storage,
             &self.branch_location().path,
             &details.dir_id,
             shard_id,
@@ -1033,6 +1254,97 @@ impl DatasetMemWalExt for Dataset {
         );
         let manifest = store.latest().await?;
         Ok(manifest.map(|manifest| snapshot_less_compacted(&details, manifest)))
+    }
+
+    async fn recover_mem_wal_shard_read_only(
+        &self,
+        shard_id: Uuid,
+        options: ReadOnlyRecoveryOptions,
+    ) -> Result<Option<ReadOnlyShardRecovery>> {
+        let Some(details) = self.mem_wal_index_details().await? else {
+            return Ok(None);
+        };
+        let (config, budget_limit) = resolve_read_only_recovery_config(&details, &options)?;
+        let storage = self.storage(None).await?;
+        let base_path = self.branch_location().path;
+        let budget = SharedMemoryBudget::new(budget_limit);
+        let schema_cell = tokio::sync::OnceCell::new();
+        let recovered = recover_shard_read_only(
+            self,
+            &details,
+            storage,
+            base_path,
+            shard_id,
+            &config,
+            options.max_coherence_retries,
+            budget,
+            &schema_cell,
+        )
+        .await?;
+        Ok(recovered.map(|(recovery, _lease)| recovery))
+    }
+
+    async fn recover_mem_wal_shards_read_only(
+        &self,
+        shard_ids: &[Uuid],
+        options: ReadOnlyRecoveryOptions,
+    ) -> Result<Vec<ReadOnlyShardRecovery>> {
+        let Some(details) = self.mem_wal_index_details().await? else {
+            return Ok(Vec::new());
+        };
+        let (config, budget_limit) = resolve_read_only_recovery_config(&details, &options)?;
+        if shard_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = std::collections::HashSet::with_capacity(shard_ids.len());
+        let unique_shard_ids: Vec<Uuid> = shard_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect();
+
+        let storage = self.storage(None).await?;
+        let base_path = self.branch_location().path;
+        let budget = SharedMemoryBudget::new(budget_limit);
+        let schema_cell = tokio::sync::OnceCell::new();
+        let parallelism = storage.io_parallelism();
+
+        // Keep every completed shard's `BudgetLease` alive inside the collected
+        // `Vec` until all shards finish so concurrent siblings observe the true
+        // aggregate footprint across the entire call.
+        let results: Vec<Option<(ReadOnlyShardRecovery, BudgetLease)>> =
+            stream::iter(unique_shard_ids)
+                .map(|shard_id| {
+                    let storage = storage.clone();
+                    let base_path = base_path.clone();
+                    let details = &details;
+                    let config = &config;
+                    let budget = Arc::clone(&budget);
+                    let schema_cell = &schema_cell;
+                    async move {
+                        recover_shard_read_only(
+                            self,
+                            details,
+                            storage,
+                            base_path,
+                            shard_id,
+                            config,
+                            options.max_coherence_retries,
+                            budget,
+                            schema_cell,
+                        )
+                        .await
+                    }
+                })
+                .buffered(parallelism)
+                .try_collect()
+                .await?;
+
+        Ok(results
+            .into_iter()
+            .flatten()
+            .map(|(recovery, _lease)| recovery)
+            .collect())
     }
 
     async fn prewarm_mem_wal(
@@ -1082,7 +1394,7 @@ impl DatasetMemWalExt for Dataset {
         let details = require_mem_wal_details(self).await?;
         config.shard_id = shard_id;
         let (config, index_specs) = prepare_shard_writer(self, details, config).await?;
-        ShardWriter::open_with_dataset(self, config, index_specs).await
+        ShardWriter::open_with_dataset(self, config, index_specs, None).await
     }
 
     async fn refresh_mem_wal_index_configs(
@@ -2315,7 +2627,7 @@ mod tests {
             .unwrap()
             .dir_id;
 
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let base_path = dataset.branch_location().path;
         let ours = Uuid::new_v4();
         for (dir, shard) in [
@@ -2325,7 +2637,8 @@ mod tests {
         ] {
             let path = super::super::util::shard_manifest_path(&base_path, dir, &shard)
                 .join("version_hint.json");
-            object_store::ObjectStoreExt::put(store.inner.as_ref(), &path, b"{}".to_vec().into())
+            store
+                .put_payload(&path, b"{}".to_vec().into())
                 .await
                 .unwrap();
         }
@@ -3842,7 +4155,7 @@ mod tests {
         let stray = mem_wal_path(&dataset.branch_location().path, &dir_id)
             .join(Uuid::new_v4().to_string())
             .join("not_a_manifest");
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.put(&stray, b"x").await.unwrap();
 
         let reader = Dataset::open(&uri).await.unwrap();
@@ -4025,9 +4338,9 @@ mod tests {
         // Every manifest version of a flushed shard, present but not decodable.
         let shard_id = Uuid::new_v4();
         flush_shard(&dataset, shard_id, &[(2, 200)]).await;
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let manifest_dir = shard_manifest_path(&dataset.branch_location().path, &dir_id, &shard_id);
-        let mut listing = store.list_objects(Some(&manifest_dir));
+        let mut listing = store.list(Some(&manifest_dir));
         while let Some(meta) = listing.next().await {
             let meta = meta.unwrap();
             if meta
@@ -4048,7 +4361,7 @@ mod tests {
     /// makes under that directory is inside that shard's own directory.
     #[tokio::test]
     async fn test_mem_wal_shard_snapshot_reads_only_the_shard_asked_for() {
-        use lance_io::object_store::ObjectStoreParams;
+        use lance_io::storage::StorageParams;
         use lance_io::utils::tracking_store::IOTracker;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -4076,8 +4389,8 @@ mod tests {
 
         let tracker = Arc::new(IOTracker::default());
         let reader = DatasetBuilder::from_uri(&uri)
-            .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
             .load()

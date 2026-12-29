@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::UInt64Array;
+use arrow_array::{Array, UInt64Array};
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
 use lance_core::{Error, Result};
 
@@ -16,8 +16,9 @@ pub struct FragmentRowOffset {
     pub deletion_vector: Option<Arc<DeletionVector>>,
 }
 
-/// Translate non-null addresses of live rows into zero-based table offsets.
+/// Translate addresses of live rows into zero-based table offsets.
 ///
+/// A null address, as a scan reports for a deleted row, has a null offset.
 /// The fragment offsets must come from the same snapshot as the addresses.
 /// The result preserves input order and duplicates. An address in a fragment
 /// missing from the supplied offsets returns an error.
@@ -44,7 +45,10 @@ pub fn compute_row_offset_array(
     let mut row_offsets = vec![0; row_addr_values.len()];
     // The deletion iterator moves only forward. Visit addresses in order and
     // scatter the offsets back into the input order.
-    let mut sorted_row_indices = (0..row_addr_values.len()).collect::<Vec<_>>();
+    let mut sorted_row_indices: Vec<usize> = match row_addrs.nulls() {
+        Some(nulls) => nulls.valid_indices().collect(),
+        None => (0..row_addr_values.len()).collect(),
+    };
     sorted_row_indices.sort_unstable_by_key(|index| row_addr_values[*index]);
 
     let mut last_frag_id = None;
@@ -79,7 +83,10 @@ pub fn compute_row_offset_array(
         row_offsets[row_index] = frag_offset + u64::from(row_offset) - deleted_before_row;
     }
 
-    Ok(UInt64Array::from(row_offsets))
+    Ok(UInt64Array::new(
+        row_offsets.into(),
+        row_addrs.nulls().cloned(),
+    ))
 }
 
 #[cfg(test)]
@@ -115,6 +122,25 @@ mod tests {
 
         let offsets = compute_row_offset_array(&row_addrs, &fragments).unwrap();
         assert_eq!(offsets.values(), &[1_153, 1_098, 1_049, 1_098]);
+    }
+
+    #[test]
+    fn row_offsets_keep_null_addresses() {
+        // The value behind a null is unspecified, so it may name no known fragment.
+        let addresses = UInt64Array::new(
+            vec![u64::MAX, u64::from(RowAddress::new_from_parts(2, 3))].into(),
+            Some(vec![false, true].into()),
+        );
+        let fragments = HashMap::from([(
+            2,
+            FragmentRowOffset {
+                row_offset: 10,
+                deletion_vector: Some(Arc::new(DeletionVector::from_iter([1]))),
+            },
+        )]);
+
+        let offsets = compute_row_offset_array(&addresses, &fragments).unwrap();
+        assert_eq!(offsets, UInt64Array::from(vec![None, Some(12)]));
     }
 
     #[test]

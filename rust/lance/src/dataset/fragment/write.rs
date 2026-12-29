@@ -175,19 +175,29 @@ mod tests {
             result
         );
 
-        // Writing empty reader produces an error
+        // Writing empty reader produces an error and leaves no data file behind,
+        // whether it has no batches or only zero-row batches
         let arrow_schema = test_data().schema();
-        let empty_reader = Box::new(RecordBatchIterator::new(vec![], arrow_schema.clone()));
-        let result = FragmentCreateBuilder::new(tmp_dir.std_path().to_str().unwrap())
-            .write(empty_reader, None)
-            .await;
-        assert!(result.is_err());
-        assert!(
-            matches!(result.as_ref().unwrap_err(), Error::InvalidInput { source, .. }
-            if source.to_string().contains("Input data was empty.")),
-            "{:?}",
-            result
-        );
+        for batches in [vec![], vec![RecordBatch::new_empty(arrow_schema.clone())]] {
+            let empty_reader = Box::new(RecordBatchIterator::new(
+                batches.into_iter().map(Ok),
+                arrow_schema.clone(),
+            ));
+            let result = FragmentCreateBuilder::new(tmp_dir.std_path().to_str().unwrap())
+                .write(empty_reader, None)
+                .await;
+            assert!(
+                matches!(result.as_ref().unwrap_err(), Error::InvalidInput { source, .. }
+                if source.to_string().contains("Input data was empty.")),
+                "{:?}",
+                result
+            );
+            let data_files: Vec<_> = std::fs::read_dir(tmp_dir.std_path().join("data"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            assert!(data_files.is_empty(), "{data_files:?}");
+        }
 
         // Writing with incorrect schema produces an error.
         let wrong_schema = arrow_schema

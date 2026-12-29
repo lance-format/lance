@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::time::Instant;
-
 use lance_core::utils::backoff::Backoff;
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
@@ -16,6 +14,7 @@ use lance_table::transaction::{
 };
 use prost::Message;
 use rand::{Rng, rng};
+use tokio::time::Instant;
 
 use crate::Table;
 use crate::frag_reuse::history::ReadSnapshot;
@@ -31,23 +30,31 @@ use super::transaction::{
 };
 use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
+#[derive(Default)]
+struct DetachedAttemptState {
+    publication: ManifestPublication,
+    uncertain_version: Option<u64>,
+}
+
 async fn do_commit_detached_transaction(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
     options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
+    attempt: &mut DetachedAttemptState,
 ) -> Result<(Manifest, ManifestLocation)> {
     let CommitTransactionOptions {
         build_config,
         commit_config,
         retry_timeout,
-        publication,
         ..
     } = options;
-    let mut local_publication = ManifestPublication::NotPublished;
-    let publication = publication.unwrap_or(&mut local_publication);
+    let DetachedAttemptState {
+        publication,
+        uncertain_version,
+    } = attempt;
     *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
     ensure_can_write_manifest(&dataset.manifest)?;
@@ -102,7 +109,7 @@ async fn do_commit_detached_transaction(
     // We don't strictly need a transaction file but we go ahead and create one for
     // record-keeping if nothing else.
     let transaction_file = if !build_config.disable_transaction_file() {
-        write_transaction_file(object_store, &dataset.state.base, &pb_transaction).await?
+        write_transaction_file(storage, &dataset.state.base, &pb_transaction).await?
     } else {
         String::new()
     };
@@ -124,7 +131,7 @@ async fn do_commit_detached_transaction(
     let mut may_still_land = false;
     let cleanup_if_unpublished = async |may_still_land: bool| {
         if !may_still_land {
-            cleanup_transaction_file(object_store, &dataset.state.base, &transaction_file).await;
+            cleanup_transaction_file(storage, &dataset.state.base, &transaction_file).await;
         }
     };
     let num_attempts = commit_attempt_budget(commit_config);
@@ -136,14 +143,14 @@ async fn do_commit_detached_transaction(
                 build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
             let (mut manifest, mut indices) = match transaction.operation {
                 Operation::Restore { version } => {
-                    Transaction::restore_old_manifest(
-                        object_store,
+                    super::transactions::restore_manifest(
+                        dataset,
+                        dataset,
+                        storage,
                         commit_handler,
-                        &dataset.state.base,
                         version,
                         &attempt_build_config,
                         &transaction_file,
-                        &dataset.manifest,
                     )
                     .await?
                 }
@@ -206,7 +213,7 @@ async fn do_commit_detached_transaction(
         let mut submitted = false;
         let result = write_manifest_file_for_transaction(
             || dataset.state.to_storage(),
-            object_store,
+            storage,
             commit_handler,
             &dataset.state.base,
             &mut manifest,
@@ -246,7 +253,7 @@ async fn do_commit_detached_transaction(
                 // our own write landed but returned an ambiguous error.
                 // Verify before retrying with a new random version.
                 match verify_commit_outcome(
-                    object_store,
+                    storage,
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
@@ -270,6 +277,7 @@ async fn do_commit_detached_transaction(
                     }
                     CommitOutcome::Absent => {
                         may_still_land = true;
+                        uncertain_version.get_or_insert(manifest.version);
                     }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
@@ -305,7 +313,7 @@ async fn do_commit_detached_transaction(
             }
             Err(CommitError::OtherError(err)) => {
                 match verify_commit_outcome(
-                    object_store,
+                    storage,
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
@@ -332,6 +340,7 @@ async fn do_commit_detached_transaction(
                     }
                     CommitOutcome::Absent => {
                         may_still_land = true;
+                        uncertain_version.get_or_insert(manifest.version);
                     }
                     CommitOutcome::Foreign { .. } | CommitOutcome::Unknown => {
                         return Err(Error::commit_status_unknown_source(
@@ -364,24 +373,53 @@ async fn do_commit_detached_transaction(
 
 pub(super) async fn commit_detached_transaction(
     dataset: &Table,
-    object_store: &ObjectStore,
+    storage: &Storage,
     commit_handler: &dyn CommitHandler,
     transaction: &Transaction,
-    options: CommitTransactionOptions<'_>,
+    mut options: CommitTransactionOptions<'_>,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
     super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
+    let caller_publication = options.publication.take();
+    let mut attempt = DetachedAttemptState::default();
     let result = do_commit_detached_transaction(
         dataset,
-        object_store,
+        storage,
         commit_handler,
         transaction,
         options,
         hooks,
+        &mut attempt,
     )
     .await;
-    dataset.view().ensure_branch_exists().await?;
+    // Keep RefNotFound as a refusal, but turn any other post-publish branch
+    // read error into CommitStatusUnknown instead of a plain error. Preserve
+    // the publication evidence already recorded by the detached attempt.
+    let branch_check = dataset.view().ensure_branch_exists().await;
+    let result = match (result, branch_check) {
+        (result, Ok(())) => result,
+        (_, Err(error @ Error::RefNotFound { .. })) => Err(error),
+        (Ok((manifest, _)), Err(error)) => Err(Error::commit_status_unknown_source(
+            manifest.version,
+            Box::new(error),
+        )),
+        (Err(commit_error), Err(_)) if commit_error.is_commit_status_unknown() => Err(commit_error),
+        (Err(_), Err(error)) => match attempt.publication {
+            ManifestPublication::Published(version) => Err(Error::commit_status_unknown_source(
+                version,
+                Box::new(error),
+            )),
+            ManifestPublication::Unknown => Err(Error::commit_status_unknown_source(
+                attempt.uncertain_version.unwrap_or(0),
+                Box::new(error),
+            )),
+            ManifestPublication::NotPublished => Err(error),
+        },
+    };
+    if let Some(caller_publication) = caller_publication {
+        *caller_publication = attempt.publication;
+    }
     result
 }
 

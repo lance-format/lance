@@ -692,7 +692,7 @@ impl PyCompaction {
         if new_ds.manifest.version != dataset.ds.manifest.version {
             set_committed_dataset(&dataset_ref, Arc::new(new_ds));
         }
-        let metrics = result?.map_err(|err| PyIOError::new_err(err.to_string()))?;
+        let metrics = result?.io_or_commit_conflict_error()?;
         Ok(metrics.into())
     }
 

@@ -16,7 +16,7 @@ use lance_core::{ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_V
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::utils::tracking_store::{IOTracker, IoRequestRecord};
 use lance_table::format::{
     BasePath, DeletionFileType, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -568,8 +568,8 @@ async fn make_spilled_srid_dataset(
 
 async fn open_tracked_dataset(uri: &str, session: Arc<Session>) -> (Arc<Dataset>, Arc<IOTracker>) {
     let tracker = Arc::new(IOTracker::default());
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(tracker.clone()),
+    let store_params = StorageParams {
+        backend_wrappers: vec![tracker.clone()],
         ..Default::default()
     };
     let ds = DatasetBuilder::from_uri(uri)
@@ -1479,7 +1479,7 @@ async fn test_update_staging_blob_v2_srid_zero_untouched_carriers() {
     // spill_row_lineage=true and inline_max_bytes=0 so subsequent updates spill their carriers),
     // then seed external blob v2 references on id = 12 (full URI) and id = 14 (range slice).
     let mut ds = DatasetBuilder::from_uri(&dataset_uri)
-        .with_base_store_params(&ext_base_uri, ObjectStoreParams::default())
+        .with_base_store_params(&ext_base_uri, StorageParams::default())
         .load()
         .await
         .unwrap();
@@ -1540,11 +1540,11 @@ async fn test_update_staging_blob_v2_srid_zero_untouched_carriers() {
     let tracked_ds = Arc::new(
         DatasetBuilder::from_uri(&dataset_uri)
             .with_session(Arc::new(Session::default()))
-            .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             })
-            .with_base_store_params(&ext_base_uri, ObjectStoreParams::default())
+            .with_base_store_params(&ext_base_uri, StorageParams::default())
             .load()
             .await
             .unwrap(),
@@ -1589,11 +1589,11 @@ async fn test_update_staging_blob_v2_srid_zero_untouched_carriers() {
     let tracked_ds2 = Arc::new(
         DatasetBuilder::from_uri(&dataset_uri)
             .with_session(Arc::new(Session::default()))
-            .with_store_params(ObjectStoreParams {
-                object_store_wrapper: Some(tracker2.clone()),
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker2.clone()],
                 ..Default::default()
             })
-            .with_base_store_params(&ext_base_uri, ObjectStoreParams::default())
+            .with_base_store_params(&ext_base_uri, StorageParams::default())
             .load()
             .await
             .unwrap(),

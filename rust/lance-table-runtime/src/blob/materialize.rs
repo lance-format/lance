@@ -416,10 +416,6 @@ pub async fn materialize_blob_v2_binary_batch(
 
 fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize)>) {
     for buf in data.buffers() {
-        // Deduplicate by backing allocation pointer and count full retained capacity
-        // (matching `lance_arrow::memory::MemoryAccumulator`) so sliced arrays
-        // retain accounting for their parent allocation while shared buffers are
-        // counted once.
         let cap = buf.capacity();
         if cap > 0 {
             seen.insert((buf.data_ptr().as_ptr() as usize, cap));
@@ -437,12 +433,10 @@ fn collect_array_data_buffers(data: &ArrayData, seen: &mut HashSet<(usize, usize
     }
 }
 
-/// Collect the unique non-empty backing Arrow allocation `(data_ptr, capacity)`
-/// identities referenced by `batch`.
+/// Collect distinct nonempty `(data_ptr, capacity)` pairs from the batch's [`ArrayData`].
 ///
-/// Deduplicating by backing allocation pointer ensures buffers shared across
-/// columns or sliced batches (such as `DictionaryArray` values buffers or
-/// multi-file slice alignment) are counted once at their retained capacity.
+/// Native slices share their parent buffer's pair. Overlapping imported ranges with
+/// different pointers or capacities remain separate.
 pub fn collect_batch_buffers(batch: &RecordBatch) -> HashSet<(usize, usize)> {
     let mut seen = HashSet::new();
     for column in batch.columns() {
@@ -1114,7 +1108,7 @@ async fn materialize_blob_v2_descriptors(
 
     let blobs = execute_blob_entries_with_execution(
         entries,
-        dataset.state.object_store.io_parallelism(),
+        dataset.state.storage.io_parallelism(),
         context.execution.clone(),
     )
     .await?;

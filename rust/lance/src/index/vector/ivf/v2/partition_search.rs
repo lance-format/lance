@@ -374,8 +374,9 @@ pub(super) async fn search_partitions(
     }
 
     let mut declined_fast = None;
-    // The optional strategy schedules its own prefetch. Governed searches use
-    // the native scorer below so every preparation passes through task admission.
+    // The optional strategy schedules its own prefetch. Under a task memory
+    // limit it runs only if it prepares through the context's probe admission;
+    // otherwise the native scorer below admits every preparation.
     if supports_global_topk_heap
         && let Some(NativeRabitScan { index, strategy }) = native_rabit_scan
         && let Ok(index) = index.downcast::<RabitIndex>()
@@ -389,7 +390,9 @@ pub(super) async fn search_partitions(
             start_idx..end_idx,
             pre_filter.clone(),
             metrics.clone(),
+            memory.clone(),
         ));
+        let runs_strategy = memory.is_none() || strategy.prepares_admitted_probes();
         if let Some(control) = &control {
             if control.should_stop() {
                 return Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -409,7 +412,7 @@ pub(super) async fn search_partitions(
                     query.k
                 ))
             })?;
-            if memory.is_none()
+            if runs_strategy
                 && let Some(batches) = strategy.search_partition_stream(context.clone())?
             {
                 return rabit_scan::controlled_partition_stream(
@@ -419,9 +422,7 @@ pub(super) async fn search_partitions(
                     control.clone(),
                 );
             }
-        } else if memory.is_none()
-            && let Some(batch) = strategy.search(context.clone()).await?
-        {
+        } else if runs_strategy && let Some(batch) = strategy.search(context.clone()).await? {
             return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 VECTOR_RESULT_SCHEMA.clone(),
                 stream::once(async move { Ok(batch) }),

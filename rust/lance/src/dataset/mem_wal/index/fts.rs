@@ -1771,17 +1771,28 @@ impl FtsMemIndex {
         }
     }
 
-    pub(crate) fn try_with_resolved_field(
+    pub(crate) fn try_with_resolved_field_and_maintenance(
         field_id: i32,
         column_name: String,
         params: InvertedIndexParams,
         resolved_field: ResolvedFtsField,
+        background_maintenance: bool,
     ) -> Result<Self> {
-        let index = Self::try_with_params(field_id, column_name, params)?;
+        let index = Self::try_with_params_and_maintenance(
+            field_id,
+            column_name,
+            params,
+            background_maintenance,
+        )?;
         index.resolved_field.set(resolved_field).map_err(|_| {
             Error::internal("MemWAL FTS traversal was initialized twice".to_string())
         })?;
         Ok(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_maintenance(&self) -> bool {
+        self.background_maintenance
     }
 
     /// Override the tail freeze threshold (docs) — the analogue of Lucene's
@@ -3940,18 +3951,15 @@ fn phrase_search_tail(
         .unwrap();
 
     let mut results = Vec::new();
+    // Reuse position-slice and frequency buffers across candidate documents.
+    let mut all_positions: Vec<&[u32]> = vec![&[]; tokens.len()];
+    let mut frequencies = vec![0u32; tokens.len()];
     for chunk in &per_token_chunks[smallest_idx] {
         for (doc_idx, &document_position) in chunk.row_positions.iter().enumerate() {
-            let Some(pos) = chunk
-                .positions
-                .as_ref()
-                .map(|p| p.doc_positions(doc_idx).to_vec())
-            else {
+            let Some(pos) = chunk.positions.as_ref().map(|p| p.doc_positions(doc_idx)) else {
                 continue;
             };
-            let mut all_positions: Vec<Vec<u32>> = vec![Vec::new(); tokens.len()];
             all_positions[smallest_idx] = pos;
-            let mut frequencies = vec![0u32; tokens.len()];
             frequencies[smallest_idx] = chunk.frequencies[doc_idx];
             let mut all_present = true;
             for (ti, chunks) in per_token_chunks.iter().enumerate() {
@@ -3964,7 +3972,7 @@ fn phrase_search_tail(
                         all_positions[ti] = c
                             .positions
                             .as_ref()
-                            .map(|p| p.doc_positions(other_idx).to_vec())
+                            .map(|p| p.doc_positions(other_idx))
                             .unwrap_or_default();
                     }
                     None => {
@@ -5829,7 +5837,7 @@ impl MemIndex for FtsMemIndex {
         let mut builder = self.to_index_builder(partition_id, generation.total_rows)?;
         let (uuid, dir) = generation.new_index_dir();
         let store = LanceIndexStore::new(
-            generation.object_store.clone(),
+            generation.storage.clone(),
             dir,
             Arc::new(LanceCache::no_cache()),
         );
@@ -5903,7 +5911,35 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     }
 
     async fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<ResolvedIndex> {
-        Self::resolve_from_metadata(ctx.name, ctx.schema, ctx.index_meta)
+        let mut resolved = Self::resolve_from_metadata(ctx.name, ctx.schema, ctx.index_meta)?;
+        let mut fts = (resolved.params.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsParams>()
+            .cloned()
+            .ok_or_else(|| {
+                Error::internal(format!("FTS index '{}' has no FTS parameters", ctx.name))
+            })?;
+        // The manifest entry omits custom stop words and the document tokenizer.
+        match crate::index::scalar::inverted::load_segment_training_params(
+            ctx.dataset,
+            &resolved.columns[0],
+            ctx.index_meta,
+            fts.params.get_document_granularity(),
+        )
+        .await
+        {
+            Ok(params) => {
+                fts.params = params;
+                resolved.params = Arc::new(fts);
+            }
+            // Writes must not depend on the base index files. Search compares
+            // the settings and skips an index that does not match.
+            Err(error) => tracing::warn!(
+                %error,
+                index = ctx.name,
+                "failed to read the FTS index settings; using the manifest entry"
+            ),
+        }
+        Ok(resolved)
     }
 
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {
@@ -5938,24 +5974,40 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
-        let (column, field_id) = ctx.single_column()?;
-        let params = ctx.params::<FtsParams>()?;
-        let index = match &params.resolved_field {
-            Some(resolved) => FtsMemIndex::try_with_resolved_field(
-                field_id,
-                column.to_string(),
-                params.params.clone(),
-                resolved.clone(),
-            )?,
-            None => {
-                FtsMemIndex::try_with_params(field_id, column.to_string(), params.params.clone())?
-            }
-        };
-        Ok(Arc::new(index))
+        self.create_with_maintenance(ctx, true)
     }
 }
 
 impl FtsMemIndexPlugin {
+    /// Build an FTS index with explicit control over background tiered-merge
+    /// maintenance. Read-only WAL recovery passes `background_maintenance = false`
+    /// so dropped, cancelled, or retried attempts never leave detached merge
+    /// threads holding partitions past drop.
+    pub(crate) fn create_with_maintenance(
+        &self,
+        ctx: &MemIndexBuildContext<'_>,
+        background_maintenance: bool,
+    ) -> Result<Arc<dyn MemIndex>> {
+        let (column, field_id) = ctx.single_column()?;
+        let params = ctx.params::<FtsParams>()?;
+        let index = match &params.resolved_field {
+            Some(resolved) => FtsMemIndex::try_with_resolved_field_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                resolved.clone(),
+                background_maintenance,
+            )?,
+            None => FtsMemIndex::try_with_params_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                background_maintenance,
+            )?,
+        };
+        Ok(Arc::new(index))
+    }
+
     /// What a full-text index covers and needs, read from the base-table index
     /// entry and the schema alone.
     pub(crate) fn resolve_from_metadata(
@@ -6223,6 +6275,67 @@ mod tests {
         assert_eq!(sibling.doc_count(), 2);
         assert!(sibling.inner.state.load().partitions.is_empty());
         assert!(sibling.inner.merge.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn recovery_fts_index_never_freezes_or_spawns_background_maintenance_past_threshold() {
+        let schema = create_test_schema();
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let params = FtsParams {
+            params: InvertedIndexParams::default(),
+            resolved_field: None,
+        };
+        let field_ids = [1i32];
+        let columns = vec!["description".to_string()];
+        let ctx = MemIndexBuildContext {
+            name: "desc_fts",
+            schema: &lance_schema,
+            field_ids: &field_ids,
+            columns: &columns,
+            capacity_rows: 1000,
+            capacity_batches: 16,
+            params: &params,
+        };
+
+        let plugin = FtsMemIndexPlugin;
+        let dyn_index = plugin.create_with_maintenance(&ctx, false).unwrap();
+        let fts_arc = (dyn_index.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsMemIndex>()
+            .expect("recovery plugin must construct FtsMemIndex");
+        assert!(!fts_arc.background_maintenance());
+
+        // Also build an instance via the same maintenance=false path and
+        // lower `freeze_threshold_rows` to 1 so multiple batches cross both the
+        // freeze threshold AND MERGE_FACTOR without creating partitions or
+        // spawning background tiered-merge threads.
+        let recovery_index = FtsMemIndex::try_with_params_and_maintenance(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::default(),
+            false,
+        )
+        .unwrap()
+        .with_freeze_threshold_rows(1);
+
+        let batch = create_test_batch(schema.as_ref());
+        for i in 0..(FtsMemIndex::MERGE_FACTOR + 2) {
+            recovery_index
+                .insert(&batch, (i * batch.num_rows()) as u64)
+                .unwrap();
+        }
+        assert!(!recovery_index.background_maintenance());
+        assert!(
+            recovery_index.state.load().partitions.is_empty(),
+            "background_maintenance=false must keep docs in tail even past freeze_threshold_rows"
+        );
+        assert!(
+            recovery_index.merge.lock().unwrap().is_none(),
+            "background_maintenance=false must never spawn detached tiered-merge threads"
+        );
+        assert_eq!(
+            recovery_index.doc_count(),
+            (FtsMemIndex::MERGE_FACTOR + 2) * batch.num_rows()
+        );
     }
 
     fn create_element_test_batch() -> RecordBatch {
@@ -7038,6 +7151,109 @@ mod tests {
         let entries = index2.search_phrase("goodbye world", 0);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].row_position, 1);
+    }
+
+    #[test]
+    fn test_phrase_search_tail_reused_buffers_no_stale_state() {
+        let schema = create_test_schema();
+        let index = position_index(1, "description");
+
+        // Interleave matching docs (with differing term frequencies), docs with
+        // all tokens present but non-adjacent/wrong order, and docs missing a
+        // token (causing early `break` with `!all_present`) across multiple
+        // chunks so any stale position or frequency slot would leak.
+        let patterns: [&str; 6] = [
+            // 0: exact match, tf = (1, 1, 1), dl = 4
+            "alpha beta gamma pad",
+            // 1: missing `beta` (triggers early break)
+            "alpha gamma pad pad",
+            // 2: all present, out of order
+            "gamma beta alpha pad",
+            // 3: exact match, repeated `alpha` and `gamma`, tf = (2, 1, 2), dl = 6
+            "alpha beta gamma alpha gamma pad",
+            // 4: missing `gamma` (triggers late break after overwriting `beta`)
+            "alpha beta pad pad",
+            // 5: non-adjacent for slop=0, matches for slop=1, tf = (1, 1, 1), dl = 4
+            "alpha pad beta gamma",
+        ];
+
+        let num_docs = 60usize;
+        let batch_size = 15usize;
+        for start in (0..num_docs).step_by(batch_size) {
+            let end = start + batch_size;
+            let ids: Vec<i32> = (start..end).map(|i| i as i32).collect();
+            let texts: Vec<&str> = (start..end).map(|i| patterns[i % patterns.len()]).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap();
+            index.insert_batch(&batch, start as u64).unwrap();
+        }
+
+        let state = index.state.load();
+        let snap = state.tail.snapshot();
+        let tokens: Vec<String> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let query_groups: Vec<QueryPositionGroup> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| QueryPositionGroup {
+                position: i as u32,
+                tokens: vec![t.clone()],
+            })
+            .collect();
+        let scorer = build_scorer(&state, &snap, &tokens, true);
+        let qws: [f32; 3] = [
+            scorer.query_weight("alpha"),
+            scorer.query_weight("beta"),
+            scorer.query_weight("gamma"),
+        ];
+
+        let expected_score = |freqs: [u32; 3], dl: u32| -> f32 {
+            qws.iter()
+                .zip(freqs)
+                .map(|(&qw, f)| qw * scorer.doc_weight(f, dl))
+                .sum()
+        };
+
+        let exact =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 0, &scorer);
+        let mut exact_by_row: HashMap<u64, f32> =
+            exact.iter().map(|e| (e.row_position, e.score)).collect();
+        let expected_exact_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3))
+            .collect();
+        assert_eq!(exact.len(), expected_exact_rows.len());
+        for row in expected_exact_rows {
+            let score = exact_by_row
+                .remove(&row)
+                .expect("missing expected exact match");
+            let expected = if row % 6 == 0 {
+                expected_score([1, 1, 1], 4)
+            } else {
+                expected_score([2, 1, 2], 6)
+            };
+            assert!(
+                (score - expected).abs() < 1e-6,
+                "row {row}: got score {score}, expected {expected}"
+            );
+        }
+        assert!(exact_by_row.is_empty());
+
+        let with_slop =
+            phrase_search_tail(&snap, &state.tail.terms, &tokens, &query_groups, 1, &scorer);
+        let mut slop_rows: Vec<u64> = with_slop.iter().map(|e| e.row_position).collect();
+        slop_rows.sort_unstable();
+        let expected_slop_rows: Vec<u64> = (0..num_docs as u64)
+            .filter(|r| matches!(r % 6, 0 | 3 | 5))
+            .collect();
+        assert_eq!(slop_rows, expected_slop_rows);
     }
 
     #[test]

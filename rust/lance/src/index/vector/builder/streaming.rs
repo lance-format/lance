@@ -14,6 +14,7 @@ use futures::future::BoxFuture;
 use futures::prelude::stream::TryStreamExt;
 use lance_arrow::RecordBatchExt;
 use lance_core::datatypes::Schema;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{Error, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -32,12 +33,12 @@ use lance_index::vector::shared::partition_writer::{
 use lance_index::vector::v3::shuffler::ShuffleReader;
 use lance_index::vector::v3::subindex::IvfSubIndex;
 use lance_index::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN, VectorIndex};
-use lance_io::object_store::ObjectStore;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 
 use super::super::v2::IVFIndex;
-use super::super::{has_unowned_fragment_rows, remap_for_owned_fragments, resolve_shared_remap};
+use super::super::{has_unowned_fragment_rows, remap_for_owned_fragments};
 use super::{check_identity_column, rename_identity_column};
 
 /// Target decoded bytes per row-subrange passed to `read_range_stream` so
@@ -173,7 +174,7 @@ fn apply_row_addr_remap_to_batch(
 /// singleton partition directly into `merge_partitions`.
 #[derive(Clone)]
 pub(super) struct FreshFlatStreamConfig<Q: Quantization> {
-    pub store: ObjectStore,
+    pub store: Storage,
     pub storage_path: Path,
     pub format_version: ConcreteFileVersion,
     pub transpose_codes: bool,
@@ -467,7 +468,7 @@ pub(super) fn make_fresh_flat_stream_writer<Q: Quantization + 'static>(
 /// `FlatBin`, or `Scalar`) remap partition directly into `merge_partitions`.
 #[derive(Clone)]
 pub(super) struct RemapFlatStreamConfig {
-    pub store: ObjectStore,
+    pub store: Storage,
     pub storage_path: Path,
     pub format_version: ConcreteFileVersion,
     pub identity_field: Field,
@@ -494,30 +495,109 @@ async fn remap_stream_chunk<Q: Quantization>(
     // 2. Apply `owned_fragments` and caller `mapping` (excluding null `_rowid`
     //    slots from address resolution so backing buffer values are never
     //    mistaken for real addresses).
-    let row_ids_col = chunk
-        .column_by_name(ROW_ID)
-        .ok_or_else(|| Error::invalid_input(format!("partition missing {ROW_ID} column")))?
-        .as_primitive_opt::<UInt64Type>()
-        .ok_or_else(|| Error::invalid_input(format!("partition {ROW_ID} is not UInt64")))?;
-    let row_ids: Vec<u64> = if row_ids_col.null_count() == 0 {
-        row_ids_col.values().to_vec()
-    } else {
-        (0..row_ids_col.len())
-            .filter(|&i| row_ids_col.is_valid(i))
-            .map(|i| row_ids_col.value(i))
-            .collect()
+    let chunk = match mapping {
+        RowAddrTranslator::Sync(sync_map) => {
+            let row_ids_col = chunk
+                .column_by_name(ROW_ID)
+                .ok_or_else(|| Error::invalid_input(format!("partition missing {ROW_ID} column")))?
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| Error::invalid_input(format!("partition {ROW_ID} is not UInt64")))?;
+            let filtered_mapping;
+            let effective_mapping = if let Some(owned) = owned_fragments {
+                let row_ids: Vec<u64> = if row_ids_col.null_count() == 0 {
+                    row_ids_col.values().to_vec()
+                } else {
+                    (0..row_ids_col.len())
+                        .filter(|&i| row_ids_col.is_valid(i))
+                        .map(|i| row_ids_col.value(i))
+                        .collect()
+                };
+                if has_unowned_fragment_rows(row_ids.iter().copied(), owned) {
+                    filtered_mapping =
+                        remap_for_owned_fragments(Arc::clone(sync_map), row_ids, owned);
+                    &filtered_mapping
+                } else {
+                    sync_map.as_ref()
+                }
+            } else {
+                sync_map.as_ref()
+            };
+            apply_row_addr_remap_to_batch(chunk, effective_mapping)?
+        }
+        _ => {
+            let translator = mapping.as_ref();
+            let row_ids_col = chunk
+                .column_by_name(ROW_ID)
+                .ok_or_else(|| Error::invalid_input(format!("partition missing {ROW_ID} column")))?
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| Error::invalid_input(format!("partition {ROW_ID} is not UInt64")))?;
+            let num_rows = chunk.num_rows();
+            let has_nulls = row_ids_col.null_count() > 0;
+            let mut candidate_positions = Vec::with_capacity(num_rows);
+            let mut candidate_addrs = Vec::with_capacity(num_rows);
+            let mut any_changed = false;
+            for (idx, &row_id) in row_ids_col.values().iter().enumerate() {
+                if has_nulls && row_ids_col.is_null(idx) {
+                    any_changed = true;
+                    continue;
+                }
+                if let Some(owned) = owned_fragments
+                    && !owned.contains(RowAddress::from(row_id).fragment_id())
+                {
+                    any_changed = true;
+                    continue;
+                }
+                candidate_positions.push(idx as u32);
+                candidate_addrs.push(row_id);
+            }
+            if candidate_addrs.is_empty() {
+                let _ = translator.remap_row_addrs(&[]).await?;
+                RecordBatch::new_empty(chunk.schema())
+            } else {
+                let mapped = translator.remap_row_addrs(&candidate_addrs).await?;
+                if mapped.len() != candidate_addrs.len() {
+                    return Err(Error::internal(format!(
+                        "row-address remapper returned {} results for {} vector chunk rows",
+                        mapped.len(),
+                        candidate_addrs.len()
+                    )));
+                }
+                let mut kept_positions = Vec::with_capacity(candidate_positions.len());
+                let mut new_row_ids = Vec::with_capacity(candidate_positions.len());
+                for ((pos, old_id), mapped_id) in candidate_positions
+                    .into_iter()
+                    .zip(candidate_addrs)
+                    .zip(mapped)
+                {
+                    match mapped_id {
+                        Some(new_id) => {
+                            if new_id != old_id {
+                                any_changed = true;
+                            }
+                            kept_positions.push(pos);
+                            new_row_ids.push(new_id);
+                        }
+                        None => {
+                            any_changed = true;
+                        }
+                    }
+                }
+                if !any_changed {
+                    chunk
+                } else if kept_positions.is_empty() {
+                    RecordBatch::new_empty(chunk.schema())
+                } else {
+                    let new_row_ids_arr = Arc::new(UInt64Array::from(new_row_ids));
+                    if kept_positions.len() == num_rows {
+                        chunk.replace_column_by_name(ROW_ID, new_row_ids_arr)?
+                    } else {
+                        let taken = chunk.take(&UInt32Array::from(kept_positions))?;
+                        taken.replace_column_by_name(ROW_ID, new_row_ids_arr)?
+                    }
+                }
+            }
+        }
     };
-    let resolved = resolve_shared_remap(mapping, row_ids.clone()).await?;
-    let filtered_mapping;
-    let effective_mapping = if let Some(owned) = owned_fragments
-        && has_unowned_fragment_rows(row_ids.iter().copied(), owned)
-    {
-        filtered_mapping = remap_for_owned_fragments(resolved.clone(), row_ids, owned);
-        &filtered_mapping
-    } else {
-        resolved.as_ref()
-    };
-    let chunk = apply_row_addr_remap_to_batch(chunk, effective_mapping)?;
     rename_identity_column(chunk, identity_field)
 }
 
@@ -869,10 +949,10 @@ mod tests {
     use lance_index::{INDEX_AUXILIARY_FILE_NAME, IndexType};
     use lance_io::ReadBatchParams;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
     use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
     use lance_io::utils::CachedFileSize;
     use lance_linalg::distance::DistanceType;
-    use object_store::path::Path;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
@@ -980,7 +1060,7 @@ mod tests {
         #[values(false, true)] row_addr_identity: bool,
     ) {
         let dir = TempStrDir::default();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let index_dir = Path::from(dir.as_ref());
 
         let dim = 4usize;
@@ -1581,7 +1661,7 @@ mod tests {
         // Read the raw remapped auxiliary.idx file directly (ZERO V1Translate / FRI layer)
         // to prove persisted row IDs are already translated to post-compaction addresses and
         // deleted row 8 was dropped on write.
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let aux_path = out_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let aux_reader = FileReader::try_open(
@@ -1798,7 +1878,7 @@ mod tests {
             ("streamed_above_threshold", 64usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
             let reader: Arc<dyn ShuffleReader> = Arc::from(
@@ -1938,7 +2018,7 @@ mod tests {
             ("dim12_streamed_above_threshold", 64usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
             let reader: Arc<dyn ShuffleReader> = Arc::from(
@@ -2034,7 +2114,7 @@ mod tests {
         use lance_index::vector::storage::IvfQuantizationStorage;
 
         let dir = TempStrDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let dim = 64usize;
         let quantizer = RabitQuantizer::new::<arrow_array::types::Float32Type>(1, dim as i32);
         let mut rq_meta = quantizer.metadata(None);
@@ -2300,7 +2380,7 @@ mod tests {
         }
 
         let dir = TempStrDir::default();
-        let store = ObjectStore::local();
+        let store = Storage::local();
         let store_arc = Arc::new(store.clone());
         let dim = 32usize;
         let quantizer = FlatQuantizer::new(dim, DistanceType::L2);
@@ -2697,7 +2777,7 @@ mod tests {
         // its exact schema, metadata, global buffers, and quantized code columns.
         let aux_path = src_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
         let idx_path = src_dir.join(lance_index::INDEX_FILE_NAME);
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let sched = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         let orig_reader = FileReader::try_open(
             sched
@@ -2975,7 +3055,7 @@ mod tests {
             ("unpacked_streamed", false, 16usize, true),
         ] {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
@@ -3158,7 +3238,7 @@ mod tests {
             label: &str,
         ) -> RecordBatch {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join(format!("idx_{label}"));
             let shuffler = create_owned_ivf_shuffler(1, ConcreteFileVersion::V2_1, None).unwrap();
@@ -3508,7 +3588,7 @@ mod tests {
             use lance_index::vector::storage::IvfQuantizationStorage;
 
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref()).join("sq_positions_parity");
             let mut n3 = NullBufferBuilder::new(3);
@@ -3663,7 +3743,7 @@ mod tests {
     /// Independent helper that reads every partition's raw `(row_id, payload_bytes)`
     /// directly from an `auxiliary.idx` file without calling `QuantizerStorage::remap`.
     async fn read_raw_aux_partitions(
-        store: &Arc<ObjectStore>,
+        store: &Arc<Storage>,
         aux_path: &Path,
         identity_col: &str,
         payload_col: &str,
@@ -3927,7 +4007,7 @@ mod tests {
                 Variant::SqF32 => SQ_CODE_COLUMN,
                 _ => FLAT_COLUMN,
             };
-            let store = dataset.object_store(None).await.unwrap();
+            let store = dataset.storage(None).await.unwrap();
             let src_aux = dataset
                 .indices_dir()
                 .join(idx_meta.uuid.to_string())
@@ -4528,7 +4608,7 @@ mod tests {
         // rather than mistaken for valid row address `0`.
         {
             let dir = TempStrDir::default();
-            let store = ObjectStore::local();
+            let store = Storage::local();
             let store_arc = Arc::new(store.clone());
             let index_dir = Path::from(dir.as_ref());
             let dim = 4usize;
@@ -4849,7 +4929,7 @@ mod tests {
                 .find(|m| m.name == "vec_idx")
                 .unwrap()
                 .clone();
-            let store = dataset.object_store(None).await.unwrap();
+            let store = dataset.storage(None).await.unwrap();
             let src_aux = dataset
                 .indices_dir()
                 .join(idx_meta.uuid.to_string())
@@ -4969,7 +5049,7 @@ mod tests {
                 .find(|m| m.name == "mv_idx")
                 .unwrap()
                 .clone();
-            let store = dataset.object_store(None).await.unwrap();
+            let store = dataset.storage(None).await.unwrap();
             let src_aux = dataset
                 .indices_dir()
                 .join(idx_meta.uuid.to_string())
@@ -5096,5 +5176,279 @@ mod tests {
                 assert_eq!(got, want);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_remap_stream_chunk_sync_vs_batch_parity_and_chunking() {
+        use lance_index::scalar::BatchRowIdRemapper;
+        #[cfg(debug_assertions)]
+        use lance_index::scalar::LEGACY_TRAFFIC_ONLY;
+        use lance_index::vector::storage::IvfQuantizationStorage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct RecordingRemapper {
+            mapping: HashMap<u64, Option<u64>>,
+            max_chunk: AtomicUsize,
+            calls: AtomicUsize,
+            corrupt_len: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl BatchRowIdRemapper for RecordingRemapper {
+            async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.max_chunk.fetch_max(row_ids.len(), Ordering::Relaxed);
+                if self.corrupt_len {
+                    return Ok(Vec::new());
+                }
+                Ok(row_ids
+                    .iter()
+                    .map(|id| self.mapping.get(id).copied().unwrap_or(Some(*id)))
+                    .collect())
+            }
+        }
+
+        // Build a minimal real `IvfQuantizationStorage<FlatQuantizer>` via an empty table.
+        let dir = TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, true),
+            Field::new("val", DataType::Int32, false),
+        ]));
+        let identity_field = Field::new(ROW_ID, DataType::UInt64, false);
+
+        // Minimal 1-row storage just to exercise `remap_stream_chunk` with no read-time remapper.
+        let init_vecs =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1.0f32, 2.0]), 2)
+                .unwrap();
+        let init_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            init_vecs.data_type().clone(),
+            false,
+        )]));
+        let init_batch =
+            RecordBatch::try_new(init_schema.clone(), vec![Arc::new(init_vecs)]).unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(init_batch)], init_schema),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        let params =
+            VectorIndexParams::with_ivf_flat_params(DistanceType::L2, IvfBuildParams::new(1));
+        ds.create_index(&["vec"], IndexType::Vector, Some("v".into()), &params, true)
+            .await
+            .unwrap();
+        let idx_meta = ds.load_indices().await.unwrap()[0].clone();
+        let opened = ds
+            .open_vector_index("vec", &idx_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let ivf = opened
+            .as_any()
+            .downcast_ref::<IVFIndex<FlatIndex, FlatQuantizer>>()
+            .unwrap();
+        let storage: &IvfQuantizationStorage<FlatQuantizer> = ivf.storage();
+
+        // > 65,536 rows with null `_rowid` slots, multiple fragments, deletes, moves, unchanged.
+        const N: usize = 70_000;
+        let row_ids = UInt64Array::from_iter((0..N).map(|i| {
+            if i % 19 == 0 {
+                None
+            } else {
+                Some((((i % 4) as u64) << 32) | (i as u64))
+            }
+        }));
+        let vals = arrow_array::Int32Array::from_iter_values((0..N).map(|i| i as i32));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(row_ids), Arc::new(vals)]).unwrap();
+
+        let mut map = HashMap::new();
+        for i in 0..N {
+            let addr = (((i % 4) as u64) << 32) | (i as u64);
+            match i % 7 {
+                0 => {
+                    map.insert(addr, None);
+                }
+                1 => {
+                    map.insert(addr, Some((10u64 << 32) | (i as u64)));
+                }
+                _ => {}
+            }
+        }
+        let mut owned = RoaringBitmap::new();
+        owned.insert(0);
+        owned.insert(2);
+
+        let sync_t = RowAddrTranslator::sync(RowAddrRemap::direct(map.clone()));
+        let rec = Arc::new(RecordingRemapper {
+            mapping: map.clone(),
+            max_chunk: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            corrupt_len: false,
+        });
+        let batch_t = RowAddrTranslator::batch(rec.clone());
+
+        // Without owned_fragments: exercises > 65,536 chunking.
+        let exp_all = remap_stream_chunk(storage, &sync_t, None, &identity_field, batch.clone())
+            .await
+            .unwrap();
+        let got_all = remap_stream_chunk(storage, &batch_t, None, &identity_field, batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(got_all, exp_all);
+        assert!(rec.calls.load(Ordering::Relaxed) >= 2);
+        assert!(rec.max_chunk.load(Ordering::Relaxed) <= 64 * 1024);
+
+        // With owned_fragments subset: exact parity.
+        let exp_owned = remap_stream_chunk(
+            storage,
+            &sync_t,
+            Some(&owned),
+            &identity_field,
+            batch.clone(),
+        )
+        .await
+        .unwrap();
+        let got_owned = remap_stream_chunk(
+            storage,
+            &batch_t,
+            Some(&owned),
+            &identity_field,
+            batch.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_owned, exp_owned);
+
+        // All-unowned chunk returns empty AND still enforces `LEGACY_TRAFFIC_ONLY`.
+        let empty_owned = RoaringBitmap::new();
+        let got_empty = remap_stream_chunk(
+            storage,
+            &batch_t,
+            Some(&empty_owned),
+            &identity_field,
+            batch.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got_empty.num_rows(), 0);
+        #[cfg(debug_assertions)]
+        {
+            let legacy_err = LEGACY_TRAFFIC_ONLY
+                .scope(
+                    (),
+                    remap_stream_chunk(
+                        storage,
+                        &batch_t,
+                        Some(&empty_owned),
+                        &identity_field,
+                        batch.clone(),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                legacy_err
+                    .to_string()
+                    .contains("legacy-only operation entered batch row-ID remapping")
+            );
+        }
+
+        // Length mismatch from a buggy BatchRowIdRemapper fails cleanly.
+        let bad_t = RowAddrTranslator::batch(Arc::new(RecordingRemapper {
+            mapping: HashMap::new(),
+            max_chunk: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            corrupt_len: true,
+        }));
+        let err = remap_stream_chunk(storage, &bad_t, None, &identity_field, batch.slice(0, 16))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("returned 0 results"));
+    }
+
+    /// A streamed partition reads the same index file as the ordinary
+    /// partitions loaded alongside it. Loads admitted after it must keep running
+    /// while `merge_partitions` streams it; a paused load holding a page-reader
+    /// lock would block the streamed read forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_remap_streamed_partition_with_concurrent_loads_completes() {
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let dim = 16usize;
+        let num_rows = 4096usize;
+        let mut rng = StdRng::seed_from_u64(42);
+        let values =
+            Float32Array::from_iter_values((0..num_rows * dim).map(|_| rng.random::<f32>()));
+        let vectors = FixedSizeListArray::try_new_from_values(values, dim as i32).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "vec",
+            vectors.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(vectors)]).unwrap();
+        let mut dataset = Dataset::write(RecordBatchIterator::new([Ok(batch)], schema), uri, None)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &VectorIndexParams::with_ivf_flat_params(DistanceType::L2, IvfBuildParams::new(16)),
+                true,
+            )
+            .await
+            .unwrap();
+        let idx_meta = dataset.load_indices().await.unwrap()[0].clone();
+        let opened = dataset
+            .open_vector_index("vec", &idx_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        // Stream one partition that is larger than both neighbours, so the
+        // partition before it is still loading when its result arrives and the
+        // partitions after it are already loading when it is written.
+        let sizes = (0..opened.ivf_model().num_partitions())
+            .map(|pid| opened.partition_size(pid))
+            .collect::<Vec<_>>();
+        let streamed_pid = (1..sizes.len() - 1)
+            .find(|&pid| sizes[pid] > sizes[pid - 1].max(sizes[pid + 1]))
+            .expect("some interior partition is larger than both neighbours");
+        let row_bytes = estimate_schema_row_bytes(
+            &opened
+                .as_any()
+                .downcast_ref::<IVFIndex<FlatIndex, FlatQuantizer>>()
+                .unwrap()
+                .storage()
+                .schema(),
+        );
+        let threshold_bytes = sizes[streamed_pid - 1].max(sizes[streamed_pid + 1]) * row_bytes;
+
+        let streamed_count = Arc::new(AtomicUsize::new(0));
+        let out_dir = dataset.indices_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut remapper = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_remapper(
+            dataset.clone(),
+            "vec".to_string(),
+            out_dir,
+            opened,
+        )
+        .unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            Box::pin(remapper.remap_with_stream_threshold(
+                RowAddrTranslator::sync(RowAddrRemap::empty()),
+                None,
+                Some(threshold_bytes),
+                Some(Arc::clone(&streamed_count)),
+            )),
+        )
+        .await
+        .expect("remap hung while streaming a partition")
+        .unwrap();
+        assert!(streamed_count.load(Ordering::SeqCst) >= 1);
+        assert!(streamed_count.load(Ordering::SeqCst) < sizes.len());
     }
 }

@@ -80,6 +80,10 @@ impl AggregateExpr {
     /// Create from a Substrait plan rooted at an aggregate. Omit its input
     /// or use a read of the scanned table that preserves field positions.
     /// Apply WHERE with [`Scanner::filter`] and keep per-measure filters in the plan.
+    /// Only global aggregation and a single grouping set are supported.
+    /// Output mappings may reorder grouping keys and select or reorder measures.
+    /// Keep all grouping keys before measures; repeated fields and empty outputs
+    /// require a separate projection after the scan.
     #[cfg(feature = "substrait")]
     pub fn substrait(bytes: impl Into<Vec<u8>>) -> Self {
         Self::Substrait(bytes.into())
@@ -757,6 +761,12 @@ mod tests {
         sum::sum,
     };
     use datafusion::logical_expr::{ExprFunctionExt, col, lit};
+    #[cfg(feature = "substrait")]
+    use datafusion::prelude::SessionContext;
+    #[cfg(feature = "substrait")]
+    use datafusion_substrait::logical_plan::producer::to_substrait_plan;
+    #[cfg(feature = "substrait")]
+    use prost::Message;
 
     use super::AggregateExpr;
     use crate::dataset::WriteParams;
@@ -782,6 +792,27 @@ mod tests {
             }),
         )
         .await
+    }
+
+    #[cfg(feature = "substrait")]
+    #[tokio::test]
+    async fn substrait_rollup_is_not_silently_flattened() -> Result<()> {
+        let ds = dataset().await?;
+        let ctx = SessionContext::new();
+        ctx.register_batch("source", ds.scan().try_into_batch().await?)?;
+        let query = ctx
+            .sql("SELECT k, sum(x) FROM source GROUP BY ROLLUP(k)")
+            .await?;
+        // The scanner takes the aggregate beneath the SQL projection.
+        let aggregate = query.logical_plan().inputs()[0];
+        let bytes = to_substrait_plan(aggregate, &ctx.state())?.encode_to_vec();
+        let mut scan = ds.scan();
+        let Err(err) = scan.aggregate(AggregateExpr::substrait(bytes)) else {
+            panic!("ROLLUP must not be accepted as a single GROUP BY");
+        };
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("multiple grouping sets"), "{err}");
+        Ok(())
     }
 
     #[tokio::test]
