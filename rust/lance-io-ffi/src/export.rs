@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, Weak};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::future::Abortable;
+use futures::channel::oneshot;
+use futures::future::{Abortable, Either, Shared};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, future};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
@@ -245,16 +246,23 @@ impl ExportedProvider {
         runtime: Runtime,
     ) -> object_store::Result<Self> {
         let handle = runtime.handle().clone();
-        Self::build(name.into(), provider, handle, RuntimeHolder(Some(runtime)))
+        Self::build(
+            name.into(),
+            provider,
+            handle,
+            RuntimeHolder::new(Some(runtime)),
+        )
     }
 
     /// Export `provider`, which runs its operations on the existing runtime of `handle`.
     /// `name` appears in host messages and logs.
     ///
     /// The caller owns that runtime and keeps it running for as long as the provider is used:
-    /// the provider and its stores do not keep it alive. If it shuts down first, operations in
-    /// progress and every later operation complete with [`ErrorKind::Cancelled`] instead of
-    /// hanging.
+    /// the provider and its stores do not keep it alive. Releasing the last reference to the
+    /// provider and its stores cancels their running operations, as with
+    /// [`ExportedProvider::new`], and leaves the runtime running. If the runtime shuts down
+    /// first, operations in progress and every later operation complete with
+    /// [`ErrorKind::Cancelled`] instead of hanging.
     ///
     /// ```
     /// use std::sync::Arc;
@@ -295,7 +303,7 @@ impl ExportedProvider {
         provider: impl ExportProvider,
         handle: Handle,
     ) -> object_store::Result<Self> {
-        Self::build(name.into(), provider, handle, RuntimeHolder(None))
+        Self::build(name.into(), provider, handle, RuntimeHolder::new(None))
     }
 
     /// `runtime` holds the runtime of `handle` when the provider owns it.
@@ -369,13 +377,52 @@ impl fmt::Debug for ExportedProvider {
     }
 }
 
-/// Keeps the provider's runtime alive while any provider or store reference exists. Holds no
-/// runtime when the provider shares one its caller owns.
-struct RuntimeHolder(Option<Runtime>);
+/// Lives while any provider, store or body stream reference exists, keeping the provider's
+/// runtime alive when the provider owns it. Dropping it cancels every running operation, also
+/// on a runtime the provider shares with its caller, which keeps running.
+struct RuntimeHolder {
+    runtime: Option<Runtime>,
+    // Dropped with the holder, which resolves `released`.
+    _release: oneshot::Sender<()>,
+    released: Shared<oneshot::Receiver<()>>,
+}
+
+impl RuntimeHolder {
+    fn new(runtime: Option<Runtime>) -> Self {
+        let (release, released) = oneshot::channel();
+        Self {
+            runtime,
+            _release: release,
+            released: released.shared(),
+        }
+    }
+
+    /// End `operation` as cancelled once the last provider, store and body stream reference is
+    /// released.
+    fn cancel_on_release<T, F>(
+        &self,
+        operation: F,
+    ) -> impl Future<Output = Result<T, ExportError>> + Send + 'static + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, ExportError>> + Send + 'static,
+    {
+        let released = self.released.clone();
+        async move {
+            match future::select(Box::pin(operation), released).await {
+                Either::Left((outcome, _)) => outcome,
+                Either::Right(_) => Err(ExportError::new(
+                    ErrorKind::Cancelled,
+                    "the provider and its stores were released",
+                )),
+            }
+        }
+    }
+}
 
 impl Drop for RuntimeHolder {
     fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
+        if let Some(runtime) = self.runtime.take() {
             // The last reference may be released on any thread, including a worker of some
             // other runtime, where a blocking shutdown would panic. Tasks still running are
             // dropped, and their completion guards report them as cancelled.
@@ -391,8 +438,8 @@ struct ProviderState {
     runtime: Arc<RuntimeHolder>,
 }
 
-// Running operations hold no strong reference to the runtime, so releasing the last provider,
-// store and stream reference shuts it down and cancels them, as the interface promises.
+// Running operations hold no strong reference to the runtime holder, so releasing the last
+// provider, store and stream reference drops it and cancels them, as the interface promises.
 struct StoreState {
     store: Arc<dyn ObjectStore>,
     paginated_lister: Option<Arc<dyn PaginatedListStore>>,
@@ -408,7 +455,7 @@ struct StreamState {
     // abort it to cancel the rest of the body.
     next_abort: Mutex<Option<future::AbortHandle>>,
     handle: Handle,
-    _runtime: Arc<RuntimeHolder>,
+    runtime: Arc<RuntimeHolder>,
 }
 
 impl Drop for StreamState {
@@ -747,7 +794,10 @@ extern "C" fn provider_open_store(
             let store = provider.open_store(request).await?;
             Ok((store, handle, upgrade_runtime(&runtime)?))
         };
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -910,7 +960,10 @@ extern "C" fn store_get(
             state.handle.clone(),
             Arc::downgrade(&state.runtime),
         );
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -1004,7 +1057,7 @@ fn stream_to_ffi(
         stream: Mutex::new(Some(stream)),
         next_abort: Mutex::new(None),
         handle,
-        _runtime: runtime,
+        runtime,
     });
     FfiByteStream {
         data: Arc::into_raw(state).cast_mut().cast(),
@@ -1091,7 +1144,7 @@ extern "C" fn stream_next(data: *mut c_void, done: FfiChunkCompletion) -> FfiOpe
                 ))
             })
         });
-        Ok((handle, operation))
+        Ok((handle, state.runtime.cancel_on_release(operation)))
     })
 }
 
@@ -1183,7 +1236,10 @@ extern "C" fn store_list(
             state.is_list_lexically_ordered,
             request,
         );
-        Ok((state.handle.clone(), operation))
+        Ok((
+            state.handle.clone(),
+            state.runtime.cancel_on_release(operation),
+        ))
     })
 }
 
@@ -1881,30 +1937,49 @@ mod tests {
         unsafe { (fixture.store.release.unwrap())(fixture.store.data) };
     }
 
-    #[test]
-    fn test_releasing_everything_cancels_running_operations() {
-        let fixture = Fixture::new();
+    #[rstest]
+    fn test_releasing_everything_cancels_running_operations(
+        #[values(false, true)] shared_runtime: bool,
+    ) {
+        // A runtime shared with the caller keeps running after the release, so only the
+        // release itself can cancel the operation there.
+        let caller_runtime = multi_thread_runtime();
+        let backend = Arc::new(ScriptedStore::default());
+        let provider = if shared_runtime {
+            ExportedProvider::new_with_handle(
+                "scripted",
+                ScriptedProvider(backend.clone()),
+                caller_runtime.handle().clone(),
+            )
+        } else {
+            ExportedProvider::new(
+                "scripted",
+                ScriptedProvider(backend.clone()),
+                multi_thread_runtime(),
+            )
+        }
+        .unwrap();
+        let store = open_store(&provider).store.lock().unwrap().take().unwrap();
         let recorder = Arc::new(Recorder::default());
-        let operation = fixture.get(
+        let operation = get(
+            &store,
             b"pending",
             &get_options(FfiRange::default(), false),
             &recorder,
         );
-        fixture.backend.wait_for_pending();
+        backend.wait_for_pending();
         release_operation(operation);
-        let Fixture {
-            provider,
-            store,
-            backend,
-        } = fixture;
         unsafe { (store.release.unwrap())(store.data) };
         assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
 
-        // The last reference shuts the runtime down, which drops the operation.
         drop(provider);
         recorder.wait_for(1);
         assert_eq!(recorder.error().unwrap().0, ErrorKind::Cancelled);
         assert!(backend.pending_dropped.load(Ordering::SeqCst));
+        // The caller's runtime is still running.
+        caller_runtime
+            .block_on(caller_runtime.spawn(async {}))
+            .unwrap();
     }
 
     #[test]
