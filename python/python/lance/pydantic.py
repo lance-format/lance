@@ -310,6 +310,12 @@ def _pydantic_type_to_arrow_type(tp: Any, field: Any) -> pa.DataType:
         except TypeError:
             return False
 
+    # A constrained type nested in Optional or List, such as List[PositiveInt],
+    # arrives here as Annotated[int, ...]. The metadata does not change the
+    # stored type: values are checked against the destination schema on write.
+    while get_origin(tp) is Annotated:
+        tp = get_args(tp)[0]
+
     if inspect.isclass(tp):
         if _safe_issubclass(tp, pydantic.BaseModel):
             # Struct

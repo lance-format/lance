@@ -56,6 +56,29 @@ def test_homogeneous_tuple_schema():
     ]
 
 
+def test_constrained_types_nested_in_optional_and_list():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Order(BaseModel):
+        quantity: pydantic.PositiveInt
+        discount: Optional[pydantic.PositiveInt] = None
+        sizes: List[pydantic.PositiveInt]
+        weights: Optional[List[pydantic.PositiveFloat]] = None
+        codes: List[Optional[pydantic.constr(max_length=3)]]
+        counts: List[pydantic.conint(ge=0)]
+
+    assert pydantic_to_schema(Order) == pa.schema(
+        [
+            pa.field("quantity", pa.int64(), False),
+            pa.field("discount", pa.int64(), True),
+            pa.field("sizes", pa.list_(pa.int64()), False),
+            pa.field("weights", pa.list_(pa.float64()), True),
+            pa.field("codes", pa.list_(pa.field("item", pa.utf8(), True)), False),
+            pa.field("counts", pa.list_(pa.int64()), False),
+        ]
+    )
+
+
 def test_nested_model_becomes_struct():
     class Address(BaseModel):
         city: str
