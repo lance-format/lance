@@ -32,6 +32,7 @@ use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
+use crate::index::scalar_logical::OpenedScalarIndexCache;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 
 struct PruningIndices {
@@ -39,6 +40,7 @@ struct PruningIndices {
     pruning: Vec<IndexMetadata>,
     info: ScalarIndexInfo,
     scoped: Option<ScopedPruningIndices>,
+    opened_segments: OpenedScalarIndexCache,
 }
 
 pub struct CachedPruningIndices {
@@ -141,6 +143,7 @@ impl Dataset {
         use_scalar_index: bool,
         ignored_names: &HashSet<String>,
         cache: &mut Option<CachedPruningIndices>,
+        opened_segments: Option<&OpenedScalarIndexCache>,
     ) -> Result<RoaringBitmap> {
         let all_fragments = self.table_view().current_fragment_bitmap();
         if all_fragments.is_empty()
@@ -178,8 +181,12 @@ impl Dataset {
             cached.all_columns_loaded || needed_columns.is_subset(&cached.columns)
         });
         if !reuse_cache {
+            let shared_opened = opened_segments
+                .cloned()
+                .or_else(|| cache.as_ref().map(|c| c.indices.opened_segments.clone()))
+                .unwrap_or_default();
             let indices = self
-                .fragment_pruning_index_info(&expr, ignored_names)
+                .fragment_pruning_index_info(&expr, ignored_names, shared_opened)
                 .await?;
             *cache = Some(CachedPruningIndices {
                 all_columns_loaded: ignored_names.is_empty(),
@@ -203,6 +210,7 @@ impl Dataset {
         &self,
         filter: &Expr,
         ignored_names: &HashSet<String>,
+        opened_segments: OpenedScalarIndexCache,
     ) -> Result<PruningIndices> {
         let scoped = ScopedPruningIndices::load(self, filter, ignored_names).await?;
         let indices = match &scoped {
@@ -229,6 +237,7 @@ impl Dataset {
             pruning: pruning_indices,
             info: index_info,
             scoped,
+            opened_segments,
         })
     }
 
@@ -305,7 +314,11 @@ impl Dataset {
             PruningIndexSource::Lazy(lazy) => {
                 lazy.loaded
                     .get_or_try_init(|| {
-                        self.fragment_pruning_index_info(lazy.filter, lazy.ignored_names)
+                        self.fragment_pruning_index_info(
+                            lazy.filter,
+                            lazy.ignored_names,
+                            OpenedScalarIndexCache::default(),
+                        )
                     })
                     .await?
             }
@@ -433,6 +446,7 @@ impl Dataset {
             }))
         .then_some(&schedulers);
         let segments = segments.as_slice();
+        let opened_segments = &indices.opened_segments;
         let probe = |(segment_idx, coverage)| async move {
             let segment: &IndexMetadata = segments[segment_idx];
             let segment_plan = match plan {
@@ -444,15 +458,30 @@ impl Dataset {
                 })?),
                 None => None,
             };
-            let index = open_scalar_index_for_pruning(
-                self,
-                &search.column,
-                segment,
-                stored,
-                segment_plan,
-                shared,
-            )
-            .await?;
+            let cached = opened_segments
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&(search.column.clone(), segment.uuid))
+                .cloned();
+            let index = match cached {
+                Some(index) => index,
+                None => {
+                    let opened = open_scalar_index_for_pruning(
+                        self,
+                        &search.column,
+                        segment,
+                        stored,
+                        segment_plan,
+                        shared,
+                    )
+                    .await?;
+                    opened_segments
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .insert((search.column.clone(), segment.uuid), opened.clone());
+                    opened
+                }
+            };
             index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
                 .await

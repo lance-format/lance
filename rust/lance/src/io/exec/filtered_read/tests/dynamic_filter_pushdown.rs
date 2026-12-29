@@ -122,6 +122,13 @@ impl RecordedIo {
             .count()
     }
 
+    fn zonemap_file_gets(&self) -> usize {
+        self.gets
+            .iter()
+            .filter(|path| path.contains("/_indices/") && path.ends_with("zonemap.lance"))
+            .count()
+    }
+
     fn clear(&mut self) {
         self.gets.clear();
     }
@@ -3497,4 +3504,174 @@ async fn test_direct_filter_field_mutation_invalidates_pushed_static_prune() {
             .is_none(),
         "direct refine_filter mutation must invalidate bound pushed static pruning state"
     );
+}
+
+/// Regression test for Step 2B W2 cold index-read amplification:
+/// Under a 0-byte index/metadata cache (`Session::new(0, 0, ...)`), a compound dynamic
+/// filter (`k >= 100 AND k <= 149 AND k IN (100, 105, 110)`) and a child `ScalarIndexExec`
+/// on the same ZoneMap segment MUST open `zonemap.lance` at most once per scan execution
+/// (matching the baseline 1 ZoneMap GET instead of 2 or 3), while still populating the
+/// original `ScalarIndexExec`'s execution metrics.
+#[tokio::test]
+async fn test_cold_pushdown_reuses_opened_zonemap_across_pruning_and_scalar_index_exec() {
+    use datafusion::physical_expr::expressions::in_list;
+    use datafusion::physical_plan::coop::CooperativeExec;
+    use lance_datafusion::utils::SCALAR_INDEX_SEARCH_TIME_METRIC;
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let _ds = write_multi_fragment_fact(uri, 4, 50, true).await;
+    let fact_schema = ArrowSchema::new(vec![
+        ArrowField::new("k", DataType::Int32, false),
+        ArrowField::new("category", DataType::Int32, false),
+        ArrowField::new("payload", DataType::Utf8, false),
+    ]);
+
+    let ctx = SessionContext::new();
+    let make_compound_dynamic = || -> Arc<dyn PhysicalExpr> {
+        let col_k: Arc<dyn PhysicalExpr> = Arc::new(Column::new("k", 0));
+        let bounds: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                col_k.clone(),
+                Operator::GtEq,
+                lit(ScalarValue::Int32(Some(100))),
+            )),
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                col_k.clone(),
+                Operator::LtEq,
+                lit(ScalarValue::Int32(Some(149))),
+            )),
+        ));
+        let in_list_expr: Arc<dyn PhysicalExpr> = in_list(
+            col_k.clone(),
+            vec![
+                lit(ScalarValue::Int32(Some(100))),
+                lit(ScalarValue::Int32(Some(105))),
+                lit(ScalarValue::Int32(Some(110))),
+            ],
+            &false,
+            &fact_schema,
+        )
+        .unwrap();
+        let compound: Arc<dyn PhysicalExpr> =
+            Arc::new(BinaryExpr::new(bounds, Operator::And, in_list_expr));
+        let dyn_filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![col_k], lit(true)));
+        dyn_filter.update(compound).unwrap();
+        dyn_filter.mark_complete();
+        dyn_filter
+    };
+
+    // (a) Compound dynamic filter without ScalarIndexExec (W1a cold shape):
+    // Between + IsIn on `k` must read `zonemap.lance` ONCE, not twice.
+    {
+        let (dataset, io_probe) = open_with_io_probe(uri, None).await;
+        let read_exec = Arc::new(
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::new(dataset.full_projection()),
+                None,
+            )
+            .unwrap(),
+        );
+        let pushed_plan = read_exec
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: make_compound_dynamic(),
+                        child_results: vec![],
+                    }],
+                    self_filters: vec![],
+                },
+                &ConfigOptions::default(),
+            )
+            .unwrap()
+            .updated_node
+            .unwrap();
+        io_probe.lock().unwrap().clear();
+        let batches = collect(pushed_plan, ctx.task_ctx()).await.unwrap();
+        assert_eq!(sorted_i32_col(&batches, 0), vec![100, 105, 110]);
+        let io = io_probe.lock().unwrap();
+        assert_eq!(
+            io.zonemap_file_gets(),
+            1,
+            "compound dynamic Between+IsIn pruning must read zonemap.lance once in cold mode"
+        );
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[0]), 0);
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[1]), 0);
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[3]), 0);
+    }
+
+    // (b) Compound dynamic filter WITH child ScalarIndexExec on the same `k` ZoneMap
+    // (W2-SQL / W2-ArmD cold shape): DynamicFragmentPruner + ScalarIndexExec must share
+    // the opened ZoneMap handle -> 1 total `zonemap.lance` GET (matching baseline), and
+    // preserve metrics on the original ScalarIndexExec.
+    for wrap_in_coop in [false, true] {
+        let (dataset, io_probe) = open_with_io_probe(uri, None).await;
+        let index_info = dataset.scalar_index_info().await.unwrap();
+        let planner = Planner::new(Arc::new(dataset.schema().into()));
+        let static_expr = planner.parse_filter("k >= 100 AND k <= 149").unwrap();
+        let static_plan = create_filter_plan(
+            planner.optimize_expr(static_expr).unwrap(),
+            &index_info,
+            true,
+        )
+        .unwrap();
+        let raw_scalar_idx = Arc::new(ScalarIndexExec::new(
+            dataset.clone(),
+            static_plan.index_query.clone().unwrap(),
+            IndexExprResultWireFormat::default(),
+        ));
+        let index_input: Arc<dyn ExecutionPlan> = if wrap_in_coop {
+            Arc::new(CooperativeExec::new(raw_scalar_idx.clone()))
+        } else {
+            raw_scalar_idx.clone()
+        };
+        let read_exec = Arc::new(
+            FilteredReadExec::try_new(
+                dataset.clone(),
+                FilteredReadOptions::new(dataset.full_projection()).with_filter_plan(static_plan),
+                Some(index_input),
+            )
+            .unwrap(),
+        );
+        let pushed_plan = read_exec
+            .handle_child_pushdown_result(
+                FilterPushdownPhase::Post,
+                ChildPushdownResult {
+                    parent_filters: vec![ChildFilterPushdownResult {
+                        filter: make_compound_dynamic(),
+                        child_results: vec![],
+                    }],
+                    self_filters: vec![],
+                },
+                &ConfigOptions::default(),
+            )
+            .unwrap()
+            .updated_node
+            .unwrap();
+        io_probe.lock().unwrap().clear();
+        let batches = collect(pushed_plan, ctx.task_ctx()).await.unwrap();
+        assert_eq!(sorted_i32_col(&batches, 0), vec![100, 105, 110]);
+        {
+            let io = io_probe.lock().unwrap();
+            assert_eq!(
+                io.zonemap_file_gets(),
+                1,
+                "wrap_in_coop={wrap_in_coop}: combined DynamicFragmentPruner + ScalarIndexExec \
+                 must open zonemap.lance only once in cold mode"
+            );
+            assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[0]), 0);
+            assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[1]), 0);
+            assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[3]), 0);
+        }
+        let metrics = raw_scalar_idx.metrics().expect("ScalarIndexExec metrics");
+        assert!(
+            metrics
+                .iter()
+                .any(|m| m.value().name() == SCALAR_INDEX_SEARCH_TIME_METRIC),
+            "wrap_in_coop={wrap_in_coop}: original ScalarIndexExec metrics must remain populated"
+        );
+    }
 }

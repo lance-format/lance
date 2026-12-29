@@ -116,6 +116,7 @@ use crate::dataset::scanner::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, get_default_batch_size,
 };
 use crate::dataset::versions;
+use crate::index::scalar_logical::OpenedScalarIndexCache;
 use read_schemas::FragmentReadSchemas;
 
 use super::FragmentIdColumn;
@@ -125,7 +126,7 @@ use super::read_budget::{
     self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
     UnitSplitter,
 };
-use super::scalar_index::{ScalarIndexExec, finalize_to_row_addrs};
+use super::scalar_index::{ScalarIndexExec, attach_shared_opened_indices, finalize_to_row_addrs};
 use super::utils::{
     IoMetrics, estimated_bytes_per_row, estimated_total_byte_size, query_read_budget,
     schema_fixes_width,
@@ -1216,11 +1217,17 @@ impl FilteredReadExec {
                     dynamic_filter::combine_physical_conjuncts(&options.pushed_dynamic_filters);
                 let mut dynamic_pruner_for_opener = None;
                 let mut initial_candidates: Option<RoaringBitmap> = None;
+                let mut shared_opened_indices: Option<OpenedScalarIndexCache> = None;
 
                 if plan_cell.get().is_none()
                     && !options.with_deleted_rows
                     && options.scan_range_before_filter.is_none()
                 {
+                    let pushed_static_expr = options.active_pushed_static_filter_expr();
+                    if pushed_dynamic_conjunction.is_some() || pushed_static_expr.is_some() {
+                        shared_opened_indices = Some(OpenedScalarIndexCache::default());
+                    }
+
                     if let Some(conjunction) = pushed_dynamic_conjunction.clone() {
                         let (pruner, is_watching) = dynamic_filter::DynamicFragmentPruner::new(
                             dataset.clone(),
@@ -1229,6 +1236,7 @@ impl FilteredReadExec {
                             options.use_scalar_index,
                             options.ignored_scalar_index_names.clone(),
                             options.fragments.as_deref().map(Vec::as_slice),
+                            shared_opened_indices.clone().unwrap_or_default(),
                         );
                         let pruner = Arc::new(pruner);
                         if let Some(candidates) = pruner
@@ -1243,7 +1251,7 @@ impl FilteredReadExec {
                         }
                     }
 
-                    if let Some(pushed_static_expr) = options.active_pushed_static_filter_expr()
+                    if let Some(pushed_static_expr) = pushed_static_expr
                         && !initial_candidates
                             .as_ref()
                             .is_some_and(RoaringBitmap::is_empty)
@@ -1255,6 +1263,7 @@ impl FilteredReadExec {
                                 options.use_scalar_index,
                                 options.ignored_scalar_index_names.as_ref(),
                                 &mut static_cache,
+                                shared_opened_indices.as_ref(),
                             )
                             .await
                             .map_err(|e| DataFusionError::External(e.into()))?;
@@ -1294,10 +1303,17 @@ impl FilteredReadExec {
                     }
                     FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
                 } else if has_dynamic_filters || initial_candidates.is_some() {
+                    let scoped_index_input = match (&index_input, &shared_opened_indices) {
+                        (Some(input), Some(cache)) => Some(
+                            attach_shared_opened_indices(input, &dataset, cache)
+                                .map_err(|e| DataFusionError::External(e.into()))?,
+                        ),
+                        (other, _) => other.clone(),
+                    };
                     let plan = Self::build_internal_plan(
                         dataset.clone(),
                         &options,
-                        index_input.as_ref(),
+                        scoped_index_input.as_ref(),
                         partition,
                         context.clone(),
                         initial_candidates.as_ref(),

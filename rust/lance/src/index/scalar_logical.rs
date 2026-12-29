@@ -8,7 +8,7 @@ use lance_index::scalar::RowAddrTranslator;
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use arrow_array::{ArrayRef, RecordBatch};
 use futures::stream::{self, BoxStream};
@@ -525,6 +525,43 @@ pub(super) fn segment_intersects_scope(index: &IndexMetadata, fragments: &Roarin
         .is_none_or(|coverage| !coverage.is_disjoint(fragments))
 }
 
+/// Execution-scoped cache of already-opened scalar index segments keyed by
+/// `(column, segment_uuid)` for a single pinned [`Dataset`] snapshot.
+///
+/// Reuses opened segment handles across compound fragment-pruning predicates
+/// (e.g. `Between` + `IsIn`) and child `ScalarIndexExec` evaluation within the
+/// same scan execution so cold queries (`index_cache_size == 0`) do not issue
+/// redundant storage GETs for the same index segment.
+pub type OpenedScalarIndexCache =
+    Arc<StdMutex<HashMap<(String, uuid::Uuid), Arc<dyn ScalarIndex>>>>;
+
+async fn open_or_reuse_scalar_segment(
+    dataset: &Dataset,
+    column: &str,
+    uuid: &uuid::Uuid,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    if let Some(cache) = opened_cache {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&(column.to_string(), *uuid))
+            .cloned();
+        if let Some(index) = cached {
+            return Ok(index);
+        }
+    }
+    let index = dataset.open_scalar_index(column, uuid, metrics).await?;
+    if let Some(cache) = opened_cache {
+        cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert((column.to_string(), *uuid), index.clone());
+    }
+    Ok(index)
+}
+
 /// Open selected scalar index segments whose coverage intersects `fragments`.
 ///
 /// A `None` scope preserves the unscoped behavior for that dimension. UUID selection happens
@@ -536,6 +573,27 @@ pub async fn open_scalar_index_segments(
     fragments: Option<&RoaringBitmap>,
     segment_uuids: Option<&HashSet<uuid::Uuid>>,
     metrics: &dyn MetricsCollector,
+) -> Result<Arc<dyn ScalarIndex>> {
+    open_scalar_index_segments_with_cache(
+        dataset,
+        column,
+        index_name,
+        fragments,
+        segment_uuids,
+        metrics,
+        None,
+    )
+    .await
+}
+
+pub async fn open_scalar_index_segments_with_cache(
+    dataset: &Dataset,
+    column: &str,
+    index_name: &str,
+    fragments: Option<&RoaringBitmap>,
+    segment_uuids: Option<&HashSet<uuid::Uuid>>,
+    metrics: &dyn MetricsCollector,
+    opened_cache: Option<&OpenedScalarIndexCache>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let mut indices = load_named_scalar_segments(dataset, column, index_name).await?;
     if let Some(segment_uuids) = segment_uuids {
@@ -558,8 +616,7 @@ pub async fn open_scalar_index_segments(
             index_name, column
         ))),
         1 => {
-            dataset
-                .open_scalar_index(column, &indices[0].uuid, metrics)
+            open_or_reuse_scalar_segment(dataset, column, &indices[0].uuid, metrics, opened_cache)
                 .await
         }
         _ => {
@@ -570,9 +627,14 @@ pub async fn open_scalar_index_segments(
                     async move {
                         Ok::<_, Error>((
                             i,
-                            dataset
-                                .open_scalar_index(column, &index.uuid, metrics)
-                                .await?,
+                            open_or_reuse_scalar_segment(
+                                dataset,
+                                column,
+                                &index.uuid,
+                                metrics,
+                                opened_cache,
+                            )
+                            .await?,
                         ))
                     }
                 })

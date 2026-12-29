@@ -26,6 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::Dataset;
 use crate::dataset::fragment_pruning::CachedPruningIndices;
+use crate::index::scalar_logical::OpenedScalarIndexCache;
 
 /// Remap every [`Column`] in `expr` by name onto `schema`.
 pub(super) fn remap_physical_expr_columns(
@@ -776,6 +777,7 @@ pub(super) struct DynamicFragmentPruner {
     use_scalar_index: bool,
     ignored_scalar_index_names: Arc<HashSet<String>>,
     non_manifest_fragments: RoaringBitmap,
+    opened_indices: OpenedScalarIndexCache,
     tracker: StdMutex<Option<DynamicFilterTracker>>,
     cached_candidates: StdRwLock<Option<Arc<RoaringBitmap>>>,
     refresh_state: AsyncMutex<PrunerRefreshState>,
@@ -791,6 +793,7 @@ impl DynamicFragmentPruner {
         use_scalar_index: bool,
         ignored_scalar_index_names: Arc<HashSet<String>>,
         explicit_fragments: Option<&[Fragment]>,
+        opened_indices: OpenedScalarIndexCache,
     ) -> (Self, bool) {
         let dataset_schema = Arc::new(ArrowSchema::from(dataset.schema()));
         let non_manifest_fragments =
@@ -809,6 +812,7 @@ impl DynamicFragmentPruner {
             use_scalar_index,
             ignored_scalar_index_names,
             non_manifest_fragments,
+            opened_indices,
             tracker: StdMutex::new(tracker),
             cached_candidates: StdRwLock::new(None),
             refresh_state: AsyncMutex::new(PrunerRefreshState {
@@ -834,6 +838,7 @@ impl DynamicFragmentPruner {
                         self.use_scalar_index,
                         self.ignored_scalar_index_names.as_ref(),
                         &mut state.pruning_cache,
+                        Some(&self.opened_indices),
                     )
                     .await?;
                 // Conservatively retain explicit fragment descriptors not present in the
