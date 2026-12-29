@@ -16,6 +16,8 @@ use std::ops::{Range, RangeInclusive};
 
 // These are all internal data structures, and are private.
 mod bitmap;
+#[doc(hidden)]
+pub mod bitmap_builder;
 mod encoded_array;
 mod index;
 mod mask;
