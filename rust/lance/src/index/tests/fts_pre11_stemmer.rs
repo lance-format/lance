@@ -19,7 +19,7 @@ use lance_index::scalar::inverted::builder::InvertedIndexBuilder;
 use lance_index::scalar::inverted::query::{FtsQuery, MultiMatchQuery};
 use lance_index::scalar::inverted::{
     FtsSearchMemory, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion, METADATA_FILE,
-    TokenSetFormat,
+    TOKEN_SET_FORMAT_KEY, TokenSetFormat,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
@@ -956,6 +956,41 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
     );
     assert_eq!(d_v4.posting_format_version, Some(2));
 
+    // Unstemmed segments must NOT clear posting_format_version.
+    let mut d_v0_unstemmed = InvertedIndexDetails {
+        stem: false,
+        posting_format_version: Some(1),
+        ..Default::default()
+    };
+    maybe_preserve_legacy_posting_format_provenance(true, 0, &mut d_v0_unstemmed);
+    assert_eq!(d_v0_unstemmed.posting_format_version, Some(1));
+
+    // Modern (index_version > 0) blank InvertedIndexDetails::default() must NOT be
+    // classified as a pre-11 legacy segment (blank details only existed in <=v0.34.0 v0).
+    let modern_blank_meta = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: "text_idx".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: None,
+        index_details: Some(Arc::new(
+            prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap(),
+        )),
+        index_version: 2,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    assert!(
+        !raw_inverted_details_missing_posting_format_version(&modern_blank_meta).unwrap(),
+        "modern index_version > 0 blank InvertedIndexDetails must not be treated as pre-11 legacy"
+    );
+
     // 2. Authentic partitioned version-0 (`TokenSetFormat::Arrow`, `V1`, like Lance v0.36.0)
     // fixture: remap_index AND single-segment promote MUST preserve `posting_format_version = None`,
     // and subsequent ordinary optimize_indices() must detect & atomically rebuild it.
@@ -1090,23 +1125,50 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
     );
 
     // 2c. Ordinary optimize_indices() on the committed remapped v0 segment detects legacy
-    // provenance & atomically rebuilds it.
+    // provenance & atomically rebuilds it while preserving v0 Arrow layout for v0.36.0
+    // reader compatibility, and records posting_format_version = Some(1) so subsequent
+    // optimize_indices() is a no-op.
     ds.optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
     let rebuilt = ds.load_indices().await.unwrap();
     assert_eq!(rebuilt.len(), 1);
     assert_ne!(rebuilt[0].uuid, remapped.new_id);
-    assert!(
-        decode_raw_inverted_details(&rebuilt[0])
-            .posting_format_version
-            .is_some()
+    assert_eq!(
+        rebuilt[0].index_version, 0,
+        "rebuilt partitioned v0 Arrow segment must preserve index_version = 0 for v0.36.0 compat"
+    );
+    let rebuilt_store = LanceIndexStore::from_dataset_for_existing(&ds, &rebuilt[0])
+        .await
+        .unwrap();
+    let rebuilt_meta_reader = rebuilt_store.open_index_file(METADATA_FILE).await.unwrap();
+    assert_eq!(
+        rebuilt_meta_reader
+            .schema()
+            .metadata
+            .get(TOKEN_SET_FORMAT_KEY)
+            .map(String::as_str),
+        Some("arrow"),
+        "rebuilt partitioned v0 Arrow segment must preserve TokenSetFormat::Arrow"
+    );
+    assert_eq!(
+        decode_raw_inverted_details(&rebuilt[0]).posting_format_version,
+        Some(1)
     );
     assert!(
         !index_has_legacy_pre_frostem_stemmed_segments(&ds, &[&rebuilt[0]])
             .await
             .unwrap()
     );
+    assert_eq!(count_fts_hits(&ds, "university", true).await, 1);
+    assert_eq!(count_fts_hits(&ds, "international", true).await, 1);
+    // Second optimize_indices() must be a no-op.
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let after_second = ds.load_indices().await.unwrap();
+    assert_eq!(after_second.len(), 1);
+    assert_eq!(after_second[0].uuid, rebuilt[0].uuid);
 }
 
 #[tokio::test]
