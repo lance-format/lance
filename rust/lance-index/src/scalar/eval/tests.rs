@@ -2735,3 +2735,50 @@ async fn test_mixed_domain_cse_async_remap_does_not_deadlock() {
         RowAddrMask::from_allowed([1, 2].into_iter().collect())
     );
 }
+
+#[test]
+fn test_label_list_query_hash_and_conjunct_priority() {
+    let mk = |query: LabelListQuery| ScalarIndexSearch {
+        column: "tags".to_string(),
+        index_name: "tags_idx".to_string(),
+        index_type: "LabelList".to_string(),
+        query: Arc::new(query),
+        needs_recheck: false,
+        fragment_bitmap: None,
+    };
+
+    let q_is_null = mk(LabelListQuery::IsNull);
+    let q_is_null_2 = mk(LabelListQuery::IsNull);
+    let q_any = mk(LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some(
+        "a".into(),
+    ))]));
+    let q_all = mk(LabelListQuery::HasAllLabels(vec![ScalarValue::Utf8(Some(
+        "a".into(),
+    ))]));
+
+    assert_eq!(hash_search_key(&q_is_null), hash_search_key(&q_is_null_2));
+    assert_ne!(hash_search_key(&q_is_null), hash_search_key(&q_any));
+    assert_ne!(hash_search_key(&q_is_null), hash_search_key(&q_all));
+    assert_ne!(hash_search_key(&q_any), hash_search_key(&q_all));
+
+    let expr_is_null = ScalarIndexExpr::Query(q_is_null);
+    let expr_any = ScalarIndexExpr::Query(q_any);
+    let expr_all = ScalarIndexExpr::Query(q_all);
+    let combined = ScalarIndexExpr::And(
+        Box::new(expr_is_null.clone()),
+        Box::new(ScalarIndexExpr::And(
+            Box::new(expr_any.clone()),
+            Box::new(expr_all.clone()),
+        )),
+    );
+    let ctx = EvalContext::new(&combined, false);
+
+    let p_null = conjunct_priority(&expr_is_null, &ctx, false);
+    let p_any = conjunct_priority(&expr_any, &ctx, false);
+    let p_all = conjunct_priority(&expr_all, &ctx, false);
+    assert_eq!((p_null.tier, p_null.sub_tier), (3, 5));
+    assert_eq!((p_any.tier, p_any.sub_tier), (3, 4));
+    assert_eq!((p_all.tier, p_all.sub_tier), (3, 4));
+    assert!(p_any < p_null);
+    assert!(p_all < p_null);
+}

@@ -30,9 +30,10 @@ use lance_file::versions::OpenedFileReader;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::expression::{
-    IndexInformationProvider, MultiQueryParser, ScalarIndexPlanner, ScalarQueryParser,
-    extract_nested_column_path,
+    IndexInformationProvider, IndexedExpression, MultiQueryParser, ScalarIndexPlanner,
+    ScalarQueryParser, extract_nested_column_path,
 };
+use lance_index::scalar::label_list::LABEL_LIST_NULLS_MIN_VERSION;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{QueryDomain, ScalarIndexPlugin};
 use lance_index::vector::bq::builder::RabitQuantizer;
@@ -764,6 +765,81 @@ pub(crate) async fn frag_reuse_cache_scope(dataset: &Dataset) -> Option<Uuid> {
 /// together with that column's Arrow type.
 type IndexedFieldParser = (String, (DataType, Box<dyn ScalarQueryParser>));
 
+/// Wraps a [`ScalarQueryParser`] to suppress `IS NULL` / `IS NOT NULL`
+/// pushdown when a logical `LabelList` index includes any legacy segment
+/// predating `lance:label_list_nulls` metadata.
+#[derive(Debug)]
+struct DisableIsNullQueryParser(Box<dyn ScalarQueryParser>);
+
+impl ScalarQueryParser for DisableIsNullQueryParser {
+    fn visit_projected_equality(
+        &self,
+        column: &str,
+        projection: &datafusion::logical_expr::expr::ScalarFunction,
+        literals: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.0
+            .visit_projected_equality(column, projection, literals)
+    }
+
+    fn visit_between(
+        &self,
+        column: &str,
+        low: &std::ops::Bound<datafusion::scalar::ScalarValue>,
+        high: &std::ops::Bound<datafusion::scalar::ScalarValue>,
+    ) -> Option<IndexedExpression> {
+        self.0.visit_between(column, low, high)
+    }
+
+    fn visit_in_list(
+        &self,
+        column: &str,
+        in_list: &[datafusion::scalar::ScalarValue],
+    ) -> Option<IndexedExpression> {
+        self.0.visit_in_list(column, in_list)
+    }
+
+    fn visit_is_bool(&self, column: &str, value: bool) -> Option<IndexedExpression> {
+        self.0.visit_is_bool(column, value)
+    }
+
+    fn visit_is_null(&self, _column: &str) -> Option<IndexedExpression> {
+        None
+    }
+
+    fn visit_comparison(
+        &self,
+        column: &str,
+        value: &datafusion::scalar::ScalarValue,
+        op: &datafusion::logical_expr::Operator,
+    ) -> Option<IndexedExpression> {
+        self.0.visit_comparison(column, value, op)
+    }
+
+    fn visit_scalar_function(
+        &self,
+        column: &str,
+        data_type: &DataType,
+        func: &datafusion::logical_expr::ScalarUDF,
+        args: &[Expr],
+    ) -> Option<IndexedExpression> {
+        self.0.visit_scalar_function(column, data_type, func, args)
+    }
+
+    fn visit_like(
+        &self,
+        column: &str,
+        like: &datafusion::logical_expr::Like,
+        pattern: &datafusion::scalar::ScalarValue,
+    ) -> Option<IndexedExpression> {
+        self.0.visit_like(column, like, pattern)
+    }
+
+    fn is_valid_reference(&self, func: &Expr, data_type: &DataType) -> Option<DataType> {
+        self.0.is_valid_reference(func, data_type)
+    }
+}
+
 /// One single-key index segment awaiting a routing decision shared with the
 /// other segments registered under the same name.
 struct PendingQueryParser<'a> {
@@ -876,6 +952,23 @@ async fn resolve_query_parsers(
                 declared,
             );
             continue;
+        }
+        let has_legacy_label_list = members.iter().any(|&position| {
+            let segment = &pending[position];
+            IndexDetailsType::from_url(&segment.index_details.0.type_url)
+                == Some(IndexDetailsType::LabelList)
+                && segment.index.index_version < LABEL_LIST_NULLS_MIN_VERSION
+        });
+        if has_legacy_label_list {
+            for &position in members {
+                let segment = &mut pending[position];
+                if IndexDetailsType::from_url(&segment.index_details.0.type_url)
+                    == Some(IndexDetailsType::LabelList)
+                    && let Some(parser) = segment.parser.take()
+                {
+                    segment.parser = Some(Box::new(DisableIsNullQueryParser(parser)));
+                }
+            }
         }
         for &position in members {
             routed[position] = true;

@@ -1360,6 +1360,13 @@ fn declared_version_cache_namespace(index: &IndexMetadata) -> Option<String> {
     use prost::Message as _;
     let details = index.index_details.as_deref()?;
     match lance_table::format::IndexDetailsType::from_url(&details.type_url)? {
+        lance_table::format::IndexDetailsType::LabelList => {
+            if index.index_version < LABEL_LIST_NULLS_MIN_VERSION {
+                Some(format!("label-list-v{}", index.index_version))
+            } else {
+                None
+            }
+        }
         lance_table::format::IndexDetailsType::MinHashLsh => {
             if index.index_version
                 == lance_index::scalar::minhash_lsh::MINHASH_LSH_INDEX_VERSION as i32

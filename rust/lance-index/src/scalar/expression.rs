@@ -541,6 +541,29 @@ pub struct MultiQueryParserView<'a> {
     fragment_bitmaps: &'a HashMap<String, Arc<RoaringBitmap>>,
 }
 
+impl MultiQueryParserView<'_> {
+    fn visit_is_null_for_type(
+        &self,
+        column: &str,
+        data_type: &DataType,
+    ) -> Option<IndexedExpression> {
+        let label_list_valid = validate_label_list_data_type(data_type).is_ok();
+        let queries = self
+            .parsers
+            .iter()
+            .filter_map(|parser| parser.visit_is_null(column))
+            .filter(|indexed| {
+                label_list_valid
+                    || !matches!(
+                        indexed.scalar_query.as_ref(),
+                        Some(ScalarIndexExpr::Query(search))
+                            if search.query.as_any().is::<LabelListQuery>()
+                    )
+            });
+        choose_query(self.fragment_bitmaps, queries, true)
+    }
+}
+
 impl ScalarQueryParser for MultiQueryParserView<'_> {
     fn visit_between(
         &self,
@@ -1157,8 +1180,13 @@ impl ScalarQueryParser for LabelListQueryParser {
         None
     }
 
-    fn visit_is_null(&self, _: &str) -> Option<IndexedExpression> {
-        None
+    fn visit_is_null(&self, column: &str) -> Option<IndexedExpression> {
+        Some(IndexedExpression::index_query(
+            column.to_string(),
+            self.index_name.clone(),
+            self.index_type.clone(),
+            Arc::new(LabelListQuery::IsNull),
+        ))
     }
 
     fn visit_comparison(
@@ -2000,6 +2028,31 @@ impl ScalarIndexSearch {
             _ => false,
         }
     }
+
+    fn exact_label_list_query(&self) -> Option<&LabelListQuery> {
+        if self.needs_recheck {
+            return None;
+        }
+        self.query.as_any().downcast_ref::<LabelListQuery>()
+    }
+
+    fn exact_label_list_query_key(&self) -> Option<ScalarIndexQueryKey> {
+        self.exact_label_list_query()?;
+        Some((
+            self.column.clone(),
+            self.index_name.clone(),
+            self.index_type.clone(),
+        ))
+    }
+
+    fn is_null_intolerant_label_list_query(&self) -> bool {
+        match self.exact_label_list_query() {
+            Some(LabelListQuery::HasAllLabels(labels) | LabelListQuery::HasAnyLabel(labels)) => {
+                !labels.is_empty() && labels.iter().all(|value| !value.is_null())
+            }
+            _ => false,
+        }
+    }
 }
 
 impl ScalarIndexExpr {
@@ -2277,6 +2330,14 @@ impl ScalarIndexExpr {
                 {
                     search.exact_sargable_query_key()
                 }
+                Self::Query(search)
+                    if matches!(
+                        search.exact_label_list_query(),
+                        Some(LabelListQuery::IsNull)
+                    ) =>
+                {
+                    search.exact_label_list_query_key()
+                }
                 _ => None,
             },
             _ => None,
@@ -2290,11 +2351,17 @@ impl ScalarIndexExpr {
             Self::Query(search) if search.is_null_intolerant_sargable_query() => {
                 search.exact_sargable_query_key()
             }
+            Self::Query(search) if search.is_null_intolerant_label_list_query() => {
+                search.exact_label_list_query_key()
+            }
             Self::Not(inner) => match inner.as_ref() {
                 // `NOT (predicate)` is NULL wherever the predicate is, so it
                 // cannot match a NULL row either, and `IS NOT NULL` adds nothing.
                 Self::Query(search) if search.is_null_intolerant_sargable_query() => {
                     search.exact_sargable_query_key()
+                }
+                Self::Query(search) if search.is_null_intolerant_label_list_query() => {
+                    search.exact_label_list_query_key()
                 }
                 _ => None,
             },
@@ -2874,8 +2941,8 @@ fn visit_is_null(
     index_info: &dyn IndexInformationProvider,
     negated: bool,
 ) -> Option<IndexedExpression> {
-    let (column, _, query_parser) = maybe_indexed_column(expr, index_info)?;
-    let indexed_expr = query_parser.visit_is_null(&column)?;
+    let (column, col_type, query_parser) = maybe_indexed_column(expr, index_info)?;
+    let indexed_expr = query_parser.visit_is_null_for_type(&column, &col_type)?;
     if negated {
         indexed_expr.maybe_not()
     } else {
@@ -3088,9 +3155,9 @@ fn finish_truth_value(
     matches: IndexedExpression,
     index_info: &dyn IndexInformationProvider,
 ) -> Option<IndexedExpression> {
-    let (column, _, query_parser) = maybe_indexed_column(column, index_info)?;
+    let (column, col_type, query_parser) = maybe_indexed_column(column, index_info)?;
     let not_null = query_parser
-        .visit_is_null(&column)
+        .visit_is_null_for_type(&column, &col_type)
         .and_then(IndexedExpression::maybe_not);
     Some(match not_null {
         Some(not_null) => matches.and(not_null),
@@ -8592,6 +8659,201 @@ mod tests {
         let mut not_branches = Vec::new();
         collect_test_or_branches(&inner_or, &mut not_branches);
         assert_eq!(collect_test_and_leaves(not_branches[0].clone()).len(), 2);
+    }
+
+    #[rstest]
+    #[case::list(DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))))]
+    #[case::large_list(DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))))]
+    fn test_label_list_is_null_and_is_not_null_planning(#[case] label_type: DataType) {
+        let index_info = label_list_index_info(&label_type);
+        let schema = Schema::new(vec![Field::new("labels", label_type.clone(), true)]);
+
+        let is_null = IndexedExpression::index_query(
+            "labels".to_string(),
+            "labels_idx".to_string(),
+            "LabelList".to_string(),
+            Arc::new(LabelListQuery::IsNull),
+        );
+        let is_not_null = is_null.clone().maybe_not().unwrap();
+
+        for (filter, expected) in [
+            ("labels IS NULL", is_null.clone()),
+            ("labels IS NOT NULL", is_not_null.clone()),
+            ("labels IS NOT DISTINCT FROM NULL", is_null),
+            ("labels IS DISTINCT FROM NULL", is_not_null),
+        ] {
+            check_with_schema(&index_info, filter, Some(expected), true, schema.clone());
+        }
+    }
+
+    #[rstest]
+    #[case::list(DataType::List(Arc::new(Field::new(
+        "item",
+        DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+        true,
+    ))))]
+    #[case::large_list(DataType::LargeList(Arc::new(Field::new(
+        "item",
+        DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
+        true,
+    ))))]
+    fn test_label_list_nested_item_is_null_rejected_without_blocking_sibling(
+        #[case] label_type: DataType,
+    ) {
+        let schema = Schema::new(vec![Field::new("labels", label_type.clone(), true)]);
+
+        // LabelList alone must decline IS NULL / IS NOT NULL on legacy nested-item lists.
+        let label_only = label_list_index_info(&label_type);
+        for filter in ["labels IS NULL", "labels IS NOT NULL"] {
+            check_with_schema(&label_only, filter, None, true, schema.clone());
+        }
+
+        // With a sibling parser on the same column, filtering out the invalid
+        // LabelList candidate before choose_query preserves selection of the sibling.
+        let mut multi = MultiQueryParser::single(Box::new(LabelListQueryParser::new(
+            "labels_ll_idx".to_string(),
+            "LabelList".to_string(),
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "labels_bt_idx".to_string(),
+            "BTree".to_string(),
+            false,
+        )));
+        let with_sibling = MockIndexInfoProvider::new(vec![(
+            "labels",
+            ColInfo::with_multi(label_type, Box::new(multi)),
+        )]);
+        check_with_schema(
+            &with_sibling,
+            "labels IS NULL",
+            Some(IndexedExpression::index_query(
+                "labels".to_string(),
+                "labels_bt_idx".to_string(),
+                "BTree".to_string(),
+                Arc::new(SargableQuery::IsNull()),
+            )),
+            true,
+            schema,
+        );
+    }
+
+    #[test]
+    fn test_label_list_is_not_null_optimizer_elision_and_guards() {
+        let label_type = DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)));
+
+        // Positive elisions: array_has_any, array_has, and NOT array_has_any all
+        // evaluate to NULL on NULL lists, so same-index IS NOT NULL is redundant.
+        let has_any_and_not_null = plan_label_list_filter(
+            label_type.clone(),
+            "array_has_any(labels, ['a']) AND labels IS NOT NULL",
+        )
+        .index_query
+        .unwrap()
+        .optimize();
+        assert!(matches!(
+            has_any_and_not_null,
+            ScalarIndexExpr::Query(ref s)
+                if s.query.as_any().downcast_ref::<LabelListQuery>()
+                    == Some(&LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]))
+        ));
+
+        let has_one_and_not_null = plan_label_list_filter(
+            label_type.clone(),
+            "array_has(labels, 'a') AND labels IS NOT NULL",
+        )
+        .index_query
+        .unwrap()
+        .optimize();
+        assert!(matches!(
+            has_one_and_not_null,
+            ScalarIndexExpr::Query(ref s)
+                if s.query.as_any().downcast_ref::<LabelListQuery>()
+                    == Some(&LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]))
+        ));
+
+        let not_has_any_and_not_null = plan_label_list_filter(
+            label_type.clone(),
+            "NOT array_has_any(labels, ['a']) AND labels IS NOT NULL",
+        )
+        .index_query
+        .unwrap()
+        .optimize();
+        assert!(matches!(
+            not_has_any_and_not_null,
+            ScalarIndexExpr::Not(ref inner)
+                if matches!(
+                    inner.as_ref(),
+                    ScalarIndexExpr::Query(s)
+                        if s.query.as_any().downcast_ref::<LabelListQuery>()
+                            == Some(&LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]))
+                )
+        ));
+
+        // Guard 1: outer NOT disables IS NOT NULL elision to preserve 3VL on NULL rows.
+        let mk_search = |index_name: &str, query: LabelListQuery, needs_recheck: bool| {
+            ScalarIndexExpr::Query(ScalarIndexSearch {
+                column: "labels".to_string(),
+                index_name: index_name.to_string(),
+                index_type: "LabelList".to_string(),
+                query: Arc::new(query),
+                needs_recheck,
+                fragment_bitmap: None,
+            })
+        };
+        let has_a = mk_search(
+            "labels_idx",
+            LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]),
+            false,
+        );
+        let is_null = mk_search("labels_idx", LabelListQuery::IsNull, false);
+        let is_not_null = ScalarIndexExpr::Not(Box::new(is_null.clone()));
+
+        let under_outer_not = ScalarIndexExpr::Not(Box::new(ScalarIndexExpr::And(
+            Box::new(ScalarIndexExpr::Not(Box::new(has_a.clone()))),
+            Box::new(is_not_null.clone()),
+        )))
+        .optimize();
+        assert!(
+            matches!(
+                under_outer_not,
+                ScalarIndexExpr::Not(ref inner) if matches!(inner.as_ref(), ScalarIndexExpr::And(_, _))
+            ),
+            "outer NOT must preserve IS NOT NULL: {under_outer_not:?}"
+        );
+
+        // Guard 2: needs_recheck=true on either leaf prevents elision.
+        let recheck_has_a = mk_search(
+            "labels_idx",
+            LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]),
+            true,
+        );
+        let recheck_pred =
+            ScalarIndexExpr::And(Box::new(recheck_has_a), Box::new(is_not_null.clone())).optimize();
+        assert!(matches!(recheck_pred, ScalarIndexExpr::And(_, _)));
+
+        let recheck_is_not_null = ScalarIndexExpr::Not(Box::new(mk_search(
+            "labels_idx",
+            LabelListQuery::IsNull,
+            true,
+        )));
+        let recheck_null_side =
+            ScalarIndexExpr::And(Box::new(has_a.clone()), Box::new(recheck_is_not_null)).optimize();
+        assert!(matches!(recheck_null_side, ScalarIndexExpr::And(_, _)));
+
+        // Guard 3: distinct index_names on the same column must not cross-elide.
+        let other_idx_not_null = ScalarIndexExpr::Not(Box::new(mk_search(
+            "labels_idx_other",
+            LabelListQuery::IsNull,
+            false,
+        )));
+        let distinct_names =
+            ScalarIndexExpr::And(Box::new(has_a), Box::new(other_idx_not_null)).optimize();
+        assert!(matches!(distinct_names, ScalarIndexExpr::And(_, _)));
+
+        // Guard 4: `labels IS NULL AND labels IS NOT NULL` must not elide `IS NOT NULL`.
+        let contradiction =
+            ScalarIndexExpr::And(Box::new(is_null), Box::new(is_not_null)).optimize();
+        assert!(matches!(contradiction, ScalarIndexExpr::And(_, _)));
     }
 }
 

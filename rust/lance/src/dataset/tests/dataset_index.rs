@@ -5164,3 +5164,360 @@ async fn test_scalar_index_plan_reports_row_coverage() {
     let analyzed = scan.analyze_plan().await.unwrap();
     assert!(analyzed.contains("indexed_rows=64/128"), "{analyzed}");
 }
+
+async fn scan_ids_sorted(dataset: &Dataset, filter: &str, use_scalar_index: bool) -> Vec<i32> {
+    let mut scan = dataset.scan();
+    scan.project(&["id"])
+        .unwrap()
+        .filter(filter)
+        .unwrap()
+        .use_scalar_index(use_scalar_index);
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    ids
+}
+
+fn make_utf8_list_batch(start_id: i32) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+    // 0: NULL list
+    builder.append_null();
+    // 1: empty list []
+    builder.append(true);
+    // 2: [NULL]
+    builder.values().append_null();
+    builder.append(true);
+    // 3: [NULL, "a"]
+    builder.values().append_null();
+    builder.values().append_value("a");
+    builder.append(true);
+    // 4: ["a", "b"]
+    builder.values().append_value("a");
+    builder.values().append_value("b");
+    builder.append(true);
+    // 5: ["c"]
+    builder.values().append_value("c");
+    builder.append(true);
+    // 6: NULL list
+    builder.append_null();
+
+    let tags = Arc::new(builder.finish());
+    let ids = Arc::new(Int32Array::from_iter_values(start_id..start_id + 7));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("tags", tags.data_type().clone(), true),
+    ]));
+    RecordBatch::try_new(schema, vec![ids, tags]).unwrap()
+}
+
+fn make_large_int64_list_batch(start_id: i32) -> RecordBatch {
+    let mut builder =
+        arrow_array::builder::LargeListBuilder::new(arrow_array::builder::Int64Builder::new());
+    // 0: NULL list
+    builder.append_null();
+    // 1: []
+    builder.append(true);
+    // 2: [NULL]
+    builder.values().append_null();
+    builder.append(true);
+    // 3: [NULL, 1]
+    builder.values().append_null();
+    builder.values().append_value(1);
+    builder.append(true);
+    // 4: [1, 2]
+    builder.values().append_value(1);
+    builder.values().append_value(2);
+    builder.append(true);
+    // 5: [3]
+    builder.values().append_value(3);
+    builder.append(true);
+    // 6: NULL list
+    builder.append_null();
+
+    let tags = Arc::new(builder.finish());
+    let ids = Arc::new(Int32Array::from_iter_values(start_id..start_id + 7));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("tags", tags.data_type().clone(), true),
+    ]));
+    RecordBatch::try_new(schema, vec![ids, tags]).unwrap()
+}
+
+#[rstest]
+#[case::utf8_list_row_id(false, false)]
+#[case::utf8_list_stable_row_ids(false, true)]
+#[case::large_int64_list_row_id(true, false)]
+#[case::large_int64_list_stable_row_ids(true, true)]
+#[tokio::test]
+async fn test_label_list_is_null_e2e_compound_deletes_partial_and_multisegment(
+    #[case] large_int: bool,
+    #[case] stable_row_ids: bool,
+) {
+    let test_uri = TempStrDir::default();
+    let batch0 = if large_int {
+        make_large_int64_list_batch(0)
+    } else {
+        make_utf8_list_batch(0)
+    };
+    let write_params = WriteParams {
+        enable_stable_row_ids: stable_row_ids,
+        max_rows_per_file: 4,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch0.clone())], batch0.schema()),
+        &*test_uri,
+        Some(write_params.clone()),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tags"],
+            IndexType::LabelList,
+            Some("tags_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let filters: Vec<(&str, bool)> = if large_int {
+        vec![
+            ("tags IS NULL", true),
+            ("tags IS NOT NULL", true),
+            ("array_has(tags, 1) AND tags IS NOT NULL", true),
+            ("NOT array_has_any(tags, [1]) AND tags IS NOT NULL", true),
+            ("NOT array_has_any(tags, [1]) OR tags IS NULL", true),
+            // De Morgan rewrites `NOT (tags IS NULL AND id > 1)` to `tags IS NOT NULL OR id <= 1`,
+            // which cannot use a scalar index because `id` is unindexed; still verify exact results.
+            ("NOT (tags IS NULL AND id > 1)", false),
+            (
+                "NOT (NOT array_has_any(tags, [1]) AND tags IS NOT NULL)",
+                true,
+            ),
+            ("tags IS NULL OR array_has_all(tags, [1, 2])", true),
+            ("tags IS NOT NULL AND id >= 2", true),
+        ]
+    } else {
+        vec![
+            ("tags IS NULL", true),
+            ("tags IS NOT NULL", true),
+            ("array_has(tags, 'a') AND tags IS NOT NULL", true),
+            ("NOT array_has_any(tags, ['a']) AND tags IS NOT NULL", true),
+            ("NOT array_has_any(tags, ['a']) OR tags IS NULL", true),
+            ("NOT (tags IS NULL AND id > 1)", false),
+            (
+                "NOT (NOT array_has_any(tags, ['a']) AND tags IS NOT NULL)",
+                true,
+            ),
+            ("tags IS NULL OR array_has_all(tags, ['a', 'b'])", true),
+            ("tags IS NOT NULL AND id >= 2", true),
+        ]
+    };
+
+    // 1. Fully covered index: verify ScalarIndexQuery plan + exact match with flat scan.
+    for &(filter, expect_index) in &filters {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().filter(filter).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        if expect_index {
+            assert!(
+                plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+                "expected LabelList ScalarIndexQuery for filter `{filter}`, got:\n{plan}"
+            );
+        }
+        if filter == "tags IS NULL" || filter == "tags IS NOT NULL" {
+            assert!(
+                plan.contains("refine_filter=--"),
+                "fully covered `{filter}` should not need a refine_filter:\n{plan}"
+            );
+        }
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+            "mismatch on fully covered filter `{filter}`"
+        );
+    }
+
+    // 2. Deleted rows: delete one NULL-list row (id=0) and one non-NULL-list row (id=4).
+    dataset.delete("id IN (0, 4)").await.unwrap();
+    for filter in ["tags IS NULL", "tags IS NOT NULL"] {
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+            "mismatch after deletes for `{filter}`"
+        );
+    }
+
+    // 3. Partial index coverage: append unindexed rows containing NULL, [], [NULL], and labels.
+    let batch1 = if large_int {
+        make_large_int64_list_batch(10)
+    } else {
+        make_utf8_list_batch(10)
+    };
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch1.clone())], batch1.schema()),
+            Some(write_params),
+        )
+        .await
+        .unwrap();
+    for &(filter, expect_index) in &filters {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().filter(filter).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        if expect_index {
+            assert!(
+                plan.contains("ScalarIndexQuery"),
+                "partial coverage `{filter}` should still plan ScalarIndexQuery:\n{plan}"
+            );
+        }
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+            "mismatch on partial coverage filter `{filter}`"
+        );
+    }
+
+    // 4. Multi-segment index: append-optimize to create a second LabelList segment.
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segs = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    assert!(
+        segs.len() >= 2,
+        "expected multi-segment LabelList index, got {}",
+        segs.len()
+    );
+    for &(filter, expect_index) in &filters {
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap().filter(filter).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        if expect_index {
+            assert!(
+                plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+                "multi-segment `{filter}` should plan ScalarIndexQuery:\n{plan}"
+            );
+        }
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+            "mismatch on multi-segment filter `{filter}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_label_list_non_nullable_v0_merge_supports_is_null() {
+    use crate::dataset::transaction::Operation;
+    use lance_select::RowSetOps;
+
+    let test_uri = TempStrDir::default();
+    let make_non_null_batch = |start: i32| {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        for i in 0..4 {
+            builder
+                .values()
+                .append_value(if i % 2 == 0 { "a" } else { "b" });
+            builder.append(true);
+        }
+        let tags = Arc::new(builder.finish());
+        let ids = Arc::new(Int32Array::from_iter_values(start..start + 4));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("tags", tags.data_type().clone(), false),
+        ]));
+        RecordBatch::try_new(schema, vec![ids, tags]).unwrap()
+    };
+
+    let b0 = make_non_null_batch(0);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0.clone())], b0.schema()),
+        &*test_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tags"],
+            IndexType::LabelList,
+            Some("tags_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Mark the non-nullable segment as v0, append new data, and merge via optimize_indices.
+    let old = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    let mut v0 = old.clone();
+    v0[0].index_version = 0;
+    Dataset::commit(
+        &*test_uri,
+        Operation::CreateIndex {
+            new_indices: v0,
+            removed_indices: old,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    dataset = Dataset::open(&*test_uri).await.unwrap();
+
+    let b1 = make_non_null_batch(4);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(b1.clone())], b1.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::merge(1))
+        .await
+        .unwrap();
+
+    let merged = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].index_version >= 1);
+
+    // Direct search on the merged v1 segment succeeds with an exact empty null bitmap.
+    let opened = crate::index::scalar::open_scalar_index(
+        &dataset,
+        "tags",
+        &merged[0],
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let lance_index::scalar::SearchResult::Exact(set) = opened
+        .search(
+            &lance_index::scalar::LabelListQuery::IsNull,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Exact result for LabelListQuery::IsNull on merged v1 segment");
+    };
+    assert!(set.true_rows().is_empty());
+    assert!(set.null_rows().is_empty());
+
+    // End-to-end scans also match flat scan identically (DataFusion constant-folds
+    // IS NULL / IS NOT NULL on non-nullable columns).
+    for filter in ["tags IS NULL", "tags IS NOT NULL"] {
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+        );
+    }
+}

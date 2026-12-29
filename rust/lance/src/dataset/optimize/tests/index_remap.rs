@@ -1826,12 +1826,225 @@ async fn test_compaction_preserves_legacy_nullable_label_list_version() {
         dataset.count_rows(Some(predicate.into())).await.unwrap(),
         legacy_count
     );
-    for (predicate, expected) in [("array_has_any(labels, [1])", 2), ("labels IS NULL", 2)] {
+    for (predicate, expected) in [
+        ("array_has_any(labels, [1])", 2),
+        ("labels IS NULL", 2),
+        ("labels IS NOT NULL", 6),
+    ] {
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter(predicate).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        if predicate.contains("IS NULL") || predicate.contains("IS NOT NULL") {
+            assert!(
+                !plan.contains("ScalarIndexQuery"),
+                "legacy v0 `{predicate}` must fall back to flat scan:\n{plan}"
+            );
+        } else {
+            assert!(
+                plan.contains("ScalarIndexQuery"),
+                "legacy v0 `{predicate}` should still use ScalarIndexQuery:\n{plan}"
+            );
+        }
         for indexed in [false, true] {
             let mut scan = dataset.scan();
             scan.use_scalar_index(indexed).filter(predicate).unwrap();
             assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
         }
+    }
+    let opened = crate::index::scalar::open_scalar_index(
+        &dataset,
+        "labels",
+        &remapped[0],
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let err = opened
+        .search(
+            &lance_index::scalar::LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn test_deferred_remap_preserves_legacy_nullable_label_list_version() {
+    let dir =
+        crate::utils::test::copy_test_data_to_tmp("v3.0.1/nullable_label_list/data.lance").unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let original = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(original[0].index_version, 0);
+
+    // Before compaction: IS NULL / IS NOT NULL fall back to flat scan; direct IsNull errors.
+    for filter in ["labels IS NULL", "labels IS NOT NULL"] {
+        let mut plan_scan = dataset.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{plan}");
+        let mut indexed = dataset.scan();
+        indexed.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = dataset.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        assert_eq!(
+            indexed.try_into_batch().await.unwrap().num_rows(),
+            flat.try_into_batch().await.unwrap().num_rows()
+        );
+    }
+
+    // Run deferred compaction, then physical catch-up via remap_column_index, then reopen.
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 1);
+    remapping::remap_column_index(&mut dataset, &["labels"], Some("labels_idx".to_string()))
+        .await
+        .unwrap();
+
+    // Reopen fresh from storage to ensure no missing-metadata error and exact v0 preservation.
+    let reopened = Dataset::open(&dir.path_str()).await.unwrap();
+    let remapped = reopened.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(remapped.len(), 1);
+    assert_eq!(
+        remapped[0].index_version, 0,
+        "deferred remap_column_index must keep legacy v0 at index_version == 0"
+    );
+    assert_ne!(remapped[0].uuid, original[0].uuid);
+
+    for filter in ["labels IS NULL", "labels IS NOT NULL"] {
+        let mut plan_scan = reopened.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(
+            !plan.contains("ScalarIndexQuery"),
+            "deferred-remapped v0 `{filter}` must fall back to flat scan:\n{plan}"
+        );
+        let mut indexed = reopened.scan();
+        indexed.use_scalar_index(true).filter(filter).unwrap();
+        let mut flat = reopened.scan();
+        flat.use_scalar_index(false).filter(filter).unwrap();
+        assert_eq!(
+            indexed.try_into_batch().await.unwrap().num_rows(),
+            flat.try_into_batch().await.unwrap().num_rows()
+        );
+    }
+
+    let opened = crate::index::scalar::open_scalar_index(
+        &reopened,
+        "labels",
+        &remapped[0],
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let err = opened
+        .search(
+            &lance_index::scalar::LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn test_synthetic_buffer_v0_label_list_rejects_is_null_direct_and_scan() {
+    use crate::dataset::transaction::Operation;
+
+    // Build a normal v1 LabelList dataset (which carries `lance:label_list_nulls` in the file),
+    // then rewrite its manifest entry to index_version = 0 to model an older-Lance compacted v0
+    // segment that carries a synthetic empty `lance:label_list_nulls` global buffer.
+    let dir = TempStrDir::default();
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    builder.append_null();
+    builder.values().append_value(1);
+    builder.append(true);
+    builder.append_null();
+    builder.values().append_value(2);
+    builder.append(true);
+    let labels = Arc::new(builder.finish());
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "labels",
+        labels.data_type().clone(),
+        true,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![labels]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &*dir,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["labels"],
+            IndexType::LabelList,
+            Some("labels_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let original = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    let mut synthetic_v0 = original.clone();
+    synthetic_v0[0].index_version = 0;
+    Dataset::commit(
+        &*dir,
+        Operation::CreateIndex {
+            new_indices: synthetic_v0,
+            removed_indices: original,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let reopened = Dataset::open(&*dir).await.unwrap();
+    let seg = &reopened.load_indices_by_name("labels_idx").await.unwrap()[0];
+    assert_eq!(seg.index_version, 0);
+
+    // Direct open_scalar_index MUST reject LabelListQuery::IsNull despite the file buffer.
+    let opened = crate::index::scalar::open_scalar_index(
+        &reopened,
+        "labels",
+        seg,
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let err = opened
+        .search(
+            &lance_index::scalar::LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+
+    // Dataset scans fall back to flat scan and return exact counts.
+    for (filter, expected) in [("labels IS NULL", 2), ("labels IS NOT NULL", 2)] {
+        let mut plan_scan = reopened.scan();
+        plan_scan.filter(filter).unwrap();
+        let plan = plan_scan.explain_plan(false).await.unwrap();
+        assert!(!plan.contains("ScalarIndexQuery"), "{plan}");
+        let mut scan = reopened.scan();
+        scan.use_scalar_index(true).filter(filter).unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), expected);
     }
 }
 #[tokio::test]
