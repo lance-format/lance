@@ -141,6 +141,69 @@ fn push_varint(dst: &mut SmallVec<[u8; INLINE_TAIL_BYTES]>, mut value: u32) {
     dst.push(value as u8);
 }
 
+#[inline]
+fn varint_len(mut value: u32) -> usize {
+    let mut len = 1usize;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Exact worst-case heap byte growth when appending `added` bytes to a
+/// `SmallVec<[u8; INLINE_TAIL_BYTES]>`.
+fn smallvec_tail_growth_bound(tail: &SmallVec<[u8; INLINE_TAIL_BYTES]>, added: usize) -> usize {
+    if added == 0 {
+        return 0;
+    }
+    let Some(needed) = tail.len().checked_add(added) else {
+        return usize::MAX;
+    };
+    if !tail.spilled() {
+        if needed <= INLINE_TAIL_BYTES {
+            return 0;
+        }
+        let mut next_cap = INLINE_TAIL_BYTES * 2;
+        while next_cap < needed {
+            next_cap = match next_cap.checked_mul(2) {
+                Some(doubled) => doubled,
+                None => return usize::MAX,
+            };
+        }
+        next_cap
+    } else {
+        let cap = tail.capacity();
+        if needed <= cap {
+            return 0;
+        }
+        let mut next_cap = cap.max(INLINE_TAIL_BYTES * 2);
+        while next_cap < needed {
+            next_cap = match next_cap.checked_mul(2) {
+                Some(doubled) => doubled,
+                None => return usize::MAX,
+            };
+        }
+        next_cap.saturating_sub(cap)
+    }
+}
+
+/// Exact heap allocation of a brand-new `SmallVec<[u8; INLINE_TAIL_BYTES]>`
+/// that receives `total_bytes` bytes.
+fn fresh_smallvec_tail_heap_bytes(total_bytes: usize) -> usize {
+    if total_bytes <= INLINE_TAIL_BYTES {
+        return 0;
+    }
+    let mut next_cap = INLINE_TAIL_BYTES * 2;
+    while next_cap < total_bytes {
+        next_cap = match next_cap.checked_mul(2) {
+            Some(doubled) => doubled,
+            None => return usize::MAX,
+        };
+    }
+    next_cap
+}
+
 impl PostingListBuilder {
     /// Heap bytes owned by this builder, excluding the builder struct itself.
     pub fn size(&self) -> u64 {
@@ -291,6 +354,296 @@ impl PostingListBuilder {
                     .ok_or_else(|| Error::invalid_input("FTS merge block scratch size overflow"))?,
             )
             .ok_or_else(|| Error::invalid_input("FTS merge scratch size overflow"))
+    }
+
+    /// Exact shifted byte length of `self.tail` when all doc ids in `self.tail`
+    /// are shifted upward by `doc_id_offset`. Only the first delta changes.
+    fn shifted_tail_byte_len(&self, doc_id_offset: u32) -> usize {
+        if self.tail_len == 0 {
+            return 0;
+        }
+        let mut offset = 0usize;
+        let first_doc_id = decode_varint_u32(&self.tail, &mut offset).unwrap_or(0);
+        let shifted_first = first_doc_id.saturating_add(doc_id_offset);
+        let extra = varint_len(shifted_first).saturating_sub(varint_len(first_doc_id));
+        self.tail.len().saturating_add(extra)
+    }
+
+    /// Worst-case heap growth for one positional `add_occurrence_with_size_delta`
+    /// call on this posting list.
+    pub(in super::super) fn next_occurrence_growth_bound(&self) -> usize {
+        match self.overflow.as_deref() {
+            Some(overflow) => overflow.tail_positions.next_append_growth_bound(),
+            None => {
+                std::mem::size_of::<PostingListOverflow>()
+                    + PositionBlockBuilder::first_append_growth_bound()
+            }
+        }
+    }
+
+    /// Worst-case heap growth for closing one document (`finish_open_doc` for
+    /// positional builds or `add(..., Count)` for non-positional builds).
+    pub(in super::super) fn next_doc_finish_growth_bound(&self) -> usize {
+        let tail_growth = smallvec_tail_growth_bound(&self.tail, 10);
+        let block_size = self.block_size();
+        if usize::from(self.tail_len) + 1 < block_size {
+            return tail_growth;
+        }
+        let overflow_box = if self.overflow.is_none() {
+            std::mem::size_of::<PostingListOverflow>()
+        } else {
+            0
+        };
+        let full_blocks_ref = self
+            .overflow
+            .as_deref()
+            .and_then(|o| o.full_blocks.as_deref());
+        let full_blocks_box = if full_blocks_ref.is_none() {
+            std::mem::size_of::<FullBlocks>()
+        } else {
+            0
+        };
+        let max_full_block_bytes = block_size * 8 + 32;
+        let encoded_blocks_growth = match full_blocks_ref {
+            Some(fb) => fb.encoded_blocks.push_growth_bound(1, max_full_block_bytes),
+            None => EncodedBlocks::default().push_growth_bound(1, max_full_block_bytes),
+        };
+        let pos_growth = if self.with_positions {
+            let (finish_growth, final_pos_bytes) = self.overflow.as_deref().map_or((0, 0), |o| {
+                let fg = o.tail_positions.finish_growth_bound();
+                let approx_len = o.tail_positions.encoded_bytes_len().saturating_add(fg);
+                (fg, approx_len)
+            });
+            let epb_growth = match full_blocks_ref {
+                Some(fb) => fb
+                    .encoded_position_blocks
+                    .push_growth_bound(1, final_pos_bytes),
+                None => EncodedPositionBlocks::default().push_growth_bound(1, final_pos_bytes),
+            };
+            finish_growth.saturating_add(epb_growth)
+        } else {
+            0
+        };
+        // Also cover temporary `doc_ids` + `frequencies` scratch allocated inside
+        // `flush_tail_block`.
+        let flush_scratch = block_size * 2 * std::mem::size_of::<u32>();
+        tail_growth
+            .saturating_add(overflow_box)
+            .saturating_add(full_blocks_box)
+            .saturating_add(encoded_blocks_growth)
+            .saturating_add(pos_growth)
+            .saturating_add(flush_scratch)
+    }
+
+    /// Conservative O(1) per-token nested growth bound used by `InnerBuilder`
+    /// to track `max_posting_nested_growth_bytes` for the fast path.
+    pub(in super::super) fn max_single_doc_nested_growth_bound(&self) -> usize {
+        let block_size = self.block_size();
+        let tail_growth = smallvec_tail_growth_bound(&self.tail, 10);
+        let occ_growth = match self.overflow.as_deref() {
+            Some(o) => o.tail_positions.max_block_flush_growth_bound(),
+            None if self.with_positions => {
+                std::mem::size_of::<PostingListOverflow>()
+                    + PositionBlockBuilder::first_append_growth_bound()
+            }
+            None => 0,
+        };
+        let finish_growth = if usize::from(self.tail_len) + 1 >= block_size {
+            self.next_doc_finish_growth_bound()
+        } else {
+            tail_growth
+        };
+        occ_growth.saturating_add(finish_growth)
+    }
+
+    /// Worst-case heap growth on an empty destination posting list when
+    /// `append_from(other, doc_id_offset, ...)` inserts a newly introduced
+    /// token from `other` while `other` remains live until `append_from`
+    /// returns.
+    pub(in super::super) fn merge_growth_bound_for_new_token(
+        other: &Self,
+        doc_id_offset: u32,
+    ) -> usize {
+        if other.is_empty() || doc_id_offset == 0 {
+            return 0;
+        }
+        let mut growth = 0usize;
+        let mut needs_overflow = false;
+        if let Some(other_full) = other
+            .overflow
+            .as_deref()
+            .and_then(|o| o.full_blocks.as_deref())
+        {
+            needs_overflow = true;
+            growth = growth.saturating_add(std::mem::size_of::<FullBlocks>());
+            let num_blocks = other_full.encoded_blocks.len();
+            let block_bytes = other_full.encoded_blocks.bytes_len();
+            growth = growth.saturating_add(
+                EncodedBlocks::default().push_growth_bound(num_blocks, block_bytes),
+            );
+            if other.with_positions {
+                let pos_bytes = other_full.encoded_position_blocks.byte_len();
+                growth = growth.saturating_add(
+                    EncodedPositionBlocks::default().push_growth_bound(num_blocks, pos_bytes),
+                );
+            }
+        }
+        if other.tail_len > 0 {
+            let shifted_len = other.shifted_tail_byte_len(doc_id_offset);
+            growth = growth.saturating_add(fresh_smallvec_tail_heap_bytes(shifted_len));
+            if other.with_positions && other.overflow.is_some() {
+                needs_overflow = true;
+            }
+        }
+        if needs_overflow {
+            growth = growth.saturating_add(std::mem::size_of::<PostingListOverflow>());
+        }
+        growth
+    }
+
+    /// Worst-case retained + peak heap growth on `self` when executing
+    /// `self.append_from(other, doc_id_offset, scratch)`.
+    pub(in super::super) fn merge_growth_bound(&self, other: &Self, doc_id_offset: u32) -> usize {
+        if other.is_empty() {
+            return 0;
+        }
+        if self.is_empty() {
+            return Self::merge_growth_bound_for_new_token(other, doc_id_offset);
+        }
+
+        let block_size = self.block_size();
+        let other_full = other
+            .overflow
+            .as_deref()
+            .and_then(|o| o.full_blocks.as_deref());
+        let other_tail_pos = other.overflow.as_deref().map(|o| &o.tail_positions);
+        let self_full = self
+            .overflow
+            .as_deref()
+            .and_then(|o| o.full_blocks.as_deref());
+
+        // Fast path 1: `self.tail_len == 0` (block boundary).
+        if self.tail_len == 0 {
+            let mut growth = 0usize;
+            let mut alloc_overflow = false;
+            if let Some(of) = other_full {
+                if self.overflow.is_none() {
+                    alloc_overflow = true;
+                }
+                if self_full.is_none() {
+                    growth = growth.saturating_add(std::mem::size_of::<FullBlocks>());
+                }
+                let num_blocks = of.encoded_blocks.len();
+                let block_bytes = of.encoded_blocks.bytes_len();
+                let eb_growth = match self_full {
+                    Some(sf) => sf.encoded_blocks.push_growth_bound(num_blocks, block_bytes),
+                    None => EncodedBlocks::default().push_growth_bound(num_blocks, block_bytes),
+                };
+                growth = growth.saturating_add(eb_growth);
+                if self.with_positions {
+                    let pos_bytes = of.encoded_position_blocks.byte_len();
+                    let epb_growth = match self_full {
+                        Some(sf) => sf
+                            .encoded_position_blocks
+                            .push_growth_bound(num_blocks, pos_bytes),
+                        None => EncodedPositionBlocks::default()
+                            .push_growth_bound(num_blocks, pos_bytes),
+                    };
+                    growth = growth.saturating_add(epb_growth);
+                }
+            }
+            if other.tail_len > 0 {
+                let shifted_len = other.shifted_tail_byte_len(doc_id_offset);
+                growth = growth.saturating_add(smallvec_tail_growth_bound(&self.tail, shifted_len));
+                if self.with_positions && other_tail_pos.is_some() && self.overflow.is_none() {
+                    alloc_overflow = true;
+                }
+            }
+            if alloc_overflow {
+                growth = growth.saturating_add(std::mem::size_of::<PostingListOverflow>());
+            }
+            return growth;
+        }
+
+        // Fast path 2: neither side completes a full block.
+        if other_full.is_none()
+            && usize::from(self.tail_len) + usize::from(other.tail_len) < block_size
+        {
+            let tail_growth = smallvec_tail_growth_bound(&self.tail, other.tail.len() + 4);
+            let pos_growth = if self.with_positions {
+                match (self.overflow.as_deref(), other_tail_pos) {
+                    (Some(so), Some(otp)) => so.tail_positions.merge_growth_bound(otp),
+                    (None, Some(_)) => std::mem::size_of::<PostingListOverflow>(),
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            return tail_growth.saturating_add(pos_growth);
+        }
+
+        // General path: streams full blocks and/or crosses a block boundary.
+        let other_num_blocks = other_full.map_or(0, |of| of.encoded_blocks.len());
+        let total_entries = other_num_blocks
+            .saturating_mul(block_size)
+            .saturating_add(usize::from(other.tail_len));
+        let flushed_blocks = usize::from(self.tail_len).saturating_add(total_entries) / block_size;
+        let mut growth = smallvec_tail_growth_bound(&self.tail, block_size * 10);
+        if self.overflow.is_none() {
+            growth = growth.saturating_add(std::mem::size_of::<PostingListOverflow>());
+        }
+        if self_full.is_none() && flushed_blocks > 0 {
+            growth = growth.saturating_add(std::mem::size_of::<FullBlocks>());
+        }
+        if flushed_blocks > 0 {
+            let max_eb_bytes = flushed_blocks.saturating_mul(block_size * 8 + 32);
+            let eb_growth = match self_full {
+                Some(sf) => sf
+                    .encoded_blocks
+                    .push_growth_bound(flushed_blocks, max_eb_bytes),
+                None => EncodedBlocks::default().push_growth_bound(flushed_blocks, max_eb_bytes),
+            };
+            growth = growth.saturating_add(eb_growth);
+        }
+        if self.with_positions {
+            let self_tp_bytes = self
+                .overflow
+                .as_deref()
+                .map_or(0, |o| o.tail_positions.size());
+            let other_full_pos_bytes =
+                other_full.map_or(0, |of| of.encoded_position_blocks.byte_len());
+            let other_tp_bytes = other_tail_pos.map_or(0, |tp| tp.size());
+            let total_pos_bytes = self_tp_bytes
+                .saturating_add(other_full_pos_bytes.saturating_mul(2))
+                .saturating_add(other_tp_bytes.saturating_mul(2))
+                .saturating_add(flushed_blocks.saturating_add(2).saturating_mul(1026));
+            // `tail_positions` peak growth before flushing a block.
+            let tp_peak_growth = match self.overflow.as_deref() {
+                Some(so) => super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                    so.tail_positions.encoded_bytes_len(),
+                    so.tail_positions.size(),
+                    total_pos_bytes,
+                )
+                .saturating_add(super::super::builder::BLOCK_SIZE * std::mem::size_of::<u32>()),
+                None => total_pos_bytes
+                    .saturating_add(super::super::builder::BLOCK_SIZE * std::mem::size_of::<u32>()),
+            };
+            let epb_growth = if flushed_blocks > 0 {
+                match self_full {
+                    Some(sf) => sf
+                        .encoded_position_blocks
+                        .push_growth_bound(flushed_blocks, total_pos_bytes),
+                    None => EncodedPositionBlocks::default()
+                        .push_growth_bound(flushed_blocks, total_pos_bytes),
+                }
+            } else {
+                0
+            };
+            growth = growth
+                .saturating_add(tp_peak_growth)
+                .saturating_add(epb_growth);
+        }
+        growth
     }
 
     fn for_each_entry_slice<E>(

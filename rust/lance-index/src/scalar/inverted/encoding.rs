@@ -583,6 +583,121 @@ impl PositionBlockBuilder {
         self.encoded_bytes.capacity() + self.pending_deltas.capacity() * std::mem::size_of::<u32>()
     }
 
+    pub(super) fn encoded_bytes_len(&self) -> usize {
+        self.encoded_bytes.len()
+    }
+
+    pub(super) fn first_append_growth_bound() -> usize {
+        // Initial `pending_deltas` Vec growth (4 u32s) + worst-case varint bytes.
+        super::builder::memory_pool::vec_growth_bound_bytes::<u32>(0, 0, 1).max(
+            super::builder::memory_pool::vec_growth_bound_bytes::<u8>(0, 0, 5),
+        )
+    }
+
+    /// Worst-case heap byte growth when appending one position delta via
+    /// `append_position` / `push_delta`, including `encoded_bytes` capacity
+    /// doubling when the `BLOCK_SIZE`-th pending delta flushes a packed block.
+    pub(super) fn next_append_growth_bound(&self) -> usize {
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                    self.encoded_bytes.len(),
+                    self.encoded_bytes.capacity(),
+                    5,
+                )
+            }
+            PositionStreamCodec::PackedDelta => {
+                let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                    self.pending_deltas.len(),
+                    self.pending_deltas.capacity(),
+                    1,
+                );
+                let encoded_growth = if self.pending_deltas.len() + 1 >= BLOCK_SIZE {
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        BLOCK_SIZE * 4 + 1,
+                    )
+                } else {
+                    0
+                };
+                pending_growth.saturating_add(encoded_growth)
+            }
+        }
+    }
+
+    /// Worst-case heap byte growth when `finish()` varint-encodes any remaining
+    /// `pending_deltas` into `encoded_bytes`.
+    pub(super) fn finish_growth_bound(&self) -> usize {
+        super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.encoded_bytes.len(),
+            self.encoded_bytes.capacity(),
+            self.pending_deltas.len().saturating_mul(5),
+        )
+    }
+
+    /// Worst-case heap byte growth on `self` when merging `other` via
+    /// `append_from_builder`.
+    pub(super) fn merge_growth_bound(&self, other: &Self) -> usize {
+        if other.is_empty() || self.is_empty() {
+            return 0;
+        }
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                    self.encoded_bytes.len(),
+                    self.encoded_bytes.capacity(),
+                    other.encoded_bytes.len(),
+                )
+            }
+            PositionStreamCodec::PackedDelta => {
+                if self.pending_deltas.is_empty() {
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        other.encoded_bytes.len(),
+                    )
+                } else {
+                    // Each shifted block spans at most 2 adjacent blocks from
+                    // `other`, so total recompressed encoded bytes is bounded by
+                    // `2 * other.encoded_bytes.len() + 2 * (BLOCK_SIZE * 4 + 1)`.
+                    let added_encoded = other
+                        .encoded_bytes
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(2 * (BLOCK_SIZE * 4 + 1));
+                    let encoded_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        added_encoded,
+                    );
+                    let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                        self.pending_deltas.len(),
+                        self.pending_deltas.capacity(),
+                        BLOCK_SIZE,
+                    );
+                    encoded_growth.saturating_add(pending_growth)
+                }
+            }
+        }
+    }
+
+    /// Worst-case single-occurrence nested capacity doubling bound for fast-path
+    /// prepayment tracking.
+    pub(super) fn max_block_flush_growth_bound(&self) -> usize {
+        let encoded_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.encoded_bytes.len(),
+            self.encoded_bytes.capacity(),
+            BLOCK_SIZE * 4 + 1,
+        );
+        let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+            self.pending_deltas.len(),
+            self.pending_deltas.capacity(),
+            1,
+        );
+        encoded_growth.saturating_add(pending_growth)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.encoded_bytes.is_empty() && self.pending_deltas.is_empty()
     }

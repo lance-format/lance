@@ -1311,6 +1311,47 @@ impl DocSet {
                 .sum::<usize>()
             + self.inv.capacity() * std::mem::size_of::<(u64, u32)>()
     }
+
+    pub(in super::super) fn append_growth_bound(&self, added_docs: usize) -> usize {
+        if added_docs == 0 {
+            return 0;
+        }
+        let row_ids_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u64>(
+            self.row_ids.len(),
+            self.row_ids.capacity(),
+            added_docs,
+        );
+        let num_tokens_growth = match &self.num_tokens {
+            NumTokens::Owned(values) => {
+                super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                    values.len(),
+                    values.capacity(),
+                    added_docs,
+                )
+            }
+            NumTokens::Shared(values) => {
+                let needed = values.len().saturating_add(added_docs);
+                needed
+                    .checked_next_power_of_two()
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(std::mem::size_of::<u32>())
+            }
+        };
+        let doc_indices_growth: usize = self
+            .doc_indices
+            .iter()
+            .map(|coordinates| {
+                super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                    coordinates.len(),
+                    coordinates.capacity(),
+                    added_docs,
+                )
+            })
+            .fold(0usize, usize::saturating_add);
+        row_ids_growth
+            .saturating_add(num_tokens_growth)
+            .saturating_add(doc_indices_growth)
+    }
 }
 
 #[cfg(test)]

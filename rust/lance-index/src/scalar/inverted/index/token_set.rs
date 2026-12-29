@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::hash::BuildHasher;
 
-use hashbrown::{DefaultHashBuilder, HashTable, hash_table::Entry};
+use hashbrown::{DefaultHashBuilder, HashTable};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -1490,6 +1490,11 @@ impl TokenDictionary {
         self.ends.len()
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn table_capacity(&self) -> usize {
+        self.ids.capacity()
+    }
+
     fn token(&self, token_id: u32) -> &str {
         std::str::from_utf8(token_bytes(&self.bytes, &self.ends, token_id))
             .expect("dictionary tokens are copied from valid UTF-8")
@@ -1500,7 +1505,6 @@ impl TokenDictionary {
         (0..self.len() as u32).map(|token_id| (token_id, self.token(token_id)))
     }
 
-    #[cfg(test)]
     pub(in super::super) fn get(&self, token: &str) -> Option<u32> {
         let hash = self.hasher.hash_one(token.as_bytes());
         self.ids
@@ -1511,6 +1515,10 @@ impl TokenDictionary {
     }
 
     /// Returns the id of `token`, assigning the next id if the token is new.
+    ///
+    /// Performs a read-only `find` before inserting so overlapping tokens NEVER
+    /// trigger `hashbrown::HashTable::entry` slot pre-reservation or table
+    /// reallocation when the table is at load-factor capacity.
     pub(in super::super) fn get_or_add(&mut self, token: &str) -> u32 {
         let Self {
             bytes,
@@ -1518,21 +1526,19 @@ impl TokenDictionary {
             ids,
             hasher,
         } = self;
-        let entry = ids.entry(
-            hasher.hash_one(token.as_bytes()),
-            |&token_id| token_bytes(bytes, ends, token_id) == token.as_bytes(),
-            |&token_id| hasher.hash_one(token_bytes(bytes, ends, token_id)),
-        );
-        match entry {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                let token_id = ends.len() as u32;
-                entry.insert(token_id);
-                bytes.extend_from_slice(token.as_bytes());
-                ends.push(bytes.len() as u64);
-                token_id
-            }
+        let hash = hasher.hash_one(token.as_bytes());
+        if let Some(&token_id) = ids.find(hash, |&token_id| {
+            token_bytes(bytes, ends, token_id) == token.as_bytes()
+        }) {
+            return token_id;
         }
+        let token_id = ends.len() as u32;
+        ids.insert_unique(hash, token_id, |&id| {
+            hasher.hash_one(token_bytes(bytes, ends, id))
+        });
+        bytes.extend_from_slice(token.as_bytes());
+        ends.push(bytes.len() as u64);
+        token_id
     }
 
     /// Drops the tokens with the given sorted ids and compacts the ids of the
@@ -1566,6 +1572,45 @@ impl TokenDictionary {
         self.bytes.capacity()
             + self.ends.capacity() * std::mem::size_of::<u64>()
             + self.ids.allocation_size()
+    }
+
+    pub(in super::super) fn growth_bound_for_new_tokens(
+        &self,
+        new_tokens: usize,
+        new_bytes: usize,
+    ) -> usize {
+        if new_tokens == 0 {
+            return 0;
+        }
+        let bytes_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.bytes.len(),
+            self.bytes.capacity(),
+            new_bytes,
+        );
+        let ends_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u64>(
+            self.ends.len(),
+            self.ends.capacity(),
+            new_tokens,
+        );
+        let ids_growth = if self.ids.len().saturating_add(new_tokens) <= self.ids.capacity() {
+            0
+        } else {
+            let needed_entries = self.ids.len().saturating_add(new_tokens);
+            let min_buckets = (needed_entries.saturating_mul(8) / 7)
+                .saturating_add(2)
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .max(4);
+            let cur_alloc = self.ids.allocation_size();
+            let est_new_alloc = min_buckets
+                .saturating_mul(std::mem::size_of::<u32>() + 1)
+                .saturating_add(64)
+                .max(cur_alloc.saturating_mul(2).saturating_add(64));
+            est_new_alloc.saturating_sub(cur_alloc)
+        };
+        bytes_growth
+            .saturating_add(ends_growth)
+            .saturating_add(ids_growth)
     }
 
     /// Writes the dictionary in the same layout as [`TokenSet::to_batch`].
