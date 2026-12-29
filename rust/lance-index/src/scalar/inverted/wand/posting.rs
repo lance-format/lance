@@ -22,7 +22,8 @@ use crate::scalar::inverted::encoding::{
     MAX_POSTING_BLOCK_SIZE, decode_position_stream_block, decompress_positions,
     decompress_positions_into, decompress_posting_block_doc_ids_direct,
     decompress_posting_block_frequencies_direct, decompress_posting_remainder_doc_ids,
-    decompress_posting_remainder_frequencies, read_num_positions, seek_packed_doc_positions,
+    decompress_posting_remainder_frequencies, full_block_frequency_offset, read_num_positions,
+    seek_packed_doc_positions,
 };
 use crate::scalar::inverted::impact::{IMPACT_LEVEL1_BLOCKS, ImpactScoreCache, ImpactSkipData};
 use crate::scalar::inverted::index::PositionStreamCodec;
@@ -632,6 +633,25 @@ impl CompressedState {
         self.position_block_idx = None;
         self.position_values.clear();
         self.position_offsets.clear();
+    }
+
+    /// Resolve hits in a full block preceding the resident one. Preserve the
+    /// resident documents for the next window and decode only the TF stream.
+    pub(super) fn read_earlier_frequencies(
+        &mut self,
+        list: &CompressedPostingList,
+        block_idx: usize,
+        scratch: &mut Vec<u32>,
+    ) {
+        debug_assert!(block_idx < self.block_idx && self.block_idx < list.blocks.len());
+        let bytes = list.blocks.value(block_idx);
+        let offset = full_block_frequency_offset(bytes, list.block_size);
+        scratch.clear();
+        decompress_posting_block_frequencies_direct(bytes, offset, scratch, list.block_size);
+        #[cfg(test)]
+        {
+            self.frequency_blocks_decoded += 1;
+        }
     }
 
     #[inline]

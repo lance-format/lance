@@ -3,6 +3,16 @@
 
 //! Pairwise intersection of the sorted, distinct DocIDs in posting blocks.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_add_epi32, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps,
+    _mm_or_si128, _mm_set1_epi32, _mm_setr_epi32, _mm_shuffle_epi8, _mm_shuffle_epi32,
+    _mm_storeu_si128,
+};
+
+#[cfg(target_arch = "x86_64")]
+use lance_core::utils::cpu::CpuFeatures;
+
 /// Appends the DocIDs present in both sorted, distinct inputs to `out`.
 type IntersectFn = unsafe fn(&[u32], &[u32], &mut Vec<u32>);
 
@@ -50,14 +60,140 @@ lance_core::target_kernel! {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// Byte-permutation table mapping a 4-bit lane match mask (`0..16`) to
+/// byte-shuffle indices that compact the matching `u32` lanes to the front.
+const COMPRESS_SHUFFLE: [[u8; 16]; 16] = {
+    let mut table = [[0u8; 16]; 16];
+    let mut mask = 0usize;
+    while mask < 16 {
+        let mut dst = 0usize;
+        let mut lane = 0usize;
+        while lane < 4 {
+            if (mask & (1 << lane)) != 0 {
+                let base = (lane * 4) as u8;
+                table[mask][dst * 4] = base;
+                table[mask][dst * 4 + 1] = base + 1;
+                table[mask][dst * 4 + 2] = base + 2;
+                table[mask][dst * 4 + 3] = base + 3;
+                dst += 1;
+            }
+            lane += 1;
+        }
+        mask += 1;
+    }
+    table
+};
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn packed_pair_available() -> bool {
+    const REQUIRED: CpuFeatures = CpuFeatures::from_target_features(&["avx2"]);
+    CpuFeatures::host().contains(REQUIRED)
+}
+
+/// Compare all 4 x 4 document pairs. The narrow path only needs the left
+/// mask. Inlining lets it drop the inverse rotations for the right mask.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn tile_masks(left_docs: __m128i, right_docs: __m128i) -> (usize, usize) {
+    let m0 = _mm_cmpeq_epi32(left_docs, right_docs);
+    let m1 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x39>(right_docs));
+    let m2 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x4e>(right_docs));
+    let m3 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x93>(right_docs));
+    let left = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
+    // Undo the three rotations to get the same matches in B's
+    // coordinates. Sorted, distinct inputs pair the hits by rank.
+    let right = _mm_or_si128(
+        _mm_or_si128(m0, _mm_shuffle_epi32::<0x93>(m1)),
+        _mm_or_si128(_mm_shuffle_epi32::<0x4e>(m2), _mm_shuffle_epi32::<0x39>(m3)),
+    );
+    let ml = _mm_movemask_ps(_mm_castsi128_ps(left)) as usize;
+    let mr = _mm_movemask_ps(_mm_castsi128_ps(right)) as usize;
+    (ml, mr)
+}
+
+/// Filter the first pair of physical postings without materializing frequencies.
+/// Both inputs are strictly increasing. Return the consumed prefixes and
+/// hit count. Only the first `hits` slots of each output are meaningful.
+/// Each offset is the index within its input plus the corresponding base.
+/// If one tile is retained, all its emitted matches precede the unseen part
+/// of the opposite input, so resuming with scalar seeks cannot repeat them.
+///
+/// # Safety
+/// The caller must check `packed_pair_available()` before calling this kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) unsafe fn intersect_first_pair(
+    a: &[u32],
+    b: &[u32],
+    lead_base: u32,
+    follower_base: u32,
+    docs: &mut [u32],
+    lead: &mut [u32],
+    follower: &mut [u32],
+) -> (usize, usize, usize) {
+    let room = docs.len().min(lead.len()).min(follower.len());
+    let (mut l, mut r, mut out) = (0, 0, 0);
+    // One side may start much earlier even when segment lengths are
+    // similar. Advance past that prefix before paying per-tile costs.
+    // Strict comparisons retain a match at either boundary.
+    if a.len() >= 4 && b.len() >= 4 {
+        if b[3] < a[0] {
+            if b[b.len() - 1] < a[0] {
+                return (a.len(), b.len(), 0);
+            }
+            r = 4 + b[4..].partition_point(|&doc| doc < a[0]);
+            if a[3] < b[r] {
+                l = 4 + a[4..].partition_point(|&doc| doc < b[r]);
+            }
+        } else if a[3] < b[0] {
+            if a[a.len() - 1] < b[0] {
+                return (a.len(), 0, 0);
+            }
+            l = 4 + a[4..].partition_point(|&doc| doc < b[0]);
+            if b[3] < a[l] {
+                r = 4 + b[4..].partition_point(|&doc| doc < a[l]);
+            }
+        }
+    }
+    while l + 4 <= a.len() && r + 4 <= b.len() && out + 4 <= room {
+        let la = a[l + 3];
+        let rb = b[r + 3];
+        // SAFETY: Four input lanes remain on both sides, the table is
+        // indexed by four-bit masks and all active output slices have room
+        // for four lanes. Only the first popcount(mask) entries are live.
+        unsafe {
+            let av = _mm_loadu_si128(a.as_ptr().add(l).cast());
+            let bv = _mm_loadu_si128(b.as_ptr().add(r).cast());
+            let (ml, mr) = tile_masks(av, bv);
+            debug_assert_eq!(ml.count_ones(), mr.count_ones());
+            let sa = _mm_loadu_si128(COMPRESS_SHUFFLE[ml].as_ptr().cast());
+            let sb = _mm_loadu_si128(COMPRESS_SHUFFLE[mr].as_ptr().cast());
+            let lanes = _mm_setr_epi32(0, 1, 2, 3);
+            let ai = _mm_add_epi32(lanes, _mm_set1_epi32((lead_base + l as u32) as i32));
+            let bi = _mm_add_epi32(lanes, _mm_set1_epi32((follower_base + r as u32) as i32));
+            _mm_storeu_si128(docs.as_mut_ptr().add(out).cast(), _mm_shuffle_epi8(av, sa));
+            _mm_storeu_si128(lead.as_mut_ptr().add(out).cast(), _mm_shuffle_epi8(ai, sa));
+            _mm_storeu_si128(
+                follower.as_mut_ptr().add(out).cast(),
+                _mm_shuffle_epi8(bi, sb),
+            );
+            out += ml.count_ones() as usize;
+        }
+        l += 4 * usize::from(la <= rb);
+        r += 4 * usize::from(rb <= la);
+    }
+    (l, r, out)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use std::arch::x86_64::{
-        _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_or_si128,
-        _mm_shuffle_epi32,
-    };
+    use std::arch::x86_64::_mm_loadu_si128;
 
-    use super::{IntersectFn, intersect_scalar};
+    use super::{IntersectFn, intersect_scalar, tile_masks};
 
     lance_core::target_kernel! {
         #[target_features("avx2")]
@@ -79,18 +215,13 @@ mod x86 {
                 // tile. Equality needs no signedness conversion for high DocIDs.
                 // SAFETY: both slices have at least four entries at these offsets;
                 // unaligned loads are permitted.
-                let mut mask = unsafe {
-                    let av = _mm_loadu_si128(left.as_ptr().add(a).cast());
-                    let mut bv = _mm_loadu_si128(right.as_ptr().add(b).cast());
-                    let mut eq = _mm_cmpeq_epi32(av, bv);
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32
+                let (av, bv) = unsafe {
+                    (
+                        _mm_loadu_si128(left.as_ptr().add(a).cast()),
+                        _mm_loadu_si128(right.as_ptr().add(b).cast()),
+                    )
                 };
+                let mut mask = tile_masks(av, bv).0;
                 while mask != 0 {
                     out.push(left[a + mask.trailing_zeros() as usize]);
                     mask &= mask - 1;
@@ -113,31 +244,7 @@ mod aarch64 {
         vreinterpretq_u8_u32, vreinterpretq_u32_u8, vst1q_u32,
     };
 
-    use super::{IntersectFn, intersect_scalar};
-
-    /// Byte-permutation table mapping a 4-bit lane match mask (`0..16`) to
-    /// `vqtbl1q_u8` indices that compact the matching `u32` lanes to the front.
-    const COMPRESS_SHUFFLE: [[u8; 16]; 16] = {
-        let mut table = [[0u8; 16]; 16];
-        let mut mask = 0usize;
-        while mask < 16 {
-            let mut dst = 0usize;
-            let mut lane = 0usize;
-            while lane < 4 {
-                if (mask & (1 << lane)) != 0 {
-                    let base = (lane * 4) as u8;
-                    table[mask][dst * 4] = base;
-                    table[mask][dst * 4 + 1] = base + 1;
-                    table[mask][dst * 4 + 2] = base + 2;
-                    table[mask][dst * 4 + 3] = base + 3;
-                    dst += 1;
-                }
-                lane += 1;
-            }
-            mask += 1;
-        }
-        table
-    };
+    use super::{COMPRESS_SHUFFLE, IntersectFn, intersect_scalar};
 
     lance_core::target_kernel! {
         #[target_features("neon")]
@@ -324,5 +431,92 @@ mod tests {
         intersect(&full, &full, &mut scratch);
         assert_eq!(scratch, full);
         assert_eq!(scratch.capacity(), 256);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn first_pair_tiles_preserve_offsets_and_resume() {
+        if !packed_pair_available() {
+            return;
+        }
+        let check = |a: &[u32], b: &[u32], capacity: usize| {
+            let mut docs = [71; 258];
+            let mut left = [72; 258];
+            let mut right = [73; 258];
+            let start = u32::MAX - b.len() as u32 + u32::from(!b.is_empty());
+            // SAFETY: AVX2 is available. Inputs are sorted and distinct.
+            let (mut i, mut j, n) = unsafe {
+                intersect_first_pair(
+                    a,
+                    b,
+                    11,
+                    start,
+                    &mut docs[1..=capacity],
+                    &mut left[1..=capacity],
+                    &mut right[1..=capacity],
+                )
+            };
+            assert!(n <= capacity && i <= a.len() && j <= b.len());
+            assert_eq!([docs[0], left[0], right[0]], [71, 72, 73]);
+            assert_eq!(
+                [docs[capacity + 1], left[capacity + 1], right[capacity + 1]],
+                [71, 72, 73]
+            );
+            let mut actual = (1..=n)
+                .map(|k| (docs[k], left[k] - 11, right[k] - start))
+                .collect::<Vec<_>>();
+            while i < a.len() && j < b.len() {
+                if a[i] == b[j] {
+                    actual.push((a[i], i as u32, j as u32));
+                    i += 1;
+                    j += 1;
+                } else if a[i] < b[j] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            let expect = a
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &doc)| {
+                    b.binary_search(&doc)
+                        .ok()
+                        .map(|j| (doc, i as u32, j as u32))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expect);
+        };
+        let subset = |mask: u32| {
+            (0..8)
+                .filter(|i| mask & (1 << i) != 0)
+                .map(|i| {
+                    [
+                        0,
+                        1,
+                        2,
+                        0x7fff_ffff,
+                        0x8000_0000,
+                        0x8000_0001,
+                        u32::MAX - 1,
+                        u32::MAX,
+                    ][i]
+                })
+                .collect::<Vec<_>>()
+        };
+        for a in 0..256 {
+            for b in 0..256 {
+                check(&subset(a), &subset(b), 8);
+            }
+        }
+        for len in [0, 1, 3, 4, 5, 7, 8, 9, 127, 128, 129, 251, 255, 256] {
+            let a = (0..len).map(|i| 3 * i).collect::<Vec<_>>();
+            let b = (0..256).map(|i| 2 * i).collect::<Vec<_>>();
+            for cap in [0, 1, 2, 3, 4, 5, 7, 8, 15, 127, 128, 255, 256] {
+                check(&a, &a, cap);
+                check(&a, &b, cap);
+                check(&b, &a, cap);
+            }
+        }
     }
 }
