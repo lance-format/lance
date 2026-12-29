@@ -1361,7 +1361,13 @@ fn declared_version_cache_namespace(index: &IndexMetadata) -> Option<String> {
     let details = index.index_details.as_deref()?;
     match lance_table::format::IndexDetailsType::from_url(&details.type_url)? {
         lance_table::format::IndexDetailsType::MinHashLsh => {
-            Some(format!("minhash-v{}", index.index_version))
+            if index.index_version
+                == lance_index::scalar::minhash_lsh::MINHASH_LSH_INDEX_VERSION as i32
+            {
+                None
+            } else {
+                Some(format!("minhash-v{}", index.index_version))
+            }
         }
         lance_table::format::IndexDetailsType::Json => {
             let target_tag =

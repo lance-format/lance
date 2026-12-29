@@ -1643,6 +1643,7 @@ mod tests {
         )
         .name(INDEX_NAME.into())
         .fragments(vec![10])
+        .replace(true)
         .execute_uncommitted()
         .await
         .unwrap();
