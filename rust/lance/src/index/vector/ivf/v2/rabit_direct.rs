@@ -462,12 +462,14 @@ fn make_calculator<'a>(
 /// Synchronous warm-hit lookup for a single partition, avoiding async future
 /// allocation and `FuturesOrdered` overhead when entries (and FRI row IDs) are
 /// already resident in the in-memory cache.
+///
+/// The caller records `metrics.record_index_cache_hit()` once the returned
+/// partition is accepted into the active scoring chunk.
 fn try_load_direct_part_immediate(
     index: &RabitIndex,
     partition_id: usize,
     dist_q_c: f32,
     sign_only: bool,
-    metrics: &dyn MetricsCollector,
 ) -> Option<LoadedDirectPart> {
     let row_range = index.storage.partition_row_range(partition_id);
     if index.caches_partition_codes() {
@@ -485,12 +487,10 @@ fn try_load_direct_part_immediate(
             partition: partition_id,
         };
         let codes = if let Some(full_codes) = index.raw_cache.try_get_immediate_with_key(&key) {
-            metrics.record_index_cache_hit();
             CodeSource::Partition(full_codes)
         } else if sign_only {
             let plane_key = index.storage.plane_key(partition_id, 0);
             let plane = index.raw_cache.try_get_immediate_with_key(&plane_key)?;
-            metrics.record_index_cache_hit();
             CodeSource::SignPlane(plane)
         } else {
             return None;
@@ -513,7 +513,6 @@ fn try_load_direct_part_immediate(
     if let Some(entry) = index.index_cache.try_get_immediate_with_key(&full_key)
         && let Ok(batch) = full_partition_batch(&entry)
     {
-        metrics.record_index_cache_hit();
         let num_rows = batch.num_rows();
         return Some(LoadedDirectPart::new(
             index,
@@ -545,7 +544,6 @@ fn try_load_direct_part_immediate(
     };
     let plane_key = index.storage.plane_key(partition_id, 0);
     let plane = index.raw_cache.try_get_immediate_with_key(&plane_key)?;
-    metrics.record_index_cache_hit();
     let num_rows = plane.0.num_rows();
     Some(LoadedDirectPart::new(
         index,
@@ -557,6 +555,154 @@ fn try_load_direct_part_immediate(
         translated_row_ids,
         None,
     ))
+}
+
+/// Asynchronous RAM-only lookup for a full partition (`PartitionCodes` or
+/// `IVFPartitionKey`). Used by `probe_chunk_part` on async cache backends
+/// (such as `MokaCacheBackend`, where `try_get_immediate` returns `Deferred`)
+/// so `Fast` mode accounts for the full entry's held bytes inside the chunk
+/// builder rather than budgeting it as sign-only.
+async fn try_load_resident_full_part(
+    index: &RabitIndex,
+    partition_id: usize,
+    dist_q_c: f32,
+    resident: Option<&ResidentColumnStore>,
+) -> Result<Option<LoadedDirectPart>> {
+    let row_range = index.storage.partition_row_range(partition_id);
+    if index.caches_partition_codes() {
+        let key = PartitionCodesKey {
+            partition: partition_id,
+        };
+        let Some(full_codes) = index.raw_cache.get_resident_with_key(&key).await else {
+            return Ok(None);
+        };
+        let resident = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
+        let translated_row_ids = if index.storage.is_remapped() {
+            let raw_row_ids = resident
+                .column_values(ROW_ID)
+                .ok_or_else(|| Error::internal("resident store missing _rowid"))?
+                .as_primitive::<UInt64Type>();
+            index
+                .storage
+                .load_translated_row_ids(partition_id, &raw_row_ids.values()[row_range.clone()])
+                .await?
+        } else {
+            None
+        };
+        let num_rows = row_range.len();
+        return Ok(Some(LoadedDirectPart::new(
+            index,
+            partition_id,
+            dist_q_c,
+            row_range,
+            num_rows,
+            CodeSource::Partition(full_codes),
+            translated_row_ids,
+            None,
+        )));
+    }
+
+    let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
+    let Some(entry) = index.index_cache.get_resident_with_key(&full_key).await else {
+        return Ok(None);
+    };
+    let batch = full_partition_batch(&entry)?;
+    let num_rows = batch.num_rows();
+    Ok(Some(LoadedDirectPart::new(
+        index,
+        partition_id,
+        dist_q_c,
+        row_range,
+        num_rows,
+        CodeSource::FullPartition {
+            _entry: entry,
+            batch,
+        },
+        None,
+        None,
+    )))
+}
+
+enum ChunkProbe {
+    Hit {
+        part: LoadedDirectPart,
+        held_bytes: usize,
+    },
+    Miss {
+        est_bytes: usize,
+    },
+    ChunkFull,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_chunk_part(
+    index: &RabitIndex,
+    part_id: usize,
+    dist_q_c: f32,
+    sign_only: bool,
+    resident: Option<&ResidentColumnStore>,
+    chunk_non_empty: bool,
+    acc_bytes: usize,
+    chunk_bytes: usize,
+    miss_row_bytes: usize,
+    full_row_bytes: usize,
+) -> Result<ChunkProbe> {
+    let part_rows = index.storage.partition_size(part_id);
+    let min_part_bytes = part_rows.saturating_mul(miss_row_bytes);
+    if chunk_non_empty
+        && (acc_bytes >= chunk_bytes || acc_bytes.saturating_add(min_part_bytes) > chunk_bytes)
+    {
+        return Ok(ChunkProbe::ChunkFull);
+    }
+
+    let full_part_bytes = part_rows.saturating_mul(full_row_bytes);
+    let full_would_overflow =
+        sign_only && chunk_non_empty && acc_bytes.saturating_add(full_part_bytes) > chunk_bytes;
+    if full_would_overflow {
+        // Peek residency without cloning an `Arc` so we never transiently pin
+        // a full partition past `chunk_bytes` when `Fast` reuses warm full entries.
+        let full_resident = if index.caches_partition_codes() {
+            let key = PartitionCodesKey { partition: part_id };
+            index.raw_cache.peek_resident_with_key(&key).await
+        } else {
+            let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(part_id);
+            index.index_cache.peek_resident_with_key(&full_key).await
+        };
+        if full_resident {
+            return Ok(ChunkProbe::ChunkFull);
+        }
+    }
+
+    let meta = index.storage.metadata();
+    let caches_partition_codes = index.caches_partition_codes();
+    if let Some(hit) = try_load_direct_part_immediate(index, part_id, dist_q_c, sign_only) {
+        let held_bytes = loaded_part_held_bytes(&hit, meta, caches_partition_codes);
+        if chunk_non_empty && acc_bytes.saturating_add(held_bytes) > chunk_bytes {
+            return Ok(ChunkProbe::ChunkFull);
+        }
+        return Ok(ChunkProbe::Hit {
+            part: hit,
+            held_bytes,
+        });
+    }
+
+    if sign_only
+        && !full_would_overflow
+        && let Some(hit) = try_load_resident_full_part(index, part_id, dist_q_c, resident).await?
+    {
+        let held_bytes = loaded_part_held_bytes(&hit, meta, caches_partition_codes);
+        if chunk_non_empty && acc_bytes.saturating_add(held_bytes) > chunk_bytes {
+            return Ok(ChunkProbe::ChunkFull);
+        }
+        return Ok(ChunkProbe::Hit {
+            part: hit,
+            held_bytes,
+        });
+    }
+
+    Ok(ChunkProbe::Miss {
+        est_bytes: min_part_bytes,
+    })
 }
 
 async fn load_direct_part(
@@ -573,20 +719,13 @@ async fn load_direct_part(
     if index.caches_partition_codes() {
         let resident = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
         let (codes, reservation) = if sign_only {
-            let key = PartitionCodesKey {
-                partition: partition_id,
-            };
-            // Probe RAM-resident only so `Fast` never deserializes a spilled
-            // full-code entry (including ex-codes) from a local disk tier.
-            if let Some(full_codes) = index.raw_cache.get_resident_with_key(&key).await {
-                metrics.record_index_cache_hit();
-                (CodeSource::Partition(full_codes), None)
-            } else {
-                let (plane, reservation) = index
-                    .load_sign_plane_with_reservation(partition_id, metrics)
-                    .await?;
-                (CodeSource::SignPlane(plane), reservation)
-            }
+            // `probe_chunk_part` already probed RAM-resident `PartitionCodes`
+            // and accounted for their full held bytes; misses stay strictly on
+            // Plane 0 so async loads never exceed sign-only chunk budgets.
+            let (plane, reservation) = index
+                .load_sign_plane_with_reservation(partition_id, metrics)
+                .await?;
+            (CodeSource::SignPlane(plane), reservation)
         } else {
             let (full_codes, hit, reservation) = index
                 .load_partition_codes(partition_id, true, metrics)
@@ -633,29 +772,10 @@ async fn load_direct_part(
     }
 
     if sign_only {
-        let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
-        // Probe RAM-resident only so `Fast` never restores a spilled full
-        // partition (including ex-codes) from a local disk tier against
-        // sign-only chunk sizing and read budgets.
-        if let Some(entry) = index.index_cache.get_resident_with_key(&full_key).await {
-            metrics.record_index_cache_hit();
-            let batch = full_partition_batch(&entry)?;
-            let num_rows = batch.num_rows();
-            return Ok(LoadedDirectPart::new(
-                index,
-                partition_id,
-                dist_q_c,
-                row_range,
-                num_rows,
-                CodeSource::FullPartition {
-                    _entry: entry,
-                    batch,
-                },
-                None,
-                None,
-            ));
-        }
-
+        // `probe_chunk_part` already probed RAM-resident `FullPartition`
+        // entries and accounted for their full held bytes; misses stay strictly
+        // on Plane 0 so async loads never exceed sign-only chunk budgets or
+        // deserialize spilled full entries from a local disk tier.
         let (plane, reservation) = index
             .load_sign_plane_with_reservation(partition_id, metrics)
             .await?;
@@ -844,6 +964,7 @@ pub(super) async fn search_rabit_direct(
         let meta = index.storage.metadata();
         let caches_partition_codes = index.caches_partition_codes();
         let miss_row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, sign_only);
+        let full_row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, false);
         let chunk_bytes = direct_chunk_byte_budget(&index, sign_only);
         let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
 
@@ -853,44 +974,42 @@ pub(super) async fn search_rabit_direct(
 
         let mut cursor = 0usize;
         while cursor < non_empty.len() {
-            // Probe synchronously within each chunk and drop all partition `Arc`s
-            // after scoring that chunk so peak held memory stays bounded by the
-            // chunk budget rather than growing with `nprobes`.
+            // Probe RAM-resident hits within each chunk and drop all partition
+            // `Arc`s after scoring that chunk so peak held memory stays strictly
+            // bounded by `chunk_bytes` (or a single oversized partition).
             let mut chunk_slots: Vec<Option<LoadedDirectPart>> = Vec::new();
             let mut miss_positions: Vec<(usize, (usize, f32))> = Vec::new();
             let mut acc_bytes = 0usize;
+            let resident = resident_handle.loaded_store();
 
             while cursor < non_empty.len() && chunk_slots.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS {
                 let (part_id, dist_q_c) = non_empty[cursor];
-                let min_part_bytes = index
-                    .storage
-                    .partition_size(part_id)
-                    .saturating_mul(miss_row_bytes);
-                if !chunk_slots.is_empty()
-                    && (acc_bytes >= chunk_bytes
-                        || acc_bytes.saturating_add(min_part_bytes) > chunk_bytes)
-                {
-                    break;
-                }
-
-                let offset = chunk_slots.len();
-                if let Some(hit) = try_load_direct_part_immediate(
+                match probe_chunk_part(
                     &index,
                     part_id,
                     dist_q_c,
                     sign_only,
-                    metrics.as_ref(),
-                ) {
-                    acc_bytes = acc_bytes.saturating_add(loaded_part_held_bytes(
-                        &hit,
-                        meta,
-                        caches_partition_codes,
-                    ));
-                    chunk_slots.push(Some(hit));
-                } else {
-                    acc_bytes = acc_bytes.saturating_add(min_part_bytes);
-                    miss_positions.push((offset, (part_id, dist_q_c)));
-                    chunk_slots.push(None);
+                    resident,
+                    !chunk_slots.is_empty(),
+                    acc_bytes,
+                    chunk_bytes,
+                    miss_row_bytes,
+                    full_row_bytes,
+                )
+                .await?
+                {
+                    ChunkProbe::Hit { part, held_bytes } => {
+                        metrics.record_index_cache_hit();
+                        acc_bytes = acc_bytes.saturating_add(held_bytes);
+                        chunk_slots.push(Some(part));
+                    }
+                    ChunkProbe::Miss { est_bytes } => {
+                        let offset = chunk_slots.len();
+                        acc_bytes = acc_bytes.saturating_add(est_bytes);
+                        miss_positions.push((offset, (part_id, dist_q_c)));
+                        chunk_slots.push(None);
+                    }
+                    ChunkProbe::ChunkFull => break,
                 }
                 cursor += 1;
             }
@@ -1357,6 +1476,7 @@ pub(super) async fn search_rabit_direct_batch(
     let meta = index.storage.metadata();
     let caches_partition_codes = index.caches_partition_codes();
     let row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, sign_only);
+    let full_row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, false);
     let chunk_byte_budget = direct_chunk_byte_budget(&index, sign_only);
 
     let _active_guard = ActiveSearchGuard::enter();
@@ -1375,35 +1495,42 @@ pub(super) async fn search_rabit_direct_batch(
 
     let mut cursor = 0usize;
     while cursor < sorted_assignments.len() {
-        // Probe synchronously while building each chunk and charge warm
-        // `FullPartition` hits their actual full-entry held bytes even in `Fast` mode.
+        // Probe RAM-resident hits while building each chunk and charge warm
+        // full entries their actual full-entry held bytes even in `Fast` mode
+        // (including on async cache backends such as `MokaCacheBackend`).
         let mut loaded_map: HashMap<usize, LoadedDirectPart> = HashMap::new();
         let mut misses: Vec<usize> = Vec::new();
         let mut chunk_bytes = 0usize;
         let mut chunk_end = cursor;
+        let resident = resident_handle.loaded_store();
         while chunk_end < sorted_assignments.len()
             && (chunk_end - cursor) < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS
         {
             let pid = sorted_assignments[chunk_end].0;
-            let min_est = index.storage.partition_size(pid).saturating_mul(row_bytes);
-            if chunk_end > cursor
-                && (chunk_bytes >= chunk_byte_budget
-                    || chunk_bytes.saturating_add(min_est) > chunk_byte_budget)
+            match probe_chunk_part(
+                &index,
+                pid,
+                0.0,
+                sign_only,
+                resident,
+                chunk_end > cursor,
+                chunk_bytes,
+                chunk_byte_budget,
+                row_bytes,
+                full_row_bytes,
+            )
+            .await?
             {
-                break;
-            }
-            if let Some(hit) =
-                try_load_direct_part_immediate(&index, pid, 0.0, sign_only, metrics.as_ref())
-            {
-                chunk_bytes = chunk_bytes.saturating_add(loaded_part_held_bytes(
-                    &hit,
-                    meta,
-                    caches_partition_codes,
-                ));
-                loaded_map.insert(pid, hit);
-            } else {
-                chunk_bytes = chunk_bytes.saturating_add(min_est);
-                misses.push(pid);
+                ChunkProbe::Hit { part, held_bytes } => {
+                    metrics.record_index_cache_hit();
+                    chunk_bytes = chunk_bytes.saturating_add(held_bytes);
+                    loaded_map.insert(pid, part);
+                }
+                ChunkProbe::Miss { est_bytes } => {
+                    chunk_bytes = chunk_bytes.saturating_add(est_bytes);
+                    misses.push(pid);
+                }
+                ChunkProbe::ChunkFull => break,
             }
             chunk_end += 1;
         }
@@ -3273,6 +3400,14 @@ mod tests {
         let all_full_bytes: usize = (0..NLIST)
             .map(|pid| rabit_tight.storage.partition_size(pid) * full_row_bytes)
             .sum();
+        let max_single_full_part_bytes = (0..NLIST)
+            .map(|pid| rabit_tight.storage.partition_size(pid) * full_row_bytes)
+            .max()
+            .unwrap();
+        let acc_chunk_limit =
+            direct_chunk_byte_budget(rabit_tight, false).max(max_single_full_part_bytes);
+        let fast_chunk_limit =
+            direct_chunk_byte_budget(rabit_tight, true).max(max_single_full_part_bytes);
 
         let all_parts = Arc::new(UInt32Array::from_iter_values(0u32..NLIST as u32));
         let all_dists = Arc::new(Float32Array::from(vec![1.0f32; NLIST]));
@@ -3340,8 +3475,8 @@ mod tests {
             acc_tracker.peak_parts()
         );
         assert!(
-            acc_tracker.peak_bytes() < all_full_bytes / 2,
-            "Accurate single query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            acc_tracker.peak_bytes() <= acc_chunk_limit,
+            "Accurate single query peak_bytes={} exceeded chunk_limit={acc_chunk_limit} (all_full_bytes={all_full_bytes})",
             acc_tracker.peak_bytes()
         );
 
@@ -3409,8 +3544,8 @@ mod tests {
             fast_tracker.peak_parts()
         );
         assert!(
-            fast_tracker.peak_bytes() < all_full_bytes / 2,
-            "Fast single query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            fast_tracker.peak_bytes() <= fast_chunk_limit,
+            "Fast single query peak_bytes={} exceeded chunk_limit={fast_chunk_limit} (all_full_bytes={all_full_bytes})",
             fast_tracker.peak_bytes()
         );
 
@@ -3436,10 +3571,239 @@ mod tests {
             batch_tracker.peak_parts()
         );
         assert!(
-            batch_tracker.peak_bytes() < all_full_bytes / 2,
-            "Fast batch query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            batch_tracker.peak_bytes() <= fast_chunk_limit,
+            "Fast batch query peak_bytes={} exceeded chunk_limit={fast_chunk_limit} (all_full_bytes={all_full_bytes})",
             batch_tracker.peak_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_moka_async_cache_fast_respects_chunk_budget() {
+        use crate::DatasetBuilder;
+        use lance_core::cache::MokaCacheBackend;
+        use lance_core::utils::tempfile::TempStrDir;
+
+        const DIM: usize = 256;
+        const NLIST: usize = 16;
+        let dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .with_seed(Seed::from(191))
+            .col("id", array::step::<UInt64Type>())
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+            )
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(4),
+                FragmentRowCount::from(1024),
+                Some(WriteParams {
+                    max_rows_per_file: 1024,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(NLIST),
+            RQBuildParams::new(5),
+        );
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let uuid = dataset
+            .load_indices_by_name("vec_idx")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .uuid;
+
+        let all_parts = Arc::new(UInt32Array::from_iter_values(0u32..NLIST as u32));
+        let all_dists = Arc::new(Float32Array::from(vec![1.0f32; NLIST]));
+        let accurate_q = make_query(DIM, 10, ApproxMode::Accurate, 1);
+        let fast_q = make_query(DIM, 10, ApproxMode::Fast, 1);
+
+        let ds_ref = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_ref = ds_ref
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let ref_fast: Vec<RecordBatch> = idx_ref
+            .search_partitions(
+                fast_q.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        // Test both non-resident (`Off`, `FullPartition`) and resident (`On`, `PartitionCodes`)
+        // on `MokaCacheBackend`, where `try_get_immediate` returns `Deferred` while async
+        // `get_resident` hits RAM. Cache capacities hold all 16 warm full entries while
+        // `chunk_bytes = cap / 2` sits strictly between `all_sign_bytes` and `all_full_bytes`.
+        for (setting, cache_cap) in [
+            (ResidentColumnsSetting::Off, 1_100 << 10),
+            (ResidentColumnsSetting::On, 1_000 << 10),
+        ] {
+            let backend = Arc::new(MokaCacheBackend::with_capacity(cache_cap));
+            let session = Session::with_index_cache_backend(backend, 4 << 20, Arc::default())
+                .with_index_resident_columns(setting);
+            let ds = DatasetBuilder::from_uri(dir.as_str())
+                .with_session(Arc::new(session))
+                .load()
+                .await
+                .unwrap();
+            let idx = ds
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let rabit = idx.as_any().downcast_ref::<RabitIndex>().unwrap();
+            let caches_codes = rabit.caches_partition_codes();
+            assert_eq!(caches_codes, matches!(setting, ResidentColumnsSetting::On));
+
+            let meta = rabit.storage.metadata();
+            let sign_row_bytes = estimated_loaded_row_bytes(meta, caches_codes, true);
+            let full_row_bytes = estimated_loaded_row_bytes(meta, caches_codes, false);
+            let all_sign_bytes: usize = (0..NLIST)
+                .map(|pid| rabit.storage.partition_size(pid) * sign_row_bytes)
+                .sum();
+            let all_full_bytes: usize = (0..NLIST)
+                .map(|pid| rabit.storage.partition_size(pid) * full_row_bytes)
+                .sum();
+            let max_single_full_part_bytes = (0..NLIST)
+                .map(|pid| rabit.storage.partition_size(pid) * full_row_bytes)
+                .max()
+                .unwrap();
+            let chunk_bytes = direct_chunk_byte_budget(rabit, true);
+            let chunk_limit = chunk_bytes.max(max_single_full_part_bytes);
+            assert!(
+                all_sign_bytes < chunk_bytes && chunk_bytes < all_full_bytes,
+                "setting={setting:?} requires all_sign_bytes ({all_sign_bytes}) < chunk_bytes ({chunk_bytes}) < all_full_bytes ({all_full_bytes})"
+            );
+
+            // Warm all 16 partitions as full entries (`FullPartition` or `PartitionCodes`).
+            let _: Vec<RecordBatch> = idx
+                .clone()
+                .search_partitions(
+                    accurate_q.clone(),
+                    all_parts.clone(),
+                    all_dists.clone(),
+                    0,
+                    NLIST,
+                    Arc::new(NoFilter),
+                    None,
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+
+            // Confirm `MokaCacheBackend` defers sync probes while async residency is true.
+            for pid in 0..NLIST {
+                if caches_codes {
+                    let key = PartitionCodesKey { partition: pid };
+                    assert!(rabit.raw_cache.try_get_immediate_with_key(&key).is_none());
+                    assert!(
+                        rabit.raw_cache.peek_resident_with_key(&key).await,
+                        "expected warm PartitionCodes({pid}) in MokaCacheBackend"
+                    );
+                } else {
+                    let key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid);
+                    assert!(rabit.index_cache.try_get_immediate_with_key(&key).is_none());
+                    assert!(
+                        rabit.index_cache.peek_resident_with_key(&key).await,
+                        "expected warm FullPartition({pid}) in MokaCacheBackend"
+                    );
+                }
+            }
+
+            // Single-query `Fast` must reuse warm full entries AND stay within `chunk_limit`.
+            let single_metrics = Arc::new(CountingMetrics::default());
+            let ((got_single, direct_single), single_tracker) =
+                track_live_direct_parts(count_direct_searches(idx.clone().search_partitions(
+                    fast_q.clone(),
+                    all_parts.clone(),
+                    all_dists.clone(),
+                    0,
+                    NLIST,
+                    Arc::new(NoFilter),
+                    None,
+                    single_metrics.clone(),
+                )))
+                .await;
+            assert_eq!(direct_single, 1);
+            let got_single: Vec<RecordBatch> = got_single.unwrap().try_collect().await.unwrap();
+            assert_eq!(ranked_hits(&got_single), ranked_hits(&ref_fast));
+            assert_eq!(single_tracker.live_parts(), 0);
+            assert_eq!(single_tracker.live_bytes(), 0);
+            assert!(
+                single_tracker.peak_parts() < NLIST,
+                "Moka Fast single ({setting:?}) pinned all {NLIST} partitions: peak_parts={}",
+                single_tracker.peak_parts()
+            );
+            assert!(
+                single_tracker.peak_bytes() <= chunk_limit,
+                "Moka Fast single ({setting:?}) peak_bytes={} exceeded chunk_limit={chunk_limit} (all_full_bytes={all_full_bytes})",
+                single_tracker.peak_bytes()
+            );
+            assert_eq!(single_metrics.cache_hits.load(Ordering::Relaxed), NLIST);
+            assert_eq!(single_metrics.cache_misses.load(Ordering::Relaxed), 0);
+            assert_eq!(single_metrics.parts_loaded.load(Ordering::Relaxed), 0);
+
+            // Batch `Fast` must likewise reuse warm full entries AND stay within `chunk_limit`.
+            let batch_metrics = Arc::new(CountingMetrics::default());
+            let ((got_batch, direct_batch), batch_tracker) =
+                track_live_direct_parts(count_direct_searches(idx.search_partitions_batch(
+                    fast_q.clone(),
+                    vec![all_parts.clone()],
+                    vec![all_dists.clone()],
+                    Arc::new(NoFilter),
+                    batch_metrics.clone(),
+                )))
+                .await;
+            assert_eq!(direct_batch, 1);
+            assert_eq!(ranked_hits(&got_batch.unwrap()), ranked_hits(&ref_fast));
+            assert_eq!(batch_tracker.live_parts(), 0);
+            assert_eq!(batch_tracker.live_bytes(), 0);
+            assert!(
+                batch_tracker.peak_parts() < NLIST,
+                "Moka Fast batch ({setting:?}) pinned all {NLIST} partitions: peak_parts={}",
+                batch_tracker.peak_parts()
+            );
+            assert!(
+                batch_tracker.peak_bytes() <= chunk_limit,
+                "Moka Fast batch ({setting:?}) peak_bytes={} exceeded chunk_limit={chunk_limit} (all_full_bytes={all_full_bytes})",
+                batch_tracker.peak_bytes()
+            );
+            assert_eq!(batch_metrics.cache_hits.load(Ordering::Relaxed), NLIST);
+            assert_eq!(batch_metrics.cache_misses.load(Ordering::Relaxed), 0);
+            assert_eq!(batch_metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]
