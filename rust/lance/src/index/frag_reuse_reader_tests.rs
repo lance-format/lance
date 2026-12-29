@@ -2286,27 +2286,33 @@ async fn assert_legacy_metadata(dataset: &Dataset) -> Option<IndexMetadata> {
                 uuid,
                 super::super::frag_reuse::v0_cache_identity(dataset, fri)
             );
-            let super::super::frag_reuse::ResolvedRemapping::V0 { remapper, .. } = remapping else {
-                panic!("V1 must use the synchronous remapper");
-            };
-            let legacy = dataset
-                .open_frag_reuse_index(&NoOpMetricsCollector)
-                .await
-                .unwrap()
-                .unwrap();
-            for version in &legacy.details.versions {
-                for group in &version.groups {
-                    for source in &group.old_frags {
-                        for offset in 0..source.physical_rows {
-                            let address =
-                                RowAddress::new_from_parts(source.id as u32, offset as u32).into();
-                            assert_eq!(
-                                remapper.remap_row_id(address),
-                                legacy.remap_row_id(address)
-                            );
+            match remapping {
+                super::super::frag_reuse::ResolvedRemapping::V0Identity => {
+                    // Segment strictly postdates every v0 FRI version; no remapping needed.
+                }
+                super::super::frag_reuse::ResolvedRemapping::V0 { remapper, .. } => {
+                    let legacy = dataset
+                        .open_frag_reuse_index(&NoOpMetricsCollector)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    for version in &legacy.details.versions {
+                        for group in &version.groups {
+                            for source in &group.old_frags {
+                                for offset in 0..source.physical_rows {
+                                    let address =
+                                        RowAddress::new_from_parts(source.id as u32, offset as u32)
+                                            .into();
+                                    assert_eq!(
+                                        remapper.remap_row_id(address),
+                                        legacy.remap_row_id(address)
+                                    );
+                                }
+                            }
                         }
                     }
                 }
+                _ => panic!("V0 history must resolve to V0 or V0Identity"),
             }
         } else {
             assert!(resolved.is_none());
@@ -3811,6 +3817,115 @@ async fn resolver_dispatch_v0_uses_the_compact_handle() {
     // assert_legacy_metadata asserts every segment resolves to V0 with a
     // handle equivalent to the compact legacy index.
     assert!(assert_legacy_metadata(&dataset).await.is_some());
+}
+
+#[tokio::test]
+async fn resolver_dispatch_v0_skips_remapper_for_post_rewrite_segments() {
+    use crate::index::frag_reuse::{ResolvedRemapping, fri_cache_id, open_row_id_remapping};
+    use lance_index::scalar::ScalarIndexParams;
+
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .col("j", lance_datagen::array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(3), FragmentRowCount::from(8))
+        .await
+        .unwrap();
+    // Build two indexes before compaction so the v0 FRI stays populated
+    // after we rebuild only one of them.
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::Scalar,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["j"],
+            IndexType::Scalar,
+            Some("j_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    crate::dataset::optimize::compact_files(
+        &mut dataset,
+        crate::dataset::optimize::CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Rebuild `i_idx` after the compaction while `j_idx` still pins the v0 FRI.
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::Scalar,
+            Some("i_idx".into()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap();
+    let i_meta = indices.iter().find(|idx| idx.name == "i_idx").unwrap();
+    let j_meta = indices.iter().find(|idx| idx.name == "j_idx").unwrap();
+
+    let i_resolved = open_row_id_remapping(&dataset, i_meta, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        matches!(i_resolved, Some((_, ResolvedRemapping::V0Identity))),
+        "post-rewrite segment should skip v0 remapper, got {i_resolved:?}"
+    );
+    assert_eq!(fri_cache_id(&i_resolved), None);
+
+    let j_resolved = open_row_id_remapping(&dataset, j_meta, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            j_resolved,
+            Some((
+                _,
+                ResolvedRemapping::V0 {
+                    cache_id: Some(_),
+                    ..
+                }
+            ))
+        ),
+        "pre-rewrite segment must still use v0 remapper, got {j_resolved:?}"
+    );
+    assert!(fri_cache_id(&j_resolved).is_some());
+
+    // End-to-end query verification on both the rebuilt and stale indexes.
+    let i_rows = dataset
+        .scan()
+        .filter("i = 5")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(i_rows.num_rows(), 1);
+    let j_rows = dataset
+        .scan()
+        .filter("j = 5")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(j_rows.num_rows(), 1);
 }
 
 #[tokio::test]

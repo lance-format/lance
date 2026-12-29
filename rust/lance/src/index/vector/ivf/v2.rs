@@ -2721,9 +2721,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                             .await?
                             .with_row_id_remapping(remapper)
                     }
-                    // An untouched segment on a tagged dataset decodes the original
-                    // way, with no remapper.
-                    Some(ResolvedRemapping::V1Identity) | None => {
+                    // An untouched segment decodes the original way, with no remapper.
+                    Some(ResolvedRemapping::V0Identity | ResolvedRemapping::V1Identity) | None => {
                         IvfQuantizationStorage::try_new_with_remapper(storage_reader, None).await?
                     }
                 };
@@ -6508,7 +6507,9 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         Some(ResolvedRemapping::V1Translate { remapper, .. }) => {
             make_storage(None).with_row_id_remapping(remapper)
         }
-        Some(ResolvedRemapping::V1Identity) | None => make_storage(None),
+        Some(ResolvedRemapping::V0Identity | ResolvedRemapping::V1Identity) | None => {
+            make_storage(None)
+        }
     };
     // Bind the store as an open does: the state holds none, so a state read
     // back from a persistent tier binds to the one the index cache holds or

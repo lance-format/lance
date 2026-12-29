@@ -1404,10 +1404,10 @@ fn prepare_scalar_open_state(
     let (frag_reuse_index, batch_remapping) =
         match resolved.as_ref().map(|(_, remapping)| remapping) {
             Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-            // An untouched segment on a tagged dataset loads the original way,
-            // with no remapper; every plugin (including legacy-API-only ones)
-            // supports this.
-            Some(ResolvedRemapping::V1Identity) => (None, None),
+            // An untouched segment (on either a v0 or tagged history) loads the
+            // original way with no remapper, avoiding unnecessary row-id
+            // translation and keeping BTree query result caching active.
+            Some(ResolvedRemapping::V0Identity | ResolvedRemapping::V1Identity) => (None, None),
             Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
             None => (None, None),
         };

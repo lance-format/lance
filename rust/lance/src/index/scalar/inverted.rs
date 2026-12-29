@@ -1632,7 +1632,7 @@ type SplitRemapping = (
 fn split_resolved_remapping(resolved: Option<(Uuid, ResolvedRemapping)>) -> SplitRemapping {
     match resolved.as_ref().map(|(_, remapping)| remapping) {
         Some(ResolvedRemapping::V0 { remapper, .. }) => (Some(remapper.clone()), None),
-        Some(ResolvedRemapping::V1Identity) => (None, None),
+        Some(ResolvedRemapping::V0Identity | ResolvedRemapping::V1Identity) => (None, None),
         Some(ResolvedRemapping::V1Translate { remapper, .. }) => (None, Some(remapper.clone())),
         None => (None, None),
     }

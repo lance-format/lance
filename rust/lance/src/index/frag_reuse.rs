@@ -44,13 +44,17 @@ pub(crate) use pruning::ScopedPruningIndices;
 /// The remapper resolved for one index open.
 ///
 /// The FRI version picks the interface and the segment's need picks the
-/// behavior: `V0` feeds the pre-existing synchronous consumers exactly as
-/// before tagged histories existed; `V1Identity` carries no remapper at all
-/// (the segment's rows are untouched, so the plugin's original load path
-/// applies); `V1Translate` feeds the additive `*_with_remapping` entry points
-/// that may await row-map reads.
+/// behavior: `V0Identity` carries no remapper when a segment strictly postdates
+/// every rewrite in a v0 history (mirroring `V1Identity`); `V0` feeds the
+/// pre-existing synchronous consumers for segments that may still need
+/// remapping; `V1Identity` carries no remapper on tagged histories;
+/// `V1Translate` feeds the additive `*_with_remapping` entry points that may
+/// await row-map reads.
 #[derive(Clone)]
 pub(crate) enum ResolvedRemapping {
+    /// A v0 history under which this segment strictly postdates every rewrite
+    /// and needs no row-address remapping.
+    V0Identity,
     /// A v0 FRI mapping served by the compact in-memory handle.
     V0 {
         remapper: Arc<dyn RowIdRemapper>,
@@ -71,6 +75,7 @@ pub(crate) enum ResolvedRemapping {
 impl std::fmt::Debug for ResolvedRemapping {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::V0Identity => f.debug_tuple("V0Identity").finish(),
             Self::V0 { cache_id, .. } => f
                 .debug_struct("V0")
                 .field("cache_id", cache_id)
@@ -1364,13 +1369,14 @@ async fn open_row_id_remapping_from_metadata_with_session(
             })
             .await?;
         let cache_id = v0_segment_cache_id(history, &legacy.details, &digests, index);
-        return Ok(Some((
-            history,
-            ResolvedRemapping::V0 {
+        let remapping = match cache_id {
+            Some(cache_id) => ResolvedRemapping::V0 {
                 remapper: Arc::new(CompactFragReuseIndexHandle(legacy)),
-                cache_id,
+                cache_id: Some(cache_id),
             },
-        )));
+            None => ResolvedRemapping::V0Identity,
+        };
+        return Ok(Some((history, remapping)));
     }
     if fri.index_version != 1 {
         return Err(Error::not_supported(format!(
