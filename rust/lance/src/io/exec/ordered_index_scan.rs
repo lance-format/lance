@@ -21,6 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use arrow_array::{Array, RecordBatch, UInt32Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions};
@@ -52,7 +53,7 @@ use lance_datafusion::utils::{
 };
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::scalar::btree::{BTreeIndex, DEFAULT_BTREE_BATCH_SIZE};
-use lance_index::scalar::expression::ScalarIndexExpr;
+use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexLoader};
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
@@ -66,6 +67,11 @@ use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_f
 use crate::dataset::{ProjectionRequest, TakeBuilder};
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Dataset, index::DatasetIndexInternalExt};
+
+mod adaptive_filter;
+use adaptive_filter::{
+    AdaptiveControl, AdaptiveFilterPlan, PreloadedIndexLoader, execute_adaptive_indexed_stream,
+};
 
 /// Streams the segments of a B-tree index in key order as two columns: the
 /// key, named after the indexed column, then `_rowaddr`.
@@ -109,7 +115,7 @@ pub struct OrderedIndexScanExec {
     query: Option<Arc<dyn AnyQuery>>,
     filter_expr: Option<ScalarIndexExpr>,
     cached_filter_mask: Arc<tokio::sync::OnceCell<Arc<RowAddrMask>>>,
-    take_sparse_matches: bool,
+    allow_filter_takes: bool,
     options: SortOptions,
     resume_after: Option<ScalarValue>,
     fetch: Option<usize>,
@@ -374,7 +380,7 @@ impl OrderedIndexScanExec {
             query,
             filter_expr: None,
             cached_filter_mask: Arc::new(tokio::sync::OnceCell::new()),
-            take_sparse_matches: false,
+            allow_filter_takes: false,
             options,
             resume_after,
             fetch: None,
@@ -389,16 +395,18 @@ impl OrderedIndexScanExec {
         Ok(plan)
     }
 
-    /// Attach an exact [`ScalarIndexExpr`] row-address filter evaluated once across
-    /// all scanned segments before rows count toward `fetch`.
+    /// Attach an exact [`ScalarIndexExpr`] filter. Under automatic mode
+    /// (`allow_filter_takes = true`), the scan may adaptively probe a bounded
+    /// ordered prefix for dense filters or take sparse matches directly;
+    /// otherwise it resolves one row-address mask shared across segments.
     pub(crate) fn with_filter_expr(
         mut self,
         filter_expr: ScalarIndexExpr,
-        take_sparse_matches: bool,
+        allow_filter_takes: bool,
     ) -> Self {
         self.filter_expr = Some(filter_expr);
         self.cached_filter_mask = Arc::new(tokio::sync::OnceCell::new());
-        self.take_sparse_matches = take_sparse_matches;
+        self.allow_filter_takes = allow_filter_takes;
         self
     }
 
@@ -441,22 +449,19 @@ impl OrderedIndexScanExec {
     async fn resolve_filter_mask(
         &self,
         partition: usize,
-        context: &Arc<TaskContext>,
-    ) -> Result<Option<Arc<RowAddrMask>>> {
-        let Some(expr) = self.filter_expr.as_ref() else {
-            return Ok(None);
-        };
-        let dataset = self.dataset.clone();
-        let metrics = self.metrics.clone();
+        expr: &ScalarIndexExpr,
+        loader: &dyn ScalarIndexLoader,
+        index_metrics: &IndexMetrics,
+    ) -> Result<Arc<RowAddrMask>> {
         let mask = self
             .cached_filter_mask
-            .get_or_try_init(|| async move {
-                let index_metrics = IndexMetrics::new(&metrics, partition)
-                    .with_read_budget(&dataset.session, context);
-                let search_time = metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
+            .get_or_try_init(|| async {
+                let search_time = self
+                    .metrics
+                    .new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
                 let _timer = search_time.timer();
-                let raw = expr.evaluate(dataset.as_ref(), &index_metrics).await?;
-                let result = finalize_to_row_addrs(dataset.as_ref(), raw).await?;
+                let raw = expr.evaluate(loader, index_metrics).await?;
+                let result = finalize_to_row_addrs(self.dataset.as_ref(), raw).await?;
                 if !result.is_exact() {
                     return Err(Error::internal(
                         "OrderedIndexScanExec received a non-exact filter index result",
@@ -465,7 +470,7 @@ impl OrderedIndexScanExec {
                 Ok(Arc::new(result.upper))
             })
             .await?;
-        Ok(Some(mask.clone()))
+        Ok(mask.clone())
     }
 
     async fn checked_ordered_stream(
@@ -516,7 +521,7 @@ impl OrderedIndexScanExec {
     /// batch size. A whole-fragment selection keeps the streaming index path.
     fn small_filter_matches(&self, filter: &RowAddrMask) -> Option<Vec<u64>> {
         let selected = filter.allow_list()?;
-        let max_rows = if self.take_sparse_matches {
+        let max_rows = if self.allow_filter_takes {
             DEFAULT_BTREE_BATCH_SIZE
         } else {
             0
@@ -585,25 +590,33 @@ impl OrderedIndexScanExec {
     async fn ordered_segment_streams(
         &self,
         filter_mask: Option<Arc<RowAddrMask>>,
+        adaptive: Option<Arc<AdaptiveControl>>,
         pages_loaded: Arc<dyn MetricsCollector>,
         metrics: RowMetrics,
     ) -> Result<Vec<SendableRecordBatchStream>> {
         let schema = self.schema();
+        // Under adaptive probing, `LiveRows` tracks its yield budget through
+        // `adaptive` and switches to `remaining_after_fallback` once a mask is
+        // published; normal paths bound each segment directly by `self.fetch`.
+        let initial_remaining = if adaptive.is_some() { None } else { self.fetch };
         try_join_all(self.segments.iter().map(|segment| {
             let (plan, schema) = (self, schema.clone());
             let (pages_loaded, metrics) = (pages_loaded.clone(), metrics.clone());
             let filter_mask = filter_mask.clone();
+            let adaptive = adaptive.clone();
             async move {
                 let batches = plan.checked_ordered_stream(segment, pages_loaded).await?;
                 let rows = LiveRows {
                     schema: schema.clone(),
                     batches,
+                    pending_batch: None,
                     dataset: plan.dataset.clone(),
                     scope: segment.scope.clone(),
                     filter_mask,
+                    adaptive,
                     loaded_fragments: RoaringBitmap::new(),
                     deleted: RowAddrTreeMap::new(),
-                    remaining: plan.fetch,
+                    remaining: initial_remaining,
                     index_name: segment.metadata.name.clone(),
                     metrics,
                 }
@@ -616,40 +629,154 @@ impl OrderedIndexScanExec {
         .await
     }
 
-    async fn live_rows(
-        self,
+    async fn ordered_indexed_stream(
+        &self,
         partition: usize,
         context: Arc<TaskContext>,
+        filter_mask: Option<Arc<RowAddrMask>>,
+        adaptive: Option<Arc<AdaptiveControl>>,
+        merge_batch_size: usize,
     ) -> Result<SendableRecordBatchStream> {
-        let filter_mask = self.resolve_filter_mask(partition, &context).await?;
         let pages_loaded = PagesLoaded(
             self.metrics.new_count("pages_loaded", partition),
             query_read_budget(&self.dataset.session, &context),
         );
         let metrics = RowMetrics::new(&self.metrics, partition);
+        if self.query.is_some() {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
+                .add(1);
+        }
+        let mut streams = self
+            .ordered_segment_streams(
+                filter_mask,
+                adaptive.clone(),
+                Arc::new(pages_loaded),
+                metrics,
+            )
+            .await?;
         let schema = self.schema();
-        let mut streams = if let Some(addrs) = filter_mask
-            .as_deref()
-            .and_then(|mask| self.small_filter_matches(mask))
-        {
+        match streams.len() {
+            0 => Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::empty(),
+            ))),
+            1 => Ok(streams.remove(0)),
+            _ => {
+                let unreported = ExecutionPlanMetricsSet::new();
+                let merge_fetch = if adaptive.is_some() { None } else { self.fetch };
+                Ok(StreamingMergeBuilder::new()
+                    .with_streams(streams)
+                    .with_schema(schema)
+                    .with_expressions(&self.merge_order())
+                    .with_metrics(BaselineMetrics::new(&unreported, partition))
+                    .with_batch_size(merge_batch_size)
+                    .with_fetch(merge_fetch)
+                    .with_reservation(
+                        MemoryConsumer::new("OrderedIndexScanExec").register(context.memory_pool()),
+                    )
+                    .build()?)
+            }
+        }
+    }
+
+    async fn masked_indexed_stream(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+        mask: Arc<RowAddrMask>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema();
+        if let Some(addrs) = self.small_filter_matches(&mask) {
             if addrs.is_empty() || self.fetch == Some(0) {
-                Vec::new()
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    schema,
+                    stream::empty(),
+                )));
+            }
+            self.metrics
+                .new_count("sparse_take_rows", partition)
+                .add(addrs.len());
+            return self.take_and_sort(addrs, context).await;
+        }
+        let batch_size = context.session_config().batch_size();
+        self.ordered_indexed_stream(partition, context, Some(mask), None, batch_size)
+            .await
+    }
+
+    async fn live_rows(
+        self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema();
+        let indexed_streams: Vec<SendableRecordBatchStream> = if let Some(expr) = &self.filter_expr
+        {
+            let index_metrics = IndexMetrics::new(&self.metrics, partition)
+                .with_read_budget(&self.dataset.session, &context);
+            let mut loader = PreloadedIndexLoader::new(self.dataset.as_ref());
+            if let Some(fetch) = self.fetch
+                && let Some(plan) =
+                    AdaptiveFilterPlan::try_plan(&self, expr, fetch, &mut loader, &index_metrics)
+                        .await?
+            {
+                vec![
+                    execute_adaptive_indexed_stream(
+                        &self,
+                        partition,
+                        context.clone(),
+                        expr,
+                        plan,
+                        &loader,
+                        &index_metrics,
+                    )
+                    .await?,
+                ]
             } else {
-                self.metrics
-                    .new_count("sparse_take_rows", partition)
-                    .add(addrs.len());
-                vec![self.take_and_sort(addrs, context.clone()).await?]
+                let mask = self
+                    .resolve_filter_mask(partition, expr, &loader, &index_metrics)
+                    .await?;
+                if let Some(addrs) = self.small_filter_matches(&mask) {
+                    if addrs.is_empty() || self.fetch == Some(0) {
+                        Vec::new()
+                    } else {
+                        self.metrics
+                            .new_count("sparse_take_rows", partition)
+                            .add(addrs.len());
+                        vec![self.take_and_sort(addrs, context.clone()).await?]
+                    }
+                } else {
+                    let pages_loaded = PagesLoaded(
+                        self.metrics.new_count("pages_loaded", partition),
+                        query_read_budget(&self.dataset.session, &context),
+                    );
+                    let metrics = RowMetrics::new(&self.metrics, partition);
+                    // The ordered walk bypasses the scalar index evaluator.
+                    if self.query.is_some() {
+                        self.metrics
+                            .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
+                            .add(1);
+                    }
+                    self.ordered_segment_streams(Some(mask), None, Arc::new(pages_loaded), metrics)
+                        .await?
+                }
             }
         } else {
-            // The ordered walk bypasses the scalar index evaluator.
+            let pages_loaded = PagesLoaded(
+                self.metrics.new_count("pages_loaded", partition),
+                query_read_budget(&self.dataset.session, &context),
+            );
+            let metrics = RowMetrics::new(&self.metrics, partition);
             if self.query.is_some() {
                 self.metrics
                     .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
                     .add(1);
             }
-            self.ordered_segment_streams(filter_mask, Arc::new(pages_loaded), metrics)
+            self.ordered_segment_streams(None, None, Arc::new(pages_loaded), metrics)
                 .await?
         };
+
+        let mut streams = indexed_streams;
         for child in &self.extra_sorted_inputs {
             let num_partitions = child.properties().output_partitioning().partition_count();
             for child_partition in 0..num_partitions {
@@ -753,9 +880,13 @@ impl RowMetrics {
 
 struct LiveRows {
     batches: SendableRecordBatchStream,
+    /// Unconsumed tail of the current B-tree page when adaptive probing yields
+    /// sub-page chunks, so scanning resumes in place without re-reading pages.
+    pending_batch: Option<(RecordBatch, usize)>,
     dataset: Arc<Dataset>,
     scope: RoaringBitmap,
     filter_mask: Option<Arc<RowAddrMask>>,
+    adaptive: Option<Arc<AdaptiveControl>>,
     loaded_fragments: RoaringBitmap,
     deleted: RowAddrTreeMap,
     remaining: Option<usize>,
@@ -765,13 +896,33 @@ struct LiveRows {
 }
 
 impl LiveRows {
+    fn sync_adaptive_mask(&mut self) {
+        if self.filter_mask.is_none()
+            && let Some(adaptive) = &self.adaptive
+            && let Some(mask) = adaptive.mask.get()
+        {
+            self.filter_mask = Some(mask.clone());
+            self.remaining = Some(adaptive.remaining_after_fallback.load(Ordering::Acquire));
+        }
+    }
+
     fn into_stream(self) -> impl Stream<Item = Result<RecordBatch>> + Send {
         stream::try_unfold(self, |mut rows| async move {
             while rows.remaining != Some(0) {
-                let Some(batch) = rows.batches.try_next().await? else {
+                rows.sync_adaptive_mask();
+                if rows.remaining == Some(0) {
                     break;
+                }
+                let (batch, start_offset) = match rows.pending_batch.take() {
+                    Some(pending) => pending,
+                    None => {
+                        let Some(batch) = rows.batches.try_next().await? else {
+                            break;
+                        };
+                        (batch, 0)
+                    }
                 };
-                let live = rows.filter(&batch).await?;
+                let live = rows.filter_from(batch, start_offset).await?;
                 if live.num_rows() > 0 {
                     return Ok(Some((live, rows)));
                 }
@@ -818,9 +969,13 @@ impl LiveRows {
         Ok(())
     }
 
-    async fn filter(&mut self, batch: &RecordBatch) -> Result<RecordBatch> {
+    async fn filter_from(
+        &mut self,
+        batch: RecordBatch,
+        start_offset: usize,
+    ) -> Result<RecordBatch> {
         let addrs = batch.column(1).as_primitive::<UInt64Type>();
-        if addrs.null_count() > 0 {
+        if start_offset == 0 && addrs.null_count() > 0 {
             return Err(Error::index(format!(
                 "index '{}' returned a null row address in the batch that starts at key {}",
                 self.index_name,
@@ -828,13 +983,23 @@ impl LiveRows {
             )));
         }
         let addrs = addrs.values();
+        let yield_limit = if self.filter_mask.is_none()
+            && let Some(adaptive) = &self.adaptive
+        {
+            Some(adaptive.probe_yield_rows.load(Ordering::Relaxed).max(1))
+        } else {
+            self.remaining
+        };
         let mut live = Vec::new();
         let (mut num_deleted, mut num_excluded) = (0, 0);
-        let mut prefix_end = 0;
-        for (row, &addr) in addrs.iter().enumerate() {
-            if self.remaining == Some(live.len()) {
+        let mut next_offset = start_offset;
+        let mut prefix_end = start_offset;
+        for row in start_offset..addrs.len() {
+            if yield_limit == Some(live.len()) {
                 break;
             }
+            next_offset = row + 1;
+            let addr = addrs[row];
             if !self.scope.contains(RowAddress::from(addr).fragment_id())
                 || self
                     .filter_mask
@@ -845,11 +1010,11 @@ impl LiveRows {
                 continue;
             }
             if row >= prefix_end {
-                prefix_end = match self.remaining {
+                prefix_end = match yield_limit {
                     None => addrs.len(),
-                    Some(remaining) => {
+                    Some(limit) => {
                         let checked = live.len() + num_deleted;
-                        let window = if checked == 0 { remaining } else { checked };
+                        let window = if checked == 0 { limit } else { checked };
                         addrs[row..]
                             .iter()
                             .enumerate()
@@ -877,12 +1042,19 @@ impl LiveRows {
             .add(live.len() + num_deleted + num_excluded);
         self.metrics.deleted.add(num_deleted);
         self.metrics.excluded.add(num_excluded);
-        self.remaining = self.remaining.map(|remaining| remaining - live.len());
-        let live = take_record_batch(batch, &UInt32Array::from(live))?;
-        Ok(RecordBatch::try_new(
-            self.schema.clone(),
-            live.columns().to_vec(),
-        )?)
+        if self.filter_mask.is_some() || self.adaptive.is_none() {
+            self.remaining = self.remaining.map(|remaining| remaining - live.len());
+        }
+        let result = if live.is_empty() {
+            RecordBatch::new_empty(self.schema.clone())
+        } else {
+            let live = take_record_batch(&batch, &UInt32Array::from(live))?;
+            RecordBatch::try_new(self.schema.clone(), live.columns().to_vec())?
+        };
+        if next_offset < addrs.len() && self.remaining != Some(0) {
+            self.pending_batch = Some((batch, next_offset));
+        }
+        Ok(result)
     }
 }
 
@@ -2174,9 +2346,11 @@ mod tests {
                 page_schema,
                 stream::iter([Ok(page)]),
             )),
+            pending_batch: None,
             dataset: fixture(false, false, None).await,
             scope: RoaringBitmap::from_iter([0]),
             filter_mask: None,
+            adaptive: None,
             loaded_fragments: RoaringBitmap::from_iter([0]),
             deleted,
             remaining: Some(1),

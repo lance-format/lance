@@ -2747,6 +2747,726 @@ mod tests {
         check(&dataset, "cat = 1", &[Some(300), None], 1, None, None).await;
     }
 
+    fn metric_count(plan: &str, name: &str) -> Option<usize> {
+        let prefix = format!("{name}=");
+        let idx = plan.find(&prefix)?;
+        let rest = &plan[idx + prefix.len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filter_handles_dense_types_compounds_and_unbounded_scans() {
+        // 8192 rows across 8 fragments with zone_size=32 -> 256 B-tree pages per column.
+        // - cat = 7 (~58% = ~148 pages), cat = 8 (~33% = ~85 pages), cat = 9 (1 row), NULL (~7.7%)
+        // - tag = "hot" (~74% = ~190 pages), "cold" (~20%), NULL (~5.8%)
+        let n = 8192_i64;
+        let ts_vals: Vec<Option<i64>> = (0..n).map(Some).collect();
+        let cat_vals: Vec<Option<i64>> = (0..n)
+            .map(|i| {
+                if i == 12 {
+                    Some(9)
+                } else if i % 13 == 0 {
+                    None
+                } else if i % 3 == 1 {
+                    Some(8)
+                } else {
+                    Some(7)
+                }
+            })
+            .collect();
+        let tag_vals: Vec<Option<&str>> = (0..n)
+            .map(|i| {
+                if i % 17 == 0 {
+                    None
+                } else if i % 5 == 0 {
+                    Some("cold")
+                } else {
+                    Some("hot")
+                }
+            })
+            .collect();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, true),
+            Field::new("cat", DataType::Int64, true),
+            Field::new("tag", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts_vals)),
+                Arc::new(Int64Array::from(cat_vals)),
+                Arc::new(StringArray::from(tag_vals)),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                session: Some(Arc::new(crate::session::Session::new(
+                    0,
+                    16 << 20,
+                    Default::default(),
+                ))),
+                max_rows_per_file: 1024,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(32),
+            ..Default::default()
+        });
+        for field in ["ts", "cat", "tag"] {
+            dataset
+                .create_index(&[field], IndexType::BTree, None, &params, false)
+                .await
+                .unwrap();
+        }
+        dataset.delete("ts = 7500 OR ts = 7499").await.unwrap();
+
+        let cases = [
+            // Unbounded on ordering column (no ts range predicate) in both directions.
+            (
+                "cat = 7",
+                true,
+                10_i64,
+                Some(2_i64),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            ("cat = 7", false, 10, Some(2), "prefix_hits=1", Some(256)),
+            // Bounded range and short exhausted range.
+            (
+                "cat = 7 AND ts BETWEEN 20 AND 7500",
+                true,
+                10,
+                Some(2),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            (
+                "cat = 7 AND ts BETWEEN 7480 AND 7486",
+                true,
+                10,
+                Some(2),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            // Non-Int64 Utf8 equality and LIKE prefix.
+            ("tag = 'hot'", true, 10, Some(0), "prefix_hits=1", Some(256)),
+            (
+                "tag LIKE 'ho%'",
+                true,
+                10,
+                Some(0),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            // IsIn, 3VL NOT (with NULLs), AND of two B-trees, OR of B-trees.
+            (
+                "cat IN (7, 8)",
+                true,
+                10,
+                Some(1),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            (
+                "NOT (cat = 8)",
+                true,
+                10,
+                Some(2),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            (
+                "cat = 7 AND tag = 'hot'",
+                true,
+                10,
+                Some(2),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            (
+                "cat = 7 OR cat = 9",
+                true,
+                10,
+                Some(0),
+                "prefix_hits=1",
+                Some(256),
+            ),
+            // Larger fetch beyond 16 still benefits when selectivity is high.
+            ("cat = 7", true, 40, Some(2), "prefix_hits=1", Some(256)),
+            // Sparse equality still uses the sparse take-and-sort fast path.
+            (
+                "cat = 9 AND ts BETWEEN 0 AND 8191",
+                true,
+                10,
+                Some(0),
+                "sparse_take_rows=1",
+                None,
+            ),
+        ];
+
+        for (predicate, reverse, limit, offset, expected_metric, max_prefix_rows) in cases {
+            let order = if reverse {
+                ColumnOrdering::desc_nulls_last("ts".into())
+            } else {
+                ColumnOrdering::asc_nulls_last("ts".into())
+            };
+            let mut scan = dataset.scan();
+            scan.project(&["ts"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![order]))
+                .unwrap()
+                .limit(Some(limit), offset)
+                .unwrap()
+                .batch_size(4);
+            let plan = scan.analyze_plan().await.unwrap();
+            assert!(plan.contains(expected_metric), "{predicate}: {plan}");
+            if let Some(cap) = max_prefix_rows {
+                let probed = metric_count(&plan, "prefix_rows").unwrap_or(usize::MAX);
+                assert!(
+                    probed <= cap,
+                    "{predicate}: expected prefix_rows <= {cap}, got {probed}\n{plan}"
+                );
+            }
+            let actual = scan.try_into_batch().await.unwrap();
+            let baseline = scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, baseline, "{predicate}");
+        }
+
+        // Filter referencing only the ordering column executes with zero TakeBuilder calls.
+        let mut zero_take = dataset.scan();
+        zero_take
+            .project(&["ts"])
+            .unwrap()
+            .filter("ts <= 3000 OR ts >= 6000")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), Some(2))
+            .unwrap();
+        let zero_plan = zero_take.analyze_plan().await.unwrap();
+        assert!(
+            zero_plan.contains("prefix_hits=1")
+                && metric_count(&zero_plan, "prefix_batches").unwrap_or(0) == 0,
+            "order-column-only filter should not issue takes: {zero_plan}"
+        );
+        let zero_actual = zero_take.try_into_batch().await.unwrap();
+        let zero_baseline = zero_take
+            .ordered_index(OrderedIndexMode::Off)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(zero_actual, zero_baseline);
+
+        // Required mode keeps the deterministic mask path.
+        let mut required = dataset.scan();
+        required
+            .project(&["ts"])
+            .unwrap()
+            .filter("cat = 7")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), None)
+            .unwrap()
+            .ordered_index(OrderedIndexMode::Required);
+        let req_plan = required.analyze_plan().await.unwrap();
+        assert!(
+            req_plan.contains("OrderedIndexScan") && !req_plan.contains("prefix_rows"),
+            "{req_plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filter_stateful_continuation_avoids_rescan_on_miss_and_partial_hit() {
+        // Key 7 dominates 0..7500, is absent on 7500..8189 (689-row gap), and
+        // reappears for 3 rows at the very tail (8189..8192).
+        let n = 8192_i64;
+        let batch = arrow_array::record_batch!(
+            ("ts", Int64, (0..n).map(Some).collect::<Vec<_>>()),
+            (
+                "cat",
+                Int64,
+                (0..n)
+                    .map(|i| {
+                        if i >= 8189 {
+                            Some(7)
+                        } else if i >= 7500 {
+                            Some(8)
+                        } else if i % 13 == 0 {
+                            None
+                        } else {
+                            Some(7)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                session: Some(Arc::new(crate::session::Session::new(
+                    0,
+                    16 << 20,
+                    Default::default(),
+                ))),
+                max_rows_per_file: 1024,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(32),
+            ..Default::default()
+        });
+        for field in ["ts", "cat"] {
+            dataset
+                .create_index(&[field], IndexType::BTree, None, &params, false)
+                .await
+                .unwrap();
+        }
+
+        // Case A: pure miss at tail (ts <= 8188 has 689 consecutive non-matches)
+        // bails out after a single probe batch.
+        // Case B: partial hit at tail (3 matches at 8191..=8189 followed by
+        // 689-row gap) also bails out after a single probe batch while retaining
+        // its 3 confirmed matches.
+        for (predicate, max_prefix_rows) in [
+            ("cat = 7 AND ts BETWEEN 20 AND 8188", 256_usize),
+            ("cat = 7 AND ts BETWEEN 20 AND 8191", 256_usize),
+        ] {
+            let mut auto_scan = dataset.scan();
+            auto_scan
+                .project(&["ts"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                .unwrap()
+                .limit(Some(10), Some(2))
+                .unwrap();
+            let auto_plan = auto_scan.analyze_plan().await.unwrap();
+            assert!(
+                auto_plan.contains("prefix_fallbacks=1")
+                    && metric_count(&auto_plan, "prefix_batches") == Some(1),
+                "{predicate}: expected single-batch fallback\n{auto_plan}"
+            );
+            let probed = metric_count(&auto_plan, "prefix_rows").unwrap();
+            assert!(
+                probed <= max_prefix_rows,
+                "{predicate}: expected early bailout <= {max_prefix_rows}, got {probed}\n{auto_plan}"
+            );
+
+            let mut req_scan = dataset.scan();
+            req_scan
+                .project(&["ts"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                .unwrap()
+                .limit(Some(10), Some(2))
+                .unwrap()
+                .ordered_index(OrderedIndexMode::Required);
+            let req_plan = req_scan.analyze_plan().await.unwrap();
+
+            // Stateful continuation resumes from the exact in-page cursor without
+            // re-scanning probed rows or re-loading B-tree pages.
+            assert_eq!(
+                metric_count(&auto_plan, "rows_scanned"),
+                metric_count(&req_plan, "rows_scanned"),
+                "{predicate}: stateful continuation must not re-scan rows\nAUTO:\n{auto_plan}\nREQ:\n{req_plan}"
+            );
+            assert_eq!(
+                metric_count(&auto_plan, "pages_loaded"),
+                metric_count(&req_plan, "pages_loaded"),
+                "{predicate}: stateful continuation must not re-load B-tree pages\nAUTO:\n{auto_plan}\nREQ:\n{req_plan}"
+            );
+
+            let actual = auto_scan.try_into_batch().await.unwrap();
+            let baseline = auto_scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, baseline, "{predicate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filter_declines_low_relative_selectivity_despite_many_pages() {
+        // 8192 rows with zone_size=2 -> 4096 total B-tree pages.
+        // Key 1 covers 65 full pages (>= MIN_UNCACHED_PAGES_LOCAL=64), but its
+        // relative selectivity is only ~1.6%, so expected_rows >> max_probe_rows / 2.
+        let n = 8192_i64;
+        let batch = arrow_array::record_batch!(
+            ("ts", Int64, (0..n).map(Some).collect::<Vec<_>>()),
+            (
+                "cat",
+                Int64,
+                (0..n)
+                    .map(|i| if i < 130 { Some(1) } else { Some(i) })
+                    .collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                session: Some(Arc::new(crate::session::Session::new(
+                    0,
+                    16 << 20,
+                    Default::default(),
+                ))),
+                max_rows_per_file: 2048,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(2),
+            ..Default::default()
+        });
+        for field in ["ts", "cat"] {
+            dataset
+                .create_index(&[field], IndexType::BTree, None, &params, false)
+                .await
+                .unwrap();
+        }
+
+        let mut scan = dataset.scan();
+        scan.project(&["ts"])
+            .unwrap()
+            .filter("cat = 1")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), Some(0))
+            .unwrap();
+        let plan = scan.analyze_plan().await.unwrap();
+        assert!(
+            plan.contains("OrderedIndexScan")
+                && !plan.contains("prefix_rows")
+                && metric_count(&plan, "indices_loaded") == Some(1),
+            "low relative selectivity should skip probing without reopening the filter index: {plan}"
+        );
+        let actual = scan.try_into_batch().await.unwrap();
+        let baseline = scan
+            .ordered_index(OrderedIndexMode::Off)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(actual, baseline);
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filter_multi_segment_ties_fallback_and_unindexed_fragments() {
+        let n = 6144_i64;
+        let batch = arrow_array::record_batch!(
+            ("ts", Int64, (0..n).map(Some).collect::<Vec<_>>()),
+            (
+                "cat",
+                Int64,
+                (0..n)
+                    .map(|i| if i >= 5600 { Some(8) } else { Some(7) })
+                    .collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                session: Some(Arc::new(crate::session::Session::new(
+                    0,
+                    16 << 20,
+                    Default::default(),
+                ))),
+                max_rows_per_file: 1024,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = btree().with_params(&BTreeParameters {
+            zone_size: Some(32),
+            ..Default::default()
+        });
+        for field in ["ts", "cat"] {
+            dataset
+                .create_index(&[field], IndexType::BTree, None, &params, false)
+                .await
+                .unwrap();
+        }
+
+        // Append a second indexed segment with ties longer than the probe batch
+        // plus trailing non-matches so both hit and fallback exercise segments=2.
+        let extra_ts: Vec<Option<i64>> = (0..120)
+            .map(|_| Some(5598))
+            .chain((6144..6400).map(Some))
+            .collect();
+        let extra_cat: Vec<Option<i64>> = (0..120)
+            .map(|_| Some(7))
+            .chain((6144..6400).map(|_| Some(8)))
+            .collect();
+        let extra =
+            arrow_array::record_batch!(("ts", Int64, extra_ts), ("cat", Int64, extra_cat)).unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        // 1. Multi-segment hit across ties > initial probe batch.
+        let mut hit_scan = dataset.scan();
+        hit_scan
+            .project(&["cat", "ts"])
+            .unwrap()
+            .filter("cat = 7 AND ts BETWEEN 20 AND 5599")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), Some(0))
+            .unwrap();
+        let hit_plan = hit_scan.analyze_plan().await.unwrap();
+        assert!(
+            hit_plan.contains("segments=2") && hit_plan.contains("prefix_hits=1"),
+            "{hit_plan}"
+        );
+        assert_eq!(
+            hit_scan.try_into_batch().await.unwrap(),
+            hit_scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap()
+        );
+
+        // 2. Multi-segment fallback with stateful continuation across segments=2.
+        let mut fb_scan = dataset.scan();
+        fb_scan
+            .project(&["cat", "ts"])
+            .unwrap()
+            .filter("cat = 7")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), Some(2))
+            .unwrap();
+        let fb_plan = fb_scan.analyze_plan().await.unwrap();
+        assert!(
+            fb_plan.contains("segments=2")
+                && fb_plan.contains("prefix_fallbacks=1")
+                && metric_count(&fb_plan, "indices_loaded") == Some(2),
+            "{fb_plan}"
+        );
+        assert_eq!(
+            fb_scan.try_into_batch().await.unwrap(),
+            fb_scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap()
+        );
+
+        // 3. Unindexed fragment merged via extra_sorted_inputs alongside adaptive indexed probe.
+        let unindexed = arrow_array::record_batch!(
+            ("ts", Int64, [Some(5599), Some(5598), Some(5600)]),
+            ("cat", Int64, [Some(8), Some(7), Some(7)])
+        )
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(unindexed.clone())], unindexed.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut merged_scan = dataset.scan();
+        merged_scan
+            .project(&["cat", "ts"])
+            .unwrap()
+            .filter("cat = 7 AND ts BETWEEN 20 AND 5600")
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+            .unwrap()
+            .limit(Some(10), Some(0))
+            .unwrap();
+        let merged_plan = merged_scan.analyze_plan().await.unwrap();
+        assert!(merged_plan.contains("prefix_hits=1"), "{merged_plan}");
+        assert_eq!(
+            merged_scan.try_into_batch().await.unwrap(),
+            merged_scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_ordered_filter_remote_cloud_scatter_gate_aborts_before_take() {
+        // 4608 rows across 36 fragments (128 rows/fragment), zone_size=3 -> 1536 pages.
+        // Key 7 spans ~1228 covered pages (>= MIN_UNCACHED_PAGES_REMOTE=1024),
+        // giving max_remote_frag_reads = 1228 / 128 = 9.
+        let n = 4608_usize;
+
+        for (scattered, expect_hit) in [(true, false), (false, true)] {
+            let dir = TempStrDir::default();
+            let uri = format!("file-object-store://{}", dir.as_str());
+            let ts_vals: Vec<Option<i64>> = (0..n)
+                .map(|i| {
+                    if scattered {
+                        // Distribute the highest timestamps evenly across all 36 fragments.
+                        let frag = i / 128;
+                        let offset = i % 128;
+                        Some((offset * 36 + frag) as i64)
+                    } else {
+                        // Time-clustered append order: newest rows live in the last fragment.
+                        Some(i as i64)
+                    }
+                })
+                .collect();
+            let cat_vals: Vec<Option<i64>> = (0..n)
+                .map(|i| if i % 5 == 0 { Some(8) } else { Some(7) })
+                .collect();
+            let batch =
+                arrow_array::record_batch!(("ts", Int64, ts_vals), ("cat", Int64, cat_vals))
+                    .unwrap();
+            let mut dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                &uri,
+                Some(WriteParams {
+                    session: Some(Arc::new(crate::session::Session::new(
+                        0,
+                        16 << 20,
+                        Default::default(),
+                    ))),
+                    max_rows_per_file: 128,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(dataset.table_state.storage.is_cloud());
+            let params = btree().with_params(&BTreeParameters {
+                zone_size: Some(3),
+                ..Default::default()
+            });
+            for field in ["ts", "cat"] {
+                dataset
+                    .create_index(&[field], IndexType::BTree, None, &params, false)
+                    .await
+                    .unwrap();
+            }
+
+            let mut scan = dataset.scan();
+            scan.project(&["ts"])
+                .unwrap()
+                .filter("cat = 7")
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                .unwrap()
+                .limit(Some(10), Some(0))
+                .unwrap();
+            let plan = scan.analyze_plan().await.unwrap();
+            if expect_hit {
+                assert!(
+                    plan.contains("prefix_hits=1")
+                        && metric_count(&plan, "prefix_batches") == Some(1),
+                    "clustered remote store should probe in 1 batch: {plan}"
+                );
+            } else {
+                assert!(
+                    plan.contains("prefix_fallbacks=1")
+                        && metric_count(&plan, "prefix_batches").unwrap_or(0) == 0
+                        && metric_count(&plan, "prefix_rows").unwrap_or(0) == 0
+                        && metric_count(&plan, "indices_loaded") == Some(1),
+                    "scattered remote store should abort before issuing any Take and reuse the preloaded index: {plan}"
+                );
+            }
+            let actual = scan.try_into_batch().await.unwrap();
+            let baseline = scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, baseline, "scattered={scattered}");
+
+            // Verify cloud 2-hit ski-rental warming & warm page-cache reuse:
+            // on a 32 MiB cache where the ~1228 pages fit inside capacity/2,
+            // query 1 probes for immediate O(1) speedup, query 2 warms the
+            // in-memory page cache once, and query 3 reuses warm RAM pages
+            // (`uncached_io_pages == 0`) with zero remote probe Takes.
+            if !scattered {
+                let warm_ds = crate::dataset::builder::DatasetBuilder::from_uri(&uri)
+                    .with_session(Arc::new(crate::session::Session::new(
+                        32 << 20,
+                        16 << 20,
+                        Default::default(),
+                    )))
+                    .load()
+                    .await
+                    .unwrap();
+                let run_auto_plan = || {
+                    let mut s = warm_ds.scan();
+                    s.project(&["ts"])
+                        .unwrap()
+                        .filter("cat = 7")
+                        .unwrap()
+                        .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                        .unwrap()
+                        .limit(Some(10), Some(0))
+                        .unwrap()
+                        .ordered_index(OrderedIndexMode::Auto);
+                    s
+                };
+                let first_plan = run_auto_plan().analyze_plan().await.unwrap();
+                assert!(
+                    first_plan.contains("prefix_hits=1"),
+                    "first cold-filter cloud query should probe: {first_plan}"
+                );
+                let second_plan = run_auto_plan().analyze_plan().await.unwrap();
+                assert!(
+                    second_plan.contains("OrderedIndexScan")
+                        && !second_plan.contains("prefix_rows"),
+                    "second repeated cloud query that fits in cache should warm RAM pages: {second_plan}"
+                );
+                let third_plan = run_auto_plan().analyze_plan().await.unwrap();
+                assert!(
+                    third_plan.contains("OrderedIndexScan") && !third_plan.contains("prefix_rows"),
+                    "warm per-page index cache on cloud storage should skip remote probing: {third_plan}"
+                );
+                assert_eq!(run_auto_plan().try_into_batch().await.unwrap(), baseline);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn test_btree_ordered_scan_cross_column_filters_and_unindexed_fragments() {
         let n = 3_000usize;
