@@ -28,6 +28,13 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* **First merge into a declared table.** If you use a namespace merge to populate
+  a newly declared table, set `whenNotMatchedInsertAll(true)` on the Java
+  `MergeInsertIntoTableRequest` or pass `when_not_matched_insert_all=True` in Python.
+  Both request models send `false` by default. The first merge now honors that
+  value and creates an empty version 1 with the source schema. Previously it
+  inserted every source row.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in
