@@ -110,7 +110,8 @@ fn main() -> Result<(), String> {
             if let Err(err) = build_pq8_gemm_with_probe(
                 "pq8_gemm_amx_bf16",
                 &[
-                    "-march=sapphirerapids",
+                    "-march=x86-64-v4",
+                    "-mavx512bf16",
                     "-mamx-bf16",
                     "-mamx-tile",
                     "-DLANCE_PQ8_TARGET_AMX_BF16",
@@ -127,7 +128,7 @@ fn main() -> Result<(), String> {
             if let Err(err) = build_pq8_gemm_with_probe(
                 "pq8_gemm_amx_fp16",
                 &[
-                    "-march=sapphirerapids",
+                    "-march=x86-64-v4",
                     "-mamx-fp16",
                     "-mamx-tile",
                     "-DLANCE_PQ8_TARGET_AMX_FP16",
@@ -145,10 +146,7 @@ fn main() -> Result<(), String> {
         if let Err(err) = build_pq8_gemm_with_probe(
             "pq8_gemm_avx512",
             &[
-                "-march=sapphirerapids",
-                "-mavx512f",
-                "-mavx512bw",
-                "-mavx512vl",
+                "-march=x86-64-v4",
                 "-mavx512bf16",
                 "-DLANCE_PQ8_TARGET_AVX512",
             ],
@@ -163,15 +161,8 @@ fn main() -> Result<(), String> {
         }
         if let Err(err) = build_pq8_gemm_with_probe(
             "pq8_gemm_avx512_fp16",
-            &[
-                "-march=sapphirerapids",
-                "-mavx512f",
-                "-mavx512bw",
-                "-mavx512vl",
-                "-mavx512fp16",
-                "-DLANCE_PQ8_TARGET_AVX512_FP16",
-            ],
-            b"#include <immintrin.h>\n__m512h t(__m512h a,__m512h b,__m512h c){return _mm512_fmadd_ph(a,b,c);}\n",
+            &["-march=x86-64-v4", "-DLANCE_PQ8_TARGET_AVX512_FP16"],
+            b"#include <immintrin.h>\n__m512 t(__m256i a,__m512 b,__m512 c){return _mm512_fmadd_ps(_mm512_cvtph_ps(a),b,c);}\n",
         ) {
             println!(
                 "cargo:warning=Skipping build of AVX-512 FP16 PQ8 GEMM kernel. Error: {}",

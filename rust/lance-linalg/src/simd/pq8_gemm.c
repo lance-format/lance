@@ -3,12 +3,16 @@
 
 // Batched PQ8 online-decode and AMX-BF16 / AMX-FP16 / AVX-512 BF16 / AVX-512 FP16 GEMM kernels.
 //
-// Compiled up to four times by `build.rs` with isolated target flags so no
-// instruction set leaks across CPU generations:
-//   * LANCE_PQ8_TARGET_AMX_BF16    : `-march=sapphirerapids -mamx-bf16 -mamx-tile`
-//   * LANCE_PQ8_TARGET_AMX_FP16    : `-march=sapphirerapids -mamx-fp16 -mamx-tile`
-//   * LANCE_PQ8_TARGET_AVX512      : `-march=sapphirerapids -mavx512f -mavx512bw -mavx512vl -mavx512bf16`
-//   * LANCE_PQ8_TARGET_AVX512_FP16 : `-march=sapphirerapids -mavx512f -mavx512bw -mavx512vl -mavx512fp16`
+// Compiled up to four times by `build.rs` with isolated target flags matching
+// each candidate's `CpuFeatures` mask in `pq8_gemm.rs`:
+//   * LANCE_PQ8_TARGET_AMX_BF16    : `-march=x86-64-v4 -mavx512bf16 -mamx-bf16 -mamx-tile`
+//   * LANCE_PQ8_TARGET_AMX_FP16    : `-march=x86-64-v4 -mamx-fp16 -mamx-tile`
+//   * LANCE_PQ8_TARGET_AVX512      : `-march=x86-64-v4 -mavx512bf16`
+//   * LANCE_PQ8_TARGET_AVX512_FP16 : `-march=x86-64-v4` (f16 -> f32 widening + FP32 FMA)
+//
+// SAFETY: executing AMX tile instructions requires CPUID support AND Linux
+// XTILEDATA permission. Both are verified by `lance_core::utils::cpu::CpuFeatures::host`
+// before any candidate here can be obtained.
 //
 // All four GEMM backends share the exact same operand layouts:
 //   * A        : [m_pad, k_pad] row-major u16 (bf16 or fp16), stride `a_stride` u16s,
@@ -19,20 +23,16 @@
 //                for r in 0..16, nn in 0..16, p in 0..2.
 //   * C        : [m_pad, n_pad] row-major f32, stride `c_stride` floats.
 
-#define _GNU_SOURCE
-
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
-#ifdef __linux__
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
+// Halfwords per packed 16x32 VNNI B tile: 16 rows * 32 u16 = 512 u16 = 1024 B.
+#define PQ8_B_TILE_U16 512
 
 // ===========================================================================
-// Shared AMX tile configuration helpers (compiled for AMX targets only)
+// Targets 1 & 2: AMX-BF16 (TDPBF16PS) & AMX-FP16 (TDPFP16PS)
 // ===========================================================================
 #if defined(LANCE_PQ8_TARGET_AMX_BF16) || defined(LANCE_PQ8_TARGET_AMX_FP16)
 
@@ -56,9 +56,6 @@ _Static_assert(sizeof(lance_pq8_tilecfg) == 64,
 #define PQ8_TMM_B0 6
 #define PQ8_TMM_B1 7
 
-// Halfwords per packed 16x32 VNNI B tile: 16 rows * 32 u16 = 512 u16 = 1024 B.
-#define PQ8_B_TILE_U16 512
-
 static inline void lance_pq8_tile_load_gemm_cfg(void) {
   lance_pq8_tilecfg cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -74,26 +71,17 @@ static inline void lance_pq8_tile_load_gemm_cfg(void) {
 
 static inline void lance_pq8_tile_release(void) { _tile_release(); }
 
-#endif  // AMX targets
-
-// ===========================================================================
-// Target 1: AMX-BF16 (TDPBF16PS) — SPR / EMR / GNR+
-// ===========================================================================
 #ifdef LANCE_PQ8_TARGET_AMX_BF16
-
-int lance_pq8_amx_request_perm(void) {
-#ifdef __linux__
-  const unsigned long ARCH_REQ_XCOMP_PERM = 0x1023;
-  const unsigned long XFEATURE_XTILEDATA = 18;
-  return (int)syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA);
+#define PQ8_AMX_GEMM_FN lance_pq8_amx_bf16_gemm
+#define PQ8_TILE_DP(c, a, b) _tile_dpbf16ps((c), (a), (b))
 #else
-  return -1;
+#define PQ8_AMX_GEMM_FN lance_pq8_amx_fp16_gemm
+#define PQ8_TILE_DP(c, a, b) _tile_dpfp16ps((c), (a), (b))
 #endif
-}
 
-void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
-                             const uint16_t *B_packed, size_t n, size_t k,
-                             float *C, size_t c_stride) {
+void PQ8_AMX_GEMM_FN(const uint16_t *A, size_t m, size_t a_stride,
+                     const uint16_t *B_packed, size_t n, size_t k, float *C,
+                     size_t c_stride) {
   if (m == 0 || n == 0 || k == 0) {
     return;
   }
@@ -130,10 +118,10 @@ void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
         _tile_loadd(PQ8_TMM_B0, b0, 64);
         _tile_loadd(PQ8_TMM_A1, a1 + koff, a_stride_bytes);
         _tile_loadd(PQ8_TMM_B1, b1, 64);
-        _tile_dpbf16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpbf16ps(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
-        _tile_dpbf16ps(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
-        _tile_dpbf16ps(PQ8_TMM_C11, PQ8_TMM_A1, PQ8_TMM_B1);
+        PQ8_TILE_DP(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
+        PQ8_TILE_DP(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C11, PQ8_TMM_A1, PQ8_TMM_B1);
         b0 += PQ8_B_TILE_U16;
         b1 += PQ8_B_TILE_U16;
       }
@@ -156,8 +144,8 @@ void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
         _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
         _tile_loadd(PQ8_TMM_B0, b0, 64);
         _tile_loadd(PQ8_TMM_B1, b1, 64);
-        _tile_dpbf16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpbf16ps(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
+        PQ8_TILE_DP(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
         b0 += PQ8_B_TILE_U16;
         b1 += PQ8_B_TILE_U16;
       }
@@ -185,8 +173,8 @@ void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
         _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
         _tile_loadd(PQ8_TMM_B0, b0, 64);
         _tile_loadd(PQ8_TMM_A1, a1 + koff, a_stride_bytes);
-        _tile_dpbf16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpbf16ps(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
         b0 += PQ8_B_TILE_U16;
       }
 
@@ -203,7 +191,7 @@ void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
         const size_t koff = kb * 32;
         _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
         _tile_loadd(PQ8_TMM_B0, b0, 64);
-        _tile_dpbf16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
+        PQ8_TILE_DP(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
         b0 += PQ8_B_TILE_U16;
       }
       _tile_stored(PQ8_TMM_C00, c0, c_stride_bytes);
@@ -213,140 +201,15 @@ void lance_pq8_amx_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
   lance_pq8_tile_release();
 }
 
-#endif  // LANCE_PQ8_TARGET_AMX_BF16
+#undef PQ8_TILE_DP
+#undef PQ8_AMX_GEMM_FN
 
-// ===========================================================================
-// Target 2: AMX-FP16 (TDPFP16PS) — GNR+ (zero conversion on native f16 indices)
-// ===========================================================================
-#ifdef LANCE_PQ8_TARGET_AMX_FP16
-
-void lance_pq8_amx_fp16_gemm(const uint16_t *A, size_t m, size_t a_stride,
-                             const uint16_t *B_packed, size_t n, size_t k,
-                             float *C, size_t c_stride) {
-  if (m == 0 || n == 0 || k == 0) {
-    return;
-  }
-  const size_t k_blocks = k / 32;
-  const size_t a_stride_bytes = a_stride * sizeof(uint16_t);
-  const size_t c_stride_bytes = c_stride * sizeof(float);
-
-  lance_pq8_tile_load_gemm_cfg();
-
-  size_t j = 0;
-  for (; j + 32 <= n; j += 32) {
-    const uint16_t *b0_base = B_packed + (j / 16) * k_blocks * PQ8_B_TILE_U16;
-    const uint16_t *b1_base = b0_base + k_blocks * PQ8_B_TILE_U16;
-
-    size_t i = 0;
-    for (; i + 32 <= m; i += 32) {
-      const uint16_t *a0 = A + i * a_stride;
-      const uint16_t *a1 = a0 + 16 * a_stride;
-      float *c0 = C + i * c_stride + j;
-      float *c1 = c0 + 16 * c_stride;
-
-      _tile_zero(PQ8_TMM_C00);
-      _tile_zero(PQ8_TMM_C01);
-      _tile_zero(PQ8_TMM_C10);
-      _tile_zero(PQ8_TMM_C11);
-
-      const uint16_t *b0 = b0_base;
-      const uint16_t *b1 = b1_base;
-      for (size_t kb = 0; kb < k_blocks; kb++) {
-        const size_t koff = kb * 32;
-        _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
-        _tile_loadd(PQ8_TMM_B0, b0, 64);
-        _tile_loadd(PQ8_TMM_A1, a1 + koff, a_stride_bytes);
-        _tile_loadd(PQ8_TMM_B1, b1, 64);
-        _tile_dpfp16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpfp16ps(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
-        _tile_dpfp16ps(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
-        _tile_dpfp16ps(PQ8_TMM_C11, PQ8_TMM_A1, PQ8_TMM_B1);
-        b0 += PQ8_B_TILE_U16;
-        b1 += PQ8_B_TILE_U16;
-      }
-
-      _tile_stored(PQ8_TMM_C00, c0, c_stride_bytes);
-      _tile_stored(PQ8_TMM_C01, c0 + 16, c_stride_bytes);
-      _tile_stored(PQ8_TMM_C10, c1, c_stride_bytes);
-      _tile_stored(PQ8_TMM_C11, c1 + 16, c_stride_bytes);
-    }
-
-    if (i + 16 <= m) {
-      const uint16_t *a0 = A + i * a_stride;
-      float *c0 = C + i * c_stride + j;
-      _tile_zero(PQ8_TMM_C00);
-      _tile_zero(PQ8_TMM_C01);
-      const uint16_t *b0 = b0_base;
-      const uint16_t *b1 = b1_base;
-      for (size_t kb = 0; kb < k_blocks; kb++) {
-        const size_t koff = kb * 32;
-        _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
-        _tile_loadd(PQ8_TMM_B0, b0, 64);
-        _tile_loadd(PQ8_TMM_B1, b1, 64);
-        _tile_dpfp16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpfp16ps(PQ8_TMM_C01, PQ8_TMM_A0, PQ8_TMM_B1);
-        b0 += PQ8_B_TILE_U16;
-        b1 += PQ8_B_TILE_U16;
-      }
-      _tile_stored(PQ8_TMM_C00, c0, c_stride_bytes);
-      _tile_stored(PQ8_TMM_C01, c0 + 16, c_stride_bytes);
-    }
-  }
-
-  if (j + 16 <= n) {
-    const uint16_t *b0_base = B_packed + (j / 16) * k_blocks * PQ8_B_TILE_U16;
-    size_t i = 0;
-    for (; i + 32 <= m; i += 32) {
-      const uint16_t *a0 = A + i * a_stride;
-      const uint16_t *a1 = a0 + 16 * a_stride;
-      float *c0 = C + i * c_stride + j;
-      float *c1 = c0 + 16 * c_stride;
-
-      _tile_zero(PQ8_TMM_C00);
-      _tile_zero(PQ8_TMM_C10);
-
-      const uint16_t *b0 = b0_base;
-      for (size_t kb = 0; kb < k_blocks; kb++) {
-        const size_t koff = kb * 32;
-        _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
-        _tile_loadd(PQ8_TMM_B0, b0, 64);
-        _tile_loadd(PQ8_TMM_A1, a1 + koff, a_stride_bytes);
-        _tile_dpfp16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        _tile_dpfp16ps(PQ8_TMM_C10, PQ8_TMM_A1, PQ8_TMM_B0);
-        b0 += PQ8_B_TILE_U16;
-      }
-
-      _tile_stored(PQ8_TMM_C00, c0, c_stride_bytes);
-      _tile_stored(PQ8_TMM_C10, c1, c_stride_bytes);
-    }
-
-    if (i + 16 <= m) {
-      const uint16_t *a0 = A + i * a_stride;
-      float *c0 = C + i * c_stride + j;
-      _tile_zero(PQ8_TMM_C00);
-      const uint16_t *b0 = b0_base;
-      for (size_t kb = 0; kb < k_blocks; kb++) {
-        const size_t koff = kb * 32;
-        _tile_loadd(PQ8_TMM_A0, a0 + koff, a_stride_bytes);
-        _tile_loadd(PQ8_TMM_B0, b0, 64);
-        _tile_dpfp16ps(PQ8_TMM_C00, PQ8_TMM_A0, PQ8_TMM_B0);
-        b0 += PQ8_B_TILE_U16;
-      }
-      _tile_stored(PQ8_TMM_C00, c0, c_stride_bytes);
-    }
-  }
-
-  lance_pq8_tile_release();
-}
-
-#endif  // LANCE_PQ8_TARGET_AMX_FP16
+#endif  // LANCE_PQ8_TARGET_AMX_BF16 || LANCE_PQ8_TARGET_AMX_FP16
 
 // ===========================================================================
 // Target 3: AVX-512 BF16 GEMM + fast transposed PQ8 decode + f32->bf16 convert
 // ===========================================================================
 #ifdef LANCE_PQ8_TARGET_AVX512
-
-#define PQ8_B_TILE_U16 512
 
 void lance_pq8_f32_to_bf16_avx512(const float *src, uint16_t *dst,
                                   size_t count) {
@@ -416,10 +279,14 @@ void lance_pq8_decode_transposed_u16_avx512(
         size_t i = 0;
         for (; i + 4 <= n_blk; i += 4) {
           uint8_t c0 = cm[i], c1 = cm[i + 1], c2 = cm[i + 2], c3 = cm[i + 3];
-          __m256i v0 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c0 * 16));
-          __m256i v1 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c1 * 16));
-          __m256i v2 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c2 * 16));
-          __m256i v3 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c3 * 16));
+          __m256i v0 =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c0 * 16));
+          __m256i v1 =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c1 * 16));
+          __m256i v2 =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c2 * 16));
+          __m256i v3 =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c3 * 16));
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 0) * a_stride), v0);
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 1) * a_stride), v1);
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 2) * a_stride), v2);
@@ -431,24 +298,30 @@ void lance_pq8_decode_transposed_u16_avx512(
         }
         for (; i < n_blk; i++) {
           uint8_t c = cm[i];
-          __m256i v = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c * 16));
+          __m256i v =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)c * 16));
           _mm256_storeu_si256((__m256i *)(dst_base + i * a_stride), v);
           cand_norm2_out[i] += n2_m[c];
         }
       } else {
         size_t i = 0;
         for (; i + 4 <= n_blk; i += 4) {
-          __m256i v0 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i + 0] * 16));
-          __m256i v1 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i + 1] * 16));
-          __m256i v2 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i + 2] * 16));
-          __m256i v3 = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i + 3] * 16));
+          __m256i v0 = _mm256_loadu_si256(
+              (const __m256i *)(cb_m + (size_t)cm[i + 0] * 16));
+          __m256i v1 = _mm256_loadu_si256(
+              (const __m256i *)(cb_m + (size_t)cm[i + 1] * 16));
+          __m256i v2 = _mm256_loadu_si256(
+              (const __m256i *)(cb_m + (size_t)cm[i + 2] * 16));
+          __m256i v3 = _mm256_loadu_si256(
+              (const __m256i *)(cb_m + (size_t)cm[i + 3] * 16));
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 0) * a_stride), v0);
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 1) * a_stride), v1);
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 2) * a_stride), v2);
           _mm256_storeu_si256((__m256i *)(dst_base + (i + 3) * a_stride), v3);
         }
         for (; i < n_blk; i++) {
-          __m256i v = _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i] * 16));
+          __m256i v =
+              _mm256_loadu_si256((const __m256i *)(cb_m + (size_t)cm[i] * 16));
           _mm256_storeu_si256((__m256i *)(dst_base + i * a_stride), v);
         }
       }
@@ -471,7 +344,8 @@ void lance_pq8_decode_transposed_u16_avx512(
         }
       } else {
         for (size_t i = 0; i < n_blk; i++) {
-          __m128i v = _mm_loadu_si128((const __m128i *)(cb_m + (size_t)cm[i] * 8));
+          __m128i v =
+              _mm_loadu_si128((const __m128i *)(cb_m + (size_t)cm[i] * 8));
           _mm_storeu_si128((__m128i *)(dst_base + i * a_stride), v);
         }
       }
@@ -513,13 +387,15 @@ void lance_pq8_decode_transposed_u16_avx512(
         const float *n2_m = cb_norm2 + m * 256;
         for (size_t i = 0; i < n_blk; i++) {
           uint8_t c = cm[i];
-          __m512i v = _mm512_loadu_si512((const __m512i *)(cb_m + (size_t)c * 32));
+          __m512i v =
+              _mm512_loadu_si512((const __m512i *)(cb_m + (size_t)c * 32));
           _mm512_storeu_si512((__m512i *)(dst_base + i * a_stride), v);
           cand_norm2_out[i] += n2_m[c];
         }
       } else {
         for (size_t i = 0; i < n_blk; i++) {
-          __m512i v = _mm512_loadu_si512((const __m512i *)(cb_m + (size_t)cm[i] * 32));
+          __m512i v =
+              _mm512_loadu_si512((const __m512i *)(cb_m + (size_t)cm[i] * 32));
           _mm512_storeu_si512((__m512i *)(dst_base + i * a_stride), v);
         }
       }
@@ -585,7 +461,8 @@ void lance_pq8_avx512_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
       for (size_t kb = 0; kb < k_blocks; kb++) {
         const size_t koff = kb * 32;
         for (size_t r = 0; r < 16; r++) {
-          __m512bh b = (__m512bh)_mm512_loadu_si512((const __m512i *)(bp + r * 32));
+          __m512bh b =
+              (__m512bh)_mm512_loadu_si512((const __m512i *)(bp + r * 32));
           int32_t p0, p1, p2, p3, p4, p5, p6, p7;
           memcpy(&p0, a0 + koff + r * 2, 4);
           memcpy(&p1, a1 + koff + r * 2, 4);
@@ -624,7 +501,8 @@ void lance_pq8_avx512_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
       for (size_t kb = 0; kb < k_blocks; kb++) {
         const size_t koff = kb * 32;
         for (size_t r = 0; r < 16; r++) {
-          __m512bh b = (__m512bh)_mm512_loadu_si512((const __m512i *)(bp + r * 32));
+          __m512bh b =
+              (__m512bh)_mm512_loadu_si512((const __m512i *)(bp + r * 32));
           int32_t p0;
           memcpy(&p0, a0 + koff + r * 2, 4);
           c0 = _mm512_dpbf16_ps(c0, (__m512bh)_mm512_set1_epi32(p0), b);
@@ -639,27 +517,14 @@ void lance_pq8_avx512_bf16_gemm(const uint16_t *A, size_t m, size_t a_stride,
 #endif  // LANCE_PQ8_TARGET_AVX512
 
 // ===========================================================================
-// Target 4: AVX-512 FP16 GEMM (VFMADD231PH) — SPR / EMR / GNR+
+// Target 4: AVX-512 FP16 GEMM (f16 -> f32 widening + VFMADD231PS)
 // ===========================================================================
 #ifdef LANCE_PQ8_TARGET_AVX512_FP16
 
-#define PQ8_B_TILE_U16 512
-
-// Flush 32 interleaved FP16 partial sums [e0,o0, e1,o1, ..., e15,o15] in `h`
-// into 16 FP32 accumulators `c` without losing precision in FP16 horizontal sum.
-static inline __m512 lance_pq8_flush_fp16_to_f32(__m512 c, __m512h h) {
-  __m512i hi = _mm512_castph_si512(h);
-  __m256i ev = _mm512_cvtepi32_epi16(hi);
-  __m256i od = _mm512_cvtepi32_epi16(_mm512_srli_epi32(hi, 16));
-  c = _mm512_add_ps(c, _mm512_cvtph_ps(ev));
-  c = _mm512_add_ps(c, _mm512_cvtph_ps(od));
-  return c;
-}
-
-// Register-blocked 8x16 AVX-512 FP16 GEMM (VFMADD231PH) sharing the exact
-// panel-major VNNI-B layout with AMX-FP16 (zero shuffles in the inner loop).
-// Accumulates 2 k-blocks (64 dims = 32 FP16 FMAs per lane) in FP16 registers
-// before flushing to FP32 accumulators to limit FP16 accumulation drift.
+// Register-blocked 8x16 AVX-512 FP16 GEMM sharing the exact panel-major VNNI-B
+// layout with AMX-FP16. Widens every f16 operand to f32 via VCVTPH2PS before
+// multiplying and accumulating in FP32 (VFMADD231PS), preventing overflow on
+// large finite f16 inputs and matching AMX-FP16's FP32 accumulation semantics.
 void lance_pq8_avx512_fp16_gemm(const uint16_t *A, size_t m, size_t a_stride,
                                 const uint16_t *B_packed, size_t n, size_t k,
                                 float *C, size_t c_stride) {
@@ -667,7 +532,6 @@ void lance_pq8_avx512_fp16_gemm(const uint16_t *A, size_t m, size_t a_stride,
     return;
   }
   const size_t k_blocks = k / 32;
-  const size_t flush_kb = 2;
 
   for (size_t j = 0; j < n; j += 16) {
     const uint16_t *b_panel = B_packed + (j / 16) * k_blocks * PQ8_B_TILE_U16;
@@ -692,54 +556,56 @@ void lance_pq8_avx512_fp16_gemm(const uint16_t *A, size_t m, size_t a_stride,
       const uint16_t *a6 = A + (i + 6) * a_stride;
       const uint16_t *a7 = A + (i + 7) * a_stride;
 
+      float af[8][32] __attribute__((aligned(64)));
       const uint16_t *bp = b_panel;
-      for (size_t kb_outer = 0; kb_outer < k_blocks; kb_outer += flush_kb) {
-        size_t kb_end = kb_outer + flush_kb;
-        if (kb_end > k_blocks) {
-          kb_end = k_blocks;
-        }
-        __m512h h0 = _mm512_setzero_ph();
-        __m512h h1 = _mm512_setzero_ph();
-        __m512h h2 = _mm512_setzero_ph();
-        __m512h h3 = _mm512_setzero_ph();
-        __m512h h4 = _mm512_setzero_ph();
-        __m512h h5 = _mm512_setzero_ph();
-        __m512h h6 = _mm512_setzero_ph();
-        __m512h h7 = _mm512_setzero_ph();
+      for (size_t kb = 0; kb < k_blocks; kb++) {
+        const size_t koff = kb * 32;
+#define PQ8_WIDEN_ROW32(dst_row, src_ptr)                                      \
+  do {                                                                         \
+    _mm512_store_ps(                                                           \
+        (dst_row) + 0,                                                         \
+        _mm512_cvtph_ps(                                                       \
+            _mm256_loadu_si256((const __m256i *)((src_ptr) + koff))));         \
+    _mm512_store_ps(                                                           \
+        (dst_row) + 16,                                                        \
+        _mm512_cvtph_ps(                                                       \
+            _mm256_loadu_si256((const __m256i *)((src_ptr) + koff + 16))));    \
+  } while (0)
+        PQ8_WIDEN_ROW32(af[0], a0);
+        PQ8_WIDEN_ROW32(af[1], a1);
+        PQ8_WIDEN_ROW32(af[2], a2);
+        PQ8_WIDEN_ROW32(af[3], a3);
+        PQ8_WIDEN_ROW32(af[4], a4);
+        PQ8_WIDEN_ROW32(af[5], a5);
+        PQ8_WIDEN_ROW32(af[6], a6);
+        PQ8_WIDEN_ROW32(af[7], a7);
+#undef PQ8_WIDEN_ROW32
 
-        for (size_t kb = kb_outer; kb < kb_end; kb++) {
-          const size_t koff = kb * 32;
-          for (size_t r = 0; r < 16; r++) {
-            __m512h b = _mm512_loadu_ph((const void *)(bp + r * 32));
-            int32_t p0, p1, p2, p3, p4, p5, p6, p7;
-            memcpy(&p0, a0 + koff + r * 2, 4);
-            memcpy(&p1, a1 + koff + r * 2, 4);
-            memcpy(&p2, a2 + koff + r * 2, 4);
-            memcpy(&p3, a3 + koff + r * 2, 4);
-            memcpy(&p4, a4 + koff + r * 2, 4);
-            memcpy(&p5, a5 + koff + r * 2, 4);
-            memcpy(&p6, a6 + koff + r * 2, 4);
-            memcpy(&p7, a7 + koff + r * 2, 4);
-            h0 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p0)), b, h0);
-            h1 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p1)), b, h1);
-            h2 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p2)), b, h2);
-            h3 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p3)), b, h3);
-            h4 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p4)), b, h4);
-            h5 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p5)), b, h5);
-            h6 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p6)), b, h6);
-            h7 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p7)), b, h7);
-          }
-          bp += PQ8_B_TILE_U16;
-        }
+        for (size_t r = 0; r < 16; r++) {
+          __m512i bi = _mm512_loadu_si512((const __m512i *)(bp + r * 32));
+          __m512 b_ev = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(bi));
+          __m512 b_od =
+              _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_srli_epi32(bi, 16)));
 
-        c0 = lance_pq8_flush_fp16_to_f32(c0, h0);
-        c1 = lance_pq8_flush_fp16_to_f32(c1, h1);
-        c2 = lance_pq8_flush_fp16_to_f32(c2, h2);
-        c3 = lance_pq8_flush_fp16_to_f32(c3, h3);
-        c4 = lance_pq8_flush_fp16_to_f32(c4, h4);
-        c5 = lance_pq8_flush_fp16_to_f32(c5, h5);
-        c6 = lance_pq8_flush_fp16_to_f32(c6, h6);
-        c7 = lance_pq8_flush_fp16_to_f32(c7, h7);
+          c0 = _mm512_fmadd_ps(_mm512_set1_ps(af[0][r * 2]), b_ev, c0);
+          c1 = _mm512_fmadd_ps(_mm512_set1_ps(af[1][r * 2]), b_ev, c1);
+          c2 = _mm512_fmadd_ps(_mm512_set1_ps(af[2][r * 2]), b_ev, c2);
+          c3 = _mm512_fmadd_ps(_mm512_set1_ps(af[3][r * 2]), b_ev, c3);
+          c4 = _mm512_fmadd_ps(_mm512_set1_ps(af[4][r * 2]), b_ev, c4);
+          c5 = _mm512_fmadd_ps(_mm512_set1_ps(af[5][r * 2]), b_ev, c5);
+          c6 = _mm512_fmadd_ps(_mm512_set1_ps(af[6][r * 2]), b_ev, c6);
+          c7 = _mm512_fmadd_ps(_mm512_set1_ps(af[7][r * 2]), b_ev, c7);
+
+          c0 = _mm512_fmadd_ps(_mm512_set1_ps(af[0][r * 2 + 1]), b_od, c0);
+          c1 = _mm512_fmadd_ps(_mm512_set1_ps(af[1][r * 2 + 1]), b_od, c1);
+          c2 = _mm512_fmadd_ps(_mm512_set1_ps(af[2][r * 2 + 1]), b_od, c2);
+          c3 = _mm512_fmadd_ps(_mm512_set1_ps(af[3][r * 2 + 1]), b_od, c3);
+          c4 = _mm512_fmadd_ps(_mm512_set1_ps(af[4][r * 2 + 1]), b_od, c4);
+          c5 = _mm512_fmadd_ps(_mm512_set1_ps(af[5][r * 2 + 1]), b_od, c5);
+          c6 = _mm512_fmadd_ps(_mm512_set1_ps(af[6][r * 2 + 1]), b_od, c6);
+          c7 = _mm512_fmadd_ps(_mm512_set1_ps(af[7][r * 2 + 1]), b_od, c7);
+        }
+        bp += PQ8_B_TILE_U16;
       }
 
       _mm512_storeu_ps(C + (i + 0) * c_stride + j, c0);
@@ -752,27 +618,28 @@ void lance_pq8_avx512_fp16_gemm(const uint16_t *A, size_t m, size_t a_stride,
       _mm512_storeu_ps(C + (i + 7) * c_stride + j, c7);
     }
 
+    float af0[32] __attribute__((aligned(64)));
     for (; i < m; i++) {
       __m512 c0 = _mm512_setzero_ps();
       const uint16_t *a0 = A + i * a_stride;
       const uint16_t *bp = b_panel;
-      for (size_t kb_outer = 0; kb_outer < k_blocks; kb_outer += flush_kb) {
-        size_t kb_end = kb_outer + flush_kb;
-        if (kb_end > k_blocks) {
-          kb_end = k_blocks;
+      for (size_t kb = 0; kb < k_blocks; kb++) {
+        const size_t koff = kb * 32;
+        _mm512_store_ps(
+            af0 + 0,
+            _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(a0 + koff))));
+        _mm512_store_ps(af0 + 16,
+                        _mm512_cvtph_ps(_mm256_loadu_si256(
+                            (const __m256i *)(a0 + koff + 16))));
+        for (size_t r = 0; r < 16; r++) {
+          __m512i bi = _mm512_loadu_si512((const __m512i *)(bp + r * 32));
+          __m512 b_ev = _mm512_cvtph_ps(_mm512_cvtepi32_epi16(bi));
+          __m512 b_od =
+              _mm512_cvtph_ps(_mm512_cvtepi32_epi16(_mm512_srli_epi32(bi, 16)));
+          c0 = _mm512_fmadd_ps(_mm512_set1_ps(af0[r * 2]), b_ev, c0);
+          c0 = _mm512_fmadd_ps(_mm512_set1_ps(af0[r * 2 + 1]), b_od, c0);
         }
-        __m512h h0 = _mm512_setzero_ph();
-        for (size_t kb = kb_outer; kb < kb_end; kb++) {
-          const size_t koff = kb * 32;
-          for (size_t r = 0; r < 16; r++) {
-            __m512h b = _mm512_loadu_ph((const void *)(bp + r * 32));
-            int32_t p0;
-            memcpy(&p0, a0 + koff + r * 2, 4);
-            h0 = _mm512_fmadd_ph(_mm512_castsi512_ph(_mm512_set1_epi32(p0)), b, h0);
-          }
-          bp += PQ8_B_TILE_U16;
-        }
-        c0 = lance_pq8_flush_fp16_to_f32(c0, h0);
+        bp += PQ8_B_TILE_U16;
       }
       _mm512_storeu_ps(C + i * c_stride + j, c0);
     }

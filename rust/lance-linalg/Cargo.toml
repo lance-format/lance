@@ -70,5 +70,9 @@ harness = false
 name = "hamming"
 harness = false
 
+[[bench]]
+name = "pq8_gemm"
+harness = false
+
 [lints]
 workspace = true
