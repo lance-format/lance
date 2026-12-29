@@ -128,10 +128,13 @@ const MIN_IN_LIST_POSTING_RUN: usize = 8;
 const POSTING_READ_BYTES: u64 = 128 * 1024 * 1024;
 const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
 
-/// Estimate serialized bytes for `rows` from sorted non-overlapping page
-/// `(row_range, buffer_bytes)` metadata. Whole skipped pages contribute their
-/// exact byte size; partial pages scale proportionally by overlapped rows.
-fn estimate_row_range_bytes(
+/// Conservative upper bound on serialized bytes for `rows` from sorted
+/// non-overlapping page `(row_range, buffer_bytes)` metadata.
+///
+/// Every page intersecting `rows` contributes its full `buffer_bytes` (counted
+/// once per page), so a single skewed posting inside a shared page can never be
+/// hidden by per-row averaging.
+fn page_range_bytes_upper_bound(
     pages: &[(std::ops::Range<usize>, u64)],
     rows: std::ops::Range<usize>,
 ) -> u64 {
@@ -144,15 +147,7 @@ fn estimate_row_range_bytes(
         if page_rows.start >= rows.end {
             break;
         }
-        let overlap = page_rows.end.min(rows.end) - page_rows.start.max(rows.start);
-        let page_len = page_rows.end - page_rows.start;
-        if overlap >= page_len {
-            total = total.saturating_add(*page_bytes);
-        } else if page_len > 0 {
-            let scaled =
-                ((*page_bytes as u128) * (overlap as u128)).div_ceil(page_len as u128) as u64;
-            total = total.saturating_add(scaled);
-        }
+        total = total.saturating_add(*page_bytes);
     }
     total
 }
@@ -1275,8 +1270,9 @@ impl BitmapIndex {
 
         // Group nearby sorted misses into byte-bounded spans using page metadata.
         // Contiguous runs (`gap == 0`) always coalesce up to the row/byte cap;
-        // bridging non-empty gaps is allowed only when page metadata shows the
-        // skipped bytes stay within tight absolute and proportional bounds.
+        // bridging non-empty gaps uses whole-page upper-bound byte accounting so
+        // skewed postings (whether on separate pages or within a shared page)
+        // cannot trigger cold-read amplification.
         let mut batched_spans: Vec<Vec<usize>> = Vec::new();
         let mut point_misses: Vec<usize> = Vec::new();
         let page_lookup_file = if misses.len() >= MIN_IN_LIST_POSTING_RUN {
@@ -1284,43 +1280,40 @@ impl BitmapIndex {
             let page_row_bytes = opened.binary_page_row_bytes("bitmaps");
             let mut cur = vec![misses[0]];
             let mut cur_matched = page_row_bytes.as_deref().map_or(0, |pages| {
-                estimate_row_range_bytes(pages, misses[0]..misses[0] + 1)
+                page_range_bytes_upper_bound(pages, misses[0]..misses[0] + 1)
             });
             let mut cur_overread = 0u64;
             for &row in &misses[1..] {
                 let prev = *cur.last().unwrap();
                 let start = cur[0];
+                let span_bytes = page_row_bytes.as_deref().map_or(0, |pages| {
+                    page_range_bytes_upper_bound(pages, start..row + 1)
+                });
                 let row_bytes = page_row_bytes
                     .as_deref()
-                    .map_or(0, |pages| estimate_row_range_bytes(pages, row..row + 1));
-                let can_merge = if row - start >= MAX_BATCHED_POSTING_SPAN {
-                    false
+                    .map_or(0, |pages| page_range_bytes_upper_bound(pages, row..row + 1));
+                let (can_merge, gap_bytes) = if row - start >= MAX_BATCHED_POSTING_SPAN
+                    || span_bytes > MAX_BATCHED_SPAN_BYTES
+                {
+                    (false, 0)
                 } else if row == prev + 1 {
-                    cur_matched
-                        .saturating_add(row_bytes)
-                        .saturating_add(cur_overread)
-                        <= MAX_BATCHED_SPAN_BYTES
+                    (true, 0)
                 } else if row - prev <= MAX_POSTING_GAP + 1
                     && let Some(pages) = page_row_bytes.as_deref()
                 {
-                    let gap_bytes = estimate_row_range_bytes(pages, (prev + 1)..row);
+                    let gap_bytes = page_range_bytes_upper_bound(pages, (prev + 1)..row);
                     let new_overread = cur_overread.saturating_add(gap_bytes);
                     let new_matched = cur_matched.saturating_add(row_bytes);
-                    gap_bytes <= MAX_GAP_OVERREAD_BYTES
+                    let ok = gap_bytes <= MAX_GAP_OVERREAD_BYTES
                         && new_overread <= MAX_SPAN_OVERREAD_BYTES
                         && new_overread
-                            <= new_matched.saturating_mul(2).max(MIN_OVERREAD_FLOOR_BYTES)
-                        && new_matched.saturating_add(new_overread) <= MAX_BATCHED_SPAN_BYTES
+                            <= new_matched.saturating_mul(2).max(MIN_OVERREAD_FLOOR_BYTES);
+                    (ok, gap_bytes)
                 } else {
-                    false
+                    (false, 0)
                 };
                 if can_merge {
-                    if row > prev + 1
-                        && let Some(pages) = page_row_bytes.as_deref()
-                    {
-                        cur_overread = cur_overread
-                            .saturating_add(estimate_row_range_bytes(pages, (prev + 1)..row));
-                    }
+                    cur_overread = cur_overread.saturating_add(gap_bytes);
                     cur_matched = cur_matched.saturating_add(row_bytes);
                     cur.push(row);
                 } else {
@@ -9813,13 +9806,18 @@ mod tests {
         assert_eq!(*sub.null_rows(), RowAddrTreeMap::from_iter([1u64]));
     }
 
+    #[rstest]
+    #[case::separate_pages(1)]
+    #[case::shared_page(512)]
     #[tokio::test]
-    async fn test_bitmap_sparse_contains_avoids_skewed_overread() {
-        let keys =
-            Arc::new(StringArray::from_iter_values((0..36).map(|i| {
-                format!("{i:02}-{}", if i % 5 == 0 { "hit" } else { "miss" })
-            })));
-        let postings: Vec<_> = (0..36u64)
+    async fn test_bitmap_sparse_contains_avoids_skewed_overread(#[case] rows_per_page: usize) {
+        let keys = Arc::new(StringArray::from_iter_values((0..512).map(|i| {
+            format!(
+                "{i:03}-{}",
+                if i < 16 && i % 2 == 0 { "hit" } else { "miss" }
+            )
+        })));
+        let postings: Vec<_> = (0..512u64)
             .map(|key| {
                 if key == 1 {
                     RowAddrTreeMap::from_iter((1..=64u64).flat_map(|fragment| {
@@ -9830,14 +9828,14 @@ mod tests {
                 }
             })
             .collect();
-        let (_dir, store) = test_util::full_zip_posting_pages(keys, &postings, 1).await;
+        let (_dir, store) = test_util::full_zip_posting_pages(keys, &postings, rows_per_page).await;
         let index = BitmapIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
             .await
             .unwrap();
         index.lazy_reader.get().await.unwrap();
 
         let before = store.scheduler_stats();
-        for key in (0..36).step_by(5) {
+        for key in (0..16).step_by(2) {
             index
                 .load_bitmap_at(key, Some(&NoOpMetricsCollector), true)
                 .await
@@ -9857,7 +9855,7 @@ mod tests {
         };
         assert_eq!(
             found.true_rows(),
-            RowAddrTreeMap::from_iter((0..36).step_by(5).map(|i| i as u64))
+            RowAddrTreeMap::from_iter((0..16).step_by(2).map(|i| i as u64))
         );
         let after_batch = store.scheduler_stats();
 
@@ -9867,11 +9865,11 @@ mod tests {
         let batch_iops = after_batch.iops - after_points.iops;
         assert!(
             batch_bytes < point_bytes * 10,
-            "selective contains read {batch_bytes} bytes ({batch_iops} iops) vs {point_bytes} bytes ({point_iops} iops) for point reads"
+            "rows_per_page={rows_per_page}: selective contains read {batch_bytes} bytes ({batch_iops} iops) vs {point_bytes} bytes ({point_iops} iops) for point reads"
         );
         assert!(
             batch_iops <= point_iops,
-            "selective contains used {batch_iops} iops vs {point_iops} point iops"
+            "rows_per_page={rows_per_page}: selective contains used {batch_iops} iops vs {point_iops} point iops"
         );
     }
 }
