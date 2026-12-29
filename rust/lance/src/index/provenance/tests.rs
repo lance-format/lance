@@ -4106,7 +4106,7 @@ async fn test_a_lone_rq_shard_merges_into_a_packed_segment(#[case] table: RqTabl
 /// its current version, with no coverage record.
 async fn segment_without_record(uri: &str, column: &str) -> (Dataset, IndexMetadata) {
     let dataset = Dataset::write(id_vector_rows(), uri, None).await.unwrap();
-    let field_id = dataset.schema().field(column).unwrap().id;
+    let field_id = dataset.schema().field(column).unwrap().id.get();
     let segment =
         write_vector_segment_metadata(&dataset, "idx", field_id, Uuid::new_v4(), [0], b"x").await;
     (dataset, segment)
