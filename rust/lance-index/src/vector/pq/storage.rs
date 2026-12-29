@@ -38,7 +38,7 @@ use lance_linalg::distance::{
     l2_distance_batch_into, norm_l2::norm_l2,
 };
 use lance_linalg::simd::dist_table::{
-    filter_4bit_dist_table_transposed, sum_4bit_dist_table_transposed,
+    PreparedPq4Rows, filter_4bit_dist_table_transposed, sum_4bit_dist_table_transposed,
 };
 use lance_select::RowAddrMask;
 use lance_table::utils::LanceIteratorExtension;
@@ -50,8 +50,8 @@ use super::ProductQuantizer;
 use super::distance::{
     bounded_4bit_scores, build_distance_table_dot, build_distance_table_dot_canonical,
     build_distance_table_dot_prepared, build_distance_table_l2, build_distance_table_l2_canonical,
-    build_distance_table_l2_prepared, compute_pq_distance_4bit_row, compute_pq_distance_4bit_rows,
-    compute_pq_distance_8bit_rows, compute_pq_distance_into, quantize_4bit_distance_table,
+    build_distance_table_l2_prepared, compute_pq_distance_4bit_row, compute_pq_distance_8bit_rows,
+    compute_pq_distance_into, quantize_4bit_distance_table,
 };
 use crate::frag_reuse::{FragReuseIndex, FragReuseIndexHandle};
 use crate::scalar::RowIdRemapper;
@@ -1151,6 +1151,12 @@ pub struct PQDistCalculator {
 }
 
 impl PQDistCalculator {
+    fn prepare_pq4_rows(&self) -> PreparedPq4Rows<'_> {
+        let code_len = self.distance_table.len() / 32;
+        let code = self.pq_code.values();
+        PreparedPq4Rows::new(code.len() / code_len, code_len, code, &self.distance_table)
+    }
+
     fn new_l2_prepared(
         targets: &[L2Prepared],
         num_bits: u32,
@@ -1374,10 +1380,13 @@ impl DistCalculator for PQDistCalculator {
             }
             return true;
         }
+        let mut pq4_rows = None;
         for ids in offsets.chunks(256) {
             scratch.resize(ids.len(), 0.0);
             if self.num_bits == 4 {
-                compute_pq_distance_4bit_rows(&self.distance_table, code, ids, scratch);
+                pq4_rows
+                    .get_or_insert_with(|| self.prepare_pq4_rows())
+                    .sum_rows(ids, scratch);
             } else {
                 compute_pq_distance_8bit_rows(
                     &self.distance_table,
@@ -1415,11 +1424,11 @@ impl DistCalculator for PQDistCalculator {
             return;
         }
         // Rows go through in fixed chunks: the kernels stay batched while the
-        // ids and row ids of a chunk fit the scratch and the stack, so a scan
-        // allocates nothing per partition.
+        // ids and row ids of a chunk fit the scratch and the stack.
         const CHUNK: usize = 256;
         let mut chunk_row_ids = [0u64; CHUNK];
         let mut rows = row_ids.filter(|(_, row_id)| accept_row(*row_id)).peekable();
+        let mut pq4_rows = None;
         while rows.peek().is_some() {
             candidates.clear();
             for (id, row_id) in rows.by_ref().take(CHUNK) {
@@ -1428,12 +1437,9 @@ impl DistCalculator for PQDistCalculator {
             }
             dists.resize(candidates.len(), 0.0);
             if self.num_bits == 4 {
-                compute_pq_distance_4bit_rows(
-                    &self.distance_table,
-                    self.pq_code.values(),
-                    candidates,
-                    dists,
-                );
+                pq4_rows
+                    .get_or_insert_with(|| self.prepare_pq4_rows())
+                    .sum_rows(candidates, dists);
             } else {
                 compute_pq_distance_8bit_rows(
                     &self.distance_table,
@@ -1622,17 +1628,13 @@ impl DistCalculator for PQDistCalculator {
         const RESCORE_CHUNK: usize = 16;
         let dot_offset =
             (self.distance_type == DistanceType::Dot).then_some(self.num_sub_vectors as f32 - 1.0);
+        let mut pq4_rows = self.prepare_pq4_rows();
         'rescore: for chunk in candidates.chunks(RESCORE_CHUNK) {
             if quantized_dists[chunk[0] as usize] > cutoff {
                 break;
             }
             dists.resize(chunk.len(), 0.0);
-            compute_pq_distance_4bit_rows(
-                &self.distance_table,
-                self.pq_code.values(),
-                chunk,
-                dists,
-            );
+            pq4_rows.sum_rows(chunk, dists);
             if let Some(dot_offset) = dot_offset {
                 // The same post-op as `distance()`.
                 dists.iter_mut().for_each(|dist| *dist -= dot_offset);

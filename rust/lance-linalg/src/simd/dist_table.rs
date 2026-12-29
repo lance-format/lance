@@ -2898,8 +2898,7 @@ pub fn sum_4bit_dist_table_f32_transposed(
 ///
 /// Sums are bit-identical to [`sum_4bit_dist_table_f32_row`], for the reasons
 /// [`sum_4bit_dist_table_f32_transposed`] gives. The SIMD backends score 16
-/// rows at a time, so a caller rescoring candidates in order loses little by
-/// passing 16 per call.
+/// rows at a time. Use [`PreparedPq4Rows`] to reuse setup across batches.
 ///
 /// ```
 /// use lance_linalg::simd::dist_table::sum_4bit_dist_table_f32_rows;
@@ -2926,8 +2925,67 @@ pub fn sum_4bit_dist_table_f32_rows(
     rows: &[u32],
     dists: &mut [f32],
 ) {
-    let dist_table = column_tables(dist_table, code_len);
-    SUM_F32_ROWS.get().call(codes, dist_table, n, rows, dists);
+    PreparedPq4Rows::new(n, code_len, codes, dist_table).sum_rows(rows, dists);
+}
+
+/// Exact PQ4 scoring for repeated batches against one partition and distance table.
+///
+/// On little-endian AArch64, preparation of the NEON lookup tables is deferred
+/// until the first full SIMD group and reused for subsequent batches.
+///
+/// ```
+/// use lance_linalg::simd::dist_table::PreparedPq4Rows;
+///
+/// let codes = [0x01, 0x20];
+/// let mut table = [0.0; 32];
+/// table[1] = 1.5;
+/// table[18] = 2.5;
+/// let mut scorer = PreparedPq4Rows::new(2, 1, &codes, &table);
+/// let mut dists = [0.0; 2];
+/// scorer.sum_rows(&[1, 0], &mut dists);
+/// assert_eq!(dists, [2.5, 1.5]);
+/// scorer.sum_rows(&[0], &mut dists);
+/// assert_eq!(dists[0], 1.5);
+/// ```
+pub struct PreparedPq4Rows<'a> {
+    n: usize,
+    codes: &'a [u8],
+    dist_table: &'a [f32],
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    planes: Option<Vec<[uint8x16x4_t; 2]>>,
+}
+
+impl<'a> PreparedPq4Rows<'a> {
+    /// Borrows `n` column-major PQ4 codes of `code_len` bytes each and their
+    /// exact `f32` distance table.
+    ///
+    /// # Panics
+    ///
+    /// If `codes` holds fewer than `n * code_len` bytes or `dist_table`
+    /// fewer than `32 * code_len` entries.
+    pub fn new(n: usize, code_len: usize, codes: &'a [u8], dist_table: &'a [f32]) -> Self {
+        let dist_table = column_tables(dist_table, code_len);
+        transposed_code_len(n, codes, dist_table);
+        Self {
+            n,
+            codes,
+            dist_table,
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            planes: None,
+        }
+    }
+
+    /// Writes each selected row's exact score to `dists` in the given order.
+    /// Rows may repeat. See [`sum_4bit_dist_table_f32_rows`] for the numeric contract.
+    ///
+    /// # Panics
+    ///
+    /// If any row is outside the partition or `dists` has fewer slots than `rows`.
+    pub fn sum_rows(&mut self, rows: &[u32], dists: &mut [f32]) {
+        // SAFETY: The dispatch proves ISA support and the candidate validates
+        // row IDs and output length against the partition checked by `new`.
+        unsafe { SUM_F32_ROWS.get().as_fn()(self, rows, dists) };
+    }
 }
 
 /// Exact `f32` sums of all `n` rows: `(codes, dist_table, n, dists)`, with one
@@ -2951,19 +3009,19 @@ lance_core::dispatch! {
     };
 }
 
-/// Exact `f32` sums of selected rows: `(codes, dist_table, n, rows, dists)`.
-type SumF32RowsFn = unsafe fn(&[u8], &[f32], usize, &[u32], &mut [f32]);
+type SumF32RowsFn = unsafe fn(&mut PreparedPq4Rows<'_>, &[u32], &mut [f32]);
 
 lance_core::dispatch! {
     static SUM_F32_ROWS: Dispatch<SumF32RowsFn> = {
-        // A NEON kernel measured no faster than scalar on Graviton3: per 16
-        // rows it gathers the code bytes and deinterleaves every column's
-        // tables, which costs more than its lookups save.
         #[cfg(target_arch = "x86_64")]
         {
             &[SUM_F32_ROWS_AVX512, SUM_F32_ROWS_AVX2, SUM_F32_ROWS_SCALAR]
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            &[SUM_F32_ROWS_NEON, SUM_F32_ROWS_SCALAR]
+        }
+        #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little"))))]
         {
             &[SUM_F32_ROWS_SCALAR]
         }
@@ -3063,18 +3121,10 @@ lance_core::target_kernel! {
     }
 }
 
-/// Checks the bounds of [`SumF32RowsFn`] and returns the code column count and
-/// the `dists` slots of `rows`. Together these keep every gathered code byte,
-/// table load and store in bounds.
+/// With the partition layout checked by `PreparedPq4Rows::new`, these bounds
+/// keep each gathered load and output store within its slice.
 #[inline]
-fn f32_rows_bounds<'a>(
-    codes: &[u8],
-    dist_table: &[f32],
-    n: usize,
-    rows: &[u32],
-    dists: &'a mut [f32],
-) -> (usize, &'a mut [f32]) {
-    let code_len = transposed_code_len(n, codes, dist_table);
+fn f32_rows_dists<'a>(n: usize, rows: &[u32], dists: &'a mut [f32]) -> &'a mut [f32] {
     assert!(
         dists.len() >= rows.len(),
         "dists has {} slots, fewer than the {} rows",
@@ -3086,21 +3136,15 @@ fn f32_rows_bounds<'a>(
         max_row.is_none_or(|&row| (row as usize) < n),
         "row {max_row:?} is out of range for {n} rows"
     );
-    (code_len, &mut dists[..rows.len()])
+    &mut dists[..rows.len()]
 }
 
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(SUM_F32_ROWS_SCALAR: SumF32RowsFn)]
-    fn sum_f32_rows_scalar(
-        codes: &[u8],
-        dist_table: &[f32],
-        n: usize,
-        rows: &[u32],
-        dists: &mut [f32],
-    ) {
-        let (_, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
-        sum_f32_selected_rows_scalar(n, codes, f32_tables(dist_table), rows, dists);
+    fn sum_f32_rows_scalar(scorer: &mut PreparedPq4Rows<'_>, rows: &[u32], dists: &mut [f32]) {
+        let dists = f32_rows_dists(scorer.n, rows, dists);
+        sum_f32_selected_rows_scalar(scorer.n, scorer.codes, f32_tables(scorer.dist_table), rows, dists);
     }
 }
 
@@ -3108,16 +3152,14 @@ lance_core::target_kernel! {
 lance_core::target_kernel! {
     #[target_features("avx512f")]
     #[candidate(SUM_F32_ROWS_AVX512: SumF32RowsFn)]
-    fn sum_f32_rows_avx512(
-        codes: &[u8],
-        dist_table: &[f32],
-        n: usize,
-        rows: &[u32],
-        dists: &mut [f32],
-    ) {
-        let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
-        // SAFETY: The checks above bound every access of the kernel.
-        unsafe { sum_f32_selected_rows_avx512(n, code_len, codes, dist_table, rows, dists) };
+    fn sum_f32_rows_avx512(scorer: &mut PreparedPq4Rows<'_>, rows: &[u32], dists: &mut [f32]) {
+        let dists = f32_rows_dists(scorer.n, rows, dists);
+        // SAFETY: The constructor and the per-call checks bound each access.
+        unsafe {
+            sum_f32_selected_rows_avx512(
+                scorer.n, scorer.dist_table.len() / 32, scorer.codes, scorer.dist_table, rows, dists,
+            );
+        }
     }
 }
 
@@ -3125,16 +3167,37 @@ lance_core::target_kernel! {
 lance_core::target_kernel! {
     #[target_features("avx2")]
     #[candidate(SUM_F32_ROWS_AVX2: SumF32RowsFn)]
-    fn sum_f32_rows_avx2(
-        codes: &[u8],
-        dist_table: &[f32],
-        n: usize,
-        rows: &[u32],
-        dists: &mut [f32],
-    ) {
-        let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
-        // SAFETY: The checks above bound every access of the kernel.
-        unsafe { sum_f32_selected_rows_avx2(n, code_len, codes, dist_table, rows, dists) };
+    fn sum_f32_rows_avx2(scorer: &mut PreparedPq4Rows<'_>, rows: &[u32], dists: &mut [f32]) {
+        let dists = f32_rows_dists(scorer.n, rows, dists);
+        // SAFETY: The constructor and the per-call checks bound each access.
+        unsafe {
+            sum_f32_selected_rows_avx2(
+                scorer.n, scorer.dist_table.len() / 32, scorer.codes, scorer.dist_table, rows, dists,
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+lance_core::target_kernel! {
+    #[target_features("neon")]
+    #[candidate(SUM_F32_ROWS_NEON: SumF32RowsFn)]
+    fn sum_f32_rows_neon(scorer: &mut PreparedPq4Rows<'_>, rows: &[u32], dists: &mut [f32]) {
+        let dists = f32_rows_dists(scorer.n, rows, dists);
+        let tables = f32_tables(scorer.dist_table);
+        // Avoid allocating the planes for small batches or an empty table.
+        if rows.len() < F32_GROUP_ROWS || tables.is_empty() {
+            sum_f32_selected_rows_scalar(scorer.n, scorer.codes, tables, rows, dists);
+            return;
+        }
+        let (groups, row_tail) = rows.as_chunks::<F32_GROUP_ROWS>();
+        let (outputs, dist_tail) = dists.as_chunks_mut::<F32_GROUP_ROWS>();
+        let planes = scorer.planes.get_or_insert_with(|| prepare_f32_neon(tables));
+        for (group, output) in groups.iter().zip(outputs) {
+            // SAFETY: The constructor and per-call checks bound each access.
+            unsafe { sum_f32_selected_group_neon(scorer.n, scorer.codes, planes, group, output) };
+        }
+        sum_f32_selected_rows_scalar(scorer.n, scorer.codes, tables, row_tail, dist_tail);
     }
 }
 
@@ -3203,22 +3266,33 @@ fn sum_f32_selected_rows_scalar(
     }
 }
 
-/// The code bytes of `rows` in the column starting at `column`, row `i` in
-/// byte `i`. Packing them in general-purpose registers avoids the failed
-/// store-to-load forwarding of 16 byte stores read back as one vector.
+/// Packs the code bytes of `rows` into two words, in lane order. Packing in
+/// general-purpose registers avoids forwarding 16 byte stores to a vector load.
 ///
 /// # Safety
 ///
 /// `column.add(row)` must be readable for every row.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 #[inline]
-unsafe fn gather_code_bytes(column: *const u8, rows: &[usize; F32_GROUP_ROWS]) -> __m128i {
+unsafe fn pack_code_bytes(column: *const u8, rows: &[usize; F32_GROUP_ROWS]) -> [u64; 2] {
     let pack = |rows: &[usize]| {
         rows.iter()
             .rev()
             .fold(0u64, |word, &row| (word << 8) | *column.add(row) as u64)
     };
-    _mm_set_epi64x(pack(&rows[8..]) as i64, pack(&rows[..8]) as i64)
+    [pack(&rows[..8]), pack(&rows[8..])]
+}
+
+/// # Safety
+/// `column.add(row)` must be readable for every row.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn gather_code_bytes(column: *const u8, rows: &[usize; F32_GROUP_ROWS]) -> __m128i {
+    let [low, high] = pack_code_bytes(column, rows);
+    _mm_set_epi64x(high as i64, low as i64)
 }
 
 /// `rows` as offsets into a column, padded to a full group with `rows[0]`, a
@@ -3557,6 +3631,47 @@ fn lookup_pair_neon(
     ]
 }
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+fn prepare_f32_neon(tables: &[[f32; 32]]) -> Vec<[uint8x16x4_t; 2]> {
+    tables
+        .iter()
+        .map(|table| {
+            let ptr = table.as_ptr();
+            // SAFETY: Each half of a 32-entry table holds 64 bytes.
+            unsafe { [vld4q_u8(ptr.cast()), vld4q_u8(ptr.add(16).cast())] }
+        })
+        .collect()
+}
+
+/// # Safety
+/// `codes` holds `n` bytes per table in `planes` and each row is below `n`.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn sum_f32_selected_group_neon(
+    n: usize,
+    codes: &[u8],
+    planes: &[[uint8x16x4_t; 2]],
+    rows: &[u32; F32_GROUP_ROWS],
+    dists: &mut [f32; F32_GROUP_ROWS],
+) {
+    let rows = rows.map(|row| row as usize);
+    let mut acc = [vdupq_n_f32(-0.0); 4];
+    for (column, &[low_table, high_table]) in planes.iter().enumerate() {
+        // SAFETY: Every selected row is readable at this column's base address.
+        let [low, high] = unsafe { pack_code_bytes(codes.as_ptr().add(column * n), &rows) };
+        let code = vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(low), vcreate_u64(high)));
+        let pairs = lookup_pair_neon(code, low_table, high_table);
+        for (sum, pair) in acc.iter_mut().zip(pairs) {
+            *sum = vaddq_f32(*sum, pair);
+        }
+    }
+    let [a, b, c, d] = acc;
+    // SAFETY: The output group holds 16 f32s, the full width of this store.
+    unsafe { vst1q_f32_x4(dists.as_mut_ptr(), float32x4x4_t(a, b, c, d)) };
+}
+
 /// Sums all `n` rows in 32-row blocks, then 16-row groups, ending with the 16
 /// rows that end at `n` like the x86 kernels.
 ///
@@ -3581,12 +3696,7 @@ unsafe fn sum_f32_transposed_all_neon(
     debug_assert!(n >= F32_GROUP_ROWS);
     // Deinterleaving once here rather than per block and column: on Graviton3
     // a `vld4q_u8` costs about as much as the lookups of a 16-row group.
-    let planes: Vec<[uint8x16x4_t; 2]> = (0..code_len)
-        .map(|column| {
-            let tables = dist_table.as_ptr().add(column * 32);
-            [vld4q_u8(tables.cast()), vld4q_u8(tables.add(16).cast())]
-        })
-        .collect();
+    let planes = prepare_f32_neon(&f32_tables(dist_table)[..code_len]);
     let mut start = 0;
     while start + BLOCK_GROUPS * F32_GROUP_ROWS <= n {
         sum_f32_transposed_block_neon::<BLOCK_GROUPS>(start, n, codes, &planes, dists);
@@ -3636,6 +3746,9 @@ unsafe fn sum_f32_transposed_block_neon<const GROUPS: usize>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    use lance_core::utils::cpu::CpuFeatures;
+
     use super::*;
 
     #[test]
@@ -4169,9 +4282,46 @@ mod tests {
                 continue;
             };
             let mut row_dists = vec![f32::NAN; rows.len()];
-            kernel.call(&codes, &table, n, &rows, &mut row_dists);
+            let mut scorer = PreparedPq4Rows::new(n, code_len, &codes, &table);
+            // SAFETY: The host supports this candidate and the scorer validates the partition.
+            unsafe { kernel.as_fn()(&mut scorer, &rows, &mut row_dists) };
             assert_eq!(bits(&row_dists), expected_rows, "{}", candidate.name());
         }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_prepared_pq4_rows_uses_neon_and_reuses_planes() {
+        let n = 41;
+        let code_len = 3;
+        let (codes, _, mut table) = transposed_case(n, code_len);
+        table[3] = f32::INFINITY;
+        table[18] = f32::NEG_INFINITY;
+        table[29] = f32::NAN;
+        let mut scorer = PreparedPq4Rows::new(n, code_len, &codes, &table);
+        assert_eq!(SUM_F32_ROWS.selected().features(), CpuFeatures::NEON);
+
+        let rows: Vec<_> = (0..35).map(|row| (row * 17 + 3) % 29).collect();
+        let check = |scorer: &mut PreparedPq4Rows<'_>, rows: &[u32]| {
+            let mut output = vec![17.0; rows.len() + 1];
+            scorer.sum_rows(rows, &mut output);
+            for (&row, &got) in rows.iter().zip(&output) {
+                let expected =
+                    sum_4bit_dist_table_f32_row(n, code_len, &codes, &table, row as usize);
+                if expected.is_nan() {
+                    assert!(got.is_nan(), "row {row}: {got}");
+                } else {
+                    assert_eq!(got.to_bits(), expected.to_bits(), "row {row}");
+                }
+            }
+            assert_eq!(output[rows.len()], 17.0);
+        };
+        check(&mut scorer, &rows[..15]);
+        assert!(scorer.planes.is_none());
+        check(&mut scorer, &rows[..17]);
+        let planes = scorer.planes.as_ref().unwrap().as_ptr();
+        check(&mut scorer, &rows[1..]);
+        assert_eq!(scorer.planes.as_ref().unwrap().as_ptr(), planes);
     }
 
     /// Runs `f`, which must panic, and returns its panic message.
@@ -4346,7 +4496,11 @@ mod tests {
                 continue;
             };
             let mut dists = vec![0.0f32; dists_len];
-            let message = panic_message(|| kernel.call(&codes, &table, n, rows, &mut dists));
+            let message = panic_message(|| {
+                let mut scorer = PreparedPq4Rows::new(n, 1, &codes, &table);
+                // SAFETY: The host supports this candidate, which checks row and output bounds.
+                unsafe { kernel.as_fn()(&mut scorer, rows, &mut dists) };
+            });
             assert!(
                 message.contains(expected),
                 "{}: {message}",
@@ -4397,13 +4551,10 @@ mod tests {
             SUM_TRANSPOSED.candidates()[0].features(),
             FILTER_TRANSPOSED.candidates()[0].features(),
             SUM_F32_TRANSPOSED.candidates()[0].features(),
+            SUM_F32_ROWS.candidates()[0].features(),
         ];
         for features in firsts {
             assert!(!features.is_empty());
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            assert!(!SUM_F32_ROWS.candidates()[0].features().is_empty());
         }
     }
 
