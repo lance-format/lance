@@ -40,7 +40,7 @@ struct PruningIndices {
     pruning: Vec<IndexMetadata>,
     info: ScalarIndexInfo,
     scoped: Option<ScopedPruningIndices>,
-    opened_segments: OpenedScalarIndexCache,
+    opened_segments: Option<OpenedScalarIndexCache>,
 }
 
 pub struct CachedPruningIndices {
@@ -181,10 +181,11 @@ impl Dataset {
             cached.all_columns_loaded || needed_columns.is_subset(&cached.columns)
         });
         if !reuse_cache {
-            let shared_opened = opened_segments
-                .cloned()
-                .or_else(|| cache.as_ref().map(|c| c.indices.opened_segments.clone()))
-                .unwrap_or_default();
+            let shared_opened = opened_segments.cloned().or_else(|| {
+                cache
+                    .as_ref()
+                    .and_then(|c| c.indices.opened_segments.clone())
+            });
             let indices = self
                 .fragment_pruning_index_info(&expr, ignored_names, shared_opened)
                 .await?;
@@ -210,7 +211,7 @@ impl Dataset {
         &self,
         filter: &Expr,
         ignored_names: &HashSet<String>,
-        opened_segments: OpenedScalarIndexCache,
+        opened_segments: Option<OpenedScalarIndexCache>,
     ) -> Result<PruningIndices> {
         let scoped = ScopedPruningIndices::load(self, filter, ignored_names).await?;
         let indices = match &scoped {
@@ -314,11 +315,7 @@ impl Dataset {
             PruningIndexSource::Lazy(lazy) => {
                 lazy.loaded
                     .get_or_try_init(|| {
-                        self.fragment_pruning_index_info(
-                            lazy.filter,
-                            lazy.ignored_names,
-                            OpenedScalarIndexCache::default(),
-                        )
+                        self.fragment_pruning_index_info(lazy.filter, lazy.ignored_names, None)
                     })
                     .await?
             }
@@ -459,10 +456,8 @@ impl Dataset {
                 None => None,
             };
             let cached = opened_segments
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .get(&(search.column.clone(), segment.uuid))
-                .cloned();
+                .as_ref()
+                .and_then(|cache| cache.get(&search.column, &segment.uuid));
             let index = match cached {
                 Some(index) => index,
                 None => {
@@ -475,10 +470,9 @@ impl Dataset {
                         shared,
                     )
                     .await?;
-                    opened_segments
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .insert((search.column.clone(), segment.uuid), opened.clone());
+                    if let Some(cache) = opened_segments {
+                        cache.insert(search.column.clone(), segment.uuid, opened.clone());
+                    }
                     opened
                 }
             };

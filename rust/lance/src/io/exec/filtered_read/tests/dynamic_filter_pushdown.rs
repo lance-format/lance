@@ -3675,3 +3675,172 @@ async fn test_cold_pushdown_reuses_opened_zonemap_across_pruning_and_scalar_inde
         );
     }
 }
+
+/// Regression test for Step 2A R5 memory safety:
+/// 1. Ordinary `Dataset::candidate_fragment_ids` preserves streaming release (does not
+///    retain opened segments across compound leaves in cold mode).
+/// 2. Cold multi-segment pruning with `OpenedScalarIndexCache` strictly enforces its
+///    decoded-byte cap (`peak_retained_bytes <= max_bytes`), skipping oversized entries
+///    and evicting older segments while returning exact candidate fragments.
+/// 3. Child `ScalarIndexExec` lookup is strictly read-only on `OpenedScalarIndexCache`
+///    and never retains unrelated scalar indices (e.g. BTree on another column) during
+///    watched scans.
+#[tokio::test]
+async fn test_cold_multisegment_pruning_bounds_retained_memory_and_excludes_unrelated_indices() {
+    use crate::dataset::scanner::ExprFilter;
+    use crate::index::scalar_logical::OpenedScalarIndexCache;
+    use crate::io::exec::scalar_index::attach_shared_opened_indices;
+    use std::collections::HashSet;
+
+    let tmp_dir = TempStrDir::default();
+    let uri = tmp_dir.as_str();
+    let mut ds = write_multi_fragment_fact(uri, 4, 50, false).await;
+
+    // Build 4 separate per-fragment ZoneMap segments on `k` (1 row per zone so each
+    // segment has non-trivial decoded SoA buffer footprint) and an unrelated BTree
+    // index on `category`.
+    let zm_params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+        .with_params(&serde_json::json!({"rows_per_zone": 1}));
+    let mut segments = Vec::new();
+    for frag_id in 0u32..4u32 {
+        segments.push(
+            ds.create_index_builder(&["k"], IndexType::Scalar, &zm_params)
+                .name("k_zonemap".to_string())
+                .fragments(vec![frag_id])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("k_zonemap", "k", segments)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["category"],
+        IndexType::BTree,
+        Some("category_btree".to_string()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let (dataset, io_probe) = open_with_io_probe(uri, None).await;
+    let expected: RoaringBitmap = [2u32].into_iter().collect();
+
+    // (1) Ordinary `candidate_fragment_ids` preserves streaming release: compound
+    // Between + IsIn re-opens segments per leaf rather than pinning them in memory.
+    let ordinary_gets = {
+        io_probe.lock().unwrap().clear();
+        let candidates = dataset
+            .candidate_fragment_ids(ExprFilter::Sql(
+                "k >= 100 AND k <= 149 AND k IN (100, 105, 110)".to_string(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(candidates, expected);
+        io_probe.lock().unwrap().zonemap_file_gets()
+    };
+
+    let planner = Planner::new(Arc::new(dataset.schema().into()));
+    let compound_expr = planner
+        .parse_filter("k >= 100 AND k <= 149 AND k IN (100, 105, 110)")
+        .unwrap();
+
+    // Measure single-segment decoded footprint and cached GET count using a generous cache.
+    let full_cache = OpenedScalarIndexCache::default();
+    let mut full_pruning_cache = None;
+    io_probe.lock().unwrap().clear();
+    let full_candidates = dataset
+        .candidate_fragment_ids_for_expr_cached(
+            &compound_expr,
+            true,
+            &HashSet::new(),
+            &mut full_pruning_cache,
+            Some(&full_cache),
+        )
+        .await
+        .unwrap();
+    let cached_gets = io_probe.lock().unwrap().zonemap_file_gets();
+    assert_eq!(full_candidates, expected);
+    assert_eq!(full_cache.len(), 4);
+    assert!(
+        ordinary_gets >= cached_gets * 2 && cached_gets > 0,
+        "ordinary candidate_fragment_ids ({ordinary_gets} GETs) must preserve streaming release \
+         relative to execution-cached pruning ({cached_gets} GETs)"
+    );
+    let total_4_seg_bytes = full_cache.retained_bytes();
+    assert!(total_4_seg_bytes > 0);
+    let one_seg_bytes = total_4_seg_bytes / 4;
+    assert!(one_seg_bytes > 1);
+
+    // (2a) Oversized entry skip: budget smaller than a single segment retains 0 bytes.
+    let tiny_cache = OpenedScalarIndexCache::with_max_bytes(one_seg_bytes - 1);
+    let mut tiny_pruning_cache = None;
+    let tiny_candidates = dataset
+        .candidate_fragment_ids_for_expr_cached(
+            &compound_expr,
+            true,
+            &HashSet::new(),
+            &mut tiny_pruning_cache,
+            Some(&tiny_cache),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tiny_candidates, expected);
+    assert_eq!(tiny_cache.peak_retained_bytes(), 0);
+    assert_eq!(tiny_cache.retained_bytes(), 0);
+    assert!(tiny_cache.is_empty());
+    assert_eq!(tiny_cache.len(), 0);
+
+    // (2b) Tight multi-segment byte cap (room for at most 2 of the 4 segments):
+    // peak retained memory never exceeds max_bytes and older segments are evicted.
+    let two_seg_cap = one_seg_bytes * 2 + (one_seg_bytes / 2);
+    let bounded_cache = OpenedScalarIndexCache::with_max_bytes(two_seg_cap);
+    let mut bounded_pruning_cache = None;
+    let bounded_candidates = dataset
+        .candidate_fragment_ids_for_expr_cached(
+            &compound_expr,
+            true,
+            &HashSet::new(),
+            &mut bounded_pruning_cache,
+            Some(&bounded_cache),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bounded_candidates, expected);
+    assert!(
+        bounded_cache.peak_retained_bytes() > 0
+            && bounded_cache.peak_retained_bytes() <= bounded_cache.max_bytes(),
+        "peak retained bytes ({}) must stay strictly within max_bytes ({})",
+        bounded_cache.peak_retained_bytes(),
+        bounded_cache.max_bytes()
+    );
+    assert!(
+        bounded_cache.len() <= 2,
+        "at most 2 segments should fit in two-segment cap, got {}",
+        bounded_cache.len()
+    );
+
+    // (3) Child ScalarIndexExec on unrelated BTree index (`category = 0`) performs
+    // read-only lookup and never retains the BTree index in the shared cache.
+    let index_info = dataset.scalar_index_info().await.unwrap();
+    let cat_expr = planner.parse_filter("category = 0").unwrap();
+    let cat_plan =
+        create_filter_plan(planner.optimize_expr(cat_expr).unwrap(), &index_info, true).unwrap();
+    let cat_scalar_exec: Arc<dyn ExecutionPlan> = Arc::new(ScalarIndexExec::new(
+        dataset.clone(),
+        cat_plan.index_query.unwrap(),
+        IndexExprResultWireFormat::default(),
+    ));
+    let watched_cache = OpenedScalarIndexCache::default();
+    let attached =
+        attach_shared_opened_indices(&cat_scalar_exec, &dataset, &watched_cache).unwrap();
+    let ctx = SessionContext::new();
+    let _batches = collect(attached, ctx.task_ctx()).await.unwrap();
+    assert!(
+        watched_cache.is_empty(),
+        "ScalarIndexExec must never retain unrelated child scalar indices in OpenedScalarIndexCache"
+    );
+    assert_eq!(watched_cache.peak_retained_bytes(), 0);
+}

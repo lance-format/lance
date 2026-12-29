@@ -1345,6 +1345,9 @@ impl FilteredReadExec {
                     .map_err(|e| DataFusionError::External(e.into()))?
                     .clone()
                 };
+                // Release the execution-local cache reference before data I/O starts;
+                // non-watching scans drop all retained segments immediately here.
+                drop(shared_opened_indices);
                 let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
                         reader,
