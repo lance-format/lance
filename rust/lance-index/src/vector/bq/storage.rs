@@ -8136,4 +8136,249 @@ mod tests {
             }
         }
     }
+
+    /// High-dimensional (`dim > 1024`) raw-query multi-bit top-k scans must
+    /// widen FastScan accumulation past `SAFE_U16_CODE_LEN` on both the direct
+    /// range scan (`accumulate_topk_range_with_scratch`, Fast L1570 / Normal
+    /// L1834) and the dense tiled scan (`accumulate_topk_with_scratch`, Fast
+    /// `distance_all_with_scratch` / Normal L2720).
+    #[rstest]
+    fn test_raw_query_topk_range_and_dense_high_dim_no_u16_overflow(
+        #[values(1024, 1536, 3072)] dim: usize,
+        #[values(5, 8)] num_bits: u8,
+        #[values(ApproxMode::Fast, ApproxMode::Normal)] approx_mode: ApproxMode,
+    ) {
+        let n = 2 * BATCH_SIZE + 1;
+        let k = 8usize;
+        let simd_len = n - (n % BATCH_SIZE);
+        let code_len = rabit_binary_code_bytes(dim);
+        let ex_bits = rabit_ex_bits(num_bits).unwrap();
+        let ex_code_len = blocked_ex_code_bytes(dim, ex_bits);
+
+        let query = vec![1.0f32; dim];
+        let sum_q = dim as f32;
+        let dist_table = build_dist_table_direct::<Float32Type>(&query);
+
+        // Craft row bit densities so that:
+        // - Row 64 (the scalar tail) has all bits set and ranks #1.
+        // - Rows 0..10 have high density: safe at dim=1024 (<= 65_280), but
+        //   strictly > u16::MAX at dim=1536/3072 while wrapping mod 65536 into
+        //   small values (< rows 10..64). Any regression back to u16 would drop
+        //   rows 0..7 out of top-k.
+        // - Rows 10..64 stay strictly below u16::MAX across all dims.
+        let mut raw_codes = vec![0u8; n * code_len];
+        for row in 0..n {
+            let ones_bytes = if row == n - 1 {
+                code_len
+            } else if row < 10 {
+                match code_len {
+                    128 => 127 - row,
+                    192 => 150 - row,
+                    384 => 270 - row,
+                    _ => unreachable!("unexpected code_len={code_len}"),
+                }
+            } else {
+                110usize.saturating_sub(row - 10)
+            };
+            let row_slice = &mut raw_codes[row * code_len..(row + 1) * code_len];
+            row_slice[..ones_bytes].fill(0xff);
+        }
+        let codes_fsl =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(raw_codes), code_len as i32)
+                .unwrap();
+        let packed_codes_fsl = pack_codes(&codes_fsl);
+        let packed_codes = packed_codes_fsl
+            .values()
+            .as_primitive::<UInt8Type>()
+            .values();
+
+        // Non-zero negative scale/ex_scale factors (realistic L2/Dot sign) and
+        // deterministic non-zero ex-codes with a valid tight lower bound:
+        // exact_dist == binary_dist + 2.0, lower_bound == binary_dist - 1.0.
+        let scale_factors = vec![-1.0f32; n];
+        let ex_scale = -1.0f32 / (1u32 << ex_bits) as f32;
+        let ex_scale_factors = vec![ex_scale; n];
+        let add_factors = vec![dim as f32; n];
+        let error_factors = vec![1.0f32; n];
+        let mut ex_codes = vec![0u8; n * ex_code_len];
+        let mut ex_add_factors = Vec::with_capacity(n);
+        let ex_scale_inv = 1.0f32 / (1u32 << ex_bits) as f32;
+        for row in 0..n {
+            let ex_val = ((row % 3) + 1) as u8;
+            let ex_values = vec![ex_val; dim];
+            crate::vector::bq::ex_dot::pack_blocked_row(
+                &ex_values,
+                ex_bits,
+                &mut ex_codes[row * ex_code_len..(row + 1) * ex_code_len],
+            );
+            let ex_dot = (ex_val as f32) * (dim as f32);
+            ex_add_factors
+                .push((0.5 + 0.5 * ex_scale_inv) * (dim as f32) + ex_dot * ex_scale_inv + 2.0);
+        }
+
+        let calc = RabitDistCalculator::new(
+            dim,
+            num_bits,
+            RabitQueryEstimator::RawQuery,
+            Cow::Borrowed(&dist_table),
+            Cow::Borrowed(&query),
+            sum_q,
+            packed_codes,
+            Some(&ex_codes),
+            ex_code_len,
+            &add_factors,
+            &scale_factors,
+            Some(&error_factors),
+            Some(&ex_add_factors),
+            Some(&ex_scale_factors),
+            None,
+            0.0,
+            1.0,
+            approx_mode,
+        );
+
+        // Independently quantize the LUT and verify exact u32 vs wrapped u16 sums.
+        let mut quantized_table = Vec::new();
+        let dequant = quantize_dist_table_into(&dist_table, &mut quantized_table);
+        let (range, sum_min) = match dequant {
+            DistTableDequant::Affine { qmin, qmax } => {
+                let num_tables = quantized_table.len() / SEGMENT_NUM_CODES;
+                ((qmax - qmin) / 255.0, num_tables as f32 * qmin)
+            }
+            DistTableDequant::Exact => {
+                panic!("expected affine LUT quantization for dim={dim}")
+            }
+        };
+        let quantized_table_u16: Vec<u16> = quantized_table.iter().map(|&v| v as u16).collect();
+        let mut exact_q_u32 = vec![0u32; simd_len];
+        simd::dist_table::sum_4bit_dist_table_u16_scalar(
+            code_len,
+            &packed_codes[..simd_len * code_len],
+            &quantized_table_u16,
+            &mut exact_q_u32,
+        );
+        if dim > 1024 {
+            assert!(
+                exact_q_u32.iter().any(|&q| q < u16::MAX as u32),
+                "dim={dim}: fixture must include non-overflowing rows"
+            );
+            assert!(
+                exact_q_u32.iter().any(|&q| q > u16::MAX as u32),
+                "dim={dim}: fixture must include rows exceeding u16::MAX"
+            );
+        } else {
+            assert!(
+                exact_q_u32.iter().all(|&q| q <= 65_280),
+                "dim=1024 control must stay within SAFE_U16_CODE_LEN bound"
+            );
+        }
+
+        let score_rows = |wrap_u16: bool| -> Vec<(u64, f32)> {
+            let mut rows = (0..n)
+                .map(|id| {
+                    let binary_ip = if id < simd_len {
+                        let q = if wrap_u16 {
+                            (exact_q_u32[id] as u16) as f32
+                        } else {
+                            exact_q_u32[id] as f32
+                        };
+                        q * range + sum_min
+                    } else {
+                        calc.binary_ip(id, code_len)
+                    };
+                    let dist = match approx_mode {
+                        ApproxMode::Fast => calc.raw_query_binary_distance(id, binary_ip),
+                        ApproxMode::Normal => calc.raw_query_multi_bit_exact_distance(
+                            id,
+                            binary_ip,
+                            ex_bits,
+                            &ex_codes,
+                            &ex_add_factors,
+                            &ex_scale_factors,
+                        ),
+                        ApproxMode::Accurate => unreachable!(),
+                    };
+                    (id as u64, dist)
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            rows.truncate(k);
+            rows.sort_by_key(|&(id, _)| id);
+            rows
+        };
+
+        let expected = score_rows(false);
+        if dim > 1024 {
+            let wrapped_u16_topk = score_rows(true);
+            let expected_ids: Vec<u64> = expected.iter().map(|&(id, _)| id).collect();
+            let wrapped_ids: Vec<u64> = wrapped_u16_topk.iter().map(|&(id, _)| id).collect();
+            assert_ne!(
+                expected_ids, wrapped_ids,
+                "dim={dim} num_bits={num_bits} mode={approx_mode:?}: u16 wrap must perturb top-k"
+            );
+        }
+
+        let row_ids: Vec<u64> = (0..n as u64).collect();
+        let assert_heap_matches = |label: &str, heap: BinaryHeap<OrderedNode<u64>>| {
+            let mut actual = heap
+                .into_iter()
+                .map(|node| (node.id, node.dist.0))
+                .collect::<Vec<_>>();
+            actual.sort_by_key(|&(id, _)| id);
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "{label} len mismatch (dim={dim}, num_bits={num_bits}, mode={approx_mode:?})"
+            );
+            for ((actual_id, actual_dist), &(expected_id, expected_dist)) in
+                actual.into_iter().zip(&expected)
+            {
+                assert_eq!(
+                    actual_id, expected_id,
+                    "{label} id mismatch (dim={dim}, num_bits={num_bits}, mode={approx_mode:?})"
+                );
+                let tol = 1e-4 * expected_dist.abs().max(1.0);
+                assert!(
+                    (actual_dist - expected_dist).abs() <= tol,
+                    "{label} dist mismatch at id={actual_id}: actual={actual_dist}, expected={expected_dist}"
+                );
+            }
+        };
+
+        // 1. Direct range scan (`accumulate_topk_range_with_scratch`: Fast L1570, Normal L1834).
+        let mut range_heap = BinaryHeap::with_capacity(k);
+        let mut range_u8_scratch = Vec::new();
+        calc.accumulate_topk_range_with_scratch(
+            0..n,
+            k,
+            None,
+            None,
+            &row_ids,
+            None,
+            false,
+            None,
+            &mut range_heap,
+            &mut range_u8_scratch,
+        );
+        assert_heap_matches("range", range_heap);
+
+        // 2. Dense scan (`accumulate_topk_with_scratch`: Fast `distance_all_with_scratch`, Normal L2720).
+        let mut dense_heap = BinaryHeap::with_capacity(k);
+        let mut dense_dists = Vec::new();
+        let mut dense_u16 = Vec::new();
+        let mut dense_u8 = Vec::new();
+        let mut dense_u32 = Vec::new();
+        calc.accumulate_topk_with_scratch(
+            k,
+            None,
+            None,
+            |id| row_ids[id],
+            &mut dense_heap,
+            &mut dense_dists,
+            &mut dense_u16,
+            &mut dense_u8,
+            &mut dense_u32,
+        );
+        assert_heap_matches("dense", dense_heap);
+    }
 }
