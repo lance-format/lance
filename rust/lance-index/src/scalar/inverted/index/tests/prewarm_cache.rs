@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use lance_core::cache::{
     CacheBackend, CacheEntry, InternalCacheKey, MokaCacheBackend, QuickCacheBackend,
 };
+use lance_core::utils::address::RowAddress;
 
 /// Keep postings serialized so a reopened reader cannot accidentally reuse
 /// the original in-memory grouping state or posting objects.
@@ -2820,4 +2821,174 @@ async fn test_with_allowed_rows_shared_keeps_live_owner_filters_and_clears_on_sn
     );
     drop(view_snapshot);
     drop(view_rebound);
+}
+
+#[tokio::test]
+async fn test_allowed_rows_and_scoped_prefilter_promote_to_doc_visibility_all() {
+    struct StaticMaskPreFilter(Arc<RowAddrMask>);
+
+    #[async_trait::async_trait]
+    impl PreFilter for StaticMaskPreFilter {
+        async fn wait_for_ready(&self) -> Result<()> {
+            Ok(())
+        }
+        fn is_empty(&self) -> bool {
+            self.0.is_select_all()
+        }
+        fn mask(&self) -> Arc<RowAddrMask> {
+            self.0.clone()
+        }
+        fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+            self.0.selected_indices(row_ids)
+        }
+    }
+
+    let tmpdir = TempObjDir::default();
+    let storage = Arc::new(Storage::local());
+    let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+        storage,
+        (*tmpdir).clone(),
+        Arc::new(cache.clone()),
+    ));
+
+    let addr = |frag: u32, offset: u32| u64::from(RowAddress::new_from_parts(frag, offset));
+    let row_addrs = vec![addr(0, 0), addr(0, 1), addr(0, 2), addr(1, 0), addr(1, 1)];
+    let batch = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("doc", DataType::Utf8, false),
+            arrow_schema::Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec![
+                "alpha beta gamma",
+                "alpha alpha delta",
+                "alpha epsilon",
+                "alpha zeta",
+                "alpha eta theta",
+            ])),
+            Arc::new(UInt64Array::from(row_addrs.clone())),
+        ],
+    )
+    .unwrap();
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        stream::iter(vec![Ok(batch)]),
+    ));
+    let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default());
+    builder.update(stream, store.as_ref(), None).await.unwrap();
+
+    let root = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let tokens = Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text));
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let expected = root
+        .bm25_search(
+            tokens.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(expected.0.len(), 5);
+
+    // 1. Multi-segment SegmentCoverage::allowed_row_mask (Full fragments 0 & 1).
+    let mut full_frags = RowAddrTreeMap::new();
+    full_frags.insert_fragment(0);
+    full_frags.insert_fragment(1);
+    let full_frag_mask = Arc::new(RowAddrMask::from_allowed(full_frags));
+    let view = root.with_allowed_rows_shared(full_frag_mask.clone());
+
+    let got_full = view
+        .bm25_search(
+            tokens.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_full, expected);
+
+    // After the first search, every partition caches live_row_coverage and
+    // resolves the restricted mask synchronously to DocVisibility::All.
+    for part in view.partitions.iter() {
+        let docs = part.docs.modern().unwrap();
+        let effective = view.restrict_mask(Arc::new(RowAddrMask::all_rows()));
+        assert!(
+            matches!(
+                docs.immediate_visibility(effective, false),
+                Some(DocVisibility::All)
+            ),
+            "full-fragment allowed_rows view must promote to DocVisibility::All"
+        );
+    }
+
+    // 2. Scoped worker prefilter (Partial AllowList covering all rows of frags 0 & 1).
+    let scoped_mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        row_addrs.iter().copied(),
+    )));
+    let got_scoped = view
+        .bm25_search(
+            tokens.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(StaticMaskPreFilter(scoped_mask.clone())),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(got_scoped, expected);
+    for part in view.partitions.iter() {
+        let docs = part.docs.modern().unwrap();
+        let effective = view.restrict_mask(scoped_mask.clone());
+        assert!(
+            matches!(
+                docs.immediate_visibility(effective, false),
+                Some(DocVisibility::All)
+            ),
+            "scoped worker prefilter covering all live partition rows must promote to DocVisibility::All"
+        );
+    }
+
+    // 3. Negative control: DataReplacement pruned fragment 1 from allowed_rows;
+    //    stale rows in fragment 1 must remain filtered out.
+    let mut frag0_only = RowAddrTreeMap::new();
+    frag0_only.insert_fragment(0);
+    let pruned_view =
+        root.with_allowed_rows_shared(Arc::new(RowAddrMask::from_allowed(frag0_only)));
+    let (pruned_docs, _) = pruned_view
+        .bm25_search(
+            tokens,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned_docs.len(), 3);
+    assert!(
+        pruned_docs
+            .iter()
+            .all(|&row_addr| RowAddress::from(row_addr).fragment_id() == 0),
+        "pruned fragment 1 must be excluded"
+    );
+    for part in pruned_view.partitions.iter() {
+        let docs = part.docs.modern().unwrap();
+        let effective = pruned_view.restrict_mask(Arc::new(RowAddrMask::all_rows()));
+        assert!(
+            !matches!(
+                docs.immediate_visibility(effective, false),
+                Some(DocVisibility::All)
+            ),
+            "pruned allowed_rows view must not promote to DocVisibility::All"
+        );
+    }
 }
