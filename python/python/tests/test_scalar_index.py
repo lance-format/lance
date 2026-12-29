@@ -1042,6 +1042,8 @@ def test_assigned_bitmap_updated_rows(tmp_path, stable):
         ("NOT array_has(labels, 'a')", [1, 2, 5]),
         ("NOT array_has_any(labels, ['a', 'b'])", [2, 5]),
         ("NOT (array_has(labels, 'a') OR array_has(labels, 'b'))", [2, 5]),
+        ("labels IS NULL", [3]),
+        ("labels IS NOT NULL", [0, 1, 2, 4, 5, 6]),
     ],
 )
 def test_assigned_label_list_predicates(tmp_path, stable, sql, expected):
@@ -1096,8 +1098,6 @@ def test_assigned_label_list_predicates(tmp_path, stable, sql, expected):
         "array_has_all(labels, [])",
         "array_has_any(labels, ['a', NULL])",
         "array_has_all(labels, NULL)",
-        "labels IS NULL",
-        "labels IS NOT NULL",
         "array_has(labels, 'a') AND id > 1",
     ],
 )

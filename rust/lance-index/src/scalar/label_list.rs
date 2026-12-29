@@ -4257,7 +4257,7 @@ mod tests {
             panic!("expected Exact");
         };
         assert_eq!(row_addrs(&found_m2.true_rows()), vec![0, 10]);
-        assert_eq!(row_addrs(&found_m2.null_rows()), vec![11]);
+        assert_eq!(row_addrs(found_m2.null_rows()), vec![11]);
 
         // 3) Direct `ScalarIndex::update` (i.e. `merge_segments` with `Some(new_data)`)
         // over v0 must preserve v0 for `IS NULL` while still recording newly added
@@ -4302,7 +4302,7 @@ mod tests {
             panic!("expected Exact");
         };
         assert_eq!(row_addrs(&found_upd.true_rows()), vec![0, 20]);
-        assert_eq!(row_addrs(&found_upd.null_rows()), vec![21]);
+        assert_eq!(row_addrs(found_upd.null_rows()), vec![21]);
 
         // Remapping that updated v0 segment must stay at v0 while preserving the
         // remapped known NULL row for negated label queries.
@@ -4350,7 +4350,7 @@ mod tests {
             panic!("expected Exact");
         };
         assert_eq!(row_addrs(&found_remap.true_rows()), vec![100, 120]);
-        assert_eq!(row_addrs(&found_remap.null_rows()), vec![121]);
+        assert_eq!(row_addrs(found_remap.null_rows()), vec![121]);
 
         // 4) A row-address-domain (v2) segment missing null metadata must be rejected
         // rather than downgraded to v0 (which would flip its row domain).

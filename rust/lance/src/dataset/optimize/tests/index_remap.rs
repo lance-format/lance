@@ -2162,7 +2162,7 @@ async fn test_synthetic_buffer_v0_label_list_rejects_is_null_direct_and_scan() {
     )
     .await
     .unwrap();
-    let reopened = Dataset::open(&*dir).await.unwrap();
+    let reopened = Dataset::open(&dir).await.unwrap();
     let seg = &reopened.load_indices_by_name("labels_idx").await.unwrap()[0];
     assert_eq!(seg.index_version, 0);
 

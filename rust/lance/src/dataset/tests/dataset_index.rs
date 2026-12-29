@@ -5471,7 +5471,7 @@ async fn test_label_list_non_nullable_v0_merge_supports_is_null() {
     )
     .await
     .unwrap();
-    dataset = Dataset::open(&*test_uri).await.unwrap();
+    dataset = Dataset::open(&test_uri).await.unwrap();
 
     let b1 = make_non_null_batch(4);
     dataset
@@ -5600,7 +5600,7 @@ async fn test_label_list_non_nullable_v0_merge_existing_segments_upgrades_to_v1(
     )
     .await
     .unwrap();
-    let mut dataset = Dataset::open(&*test_uri).await.unwrap();
+    let mut dataset = Dataset::open(&test_uri).await.unwrap();
     let segments = dataset.load_indices_by_name("tags_idx").await.unwrap();
     let merged = dataset
         .merge_existing_index_segments(segments)

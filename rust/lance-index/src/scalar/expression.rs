@@ -8668,7 +8668,7 @@ mod tests {
     #[case::large_list(DataType::LargeList(Arc::new(Field::new("item", DataType::Utf8, true))))]
     fn test_label_list_is_null_and_is_not_null_planning(#[case] label_type: DataType) {
         let index_info = label_list_index_info(&label_type);
-        let schema = Schema::new(vec![Field::new("labels", label_type.clone(), true)]);
+        let schema = Schema::new(vec![Field::new("labels", label_type, true)]);
 
         let is_null = IndexedExpression::index_query(
             "labels".to_string(),
@@ -8774,7 +8774,7 @@ mod tests {
         ));
 
         let not_has_any_and_not_null = plan_label_list_filter(
-            label_type.clone(),
+            label_type,
             "NOT array_has_any(labels, ['a']) AND labels IS NOT NULL",
         )
         .index_query
