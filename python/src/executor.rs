@@ -330,7 +330,10 @@ impl BackgroundExecutor {
         }
     }
 
-    async fn result_or_interrupt<F>(future: F, cancel: CancelScope) -> PyResult<F::Output>
+    pub(crate) async fn result_or_interrupt<F>(
+        future: F,
+        cancel: CancelScope,
+    ) -> PyResult<F::Output>
     where
         F: Future + Send,
         F::Output: Send,

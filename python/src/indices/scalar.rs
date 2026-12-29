@@ -4,16 +4,18 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::iter::Peekable;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use arrow::pyarrow::PyArrowType;
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow_array::{cast::AsArray, types::UInt64Type};
 use arrow_data::ArrayData;
 use arrow_schema::{DataType, Schema};
 use datafusion::common::{DFSchema, tree_node::TreeNode};
 use datafusion::logical_expr::{Expr, ExprSchemable, Volatility};
 use lance::Dataset;
 use lance::dataset::{SnapshotIdentity, retrieval::evaluate_assigned_scalar_filter};
+use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
 use lance_datafusion::planner::Planner;
 use lance_select::result::IndexExprResultWireFormat;
 use lance_select::{IndexExprResult, MaskDomain, RowAddrMask, RowAddrSelection};
@@ -21,6 +23,7 @@ use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyInt, PySequence, PyString};
 use roaring::{RoaringBitmap, bitmap::IntoIter};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::bitmap::{PyBitmap, value_from_py};
@@ -129,6 +132,59 @@ pub(crate) struct PyScalarIndexEvaluation {
 }
 
 impl PyScalarIndexEvaluation {
+    fn address_iterator(
+        &self,
+        py: Python<'_>,
+        batch_size: usize,
+        unchecked_fragments: RoaringBitmap,
+    ) -> PyResult<PyScalarAddressIterator> {
+        let fragments = py
+            .detach(|| {
+                let ids: Box<dyn Iterator<Item = u32> + '_> = match self.bounds.upper.allow_list() {
+                    Some(allow) => Box::new(
+                        allow
+                            .iter()
+                            .map(|(id, _)| *id)
+                            .filter(|id| self.scope.contains(*id)),
+                    ),
+                    None => Box::new(self.scope.iter()),
+                };
+                ids.map(|id| {
+                    let fragment = self.dataset.get_fragment(id as usize).ok_or_else(|| {
+                        lance::Error::invalid_input(format!(
+                            "fragment {id} is not in the pinned snapshot"
+                        ))
+                    })?;
+                    let rows = fragment
+                        .metadata()
+                        .physical_rows
+                        .map(|n| n as u64)
+                        .ok_or_else(|| {
+                            lance::Error::invalid_input(format!(
+                                "fragment {id} has no physical row bound"
+                            ))
+                        })?;
+                    if rows > RowAddress::FRAGMENT_SIZE {
+                        return Err(lance::Error::invalid_input(format!(
+                            "fragment {id} exceeds the row-address offset domain"
+                        )));
+                    }
+                    Ok((id, rows))
+                })
+                .collect::<lance::Result<Vec<_>>>()
+            })
+            .infer_error()?;
+        Ok(PyScalarAddressIterator {
+            dataset: self.dataset.clone(),
+            unchecked_fragments,
+            cursor: Mutex::new(AddressCursor::new(
+                self.bounds.clone(),
+                fragments,
+                batch_size,
+            )),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate(
         py: Python<'_>,
@@ -305,52 +361,56 @@ impl PyScalarIndexEvaluation {
                 "row addresses require exact physical bounds and complete evaluation coverage",
             ));
         }
-        let fragments = py
-            .detach(|| {
-                // Public metadata lookup only for mask-relevant fragments; no
-                // data/index reads and no traversal of unrelated physical rows.
-                let ids: Box<dyn Iterator<Item = u32> + '_> = match self.bounds.lower.allow_list() {
-                    Some(allow) => Box::new(
-                        allow
-                            .iter()
-                            .map(|(id, _)| *id)
-                            .filter(|id| self.scope.contains(*id)),
-                    ),
-                    None => Box::new(self.scope.iter()),
-                };
-                ids.map(|id| {
-                    let fragment = self.dataset.get_fragment(id as usize).ok_or_else(|| {
-                        lance::Error::invalid_input(format!(
-                            "fragment {id} is not in the pinned snapshot"
-                        ))
-                    })?;
-                    let rows = fragment
-                        .metadata()
-                        .physical_rows
-                        .map(|n| n as u64)
-                        .ok_or_else(|| {
-                            lance::Error::invalid_input(format!(
-                                "fragment {id} has no physical row bound"
-                            ))
-                        })?;
-                    if rows > 1u64 << 32 {
-                        return Err(lance::Error::invalid_input(format!(
-                            "fragment {id} exceeds the row-address offset domain"
-                        )));
-                    }
-                    Ok((id, rows))
-                })
-                .collect::<lance::Result<Vec<_>>>()
-            })
-            .infer_error()?;
-        Ok(PyScalarAddressIterator {
-            _dataset: self.dataset.clone(),
-            cursor: Mutex::new(AddressCursor::new(
-                self.bounds.clone(),
-                fragments,
-                batch_size.0,
-            )),
-        })
+        self.address_iterator(py, batch_size.0, RoaringBitmap::new())
+    }
+
+    /// Iterate over live upper-bound candidates in the requested fragment scope.
+    ///
+    /// Parameters
+    /// ----------
+    /// batch_size : int, default 65536
+    ///     Maximum number of addresses per owning, non-null uint64 Arrow array.
+    ///
+    /// Returns
+    /// -------
+    /// iterator of pyarrow.Array
+    ///     Physical row addresses in ascending order, including on stable-ID datasets.
+    ///
+    /// Notes
+    /// -----
+    /// Candidates are not necessarily matches. Materialize with ``take_row_addrs``
+    /// on the same immutable snapshot and evaluate the full original predicate.
+    /// The upper bound includes unknown portions of ``scope_fragments`` even when
+    /// ``evaluated_fragments`` is empty. Iteration does not change either coverage,
+    /// ``bounds_are_exact`` or ``requires_residual`` and is not task completion.
+    ///
+    /// Full-fragment markers are expanded lazily within pinned physical row bounds.
+    /// Unevaluated fragments load deletion vectors as iteration reaches them;
+    /// no index payloads or data columns are read. Batches can be smaller than
+    /// ``batch_size`` after deletion filtering. Each call creates an independent
+    /// iterator retaining the snapshot. If a visibility read fails or is
+    /// interrupted, create a new iterator instead of resuming the failed one.
+    ///
+    /// Examples
+    /// --------
+    /// See ``LanceDataset.evaluate_assigned_scalar_filter`` for a complete example
+    /// of materializing candidates and evaluating a residual predicate.
+    #[pyo3(signature = (*, batch_size = BatchSize(65536)), text_signature = "($self, *, batch_size=65536)")]
+    fn iter_candidate_row_addresses(
+        &self,
+        py: Python<'_>,
+        batch_size: BatchSize,
+    ) -> PyResult<PyScalarAddressIterator> {
+        if self.bounds.domain != MaskDomain::RowAddress {
+            return Err(PyValueError::new_err(
+                "candidate row addresses require physical bounds",
+            ));
+        }
+        self.address_iterator(
+            py,
+            batch_size.0,
+            self.scope.as_ref() - self.evaluated.as_ref(),
+        )
     }
 }
 
@@ -402,6 +462,8 @@ struct AddressCursor {
     fragments: std::vec::IntoIter<(u32, u64)>,
     current: Option<(u32, u64, Offsets)>,
     batch_size: usize,
+    visibility: Option<(u32, Option<Arc<DeletionVector>>)>,
+    failed: bool,
 }
 
 impl AddressCursor {
@@ -411,6 +473,8 @@ impl AddressCursor {
             fragments: fragments.into_iter(),
             current: None,
             batch_size,
+            visibility: None,
+            failed: false,
         }
     }
 
@@ -421,7 +485,7 @@ impl AddressCursor {
                 if let Some(offset) = offsets.next()
                     && offset < *rows
                 {
-                    values.push((u64::from(*id) << 32) | offset);
+                    values.push(u64::from(RowAddress::new_from_parts(*id, offset as u32)));
                     continue;
                 }
                 // Offsets are ascending. Do not drain a dense Partial map
@@ -431,7 +495,7 @@ impl AddressCursor {
             let Some((id, rows)) = self.fragments.next() else {
                 break;
             };
-            let offsets = match &self.bounds.lower {
+            let offsets = match &self.bounds.upper {
                 RowAddrMask::AllowList(allow) => match allow.get(&id) {
                     Some(RowAddrSelection::Partial(bitmap)) => {
                         Offsets::Sparse(bitmap.clone().into_iter())
@@ -461,11 +525,56 @@ impl AddressCursor {
         }
         (!values.is_empty()).then(|| Arc::new(UInt64Array::from(values)) as ArrayRef)
     }
+
+    async fn next_live_batch(
+        &mut self,
+        dataset: &Dataset,
+        unchecked_fragments: &RoaringBitmap,
+    ) -> lance::Result<Option<ArrayRef>> {
+        while let Some(array) = self.next_batch() {
+            let mut live = Vec::new();
+            for &address in array.as_primitive::<UInt64Type>().values() {
+                let row = RowAddress::from(address);
+                let id = row.fragment_id();
+                if unchecked_fragments.contains(id) {
+                    if self
+                        .visibility
+                        .as_ref()
+                        .is_none_or(|(cached, _)| *cached != id)
+                    {
+                        let fragment = dataset.get_fragment(id as usize).ok_or_else(|| {
+                            lance::Error::invalid_input(format!(
+                                "fragment {id} is not in the pinned snapshot"
+                            ))
+                        })?;
+                        self.visibility = Some((id, fragment.get_deletion_vector().await?));
+                    }
+                    if self
+                        .visibility
+                        .as_ref()
+                        .and_then(|(_, deletions)| deletions.as_ref())
+                        .is_some_and(|deletions| deletions.contains(row.row_offset()))
+                    {
+                        continue;
+                    }
+                }
+                live.push(address);
+            }
+            if !live.is_empty() {
+                return Ok(Some(Arc::new(UInt64Array::from(live))));
+            }
+            // Yield between fully rejected raw batches so cooperative
+            // cancellation/interrupt checks can run during long deleted prefixes.
+            tokio::task::yield_now().await;
+        }
+        Ok(None)
+    }
 }
 
 #[pyclass(frozen, module = "lance.indices")]
 pub(crate) struct PyScalarAddressIterator {
-    _dataset: Arc<Dataset>,
+    dataset: Arc<Dataset>,
+    unchecked_fragments: RoaringBitmap,
     cursor: Mutex<AddressCursor>,
 }
 
@@ -475,14 +584,30 @@ impl PyScalarAddressIterator {
         slf
     }
     fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyArrowType<ArrayData>>> {
-        py.detach(|| {
-            let mut cursor = self.cursor.try_lock().map_err(|_| {
-                PyRuntimeError::new_err("scalar address iterator is already in use or poisoned")
-            })?;
-            Ok(cursor
-                .next_batch()
-                .map(|array| PyArrowType(array.to_data())))
-        })
+        let mut cursor = self
+            .cursor
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("scalar address iterator is already in use"))?;
+        if cursor.failed {
+            return Err(PyRuntimeError::new_err(
+                "scalar address iterator failed; create a new iterator",
+            ));
+        }
+        let batch = if self.unchecked_fragments.is_empty() {
+            py.detach(|| cursor.next_batch())
+        } else {
+            // A failed/interrupted read must not silently skip an advanced batch.
+            cursor.failed = true;
+            let batch = rt()
+                .block_on(
+                    Some(py),
+                    cursor.next_live_batch(&self.dataset, &self.unchecked_fragments),
+                )?
+                .infer_error()?;
+            cursor.failed = false;
+            batch
+        };
+        Ok(batch.map(|array| PyArrowType(array.to_data())))
     }
     fn __reduce__(&self) -> PyResult<()> {
         Err(PyTypeError::new_err(
@@ -494,8 +619,6 @@ impl PyScalarAddressIterator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::UInt64Type;
     use arrow_schema::Field;
     use datafusion::logical_expr::expr::Lambda;
     use lance_select::RowAddrTreeMap;
@@ -563,8 +686,8 @@ mod tests {
             )),
             _ => assert!(mask.allow_list().is_some()),
         }
-        let bounds = Arc::new(IndexExprResult::exact(mask));
         let fragments = vec![(0, 4), (2, 2)];
+        let bounds = Arc::new(IndexExprResult::exact(mask));
         let mut first = AddressCursor::new(bounds.clone(), fragments.clone(), size);
         let mut second = AddressCursor::new(bounds, fragments, size);
         let mut actual = Vec::new();
@@ -675,6 +798,268 @@ mod tests {
             &[expected]
         );
         assert!(high.next_batch().is_none());
+    }
+
+    #[test]
+    fn upper_cursor_preserves_conservative_and_refined_candidates() {
+        let upper = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1, 3]));
+        for bounds in [
+            IndexExprResult::at_most(upper.clone()),
+            IndexExprResult::new(
+                RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1])),
+                upper,
+            ),
+        ] {
+            let bounds = Arc::new(bounds);
+            let mut cursor = AddressCursor::new(bounds.clone(), vec![(0, 4)], 2);
+            let batch = cursor.next_batch().unwrap();
+            assert_eq!(
+                batch.as_primitive::<UInt64Type>().values().as_ref(),
+                &[1, 3]
+            );
+            assert!(cursor.next_batch().is_none());
+            assert!(!bounds.is_exact());
+        }
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        assert!(matches!(full.get(&0), Some(RowAddrSelection::Full)));
+        let bounds = Arc::new(IndexExprResult::at_most(RowAddrMask::from_allowed(full)));
+        let mut cursor = AddressCursor::new(bounds.clone(), vec![(0, 1u64 << 32)], 3);
+        assert_eq!(
+            cursor
+                .next_batch()
+                .unwrap()
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[0, 1, 2]
+        );
+        // Early termination keeps a compact range rather than enumerating 2^32 rows.
+        assert!(matches!(
+            cursor.current,
+            Some((0, _, Offsets::Range { next: 3, .. }))
+        ));
+        assert!(!bounds.is_exact());
+        let bounds = Arc::new(IndexExprResult::at_most(RowAddrMask::allow_nothing()));
+        assert!(
+            AddressCursor::new(bounds.clone(), vec![(0, 4)], 3)
+                .next_batch()
+                .is_none()
+        );
+        assert!(!bounds.is_exact());
+    }
+
+    #[tokio::test]
+    async fn next_live_batch_yields_across_deleted_prefix() {
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        use arrow_array::{Int32Array, RecordBatchIterator};
+        use arrow_schema::Field;
+        use lance_select::RowAddrTreeMap;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..16))],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://next_live_batch_yield",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        let bounds = Arc::new(IndexExprResult::at_most(RowAddrMask::from_allowed(full)));
+        let unchecked = RoaringBitmap::from_iter([0]);
+        let deletions = Arc::new(DeletionVector::from_iter(0..15u32));
+        let mut context = Context::from_waker(Waker::noop());
+
+        // First poll must yield after the first rejected raw batch, not drain 0..15.
+        let mut cursor = AddressCursor::new(bounds.clone(), vec![(0, 16)], 4);
+        cursor.visibility = Some((0, Some(deletions.clone())));
+        {
+            let fut = pin!(cursor.next_live_batch(&dataset, &unchecked));
+            assert!(matches!(fut.poll(&mut context), Poll::Pending));
+        }
+        assert!(matches!(
+            cursor.current,
+            Some((0, 16, Offsets::Range { next: 4, .. }))
+        ));
+
+        // Polling to completion yields once per rejected batch (0..4, 4..8, 8..12)
+        // and returns the live suffix without skipping or duplicating offsets.
+        let mut cursor = AddressCursor::new(bounds, vec![(0, 16)], 4);
+        cursor.visibility = Some((0, Some(deletions)));
+        let mut pending = 0;
+        let result = {
+            let mut fut = pin!(cursor.next_live_batch(&dataset, &unchecked));
+            loop {
+                match fut.as_mut().poll(&mut context) {
+                    Poll::Pending => pending += 1,
+                    Poll::Ready(out) => break out,
+                }
+            }
+        };
+        assert_eq!(pending, 3);
+        let batch = result.unwrap().unwrap();
+        assert_eq!(batch.as_primitive::<UInt64Type>().values().as_ref(), &[15]);
+        assert!(
+            cursor
+                .next_live_batch(&dataset, &unchecked)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn active_cancellation_stops_deleted_prefix_through_executor() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use arrow_array::{Int32Array, RecordBatchIterator};
+        use arrow_schema::Field;
+        use lance_select::RowAddrTreeMap;
+
+        use crate::cancel::{CancelScope, CancelState, QueryCancelledError};
+        use crate::executor::BackgroundExecutor;
+
+        struct CancelAfterFirstYield<F> {
+            inner: Pin<Box<F>>,
+            cancel: Arc<CancelState>,
+            triggered: bool,
+        }
+
+        impl<F: Future> Future for CancelAfterFirstYield<F> {
+            type Output = F::Output;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.triggered {
+                    // Hold after cancellation is raised so this tiny 16-row fixture
+                    // does not race ahead of the executor's 100ms interrupt interval.
+                    return Poll::Pending;
+                }
+                let poll = self.inner.as_mut().poll(cx);
+                assert!(
+                    matches!(poll, Poll::Pending),
+                    "next_live_batch must yield after the first rejected raw batch"
+                );
+                assert!(self.cancel.cancel_for_test(Some("active-stop".into())));
+                self.triggered = true;
+                Poll::Pending
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..16))],
+        )
+        .unwrap();
+        let dataset = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new([Ok(batch)], schema),
+                "memory://active_cancel_deleted_prefix",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let mut full = RowAddrTreeMap::new();
+        full.insert_fragment(0);
+        let bounds = Arc::new(IndexExprResult::at_most(RowAddrMask::from_allowed(full)));
+        let unchecked = RoaringBitmap::from_iter([0]);
+        let deletions = Arc::new(DeletionVector::from_iter(0..15u32));
+        let cancel_state = Arc::new(CancelState::default());
+        let cancel_scope = CancelScope::from_state_for_test(cancel_state.clone());
+
+        // Mirror PyScalarAddressIterator::__next__: mark failed before entering executor.
+        let mut cursor = AddressCursor::new(bounds.clone(), vec![(0, 16)], 4);
+        cursor.visibility = Some((0, Some(deletions.clone())));
+        cursor.failed = true;
+        let result = BackgroundExecutor::result_or_interrupt(
+            CancelAfterFirstYield {
+                inner: Box::pin(cursor.next_live_batch(&dataset, &unchecked)),
+                cancel: cancel_state.clone(),
+                triggered: false,
+            },
+            cancel_scope,
+        )
+        .await;
+        let err = result.unwrap_err();
+        assert!(cancel_state.is_cancelled_for_test());
+        assert_eq!(
+            cancel_state.reason_for_test().as_deref(),
+            Some("active-stop")
+        );
+        assert!(cursor.failed);
+        assert!(matches!(
+            cursor.current,
+            Some((0, 16, Offsets::Range { next: 4, .. }))
+        ));
+
+        // Verify the public exception type and terminal failed-state refusal.
+        Python::attach(|py| {
+            assert!(err.is_instance_of::<QueryCancelledError>(py));
+            assert!(
+                err.value(py)
+                    .str()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("active-stop")
+            );
+            let iterator = PyScalarAddressIterator {
+                dataset: dataset.clone(),
+                unchecked_fragments: unchecked.clone(),
+                cursor: Mutex::new(cursor),
+            };
+            let retry = iterator.__next__(py).unwrap_err();
+            assert!(retry.is_instance_of::<PyRuntimeError>(py));
+            assert!(
+                retry
+                    .value(py)
+                    .str()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("failed")
+            );
+        });
+
+        // A fresh cursor restarts cleanly and enumerates the live suffix.
+        let mut fresh = AddressCursor::new(bounds, vec![(0, 16)], 4);
+        fresh.visibility = Some((0, Some(deletions)));
+        let live = fresh
+            .next_live_batch(&dataset, &unchecked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.as_primitive::<UInt64Type>().values().as_ref(), &[15]);
+        assert!(
+            fresh
+                .next_live_batch(&dataset, &unchecked)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_mutex_rejects_concurrent_lock() {
+        let bounds = Arc::new(IndexExprResult::at_most(RowAddrMask::allow_nothing()));
+        let mutex = Mutex::new(AddressCursor::new(bounds, vec![(0, 4)], 2));
+        let guard = mutex.try_lock().unwrap();
+        assert!(mutex.try_lock().is_err());
+        drop(guard);
+        assert!(mutex.try_lock().is_ok());
     }
 
     #[test]

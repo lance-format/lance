@@ -213,6 +213,28 @@ pub fn _bound_cancel_tokens(py: Python<'_>) -> PyResult<usize> {
 }
 
 #[cfg(test)]
+impl CancelState {
+    pub(crate) fn cancel_for_test(&self, reason: Option<String>) -> bool {
+        self.cancel(reason)
+    }
+
+    pub(crate) fn is_cancelled_for_test(&self) -> bool {
+        self.is_cancelled()
+    }
+
+    pub(crate) fn reason_for_test(&self) -> Option<String> {
+        self.reason()
+    }
+}
+
+#[cfg(test)]
+impl CancelScope {
+    pub(crate) fn from_state_for_test(state: Arc<CancelState>) -> Self {
+        Self(vec![state])
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

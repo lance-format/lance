@@ -1689,10 +1689,15 @@ class LanceDataset(pa.dataset.Dataset):
         :meth:`take_row_addrs` on the same immutable snapshot, not logical-ID
         take or the Scanner's logical row-ID mask parameters.
 
-        For unresolved membership, preserve the original predicate and evaluate
-        it with existing fragment-scoped reads, disabling scalar index reuse if
-        it could open unassigned payloads. Evaluation coverage is not an external
-        task completion ledger. SQL NOT must remain native and NULL-aware.
+        ``iter_candidate_row_addresses`` yields bounded arrays from the upper
+        candidate bound for the whole requested scope R, including unknown
+        portions outside evaluated coverage E. Full-fragment markers are expanded
+        lazily within pinned row bounds, respecting deletions. This operation
+        does not change E, exactness or ``requires_residual``. For unresolved
+        membership, materialize candidates and evaluate the full original
+        predicate. No private bitmap decoding is needed. Evaluation coverage is
+        not an external task completion ledger. SQL NOT must remain native and
+        NULL-aware.
 
         Examples
         --------
@@ -1724,6 +1729,38 @@ class LanceDataset(pa.dataset.Dataset):
         ...         addresses, columns=["value"], missing_row_policy="error"
         ...     ) for addresses in result.iter_row_addresses(batch_size=1)]
         ...     assert pa.concat_tables(rows)["value"].to_pylist() == [2, 3]
+
+        Conservative candidates require residual evaluation:
+
+        >>> with tempfile.TemporaryDirectory() as tmp:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": range(4), "value": [0, 5, 100, 105]}), tmp,
+        ...         max_rows_per_file=2,
+        ...     )
+        ...     ds.create_scalar_index("value", "ZONEMAP", name="value_idx")
+        ...     pinned = lance.dataset(tmp, version=ds.version)
+        ...     identity = pinned.snapshot_identity
+        ...     assert identity is not None
+        ...     description = next(
+        ...         d for d in pinned.describe_indices() if d.name == "value_idx"
+        ...     )
+        ...     sql = "value = 105"
+        ...     result = pinned.evaluate_assigned_scalar_filter(
+        ...         sql, index_name="value_idx",
+        ...         expected_snapshot_identity=identity,
+        ...         scope_fragments=pinned.fragment_ids(),
+        ...         assigned_segments=[s.uuid for s in description.segments],
+        ...     )
+        ...     assert result.requires_residual
+        ...     ids = []
+        ...     for addresses in result.iter_candidate_row_addresses(batch_size=8192):
+        ...         rows = pinned.take_row_addrs(
+        ...             addresses, columns={"id": "id", "matches": sql},
+        ...             missing_row_policy="error",
+        ...         )
+        ...         matches = rows.filter(pa.compute.field("matches"))
+        ...         ids.extend(matches["id"].to_pylist())
+        ...     assert ids == [3]
         """
         return self._ds.evaluate_assigned_scalar_filter(
             filter,
