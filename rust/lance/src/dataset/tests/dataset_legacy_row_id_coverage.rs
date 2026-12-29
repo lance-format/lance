@@ -714,6 +714,31 @@ async fn test_spark_update_indexed_column_preserves_rowid_and_created_at() {
     .await
     .unwrap();
     assert_filter_parity(&updated, &["k = 999", "k = 0", "k != 999", "k != 0"]).await;
+
+    // Follow-up unrelated-column UPDATE (`g = 888`) on the SAME 5 corrupted
+    // rows overwrites `last_updated_at` from the unsafe `k` update version to
+    // the safe `g` update version. Step 5's prefix-monotonic walk must stop at
+    // the earlier unsafe commit so `k = 999` / `k = 0` remain 100% exact!
+    let after_unrelated = UpdateBuilder::new(Arc::new(updated))
+        .update_where("id < 5")
+        .unwrap()
+        .set("g", "888")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    assert_filter_parity(
+        &after_unrelated,
+        &["k = 999", "k = 0", "k != 999", "k != 0", "g = 888"],
+    )
+    .await;
+    assert_eq!(query_ids(&after_unrelated, "k = 999", true).await.len(), 5);
+    assert_eq!(query_ids(&after_unrelated, "k = 0", true).await.len(), 0);
 }
 
 /// Verifies all-withdrawn legacy v0 indexes cleanly fall back to scan without

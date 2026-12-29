@@ -532,27 +532,52 @@ async fn is_step4_history_commit_clean(
     }
 }
 
-/// Whether commit `version` is proven to be a healthy unrelated-column update
-/// that could not have changed `segment`'s indexed values for rows with
-/// `created_at_version <= watermark`.
-async fn is_step5_safe_unrelated_update(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step5VersionClass {
+    /// Proven unrelated-column `Update` / `Merge` that cannot alter `segment`'s
+    /// indexed values on existing rows (`c_ver <= watermark`). Safe to keep
+    /// walking AND safe to exonerate rows stamped with `last_updated_at == v`.
+    SafeUnrelatedUpdate,
+    /// Non-updating commit (`Append`, `Delete`, `Rewrite`, `CreateIndex`, etc.)
+    /// that cannot alter `segment`'s indexed values on existing rows. Safe to
+    /// keep walking, but not added to `safe_update_versions`.
+    SafeNonUpdating,
+    /// Commit that could have altered `segment`'s indexed values (or missing
+    /// transaction). Stops the prefix walk immediately so a later unrelated
+    /// column `Update` cannot mask an earlier indexed-column corruption by
+    /// overwriting `last_updated_at`.
+    Unsafe,
+}
+
+/// Classify commit `version` for Step 5 prefix-monotonic safe-update proof.
+async fn classify_step5_version(
     dataset: &Dataset,
     segment: &IndexMetadata,
     version: u64,
     cache: &mut HistoryLookupCache,
-) -> Result<bool> {
+) -> Result<Step5VersionClass> {
     let Some(tx) = cache.read_transaction(dataset, version).await?.cloned() else {
-        return Ok(false);
+        return Ok(Step5VersionClass::Unsafe);
     };
     match &tx.operation {
-        Operation::Update {
-            update_mode: None | Some(UpdateMode::RewriteRows),
-            fields_for_preserving_frag_bitmap,
-            fields_modified,
-            ..
+        Operation::Append { .. }
+        | Operation::Delete { .. }
+        | Operation::CreateIndex { .. }
+        | Operation::Rewrite { .. }
+        | Operation::UpdateConfig { .. }
+        | Operation::ReserveFragments { .. }
+        | Operation::Clone { .. }
+        | Operation::UpdateBases { .. }
+        | Operation::UpdateMemWalState { .. }
+        | Operation::DataReplacement {
+            data_change: false, ..
+        } => Ok(Step5VersionClass::SafeNonUpdating),
+        Operation::DataReplacement {
+            replacements,
+            data_change: true,
         } => {
-            if fields_for_preserving_frag_bitmap.is_empty() {
-                return Ok(false);
+            if segment.fields.is_empty() {
+                return Ok(Step5VersionClass::Unsafe);
             }
             let prev_schema = if version > 0 {
                 cache
@@ -562,7 +587,38 @@ async fn is_step5_safe_unrelated_update(
             } else {
                 None
             };
-            Ok(!field_list_affects_index(
+            let touches_index = replacements.iter().any(|group| {
+                group.1.fields.iter().any(|&fid| {
+                    field_affects_index(fid, &segment.fields, dataset.schema())
+                        || prev_schema
+                            .as_ref()
+                            .is_some_and(|schema| field_affects_index(fid, &segment.fields, schema))
+                })
+            });
+            Ok(if touches_index {
+                Step5VersionClass::Unsafe
+            } else {
+                Step5VersionClass::SafeNonUpdating
+            })
+        }
+        Operation::Update {
+            update_mode: None | Some(UpdateMode::RewriteRows),
+            fields_for_preserving_frag_bitmap,
+            fields_modified,
+            ..
+        } => {
+            if fields_for_preserving_frag_bitmap.is_empty() {
+                return Ok(Step5VersionClass::Unsafe);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            let safe = !field_list_affects_index(
                 fields_for_preserving_frag_bitmap,
                 segment,
                 dataset.schema(),
@@ -572,7 +628,12 @@ async fn is_step5_safe_unrelated_update(
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
-            ))
+            );
+            Ok(if safe {
+                Step5VersionClass::SafeUnrelatedUpdate
+            } else {
+                Step5VersionClass::Unsafe
+            })
         }
         Operation::Update {
             update_mode: Some(UpdateMode::RewriteColumns),
@@ -582,7 +643,7 @@ async fn is_step5_safe_unrelated_update(
             ..
         } => {
             if !new_fragments.is_empty() || fields_modified.is_empty() {
-                return Ok(false);
+                return Ok(Step5VersionClass::Unsafe);
             }
             let prev_schema = if version > 0 {
                 cache
@@ -592,7 +653,7 @@ async fn is_step5_safe_unrelated_update(
             } else {
                 None
             };
-            Ok(!field_list_affects_index(
+            let safe = !field_list_affects_index(
                 fields_modified,
                 segment,
                 dataset.schema(),
@@ -602,22 +663,31 @@ async fn is_step5_safe_unrelated_update(
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
-            ))
+            );
+            Ok(if safe {
+                Step5VersionClass::SafeUnrelatedUpdate
+            } else {
+                Step5VersionClass::Unsafe
+            })
         }
         Operation::Merge {
             fragments, schema, ..
         } => {
             if version == 0 {
-                return Ok(false);
+                return Ok(Step5VersionClass::Unsafe);
             }
             let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
-                return Ok(false);
+                return Ok(Step5VersionClass::Unsafe);
             };
-            Ok(!merge_affects_index(
-                prev, fragments, schema, segment, false,
-            ))
+            Ok(
+                if !merge_affects_index(prev, fragments, schema, segment, false) {
+                    Step5VersionClass::SafeUnrelatedUpdate
+                } else {
+                    Step5VersionClass::Unsafe
+                },
+            )
         }
-        _ => Ok(false),
+        _ => Ok(Step5VersionClass::Unsafe),
     }
 }
 
@@ -907,24 +977,39 @@ async fn compute_legacy_row_id_staleness(
             }
         };
 
-        // Step 5: Healthy unrelated-column update proof for distinct suspect
-        // `last_updated_at` versions `v > frag_watermark`.
-        let mut suspect_versions = Vec::new();
-        let mut seen_versions = HashSet::new();
+        // Step 5: Prefix-monotonic unrelated-column update proof per distinct
+        // watermark `wm`. Because `last_updated_at` stores only the *latest*
+        // update version for a row, a later unrelated-column `Update` at `v2`
+        // would overwrite an earlier indexed-column corruption at `v1`
+        // (`wm < v1 < v2`). Walking ascending from `wm + 1` and breaking at the
+        // first unsafe commit guarantees no earlier corruption is masked.
+        let mut max_u_ver_by_wm: HashMap<u64, u64> = HashMap::new();
         for (frag_id, _, _, updated) in &suspect_complete_frags {
             let wm = frag_watermark(*frag_id);
             for run in &updated.runs {
                 let v = run.version();
-                if v > wm && seen_versions.insert(v) {
-                    suspect_versions.push(v);
+                if v > wm {
+                    max_u_ver_by_wm
+                        .entry(wm)
+                        .and_modify(|max_v| *max_v = (*max_v).max(v))
+                        .or_insert(v);
                 }
             }
         }
-        let mut safe_update_versions = HashSet::new();
-        for v in suspect_versions.into_iter().take(MAX_SAFE_UPDATE_LOOKUPS) {
-            if is_step5_safe_unrelated_update(dataset, segment, v, &mut cache).await? {
-                safe_update_versions.insert(v);
+        let mut safe_update_versions_by_wm: HashMap<u64, HashSet<u64>> = HashMap::new();
+        for (wm, max_u_ver) in max_u_ver_by_wm {
+            let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
+            let mut safe = HashSet::new();
+            for v in (wm + 1)..=end_v {
+                match classify_step5_version(dataset, segment, v, &mut cache).await? {
+                    Step5VersionClass::SafeUnrelatedUpdate => {
+                        safe.insert(v);
+                    }
+                    Step5VersionClass::SafeNonUpdating => {}
+                    Step5VersionClass::Unsafe => break,
+                }
             }
+            safe_update_versions_by_wm.insert(wm, safe);
         }
 
         // Step 6: Exact per-row physical offset extraction & classification.
@@ -932,11 +1017,12 @@ async fn compute_legacy_row_id_staleness(
         for id in incomplete_frags {
             seg_staleness.withdrawn_fragments.insert(id);
         }
+        let empty_safe = HashSet::new();
         let is_legacy_fts = segment_has_inverted_details(segment);
         for (frag_id, physical_rows, created, updated) in suspect_complete_frags {
             let wm = frag_watermark(frag_id);
-            let stale_offsets =
-                collect_stale_offsets(&created, &updated, wm, &safe_update_versions);
+            let safe_versions = safe_update_versions_by_wm.get(&wm).unwrap_or(&empty_safe);
+            let stale_offsets = collect_stale_offsets(&created, &updated, wm, safe_versions);
             if stale_offsets.is_empty() {
                 continue;
             }
