@@ -13,7 +13,8 @@
 //!    all returns the prefilter rows it has not seen directly. Any other query runs
 //!    a *late* search: every delta probes further partitions in rank order, one at
 //!    a time, until the partitions nearer than its next one, of all deltas
-//!    together, hold `k` rows, every row the prefilter allows was found, or it
+//!    together, hold `k` rows and it covers the spread of the matches (see
+//!    [`super::match_spread`]), every row the prefilter allows was found, or it
 //!    reaches `maximum_nprobes`. A delta for which this holds from the start
 //!    probes nothing more.
 //!
@@ -25,17 +26,19 @@
 //! its wave in the same order and stops at the same partition a sequential search
 //! would stop at. Rows from partitions after that cut are discarded, so a query's
 //! rows depend neither on the wave width nor on the rest of the batch. The wave
-//! width doubles per round, subject to a strict total probe cap across all queries
-//! and deltas.
+//! width doubles per round, or takes everything up to the spread of the matches
+//! once that is known, subject to a strict total probe cap across all queries and
+//! deltas.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, cast::AsArray};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use lance_core::ROW_ID;
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
+use lance_core::{ROW_ID, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::minhash_lsh::{MinHashHit, TopHits};
@@ -43,8 +46,9 @@ use lance_index::vector::graph::OrderedFloat;
 use lance_index::vector::{DIST_COL, Query, VectorIndex};
 use roaring::RoaringBitmap;
 
-use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
+use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget, has_profiles};
 use super::found_rows::{FoundRows, ProbePosition};
+use super::match_spread::{SpreadBudget, count_matches};
 use super::{
     AnnIndexMetrics, LateSearchBudget, SegmentFilter, UnseenRowSource, restrict_to_segment,
     retain_rows_with_vectors, segment_owns_rows,
@@ -63,6 +67,9 @@ pub(super) struct QueryProbePlan {
     /// Exclusive end of the late-search range `[early_end, late_end)`. Equal to
     /// `early_end` when late search cannot expand the probe set.
     late_end: usize,
+    /// How far the late search has to go for the spread of the matches, when the
+    /// batch measures it.
+    spread: Option<SpreadBudget>,
 }
 
 impl QueryProbePlan {
@@ -89,6 +96,22 @@ impl QueryProbePlan {
         self.q_c_dists = Arc::new(Float32Array::from(Vec::<f32>::new()));
         self.early_end = 0;
         self.late_end = 0;
+        self.spread = None;
+    }
+
+    /// Whether the late search of this delta stops after `num_probes` partitions.
+    fn is_done(
+        &self,
+        candidates: &QueryCandidates,
+        budget: &LateSearchBudget,
+        num_probes: usize,
+    ) -> bool {
+        let next = ProbePosition::new(&self.q_c_dists, num_probes);
+        budget.is_met(&candidates.found, next, || {
+            self.spread
+                .as_ref()
+                .is_none_or(|spread| spread.is_met(&candidates.matches, num_probes))
+        })
     }
 }
 
@@ -96,6 +119,9 @@ impl QueryProbePlan {
 pub(super) struct QueryCandidates {
     pub(super) hits: TopHits,
     found: FoundRows,
+    /// The rows that pass the prefilter in the probed partitions, returned or not,
+    /// when the late search probes as far as these are spread.
+    matches: FoundRows,
 }
 
 impl QueryCandidates {
@@ -103,10 +129,11 @@ impl QueryCandidates {
         Self {
             hits: TopHits::new(k),
             found: FoundRows::new(k),
+            matches: FoundRows::new(k),
         }
     }
 
-    /// Add the rows of partitions up to `position`.
+    /// Add the rows of the partition at `position`.
     pub(super) fn append(
         &mut self,
         batch: &RecordBatch,
@@ -114,6 +141,21 @@ impl QueryCandidates {
     ) -> DataFusionResult<()> {
         let num_rows = append_candidates(batch, &mut self.hits)?;
         self.found.add(position, num_rows);
+        self.matches.add(position, num_rows);
+        Ok(())
+    }
+
+    /// Add the rows of the early search of a delta, which ended at `position`, and
+    /// the matches in its partitions.
+    pub(super) fn append_early(
+        &mut self,
+        batch: &RecordBatch,
+        position: ProbePosition,
+        matches: Vec<(ProbePosition, usize)>,
+    ) -> DataFusionResult<()> {
+        let num_rows = append_candidates(batch, &mut self.hits)?;
+        self.found.add(position, num_rows);
+        self.matches.extend(matches);
         Ok(())
     }
 }
@@ -143,14 +185,57 @@ impl BatchDelta {
         budget: &LateSearchBudget,
     ) -> bool {
         for (plan, candidates) in self.plans.iter_mut().zip(candidates) {
-            let next = ProbePosition::new(&plan.q_c_dists, plan.early_end);
             if !plan.partitions.is_empty()
-                && (!plan.has_late_range() || budget.is_met(&candidates.found, next))
+                && (!plan.has_late_range() || plan.is_done(candidates, budget, plan.early_end))
             {
                 plan.release();
             }
         }
         (0..self.plans.len()).any(|query_index| self.joins_late_search(query_index))
+    }
+
+    /// The matches in the partitions of each query's early search, if their spread
+    /// is measured. A partition that several queries probed is counted once.
+    pub(super) async fn count_early_matches(
+        &self,
+        metrics: &AnnIndexMetrics,
+    ) -> Result<Vec<Vec<(ProbePosition, usize)>>> {
+        let probed: BTreeSet<u32> = self
+            .plans
+            .iter()
+            .filter(|plan| plan.spread.is_some())
+            .flat_map(|plan| &plan.partitions.values()[..plan.early_end])
+            .copied()
+            .collect();
+        let probed: Vec<u32> = probed.into_iter().collect();
+        let counting: Vec<_> = probed
+            .chunks(PARTITIONS_PER_COUNT)
+            .map(|partition_ids| {
+                count_matches(
+                    &self.index,
+                    partition_ids,
+                    &self.filter.prefilter,
+                    &metrics.index_metrics,
+                )
+            })
+            .collect();
+        let counts: Vec<Vec<usize>> = stream::iter(counting)
+            .buffered(get_num_compute_intensive_cpus().max(1))
+            .try_collect()
+            .await?;
+        let counts: HashMap<u32, usize> = probed.into_iter().zip(counts.concat()).collect();
+        Ok(self
+            .plans
+            .iter()
+            .map(|plan| {
+                (0..plan.early_end)
+                    .filter_map(|rank| {
+                        let num_matches = *counts.get(&plan.partitions.value(rank))?;
+                        Some((ProbePosition::new(&plan.q_c_dists, rank), num_matches))
+                    })
+                    .collect()
+            })
+            .collect())
     }
 
     /// Whether this delta joins query `query_index`'s late search. Like the
@@ -177,8 +262,12 @@ pub(super) async fn plan_batch_probes(
     query_count: usize,
     dim: usize,
     prefilter: &dyn PreFilter,
-    segment_prefilter: &dyn PreFilter,
+    segment_filter: &SegmentFilter,
+    is_spread_measured: bool,
 ) -> DataFusionResult<Vec<QueryProbePlan>> {
+    let is_spread_measured = is_spread_measured && has_profiles(index.metric_type());
+    let segment_prefilter = segment_filter.prefilter.as_ref();
+    let row_share = segment_filter.row_share;
     // The policy depends on k, the probe bounds, search effort and the metric,
     // which every query of the batch shares, not on the vector. It reads
     // environment overrides, so it is selected here rather than on the CPU pool.
@@ -234,11 +323,25 @@ pub(super) async fn plan_batch_probes(
                 .unwrap_or(available)
                 .min(available)
                 .max(early_end);
+            let partitions = Arc::new(partitions);
+            let q_c_dists = Arc::new(q_c_dists);
+            let spread = if is_spread_measured {
+                Some(SpreadBudget::try_new(
+                    index.clone(),
+                    &single_query,
+                    partitions.clone(),
+                    q_c_dists.clone(),
+                    row_share,
+                )?)
+            } else {
+                None
+            };
             plans.push(QueryProbePlan {
-                partitions: Arc::new(partitions),
-                q_c_dists: Arc::new(q_c_dists),
+                partitions,
+                q_c_dists,
                 early_end,
                 late_end,
+                spread,
             });
         }
         Ok(plans)
@@ -359,6 +462,9 @@ pub(super) async fn search_batch(
 /// copy 4 MiB. The round cap is the larger of this and the compute CPU count.
 const MAX_LATE_PROBES_PER_ROUND: usize = 1024;
 
+/// Partitions whose matches are counted in one job on the CPU pool.
+const PARTITIONS_PER_COUNT: usize = 32;
+
 struct LateSearchProgress {
     /// Per delta and query, the rank of the next partition to consume.
     cursor: Vec<Vec<usize>>,
@@ -382,12 +488,15 @@ impl LateSearchProgress {
     }
 
     /// The nearest partition a query has left once it consumed `ahead[d]` more
-    /// partitions of each delta `d`: its position and its delta.
+    /// partitions of each delta `d`: its position and its delta. Deltas that stop
+    /// before their next partition, given its `candidates`, have none left.
     fn nearest(
         &self,
         deltas: &[BatchDelta],
         query_index: usize,
         ahead: &[usize],
+        candidates: &QueryCandidates,
+        budget: &LateSearchBudget,
     ) -> Option<(ProbePosition, usize)> {
         deltas
             .iter()
@@ -395,7 +504,7 @@ impl LateSearchProgress {
             .filter_map(|(delta_index, delta)| {
                 let plan = &delta.plans[query_index];
                 let rank = self.cursor[delta_index][query_index] + ahead[delta_index];
-                (rank < plan.late_end)
+                (rank < plan.late_end && !plan.is_done(candidates, budget, rank))
                     .then(|| (ProbePosition::new(&plan.q_c_dists, rank), delta_index))
             })
             .min()
@@ -409,7 +518,9 @@ impl LateSearchProgress {
     fn plan_round(
         &mut self,
         deltas: &[BatchDelta],
-        is_done: impl Fn(usize, ProbePosition) -> bool,
+        candidates: &[QueryCandidates],
+        is_active: &[bool],
+        budget: &LateSearchBudget,
         max_probes: usize,
     ) -> Vec<Vec<(usize, usize)>> {
         let mut round = vec![Vec::new(); deltas.len()];
@@ -423,22 +534,36 @@ impl LateSearchProgress {
         let mut widths = vec![0; deltas.len()];
         for step in 0..query_count {
             let query_index = (self.next_query + step) % query_count;
-            widths.fill(0);
-            let next = self.nearest(deltas, query_index, &widths);
-            if next.is_none_or(|(position, _)| is_done(query_index, position)) {
+            if !is_active[query_index] {
                 continue;
             }
+            let candidates = &candidates[query_index];
+            widths.fill(0);
             let open_deltas = deltas
                 .iter()
                 .zip(&self.cursor)
-                .filter(|(delta, cursor)| cursor[query_index] < delta.plans[query_index].late_end)
+                .filter(|(delta, cursor)| {
+                    let plan = &delta.plans[query_index];
+                    let next = cursor[query_index];
+                    next < plan.late_end && !plan.is_done(candidates, budget, next)
+                })
                 .count();
-            let mut demand = 0;
-            while demand
-                < self.wave[query_index]
+            // The spread of k matches tells how far to go: no need to feel the way.
+            let is_spread_known = candidates.matches.kth_row().is_some()
+                && deltas
+                    .iter()
+                    .any(|delta| delta.plans[query_index].spread.is_some());
+            let max_demand = if is_spread_known {
+                max_probes
+            } else {
+                self.wave[query_index]
                     .saturating_mul(open_deltas)
                     .min(max_probes)
-                && let Some((_, delta_index)) = self.nearest(deltas, query_index, &widths)
+            };
+            let mut demand = 0;
+            while demand < max_demand
+                && let Some((_, delta_index)) =
+                    self.nearest(deltas, query_index, &widths, candidates, budget)
             {
                 widths[delta_index] += 1;
                 demand += 1;
@@ -587,10 +712,7 @@ pub(super) async fn late_search(
     let max_round_probes = MAX_LATE_PROBES_PER_ROUND.max(max_wave);
     let mut progress = LateSearchProgress::new(deltas, query_count);
     loop {
-        let is_done = |query_index: usize, next| {
-            !is_active[query_index] || budget.is_met(&candidates[query_index].found, next)
-        };
-        let round = progress.plan_round(deltas, is_done, max_round_probes);
+        let round = progress.plan_round(deltas, candidates, &is_active, &budget, max_round_probes);
         if round.iter().all(Vec::is_empty) {
             break;
         }
@@ -649,8 +771,9 @@ pub(super) async fn late_search(
         let no_lookahead = vec![0; deltas.len()];
         for (query_index, candidates) in candidates.iter_mut().enumerate() {
             let mut is_progress = false;
-            while let Some((position, d)) = progress.nearest(deltas, query_index, &no_lookahead)
-                && !budget.is_met(&candidates.found, position)
+            while is_active[query_index]
+                && let Some((position, d)) =
+                    progress.nearest(deltas, query_index, &no_lookahead, candidates, &budget)
                 && let Some(batch) = loaded.get_mut(&(query_index, d)).and_then(Iterator::next)
             {
                 candidates.append(&batch, position)?;
@@ -668,6 +791,7 @@ pub(super) async fn late_search(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Mutex;
 
     use lance_select::{RowAddrMask, RowAddrTreeMap};
@@ -700,6 +824,7 @@ mod tests {
                 q_c_dists: distances.clone(),
                 early_end: 1,
                 late_end: partition_count,
+                spread: None,
             })
             .collect();
         (
@@ -711,6 +836,7 @@ mod tests {
                 filter: SegmentFilter {
                     prefilter: pre_filter,
                     result_mask: None,
+                    row_share: 1.0,
                 },
             },
             searched,
@@ -747,19 +873,22 @@ mod tests {
     /// Candidates that the early search of a segment with one partition found, at
     /// this centroid distance.
     fn early_hits_at(k: usize, rows: &[(f32, u64)], centroid_distance: f32) -> QueryCandidates {
+        let mut candidates = QueryCandidates::new(k);
+        let position = ProbePosition::farthest(&Float32Array::from(vec![centroid_distance]), 1);
+        candidates.append(&hits(rows), position).unwrap();
+        candidates
+    }
+
+    fn hits(rows: &[(f32, u64)]) -> RecordBatch {
         let (distances, row_ids): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
-        let batch = RecordBatch::try_new(
+        RecordBatch::try_new(
             KNN_INDEX_SCHEMA.clone(),
             vec![
                 Arc::new(Float32Array::from(distances)),
                 Arc::new(UInt64Array::from(row_ids)),
             ],
         )
-        .unwrap();
-        let mut candidates = QueryCandidates::new(k);
-        let position = ProbePosition::farthest(&Float32Array::from(vec![centroid_distance]), 1);
-        candidates.append(&batch, position).unwrap();
-        candidates
+        .unwrap()
     }
 
     fn budget(k: usize, prefilter_rows: Option<usize>) -> LateSearchBudget {
@@ -881,6 +1010,80 @@ mod tests {
         let candidates = new_candidates(2, 1);
         assert!(!delta.joins_late_search(0));
         assert!(!delta.retain_late_work(&candidates, &budget(1, None)));
+    }
+
+    /// The batch counterpart of
+    /// `test_late_search_goes_as_far_as_the_matches_are_spread`.
+    #[rstest]
+    #[case::every_row_passes(3, |_| true, 3..6, 3)]
+    // Three matches in the first partitions do not tell how far to go.
+    #[case::one_row_per_partition_passes(3, |id| id % 10 == 0, 3..9, 1)]
+    #[case::only_farther_rows_pass(11, |id| id >= 100, 11..12, 1)]
+    #[tokio::test]
+    async fn test_late_search_goes_as_far_as_the_matches_are_spread(
+        #[case] initial_nprobes: usize,
+        #[case] passes: fn(u64) -> bool,
+        #[case] expected_partitions: Range<usize>,
+        #[case] expected_first_round: usize,
+    ) {
+        let k = 4;
+        let row_ids = (0..40)
+            .map(|id| (id * 10..id * 10 + 10).collect())
+            .collect();
+        let allowed = (0..400u64).filter(|&id| passes(id)).collect();
+        let pre_filter = prefilter_with_mask(Some(RowAddrMask::from_allowed(allowed))).await;
+        let (mut delta, searched) = delta(row_ids, 1, pre_filter.clone());
+        delta.query.k = k;
+        let plan = &mut delta.plans[0];
+        plan.early_end = initial_nprobes;
+        plan.spread = Some(
+            SpreadBudget::try_new(
+                delta.index.clone(),
+                &delta.query,
+                plan.partitions.clone(),
+                plan.q_c_dists.clone(),
+                1.0,
+            )
+            .unwrap(),
+        );
+        let found: Vec<_> = (0..initial_nprobes as u64 * 10)
+            .filter(|&id| passes(id))
+            .map(|id| (0.0, id))
+            .take(k)
+            .collect();
+        let found = hits(&found);
+        let matches = delta
+            .count_early_matches(&prepared_metrics())
+            .await
+            .unwrap();
+        let mut candidates = new_candidates(1, k);
+        candidates[0]
+            .append_early(&found, delta.plans[0].early_position(), matches[0].clone())
+            .unwrap();
+        let deltas = [delta];
+        let first_round = LateSearchProgress::new(&deltas, 1).plan_round(
+            &deltas,
+            &candidates,
+            &[true],
+            &budget(k, None),
+            MAX_LATE_PROBES_PER_ROUND,
+        );
+        assert_eq!(first_round, vec![vec![(0, expected_first_round)]]);
+        late_search(
+            &deltas,
+            1,
+            k,
+            pre_filter,
+            &mut candidates,
+            prepared_metrics().as_ref(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *searched.lock().unwrap(),
+            expected_partitions.collect::<Vec<_>>()
+        );
     }
 
     /// A query's late search must not depend on the rest of the batch. Here the
@@ -1027,12 +1230,16 @@ mod tests {
         let deltas: Vec<_> = (0..delta_count)
             .map(|_| delta(vec![vec![]; 33], query_count, pre_filter.clone()).0)
             .collect();
+        // No partition holds a row, so every query probes all of them.
+        let candidates = new_candidates(query_count, 1);
+        let is_active = vec![true; query_count];
+        let budget = budget(1, None);
         let mut progress = LateSearchProgress::new(&deltas, query_count);
         progress.wave.fill(16);
         let expected_probes = query_count * delta_count * 32;
         let mut total_probes = 0;
         for _ in 0..=expected_probes {
-            let round = progress.plan_round(&deltas, |_, _| false, cap);
+            let round = progress.plan_round(&deltas, &candidates, &is_active, &budget, cap);
             let probes: usize = round.iter().flatten().map(|&(_, width)| width).sum();
             assert!(probes <= cap, "round issued {probes} probes, cap is {cap}");
             if probes == 0 {

@@ -10,7 +10,7 @@
 //! segment therefore counts only the rows of partitions that come before its
 //! next one.
 
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 
 use arrow_array::Float32Array;
 use lance_index::vector::graph::OrderedFloat;
@@ -48,9 +48,10 @@ impl ProbePosition {
 #[derive(Debug)]
 pub(super) struct FoundRows {
     k: usize,
-    /// The farthest partition is on top. Partitions beyond the nearest ones that
-    /// hold `k` rows are dropped, so there are at most `k`.
-    partitions: BinaryHeap<(ProbePosition, usize)>,
+    /// Partitions beyond the nearest ones that hold `k` rows are dropped, so there
+    /// are at most `k`. Segments that share their centroids have partitions at the
+    /// same position, whose rows are summed.
+    partitions: BTreeMap<ProbePosition, usize>,
     num_rows: usize,
 }
 
@@ -58,7 +59,7 @@ impl FoundRows {
     pub(super) fn new(k: usize) -> Self {
         Self {
             k,
-            partitions: BinaryHeap::new(),
+            partitions: BTreeMap::new(),
             num_rows: 0,
         }
     }
@@ -67,13 +68,19 @@ impl FoundRows {
         if num_rows == 0 {
             return;
         }
-        self.partitions.push((position, num_rows));
+        *self.partitions.entry(position).or_default() += num_rows;
         self.num_rows += num_rows;
-        while let Some(&(_, farthest_rows)) = self.partitions.peek()
-            && self.num_rows - farthest_rows >= self.k
+        while let Some(farthest) = self.partitions.last_entry()
+            && self.num_rows - farthest.get() >= self.k
         {
-            self.partitions.pop();
-            self.num_rows -= farthest_rows;
+            self.num_rows -= farthest.remove();
+        }
+    }
+
+    /// Add the rows of several partitions.
+    pub(super) fn extend(&mut self, found: Vec<(ProbePosition, usize)>) {
+        for (position, num_rows) in found {
+            self.add(position, num_rows);
         }
     }
 
@@ -87,8 +94,19 @@ impl FoundRows {
         self.num_rows >= self.k
             && self
                 .partitions
-                .peek()
+                .last_key_value()
                 .is_none_or(|(farthest, _)| *farthest < position)
+    }
+
+    /// Where the `k`-th row is: the position of its partition, and the share of
+    /// the rows found there that it takes to reach it.
+    pub(super) fn kth_row(&self) -> Option<(ProbePosition, f64)> {
+        if self.num_rows < self.k {
+            return None;
+        }
+        let (&position, &rows_there) = self.partitions.last_key_value()?;
+        let missing = self.k - (self.num_rows - rows_there);
+        Some((position, missing as f64 / rows_there as f64))
     }
 }
 
@@ -128,6 +146,34 @@ mod tests {
                 rows.add(position(distance, rank), num_rows);
             }
             assert_eq!(rows.has_k_before(position(2.0, 4)), expected);
+        }
+    }
+
+    #[rstest]
+    #[case::too_few(&[(1.0, 0, 2)], None)]
+    #[case::all_rows_of_a_partition(&[(1.0, 0, 3)], Some((1.0, 0, 1.0)))]
+    #[case::some_rows_of_a_partition(&[(1.0, 0, 12)], Some((1.0, 0, 0.25)))]
+    #[case::after_nearer_rows(&[(1.0, 0, 2), (2.0, 1, 4)], Some((2.0, 1, 0.25)))]
+    #[case::farther_rows_not_needed(&[(1.0, 0, 6), (2.0, 1, 1)], Some((1.0, 0, 0.5)))]
+    #[case::one_partition_of_two_segments(&[(1.0, 0, 2), (1.0, 0, 4)], Some((1.0, 0, 0.5)))]
+    fn test_kth_row(
+        #[case] found: &[(f32, usize, usize)],
+        #[case] expected: Option<(f32, usize, f64)>,
+    ) {
+        for is_reversed in [false, true] {
+            let mut found: Vec<_> = found
+                .iter()
+                .map(|&(distance, rank, num_rows)| (position(distance, rank), num_rows))
+                .collect();
+            if is_reversed {
+                found.reverse();
+            }
+            let mut rows = FoundRows::new(3);
+            rows.extend(found);
+            assert_eq!(
+                rows.kth_row(),
+                expected.map(|(distance, rank, share)| (position(distance, rank), share))
+            );
         }
     }
 

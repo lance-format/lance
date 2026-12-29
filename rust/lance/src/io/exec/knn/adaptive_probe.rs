@@ -304,6 +304,93 @@ fn uses_calibrated_profiles() -> bool {
         .all(|key| env::var_os(key).is_none())
 }
 
+/// Whether the profiles are calibrated for `metric`.
+pub(super) fn has_profiles(metric: DistanceType) -> bool {
+    matches!(
+        metric,
+        DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
+    )
+}
+
+/// Whether a filter raises the budget of `query` beyond the one for its `k`.
+pub(super) fn scales_with_filter(query: &Query) -> bool {
+    (1..=PREVIOUS_CALIBRATED_K).contains(&query.k)
+        && query.maximum_nprobes != Some(query.minimum_nprobes)
+        && uses_calibrated_profiles()
+}
+
+/// The policy of an unfiltered search for the calibrated k at `endpoint`, with the
+/// bounds of `query` except its minimum.
+fn profile_at(
+    query: &Query,
+    metric: DistanceType,
+    endpoint: usize,
+) -> DataFusionResult<AutoProbePolicy> {
+    let mut profile_query = query.clone();
+    profile_query.k = PROFILE_ENDPOINTS[endpoint];
+    profile_query.minimum_nprobes = 1;
+    AutoProbePolicy::from_env_with_context(&profile_query, metric, None)
+}
+
+/// The budget `policy` gives an unfiltered search for `k` neighbors.
+fn profile_budget(
+    query: &Query,
+    (k, policy): (usize, AutoProbePolicy),
+    distances: &[f32],
+    metric: DistanceType,
+) -> usize {
+    let mut profile_query = query.clone();
+    profile_query.k = k;
+    profile_query.minimum_nprobes = 1;
+    policy.apply(&mut profile_query, distances, metric);
+    profile_query.minimum_nprobes
+}
+
+/// Interpolate the budget for `demand` neighbors between two calibrated k.
+fn interpolate_profiles(demand: f64, lower: (usize, usize), upper: (usize, usize)) -> usize {
+    interpolate_budget(
+        demand.ln(),
+        ((lower.0 as f64).ln(), lower.1),
+        // Neighboring profiles can cross for a single query.
+        ((upper.0 as f64).ln(), upper.1.max(lower.1)),
+    )
+}
+
+/// The first calibrated k, after the smallest, that is not below `demand`.
+fn endpoint_above(demand: f64) -> usize {
+    PROFILE_ENDPOINTS
+        .partition_point(|&k| (k as f64) < demand)
+        .clamp(1, PROFILE_ENDPOINTS.len() - 1)
+}
+
+/// Budgets of unfiltered searches of one ranking of the partitions, for any
+/// number of neighbors.
+pub(super) struct UnfilteredProbeBudgets(pub(super) [usize; PROFILE_ENDPOINTS.len()]);
+
+impl UnfilteredProbeBudgets {
+    pub(super) fn try_new(
+        query: &Query,
+        distances: &[f32],
+        metric: DistanceType,
+    ) -> DataFusionResult<Self> {
+        debug_assert!(has_profiles(metric), "no profiles for {metric}");
+        let mut budgets = [0; PROFILE_ENDPOINTS.len()];
+        for (endpoint, (&k, budget)) in PROFILE_ENDPOINTS.iter().zip(&mut budgets).enumerate() {
+            let policy = profile_at(query, metric, endpoint)?;
+            *budget = profile_budget(query, (k, policy), distances, metric);
+        }
+        Ok(Self(budgets))
+    }
+
+    /// The budget for `demand` neighbors, constant outside the calibrated k.
+    pub(super) fn for_neighbors(&self, demand: f64) -> usize {
+        let demand = demand.clamp(1.0, LAST_CALIBRATED_K as f64);
+        let upper = endpoint_above(demand);
+        let at = |endpoint: usize| (PROFILE_ENDPOINTS[endpoint], self.0[endpoint]);
+        interpolate_profiles(demand, at(upper - 1), at(upper))
+    }
+}
+
 /// Initial probe budget of a query whose prefilter is ready and countable.
 ///
 /// The profiles are calibrated without a filter: they cover the partitions of
@@ -311,7 +398,8 @@ fn uses_calibrated_profiles() -> bool {
 /// `k` nearest matches are spread over the `k / p` nearest rows, so covering
 /// them equally well takes the budget of an unfiltered search for `k / p`
 /// neighbors. This holds on average for a filter that is independent of the
-/// vectors. Matches that lie away from the query can need more.
+/// vectors. Matches that lie away from the query can need more, which
+/// [`super::match_spread`] finds out during the search.
 ///
 /// The budget interpolates between the two profiles whose calibrated k surround
 /// `k / p`, because the profiles jump where one ends and the next begins. It
@@ -358,13 +446,7 @@ impl FilteredProbeBudget {
 
     /// Larger k already scale with the pass rate in [`AutoProbePolicy::from_env`].
     fn is_supported(query: &Query, metric: DistanceType) -> bool {
-        (1..=PREVIOUS_CALIBRATED_K).contains(&query.k)
-            && query.maximum_nprobes != Some(query.minimum_nprobes)
-            && matches!(
-                metric,
-                DistanceType::L2 | DistanceType::Cosine | DistanceType::Dot
-            )
-            && uses_calibrated_profiles()
+        has_profiles(metric) && scales_with_filter(query)
     }
 
     fn try_new(
@@ -389,17 +471,10 @@ impl FilteredProbeBudget {
         };
         let demand = (query.k as f64 * prefilter.index_rows as f64 / allowed as f64)
             .min(LAST_CALIBRATED_K as f64);
-        // The demand exceeds 1, the first endpoint, unless it rounds down to it.
-        let upper = PROFILE_ENDPOINTS
-            .partition_point(|&k| (k as f64) < demand)
-            .max(1);
+        let upper = endpoint_above(demand);
         let policy_at = |endpoint: usize| {
-            let mut profile_query = query.clone();
-            profile_query.k = PROFILE_ENDPOINTS[endpoint];
-            // The caller minimum is applied to the interpolated budget.
-            profile_query.minimum_nprobes = 1;
-            let policy = AutoProbePolicy::from_env_with_context(&profile_query, metric, None)?;
-            Ok::<_, DataFusionError>((profile_query.k, policy))
+            let policy = profile_at(query, metric, endpoint)?;
+            Ok::<_, DataFusionError>((PROFILE_ENDPOINTS[endpoint], policy))
         };
         Ok(Some(Self {
             demand,
@@ -411,21 +486,10 @@ impl FilteredProbeBudget {
     /// Raise `query.minimum_nprobes`, which holds the budget selected without
     /// the filter, to the filtered budget. Caller bounds still apply.
     pub(super) fn apply(&self, query: &mut Query, distances: &[f32], metric: DistanceType) {
-        let budget_of = |(k, policy): (usize, AutoProbePolicy)| {
-            let mut profile_query = query.clone();
-            profile_query.k = k;
-            profile_query.minimum_nprobes = 1;
-            policy.apply(&mut profile_query, distances, metric);
-            profile_query.minimum_nprobes
-        };
-        let lower = budget_of(self.lower);
-        // Neighboring profiles can cross for a single query.
-        let upper = budget_of(self.upper).max(lower);
-        let budget = interpolate_budget(
-            self.demand.ln(),
-            ((self.lower.0 as f64).ln(), lower),
-            ((self.upper.0 as f64).ln(), upper),
-        );
+        let lower = profile_budget(query, self.lower, distances, metric);
+        let upper = profile_budget(query, self.upper, distances, metric);
+        let budget =
+            interpolate_profiles(self.demand, (self.lower.0, lower), (self.upper.0, upper));
         query.minimum_nprobes = query.minimum_nprobes.max(budget);
     }
 }
@@ -2000,9 +2064,15 @@ mod tests {
             query.maximum_nprobes = maximum;
             compute_auto_probe_nprobes(&query, &distances, metric, filter).unwrap()
         };
+        let mut query = query();
+        query.k = k;
+        query.search_effort = effort;
+        query.maximum_nprobes = maximum;
+        let budgets = UnfilteredProbeBudgets::try_new(&query, &distances, metric).unwrap();
         let index_rows = 100_000_000;
         let largest = budget(LAST_CALIBRATED_K, None);
-        let mut previous = budget(k, None);
+        let unfiltered = budget(k, None);
+        let mut previous = unfiltered;
         let mut allowed = index_rows;
         while allowed > k as u64 {
             let filtered = budget(k, Some(selective_filter(index_rows, allowed)));
@@ -2010,6 +2080,11 @@ mod tests {
                 (previous..=largest).contains(&filtered),
                 "{allowed} rows pass: {filtered} not in {previous}..={largest}"
             );
+            // Matches that are spread as assumed here do not raise the budget again.
+            if allowed < index_rows {
+                let demand = k as f64 * index_rows as f64 / allowed as f64;
+                assert_eq!(filtered, budgets.for_neighbors(demand).max(unfiltered));
+            }
             previous = filtered;
             allowed = allowed * 2 / 3;
         }

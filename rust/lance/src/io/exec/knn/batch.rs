@@ -3,6 +3,7 @@
 
 //! Shared-scan batch (multi-query) IVF search.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,7 +37,8 @@ use super::batch_quantized::{
 use super::{
     AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
     batch_probe, check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
-    normalize_batch_query_for_index, translate_top_k_to_row_ids,
+    measures_spread, normalize_batch_query_for_index, segment_row_shares,
+    translate_top_k_to_row_ids,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
@@ -445,6 +447,12 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 prefilter_rows: None,
                 has_distance_range: false,
             };
+            let is_spread_measured = measures_spread(&query, pre_filter.as_ref());
+            let row_shares = if is_spread_measured {
+                segment_row_shares(&ds, &indices).await?
+            } else {
+                HashMap::new()
+            };
             let mut first_contract = None;
             let mut deltas = Vec::with_capacity(indices.len());
             let open_concurrency = vector_open_concurrency(&ds, &indices).await?;
@@ -465,9 +473,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 // Early search: every delta probes each query's initial budget in one
                 // shared scan, mirroring the single-query initial search.
                 for (index_meta, index) in window.iter().zip(opened_indices) {
-                    let filter =
+                    let mut filter =
                         SegmentFilter::load(&ds, index_meta, pre_filter.clone(), restriction)
                             .await?;
+                    filter.row_share = row_shares.get(&index_meta.uuid).copied().unwrap_or(1.0);
                     check_segment_contract(
                         &mut first_contract,
                         index_meta.uuid,
@@ -498,7 +507,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         query_count,
                         dim,
                         pre_filter.as_ref(),
-                        filter.prefilter.as_ref(),
+                        &filter,
+                        is_spread_measured,
                     )
                     .await?;
                     let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
@@ -520,9 +530,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         &metrics,
                     )
                     .await?;
-                    for (query_index, batch) in per_query.iter().enumerate() {
+                    let matches = delta.count_early_matches(&metrics).await?;
+                    for (query_index, (batch, matches)) in per_query.iter().zip(matches).enumerate()
+                    {
                         let position = delta.plans[query_index].early_position();
-                        candidates[query_index].append(batch, position)?;
+                        candidates[query_index].append_early(batch, position, matches)?;
                     }
                     // As in the single-query path, a delta whose own prefilter selects
                     // nothing is counted once and kept out of late search.

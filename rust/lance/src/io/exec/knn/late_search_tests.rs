@@ -4,6 +4,7 @@
 //! Late search across the segments of an index: a segment stops only when nearer
 //! partitions, of whichever segment, hold enough rows.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::datatypes::Int32Type;
@@ -13,21 +14,27 @@ use arrow_array::{
     UInt32Array, UInt64Array,
 };
 use arrow_schema::{DataType, Field, Schema};
+use async_trait::async_trait;
 use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexType;
+use lance_index::prefilter::PreFilter;
+use lance_index::vector::Query;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_linalg::distance::DistanceType;
+use lance_select::RowAddrMask;
 use rstest::rstest;
 
 use super::found_rows::ProbePosition;
-use super::tests::{base_query, empty_prefilter, prepared_index_multi, prepared_metrics};
-use super::{ANNIvfEarlySearchResults, ANNIvfSubIndexExec, KNN_INDEX_SCHEMA};
-use crate::Dataset;
+use super::tests::{
+    base_query, empty_prefilter, prefilter_with_mask, prepared_index_multi, prepared_metrics,
+};
+use super::{ANNIvfEarlySearchResults, ANNIvfSubIndexExec, KNN_INDEX_SCHEMA, measures_spread};
 use crate::index::vector::VectorIndexParams;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
+use crate::{Dataset, Result};
 
 /// Centroid distances of the four partitions of a segment, with one row in each.
 const CENTROID_DISTANCES: [f32; 4] = [0.1, 0.2, 0.3, 0.4];
@@ -110,6 +117,129 @@ async fn test_late_search_records_rows_at_their_partition(#[values(1, 2)] query_
     let found = state.found.lock().unwrap();
     assert!(!found.has_k_before(ProbePosition::new(&distances, 2)));
     assert!(found.has_k_before(ProbePosition::new(&distances, 3)));
+}
+
+/// A segment of 40 partitions with 10 rows each, of which some pass the filter,
+/// searches the partitions that an unfiltered search for as many neighbors as there
+/// are rows up to the 4th match would.
+#[rstest]
+// 4 neighbors: 6 partitions.
+#[case::every_row_passes(3, 4, |_| true, 3..6)]
+// The 4th match is in the 4th partition, so up to 40 neighbors: 9 partitions.
+#[case::one_row_per_partition_passes(3, 3, |id| id % 10 == 0, 3..9)]
+// The first matches are in the 11th partition, 104 neighbors: 12 partitions.
+#[case::only_farther_rows_pass(3, 0, |id| id >= 100, 3..12)]
+// The matches are near, but an approximate search returned only two of them.
+#[case::search_returned_too_few(8, 2, |_| true, 8..9)]
+#[tokio::test]
+async fn test_late_search_goes_as_far_as_the_matches_are_spread(
+    #[case] initial_nprobes: usize,
+    #[case] num_found: usize,
+    #[case] passes: fn(u64) -> bool,
+    #[case] expected_partitions: Range<usize>,
+) {
+    let row_ids: Vec<Vec<u64>> = (0..40)
+        .map(|id| (id * 10..id * 10 + 10).collect())
+        .collect();
+    let matches: Vec<u64> = (0..400).filter(|&id| passes(id)).collect();
+    let mask = RowAddrMask::from_allowed(matches.iter().collect());
+    let prefilter = prefilter_with_mask(Some(mask)).await;
+    let (index, _, searched_partitions, _) = prepared_index_multi(row_ids);
+    let mut query = base_query();
+    query.k = 4;
+    query.minimum_nprobes = initial_nprobes;
+    query.maximum_nprobes = None;
+    query.query_parallelism = 1;
+    let distances = Arc::new(Float32Array::from_iter_values((0..40).map(|i| i as f32)));
+    let state = Arc::new(ANNIvfEarlySearchResults::new(1, 4).with_measured_spread());
+    let found = RecordBatch::try_new(
+        KNN_INDEX_SCHEMA.clone(),
+        vec![
+            Arc::new(Float32Array::from(vec![0.0; num_found])),
+            Arc::new(UInt64Array::from(matches[..num_found].to_vec())),
+        ],
+    )
+    .unwrap();
+    state.record_initial_batch(&found, ProbePosition::farthest(&distances, initial_nprobes));
+    prefilter.wait_for_ready().await.unwrap();
+    ANNIvfSubIndexExec::late_search(
+        index,
+        query,
+        Arc::new(UInt32Array::from_iter_values(0..40)),
+        distances,
+        prefilter.clone(),
+        prefilter.clone(),
+        prepared_metrics(),
+        state,
+        None,
+        // The mock index returns every row, so leave out the others here.
+        Some(prefilter.mask()),
+        None,
+        None,
+    )
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap();
+    assert_eq!(
+        *searched_partitions.lock().unwrap(),
+        expected_partitions.collect::<Vec<_>>()
+    );
+}
+
+/// Prefilter that only knows what it is made of.
+struct FilterKind {
+    is_empty: bool,
+    deletions_only: bool,
+}
+
+#[async_trait]
+impl PreFilter for FilterKind {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.is_empty
+    }
+
+    fn deletions_only(&self) -> bool {
+        self.deletions_only
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        Arc::new(RowAddrMask::all_rows())
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.mask().selected_indices(row_ids)
+    }
+}
+
+#[rstest]
+#[case::filter(false, false, |_: &mut Query| (), true)]
+#[case::no_filter(true, false, |_: &mut Query| (), false)]
+// Deleted rows say nothing about where the others are.
+#[case::deletions_only(false, true, |_: &mut Query| (), false)]
+// The search does not report matches out of the range.
+#[case::lower_bound(false, false, |query: &mut Query| query.lower_bound = Some(1.0), false)]
+#[case::upper_bound(false, false, |query: &mut Query| query.upper_bound = Some(1.0), false)]
+#[case::fixed_nprobes(false, false, |query: &mut Query| query.maximum_nprobes = Some(1), false)]
+#[case::large_k(false, false, |query: &mut Query| query.k = 10_001, false)]
+fn test_measures_the_spread_of_filtered_rows(
+    #[case] is_empty: bool,
+    #[case] deletions_only: bool,
+    #[case] change: fn(&mut Query),
+    #[case] expected: bool,
+) {
+    let mut query = base_query();
+    query.minimum_nprobes = 1;
+    query.maximum_nprobes = None;
+    change(&mut query);
+    let prefilter = FilterKind {
+        is_empty,
+        deletions_only,
+    };
+    assert_eq!(measures_spread(&query, &prefilter), expected);
 }
 
 const ROWS_PER_CLUSTER: usize = 8;
@@ -198,23 +328,28 @@ async fn write_segments(segments: &[(f32, Vec<(f32, i32)>)], index_params: Index
     dataset
 }
 
-/// The ids of the `k` nearest rows with label 1 for each query.
+/// The ids of the `k` nearest rows with label 1 for each query. The search begins
+/// with `initial_nprobes` partitions per segment, or lets Auto decide.
 async fn nearest_ids(
     dataset: &Dataset,
     queries: &dyn Array,
     k: usize,
-    minimum_nprobes: usize,
+    initial_nprobes: Option<usize>,
     use_index: bool,
 ) -> Vec<Vec<i32>> {
     let mut scanner = dataset.scan();
     scanner
         .nearest("vec", queries, k)
         .unwrap()
-        .use_index(use_index)
-        // Begin with this many partitions per segment, whatever the filter passes.
-        .minimum_nprobes(minimum_nprobes)
-        .search_effort(0.0)
-        .unwrap()
+        .use_index(use_index);
+    if let Some(initial_nprobes) = initial_nprobes {
+        // No more than these, whatever the filter passes.
+        scanner
+            .minimum_nprobes(initial_nprobes)
+            .search_effort(0.0)
+            .unwrap();
+    }
+    scanner
         .prefilter(true)
         .filter("label = 1")
         .unwrap()
@@ -266,22 +401,56 @@ async fn test_filtered_search_finds_the_nearest_rows_of_all_segments(
     #[values(ivf_flat, ivf_hnsw)] index_params: IndexParams,
 ) {
     let dataset = write_segments(&segments, index_params).await;
+    assert_finds_the_nearest_rows(&dataset, Some(minimum_nprobes)).await;
+}
+
+/// Compare the index with a flat search, for a single query and for a batch.
+async fn assert_finds_the_nearest_rows(dataset: &Dataset, initial_nprobes: Option<usize>) {
     let k = 4;
     let query = vectors([0.0]).value(0);
-    let expected = nearest_ids(&dataset, &query, k, minimum_nprobes, false).await;
+    let expected = nearest_ids(dataset, &query, k, initial_nprobes, false).await;
     assert_eq!(expected[0].len(), k);
     assert_eq!(
-        nearest_ids(&dataset, &query, k, minimum_nprobes, true).await,
+        nearest_ids(dataset, &query, k, initial_nprobes, true).await,
         expected
     );
 
     let batch = vectors([0.0, 0.5]);
-    let expected = nearest_ids(&dataset, &batch, k, minimum_nprobes, false).await;
+    let expected = nearest_ids(dataset, &batch, k, initial_nprobes, false).await;
     assert_eq!(expected.len(), 2);
     assert_eq!(
-        nearest_ids(&dataset, &batch, k, minimum_nprobes, true).await,
+        nearest_ids(dataset, &batch, k, initial_nprobes, true).await,
         expected
     );
+}
+
+/// The filter passes no row near the query, but most of those farther away. The
+/// first partition that holds matches has more than `k`, on its far side, and the
+/// next one has nearer ones. Auto must not stop between the two.
+#[rstest]
+#[case::one_segment(1, 5)]
+// Each segment holds half of the rows that are nearer than the matches. One that
+// went by its own rows alone would stop too early.
+#[case::two_segments(2, 7)]
+#[tokio::test]
+async fn test_filter_on_other_clusters_finds_the_nearest_rows(
+    #[case] num_segments: usize,
+    #[case] first_match: usize,
+    #[values(ivf_flat, ivf_hnsw)] index_params: IndexParams,
+) {
+    // Rows begin at the centroid and extend to the right: on the right of the
+    // query they are farther than the centroid, and on the left nearer.
+    let mut clusters = vec![(0.0, 0)];
+    for i in 1..20 {
+        let label = i32::from(i >= first_match);
+        let x = i as f32 * 10.0;
+        clusters.extend([(x, label), (-x - 0.03, label)]);
+    }
+    let segments: Vec<_> = (0..num_segments)
+        .map(|segment| (segment as f32 * 0.005, clusters.clone()))
+        .collect();
+    let dataset = write_segments(&segments, index_params).await;
+    assert_finds_the_nearest_rows(&dataset, None).await;
 }
 
 /// IVF_RQ waits for the initial search of all segments before it decides how to go
