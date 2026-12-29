@@ -4089,12 +4089,14 @@ mod tests {
             } else {
                 // Multi-threaded Normal/Accurate tighten `shared_bound` concurrently across
                 // shards (and `idx_off` compacts deleted partition 0 before seeding while
-                // `idx_on` keeps tombstones), so verify exact distance bits for every hit
-                // and zero deleted rows against a wider exact (`ApproxMode::Accurate`) window.
-                let ref_wide: Vec<RecordBatch> = idx_on
+                // `idx_on` keeps tombstones). Score all `live_rows` sequentially with the
+                // exact same `mode` (`k = live_rows` disables heap-threshold pruning) so
+                // every returned hit is verified against bit-exact same-mode distance bits,
+                // zero deleted rows, and high top-10 candidate membership coverage.
+                let ref_all: Vec<RecordBatch> = idx_on
                     .clone()
                     .search_partitions(
-                        make_query(DIM, 200, ApproxMode::Accurate, 1),
+                        make_query(DIM, live_rows, mode, 1),
                         all_parts.clone(),
                         all_dists.clone(),
                         0,
@@ -4108,7 +4110,10 @@ mod tests {
                     .try_collect()
                     .await
                     .unwrap();
-                let ref_map: HashMap<u64, u32> = ranked_hits(&ref_wide).into_iter().collect();
+                let ref_all_hits = ranked_hits(&ref_all);
+                let ref_map: HashMap<u64, u32> = ref_all_hits.iter().copied().collect();
+                let ref_top10: std::collections::HashSet<u64> =
+                    ref_all_hits.iter().take(10).map(|&(rid, _)| rid).collect();
                 assert_eq!(got_par_hits.len(), 10, "parallel single {mode:?}");
                 for &(rid, bits) in &got_par_hits {
                     assert_eq!(
@@ -4117,6 +4122,14 @@ mod tests {
                         "parallel FRI single {mode:?} returned unexpected row or distance bits for rid={rid}"
                     );
                 }
+                let overlap = got_par_hits
+                    .iter()
+                    .filter(|&&(rid, _)| ref_top10.contains(&rid))
+                    .count();
+                assert!(
+                    overlap >= 8,
+                    "parallel FRI single {mode:?} top-10 overlap too low: {overlap}/10"
+                );
             }
 
             // 2. Sequential single (`query_parallelism = 1`) and batch (`query_parallelism = 2`)

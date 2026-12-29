@@ -978,7 +978,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             .nearest("vector", query.key.as_ref(), query.k)
             .unwrap()
             .nprobes(2)
-            .approx_mode(query.approx_mode)
+            .query_parallelism(query.query_parallelism)
             .with_row_id()
             .try_into_batch()
             .await
@@ -1040,9 +1040,9 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     let state_key = IvfIndexStateCacheKey::new(&uuid, &store.store_prefix, path.as_ref());
     drop(dataset);
     let mut query = lazy_test_query(vectors.value(17), 10, 2);
-    // Use `ApproxMode::Accurate` so multi-threaded `shared_bound` statistical pruning
-    // cannot drop a borderline row across repeated residency/layout runs.
-    query.approx_mode = ApproxMode::Accurate;
+    // Use single-threaded sequential partition search on both comparison paths so
+    // concurrent `shared_bound` tightening cannot drop a borderline row across runs.
+    query.query_parallelism = 1;
     let mut reference = None;
     let mut portable = None;
     let backend = Arc::new(QuickCacheBackend::with_shard_policy(
