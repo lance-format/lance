@@ -16,9 +16,9 @@ use crate::scalar::inverted::wand::bounds::{
 };
 use crate::scalar::inverted::wand::conjunction::member_split_rule;
 use crate::scalar::inverted::wand::posting::{PostingIterator, find_next_geq};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, QueryPosting, RawDocInfo};
 
-use super::{BlockSlice, clause_score, first_doc_from, slice_block};
+use super::{BlockDocs, BlockSlice, WindowFreqs, clause_score, first_doc_from, slice_block};
 
 /// A member's offset in its block on a match where it is not on the document.
 const ABSENT: u16 = u16::MAX;
@@ -51,7 +51,7 @@ pub(super) struct BulkGroup {
     /// Each match's offset in each member's block.
     match_offsets: Vec<[u16; 2]>,
     /// Each member's decoded frequencies, set when a match holds the member.
-    member_freqs: [*const u32; 2],
+    member_freqs: [WindowFreqs; 2],
     /// Each clause's block bound in the window, the group's slot at both
     /// members' sum.
     clause_bounds: Vec<f32>,
@@ -71,7 +71,7 @@ pub(super) struct BulkGroup {
 impl BulkGroup {
     pub(super) fn new(clause: usize, is_split_allowed: bool, num_clauses: usize) -> Self {
         let empty = BlockSlice {
-            docs: std::ptr::null(),
+            docs: BlockDocs::Slice(std::ptr::null()),
             len: 0,
             lo: 0,
             hi: 0,
@@ -86,7 +86,7 @@ impl BulkGroup {
             union_docs: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             union_offsets: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
             match_offsets: Vec::with_capacity(MAX_POSTING_BLOCK_SIZE),
-            member_freqs: [std::ptr::null(); 2],
+            member_freqs: [WindowFreqs::None; 2],
             clause_bounds: vec![0.0; num_clauses],
             doc_bounds: [0.0; 4],
             #[cfg(test)]
@@ -221,13 +221,17 @@ impl BulkGroup {
     }
 
     /// The group's list for the merge: documents, first and end offsets.
-    pub(super) fn window_list(&self) -> (*const u32, usize, usize) {
+    pub(super) fn window_list(&self) -> (BlockDocs, usize, usize) {
         match self.source {
             Some(member) => {
                 let slice = &self.slices[member];
                 (slice.docs, slice.lo, slice.hi)
             }
-            None => (self.union_docs.as_ptr(), 0, self.union_docs.len()),
+            None => (
+                BlockDocs::Slice(self.union_docs.as_ptr()),
+                0,
+                self.union_docs.len(),
+            ),
         }
     }
 
@@ -279,9 +283,9 @@ impl BulkGroup {
         self.union_offsets.clear();
         let [first, second] = self.slices;
         let doc_at = |slice: &BlockSlice, offset: usize| {
-            // SAFETY: the slice points into a live decoded block of at least
-            // `hi` documents.
-            (offset < slice.hi).then(|| unsafe { *slice.docs.add(offset) })
+            // SAFETY: the slice holds a live decoded block of at least `hi`
+            // documents or a by-value singleton doc ID.
+            (offset < slice.hi).then(|| unsafe { slice.docs.get_unchecked(offset) })
         };
         let (mut i, mut j) = (first.lo, second.lo);
         while self.union_docs.len() < MAX_POSTING_BLOCK_SIZE {
@@ -332,16 +336,25 @@ impl BulkGroup {
                 // A forward walk of the other member's slice over the
                 // ascending matches.
                 let other = self.slices[1 - member];
+                let other_singleton_doc: [u32; 1];
+                let other_docs_ptr = match other.docs {
+                    BlockDocs::Slice(ptr) => ptr,
+                    BlockDocs::Singleton(doc) => {
+                        other_singleton_doc = [doc];
+                        other_singleton_doc.as_ptr()
+                    }
+                };
                 let mut pos = other.lo;
                 for (&doc, &off) in docs.iter().zip(group_offs) {
                     let mut offsets = [ABSENT; 2];
                     offsets[member] = u16::from(off);
                     if pos < other.hi {
                         // SAFETY: `pos < hi`, and `hi` documents of the other
-                        // member's live decoded block are readable.
-                        pos = unsafe { find_next_geq(other.docs, pos, other.hi, doc) };
+                        // member's live decoded block (or stack-bound singleton
+                        // array) are readable.
+                        pos = unsafe { find_next_geq(other_docs_ptr, pos, other.hi, doc) };
                         // SAFETY: read only below `hi`, as above.
-                        if pos < other.hi && unsafe { *other.docs.add(pos) } == doc {
+                        if pos < other.hi && unsafe { *other_docs_ptr.add(pos) } == doc {
                             offsets[1 - member] = pos as u16;
                         }
                     }
@@ -358,14 +371,22 @@ impl BulkGroup {
         let members = posting.group_members().iter().zip(is_on_a_match);
         for (freqs, (member, is_on)) in self.member_freqs.iter_mut().zip(members) {
             if is_on {
-                let PostingList::Compressed(ref list) = member.list else {
-                    unreachable!("a bulk group's members are compressed");
+                *freqs = match &member.list {
+                    QueryPosting::Compressed(list) => {
+                        // SAFETY: each member owns its live state cell, and its doc-ID
+                        // block is prepared, so decoding the frequencies keeps the
+                        // buffer the slices point into.
+                        let state =
+                            unsafe { &*member.ensure_compressed_block_ptr(list, member.block_idx) };
+                        WindowFreqs::Slice(state.freqs.as_ptr())
+                    }
+                    QueryPosting::Singleton(singleton) => {
+                        WindowFreqs::Singleton(singleton.frequency)
+                    }
+                    QueryPosting::Plain(_) => {
+                        unreachable!("a bulk group's members are compressed");
+                    }
                 };
-                // SAFETY: each member owns its live state cell, and its doc-ID
-                // block is prepared, so decoding the frequencies keeps the
-                // buffer the slices point into.
-                let state = unsafe { &*member.ensure_compressed_block_ptr(list, member.block_idx) };
-                *freqs = state.freqs.as_ptr();
             }
         }
     }
@@ -377,7 +398,7 @@ impl BulkGroup {
             (offsets[member] != ABSENT).then(|| {
                 // SAFETY: `locate_members` set the frequencies of every member
                 // on a match, and the offset lies in its decoded block.
-                unsafe { *self.member_freqs[member].add(usize::from(offsets[member])) }
+                unsafe { self.member_freqs[member].get_unchecked(usize::from(offsets[member])) }
             })
         })
     }

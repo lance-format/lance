@@ -6,9 +6,9 @@
 use arrow_array::Array;
 use smallvec::SmallVec;
 
+use crate::scalar::inverted::DocInfo;
 use crate::scalar::inverted::query::Operator;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList};
 
 use super::bounds::{
     CompetitiveFloorMode, ScoreContribution, conservative_score_sum, next_up_f64,
@@ -138,41 +138,56 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let Some(current_doc) = posting.current_doc_id() else {
                 return;
             };
-            let PostingList::Compressed(list) = &posting.list else {
-                return;
-            };
-            if list.block_size == 0 {
-                return;
+            match &posting.list {
+                crate::scalar::inverted::QueryPosting::Compressed(list) => {
+                    if list.block_size == 0 {
+                        return;
+                    }
+                    let expected_blocks = (list.length as usize).div_ceil(list.block_size);
+                    if list.blocks.len() != expected_blocks
+                        || posting.block_idx >= list.blocks.len()
+                    {
+                        return;
+                    }
+                    let Some(block_start) = posting.block_idx.checked_mul(list.block_size) else {
+                        return;
+                    };
+                    let Some(remaining) = (list.length as usize).checked_sub(block_start) else {
+                        return;
+                    };
+                    let block_count = remaining.min(list.block_size);
+                    if block_count == 0 {
+                        return;
+                    }
+                    let block_first = list.block_least_doc_id(posting.block_idx);
+                    let Some(block_last) = list
+                        .impacts
+                        .as_ref()
+                        .and_then(|impacts| impacts.level0_doc_up_to(posting.block_idx))
+                    else {
+                        return;
+                    };
+                    if block_last < block_first
+                        || u64::from(block_last) - u64::from(block_first) + 1 != block_count as u64
+                    {
+                        return;
+                    }
+                    dense_from = dense_from.max(current_doc).max(u64::from(block_first));
+                    dense_to = dense_to.min(u64::from(block_last));
+                }
+                crate::scalar::inverted::QueryPosting::Singleton(singleton) => {
+                    if singleton.block_size == 0
+                        || posting.block_idx != 0
+                        || singleton.impact_norm.is_none()
+                    {
+                        return;
+                    }
+                    let doc = u64::from(singleton.doc_id);
+                    dense_from = dense_from.max(current_doc).max(doc);
+                    dense_to = dense_to.min(doc);
+                }
+                crate::scalar::inverted::QueryPosting::Plain(_) => return,
             }
-            let expected_blocks = (list.length as usize).div_ceil(list.block_size);
-            if list.blocks.len() != expected_blocks || posting.block_idx >= list.blocks.len() {
-                return;
-            }
-            let Some(block_start) = posting.block_idx.checked_mul(list.block_size) else {
-                return;
-            };
-            let Some(remaining) = (list.length as usize).checked_sub(block_start) else {
-                return;
-            };
-            let block_count = remaining.min(list.block_size);
-            if block_count == 0 {
-                return;
-            }
-            let block_first = list.block_least_doc_id(posting.block_idx);
-            let Some(block_last) = list
-                .impacts
-                .as_ref()
-                .and_then(|impacts| impacts.level0_doc_up_to(posting.block_idx))
-            else {
-                return;
-            };
-            if block_last < block_first
-                || u64::from(block_last) - u64::from(block_first) + 1 != block_count as u64
-            {
-                return;
-            }
-            dense_from = dense_from.max(current_doc).max(u64::from(block_first));
-            dense_to = dense_to.min(u64::from(block_last));
         }
         if dense_from > dense_to {
             return;
@@ -428,7 +443,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             )
         };
 
-        if narrow_max_score >= self.threshold {
+        if !self.and_window_upper_bound_rejected(narrow_max_score) {
             self.up_to = Some(narrow_up_to);
             self.and_max_score = narrow_max_score;
             self.prepare_score_first_and_window();
@@ -479,7 +494,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 self.and_window_stats.range_blocks_scanned += range_blocks_scanned;
             }
 
-            if wide_max_score < self.threshold {
+            if self.and_window_upper_bound_rejected(wide_max_score) {
                 self.up_to = Some(lead_up_to);
                 self.and_max_score = wide_max_score;
                 #[cfg(test)]
@@ -589,6 +604,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     }
 
     pub(super) fn and_advance_target(&mut self, mut target: u64) -> u64 {
+        if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+            return TERMINATED_DOC_ID;
+        }
         if self.up_to.is_none_or(|up_to| target > up_to) {
             self.and_move_to_next_block(target);
         }
@@ -597,7 +615,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let Some(up_to) = self.up_to else {
                 return TERMINATED_DOC_ID;
             };
-            if self.and_max_score >= self.threshold {
+            if !self.and_window_upper_bound_rejected(self.and_max_score) {
                 return target;
             }
             #[cfg(test)]
@@ -608,6 +626,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 return TERMINATED_DOC_ID;
             }
             target = up_to + 1;
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                return TERMINATED_DOC_ID;
+            }
             self.and_move_to_next_block(target);
         }
     }
