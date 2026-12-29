@@ -392,7 +392,8 @@ to DuckDB, and configuring credentials and client settings via DuckDB's Secret M
 </ul>
 <h3 id="parameter-binding-and-forwarding">Parameter Binding and Forwarding<a class="headerlink" href="#parameter-binding-and-forwarding" title="Permanent link">&para;</a></h3>
 <p>DuckDB validates <code>CREATE SECRET</code> parameters at bind time. For <code>TYPE LANCE</code>, the extension maintains an allowlist of
-known Lance storage option keys. Values are stored as strings and forwarded to Lance as-is.</p>
+known Lance storage option keys. Values are stored as strings and forwarded to Lance as-is, except <code>REQUEST_TIMEOUT</code>, which
+is forwarded as <code>TIMEOUT</code>.</p>
 <p>If you need to pass keys that are not in the allowlist yet, you can use the fallback <code>STORAGE_OPTIONS</code> map:</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="n">SECRET</span><span class="w"> </span><span class="p">(</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="w">  </span><span class="k">TYPE</span><span class="w"> </span><span class="n">LANCE</span><span class="p">,</span>
@@ -417,7 +418,10 @@ embedding credentials in DuckDB:</p>
 <li><code>ALLOW_HTTP</code>: Allow HTTP (insecure) connections (useful for MinIO / local testing).</li>
 <li><code>ALLOW_INVALID_CERTIFICATES</code>: Allow invalid TLS certificates (use with care).</li>
 <li><code>CONNECT_TIMEOUT</code>: Connection timeout (string value forwarded to Lance).</li>
-<li><code>REQUEST_TIMEOUT</code>: Request timeout (string value forwarded to Lance).</li>
+<li><code>TIMEOUT</code>: Per-request deadline of the object_store HTTP client on S3, GCS and Azure, from connect until the response body is read. Use a duration with a unit such as <code>60s</code> or <code>500ms</code>; nonzero values require a unit (bare <code>0</code> is accepted). Defaults to 30 seconds. OpenDAL-based backends do not read it.</li>
+<li><code>REQUEST_TIMEOUT</code> (deprecated) was previously ignored and now maps to <code>timeout</code>, including in persisted secrets.
+  <code>TIMEOUT</code> takes precedence when both are set. Avoid mixing either spelling with provider-specific keys such as
+  <code>AWS_TIMEOUT</code>, <code>AZURE_TIMEOUT</code>, or <code>GOOGLE_TIMEOUT</code>.</li>
 <li><code>CLIENT_MAX_RETRIES</code>: Retry count for object store client.</li>
 <li><code>CLIENT_RETRY_TIMEOUT</code>: Retry timeout for object store client.</li>
 <li><code>DOWNLOAD_RETRY_COUNT</code>: Download retry count for reads.</li>
