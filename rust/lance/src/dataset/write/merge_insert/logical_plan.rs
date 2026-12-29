@@ -352,6 +352,9 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         write_node.dataset.clone(),
                         write_node.deferred.update_if.clone(),
                         write_node.deferred.delete_if.clone(),
+                        write_node.params.on.clone(),
+                        write_node.params.source_dedupe_behavior,
+                        write_node.source_skipped_duplicates.clone(),
                         session,
                     )?);
                 }
