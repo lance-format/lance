@@ -8098,8 +8098,9 @@ class LanceDataset(pa.dataset.Dataset):
     def get_ivf_model(self, index_name: str):
         """Return the IVF model for a vector index.
 
-        This directly forwards to the underlying Rust Dataset implementation
-        and returns a ``PyIvfModel`` instance (see ``lance.indices``).
+        For an index with multiple segments, this returns the first segment's
+        model. Use :meth:`lance._dataset.index.VectorIndexReader.get_ivf_model`
+        to select a segment by UUID.
 
         Parameters
         ----------
@@ -8135,6 +8136,10 @@ class LanceDataset(pa.dataset.Dataset):
         column: str | None = None,
     ):
         """Return IVF centroids for a given index/column.
+
+        For a segmented index this returns the first segment's centroids.
+        To select a segment, use
+        :meth:`lance._dataset.index.VectorIndexReader.get_ivf_model`.
 
         Parameters
         ----------

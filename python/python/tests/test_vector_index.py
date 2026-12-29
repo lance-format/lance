@@ -4575,15 +4575,100 @@ def test_drop_indices(indexed_dataset):
     assert len(results) == 15
 
 
-def test_partition_reader_keeps_index_snapshot(tmp_path):
+@pytest.fixture
+def reader_dataset(tmp_path):
     points = np.array([[i, 0] for i in range(8)], dtype=np.float32)
     ds = lance.write_dataset(
         vec_to_table(points).append_column("id", pa.array(range(8))),
         tmp_path,
         max_rows_per_file=4,
     )
+    return ds, points
+
+
+def test_reader_selects_ivf_model_by_segment(reader_dataset):
+    from lance.lance import indices
+
+    ds, points = reader_dataset
+    # Equal partition counts do not imply that the centroids are shared.
+    centroids = [points[[0, 3]], points[[4, 7]]]
+    segments = [
+        ds.create_index_uncommitted(
+            "vector",
+            "IVF_FLAT",
+            fragment_ids=[fragment.fragment_id],
+            num_partitions=2,
+            ivf_centroids=model,
+        )
+        for fragment, model in zip(ds.get_fragments(), centroids, strict=True)
+    ]
+    ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    reader = VectorIndexReader(ds, "vector_idx")
+    for segment, expected in zip(segments, centroids, strict=True):
+        model = reader.get_ivf_model(segment.uuid)
+        assert model.centroids.to_pylist() == expected.tolist()
+        native = indices.get_ivf_model(ds._ds, "vector_idx", segment_uuid=segment.uuid)
+        assert native.centroids.equals(model.centroids)
+
+    # The existing name-only accessors still return the first model.
+    first = ds.get_ivf_model("vector_idx").centroids
+    first_uuid = ds.describe_indices()[0].segments[0].uuid
+    assert first.equals(reader.get_ivf_model(uuid.UUID(first_uuid)).centroids)
+    assert first.equals(ds.centroids(index_name="vector_idx"))
+    assert first.equals(indices.get_ivf_model(ds._ds, "vector_idx").centroids)
+    hits = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": points[3], "k": 3, "nprobes": 2},
+        fast_search=True,
+    )
+    assert set(hits["id"].to_pylist()) == {2, 3, 4}
+
+
+def test_reader_rejects_segment_of_another_index(fragment_vector_dataset):
+    ds, segment_uuid = fragment_vector_dataset
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        name="other_idx",
+        num_partitions=1,
+        ivf_centroids=np.ones((1, 4), dtype=np.float32),
+    )
+    reader = VectorIndexReader(ds, "other_idx")
+    with pytest.raises(ValueError, match=f"{segment_uuid}.*other_idx"):
+        reader.get_ivf_model(segment_uuid)
+
+
+@pytest.mark.parametrize(
+    "segment_uuid, error, message",
+    [
+        (uuid.UUID(int=0), ValueError, r"00000000-.*vector_idx"),
+        ("not-a-uuid", ValueError, "invalid index segment uuid 'not-a-uuid'"),
+        (None, TypeError, "segment_uuid"),
+    ],
+)
+def test_reader_rejects_invalid_segment(
+    fragment_vector_dataset, segment_uuid, error, message
+):
+    ds, _ = fragment_vector_dataset
+    reader = VectorIndexReader(ds, "vector_idx")
+    with pytest.raises(error, match=message):
+        reader.get_ivf_model(segment_uuid)
+
+
+def test_reader_rejects_ivf_model_for_scalar_partitions(tmp_path):
+    # FM also reports num_partitions, but its segments have no IVF model.
+    ds = lance.write_dataset(pa.table({"text": ["one", "two"]}), tmp_path)
+    ds.create_scalar_index("text", "FM")
+    segment = ds.describe_indices()[0].segments[0]
+    with pytest.raises(ValueError, match="not a vector index segment"):
+        VectorIndexReader(ds, "text_idx").get_ivf_model(segment.uuid)
+
+
+def test_partition_reader_keeps_index_snapshot(reader_dataset):
+    ds, points = reader_dataset
     ds.create_index("vector", "IVF_FLAT", num_partitions=1, ivf_centroids=points[[0]])
     reader = VectorIndexReader(ds, "vector_idx")
+    old_uuid = ds.describe_indices()[0].segments[0].uuid
     before = reader.read_partition(0)
     ds.create_index(
         "vector",
@@ -4596,6 +4681,9 @@ def test_partition_reader_keeps_index_snapshot(tmp_path):
     assert reader.num_partitions() == 1
     assert reader.read_partition(0).equals(before)
     fresh = VectorIndexReader(ds, "vector_idx")
+    assert reader.get_ivf_model(old_uuid).centroids.to_pylist() == [[0, 0]]
+    with pytest.raises(ValueError, match=old_uuid):
+        fresh.get_ivf_model(old_uuid)
     assert fresh.num_partitions() == 2
     assert [fresh.read_partition(i).num_rows for i in range(2)] == [4, 4]
     hits = ds.to_table(

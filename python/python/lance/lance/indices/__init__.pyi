@@ -17,7 +17,7 @@ from typing import Any, Iterator, Optional
 
 import pyarrow as pa
 
-from .. import _Fragment
+from .. import _Dataset, _Fragment
 from ..bitmap import Bitmap
 
 class ScalarIndexEvaluation:
@@ -65,6 +65,13 @@ class IndexSegment:
 
     def __repr__(self) -> str: ...
 
+class IvfModel:
+    @property
+    def centroids(self) -> Optional[pa.FixedSizeListArray]: ...
+
+def get_ivf_model(
+    dataset: _Dataset, index_name: str, *, segment_uuid: Optional[str] = None
+) -> IvfModel: ...
 def train_ivf_model(
     dataset,
     column: str,

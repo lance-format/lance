@@ -4843,49 +4843,14 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (index_name))]
+    #[pyo3(signature = (index_name, *, segment_uuid=None))]
     fn get_ivf_model(
         &self,
         py: Python<'_>,
         index_name: &str,
+        segment_uuid: Option<&str>,
     ) -> PyResult<Py<crate::indices::PyIvfModel>> {
-        use crate::indices::PyIvfModel;
-        let ivf_model = crate::rt().block_on(Some(py), async {
-            use lance::index::DatasetIndexInternalExt;
-            use lance_index::metrics::NoOpMetricsCollector;
-
-            // Load index metadata and find the requested index
-            let idx_metas = self.ds.load_indices().await.infer_error()?;
-            let idx_meta = idx_metas
-                .iter()
-                .find(|idx| idx.name == index_name)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!("Index \"{}\" not found", index_name))
-                })?;
-
-            if idx_meta.fields.is_empty() {
-                return Err(PyValueError::new_err("Index has no fields"));
-            }
-
-            // A nested column is only found by its full path, not its leaf name.
-            let column = self
-                .ds
-                .schema()
-                .field_path(idx_meta.fields[0])
-                .map_err(|_| PyValueError::new_err("Failed to resolve index field"))?;
-
-            let vindex = self
-                .ds
-                .open_vector_index(&column, &idx_meta.uuid, &NoOpMetricsCollector)
-                .await
-                .infer_error()?;
-
-            Ok::<lance_index::vector::ivf::storage::IvfModel, pyo3::PyErr>(
-                vindex.ivf_model().clone(),
-            )
-        })??;
-
-        Py::new(py, PyIvfModel { inner: ivf_model })
+        crate::indices::get_ivf_model(py, self, index_name, segment_uuid)
     }
 
     /// Read the transaction by specific version

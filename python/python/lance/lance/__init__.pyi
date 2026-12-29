@@ -85,6 +85,7 @@ from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
+from .indices import IvfModel
 from .indices import ScalarIndexEvaluation as ScalarIndexEvaluation
 from .optimize import (
     Compaction as Compaction,
@@ -673,6 +674,9 @@ class _Dataset:
     def serialized_manifest(self) -> bytes: ...
     def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
+    def get_ivf_model(
+        self, index_name: str, *, segment_uuid: Optional[str] = None
+    ) -> IvfModel: ...
     def remap_row_addrs(self, addrs: pa.Array) -> Optional[pa.Array]: ...
     def scanner(
         self,
