@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
 use lance_core::storage::Path;
 use lance_core::{Error, Result};
 use lance_index::INDEX_FILE_NAME;
@@ -65,6 +66,12 @@ struct PublishedOutput {
 /// Bytes read per hash pass. Large enough to keep syscall overhead low and
 /// small enough that admission memory does not grow with the index.
 const HASH_READ_CHUNK: u64 = 8 * 1024 * 1024;
+
+/// Files and sources admitted concurrently.
+///
+/// Each in-flight file holds one hash chunk, and each source digest can hold a
+/// partition, so this bounds admission memory while overlapping store latency.
+const ADMISSION_CONCURRENCY: usize = 4;
 
 /// Hash one object in bounded chunks.
 async fn hash_object(storage: &Storage, path: &Path, size: u64) -> Result<[u8; 32]> {
@@ -488,32 +495,45 @@ async fn validate_merge_output_files(
             result.task_id, INDEX_FILE_NAME, result.output.uuid
         )));
     }
-    let mut hashes = Vec::with_capacity(listed.len());
-    for file in &listed {
-        let path = dir.clone().join(file.path.as_str());
-        // Pin the exact bytes admission is about to trust. The copy into the
-        // coordinator-owned directory re-hashes them, so a swap between this
-        // read and publication is detected instead of published.
-        hashes.push(hash_object(storage.as_ref(), &path, file.size_bytes).await?);
-        // A fabricated report can list real sizes for garbage bytes, so decode
-        // the file metadata rather than probing the trailing magic.
-        let decoded = match scan_scheduler
-            .open_file_with_priority(&path, 0, &CachedFileSize::new(file.size_bytes))
-            .await
-        {
-            Ok(file_scheduler) => {
-                lance_file::reader::FileReader::read_all_metadata(&file_scheduler).await
+    let task_id = result.task_id;
+    let mut file_checks = futures::stream::iter(0..listed.len())
+        .map(|index| {
+            let file = &listed[index];
+            let path = dir.clone().join(file.path.as_str());
+            let store = storage.as_ref();
+            let scheduler = &scan_scheduler;
+            async move {
+                // Pin the exact bytes admission is about to trust. The copy into the
+                // coordinator-owned directory re-hashes them, so a swap between this
+                // read and publication is detected instead of published.
+                let hash = hash_object(store, &path, file.size_bytes).await?;
+                // A fabricated report can list real sizes for garbage bytes, so
+                // decode the file metadata rather than probing the trailing magic.
+                let decoded = match scheduler
+                    .open_file_with_priority(&path, 0, &CachedFileSize::new(file.size_bytes))
+                    .await
+                {
+                    Ok(file_scheduler) => {
+                        lance_file::reader::FileReader::read_all_metadata(&file_scheduler).await
+                    }
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = decoded {
+                    return Err(Error::invalid_input(format!(
+                        "index merge output file {} of task {} is not a readable Lance index \
+                     file ({}); re-run the task",
+                        path, task_id, err
+                    )));
+                }
+                Ok(hash)
             }
-            Err(err) => Err(err),
-        };
-        if let Err(err) = decoded {
-            return Err(Error::invalid_input(format!(
-                "index merge output file {} of task {} is not a readable Lance index \
-                 file ({}); re-run the task",
-                path, result.task_id, err
-            )));
-        }
+        })
+        .buffered(ADMISSION_CONCURRENCY);
+    let mut hashes = Vec::with_capacity(listed.len());
+    while let Some(check) = file_checks.next().await {
+        hashes.push(check?);
     }
+    drop(file_checks);
     // Metadata strings are forgeable, so the segment must open through the
     // production vector index reader before it may replace readable sources.
     // A staged segment is not in the manifest, so it opens on an identity plan.
@@ -651,22 +671,42 @@ async fn validate_merge_output_files(
         })?;
     let source_dirs = resolve_vector_source_dirs(dataset, source_segments).await?;
     let source_filters = vector_merge_row_filters(dataset, source_segments).await?;
+    // Each source is independent, so overlap the store latency of its three
+    // reads. `buffered` yields in source order, keeping the first error and the
+    // context messages identical to the sequential loop.
+    let mut source_checks = futures::stream::iter(0..source_segments.len())
+        .map(|index| {
+            let store = storage.as_ref();
+            let output_dir = &dir;
+            let source_dir = &source_dirs[index];
+            let filter = source_filters.as_ref().map(|filters| &filters[index]);
+            let segment_uuid = source_segments[index].uuid;
+            async move {
+                let centroids = read_segment_ivf_centroids(store, source_dir).await;
+                let content =
+                    read_segment_content_digest_with_filter(store, source_dir, filter).await;
+                let models =
+                    ensure_segment_quantizer_models_match(store, output_dir, source_dir).await;
+                (segment_uuid, centroids, content, models)
+            }
+        })
+        .buffered(ADMISSION_CONCURRENCY);
     let mut expected_content = SegmentContentDigest::default();
-    for (index, (segment, source_dir)) in source_segments.iter().zip(&source_dirs).enumerate() {
-        let source_centroids = read_segment_ivf_centroids(storage.as_ref(), source_dir)
-            .await
-            .map_err(|err| {
-                Error::invalid_input(format!(
-                    "source segment {} of task {} has unreadable IVF centroids ({});                      re-plan the merge",
-                    segment.uuid, result.task_id, err
-                ))
-            })?;
+    while let Some((segment_uuid, source_centroids, source_content, source_models)) =
+        source_checks.next().await
+    {
+        let source_centroids = source_centroids.map_err(|err| {
+            Error::invalid_input(format!(
+                "source segment {} of task {} has unreadable IVF centroids ({});                      re-plan the merge",
+                segment_uuid, result.task_id, err
+            ))
+        })?;
         match (&output_centroids, &source_centroids) {
             (Some(output), Some(source)) => {
                 ensure_ivf_centroids_compatible(output, source).map_err(|err| {
                     Error::invalid_input(format!(
                         "index merge output {} of task {} does not carry the IVF centroids                          of source segment {} ({}); re-run the task",
-                        result.output.uuid, result.task_id, segment.uuid, err
+                        result.output.uuid, result.task_id, segment_uuid, err
                     ))
                 })?;
             }
@@ -674,34 +714,27 @@ async fn validate_merge_output_files(
             _ => {
                 return Err(Error::invalid_input(format!(
                     "index merge output {} of task {} and source segment {} disagree on                      whether they carry IVF centroids; re-run the task",
-                    result.output.uuid, result.task_id, segment.uuid
+                    result.output.uuid, result.task_id, segment_uuid
                 )));
             }
         }
-        let source_content = read_segment_content_digest_with_filter(
-            storage.as_ref(),
-            source_dir,
-            source_filters.as_ref().map(|filters| &filters[index]),
-        )
-        .await
-        .map_err(|err| {
+        let source_content = source_content.map_err(|err| {
             Error::invalid_input(format!(
                 "source segment {} of task {} has unreadable payload provenance \
                      ({}); re-plan the merge",
-                segment.uuid, result.task_id, err
+                segment_uuid, result.task_id, err
             ))
         })?;
-        ensure_segment_quantizer_models_match(storage.as_ref(), &dir, source_dir)
-            .await
-            .map_err(|err| {
-                Error::invalid_input(format!(
-                    "index merge output {} of task {} carries a quantizer model its source \
-                     segment {} does not ({}); re-run the task",
-                    result.output.uuid, result.task_id, segment.uuid, err
-                ))
-            })?;
+        source_models.map_err(|err| {
+            Error::invalid_input(format!(
+                "index merge output {} of task {} carries a quantizer model its source \
+                 segment {} does not ({}); re-run the task",
+                result.output.uuid, result.task_id, segment_uuid, err
+            ))
+        })?;
         expected_content.merge(&source_content);
     }
+    drop(source_checks);
     if output_content.num_rows != expected_content.num_rows {
         return Err(Error::invalid_input(format!(
             "index merge output {} of task {} does not hold the rows of its claimed \
