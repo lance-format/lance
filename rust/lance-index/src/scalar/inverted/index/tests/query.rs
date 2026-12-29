@@ -9132,3 +9132,136 @@ async fn test_bm25_search_prepared_after_piecewise_monotonic_partial_or_exhausti
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_positional_singleton_phrase_parity()
+-> lance_core::Result<()> {
+    use crate::scalar::inverted::query::FtsSearchAfter;
+    use crate::scalar::inverted::search_memory::FtsSearchMemory;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const TOTAL_DOCS: u64 = 128;
+    const BASE_ADDR: u64 = 2_000;
+
+    let storage = Arc::new(Storage::memory());
+    let directory = lance_io::storage::Path::from("wand_positional_singleton_phrase_search_after");
+    let cache = Arc::new(LanceCache::with_capacity(64 << 20));
+    let store = Arc::new(LanceIndexStore::new(storage, directory, cache.clone()));
+
+    // Build a modern row-address index with positions containing:
+    // - multi-doc term "common" across all docs,
+    // - df == 1 positional singletons in both the prefix (< cursor 80) and suffix (> cursor 80).
+    let mut texts = Vec::with_capacity(TOTAL_DOCS as usize);
+    let mut addrs = Vec::with_capacity(TOTAL_DOCS as usize);
+    for i in 0..TOTAL_DOCS {
+        let text = match i {
+            20 => "common rarehit tail common rarehit".to_owned(),
+            60 => "common filler rareslop tail".to_owned(),
+            90 => "common raresuffix tail".to_owned(),
+            100 => "common filler filler filler raremiss".to_owned(),
+            _ => "common filler tail".to_owned(),
+        };
+        texts.push(text);
+        addrs.push(BASE_ADDR + i);
+    }
+
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, false),
+        arrow_schema::Field::new("_rowaddr", arrow_schema::DataType::UInt64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(arrow_array::StringArray::from(texts)),
+            Arc::new(arrow_array::UInt64Array::from(addrs)),
+        ],
+    )?;
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        futures::stream::iter(vec![Ok(batch)]),
+    ));
+    let mut builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .base_tokenizer("simple".to_string())
+            .lower_case(true),
+    );
+    builder.update(stream, store.as_ref(), None).await?;
+
+    let index = InvertedIndex::load(store, None, &cache).await?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+
+    for (singleton_term, slop, expect_addr) in [
+        ("rarehit", 0u32, Some(BASE_ADDR + 20)),
+        ("rareslop", 0u32, None),
+        ("rareslop", 1u32, Some(BASE_ADDR + 60)),
+        ("raresuffix", 0u32, Some(BASE_ADDR + 90)),
+        ("raremiss", 1u32, None),
+    ] {
+        let tokens = Tokens::new(
+            vec!["common".to_owned(), singleton_term.to_owned()],
+            DocType::Text,
+        );
+        let base_params = FtsSearchParams::new().with_phrase_slop(Some(slop));
+        let prepared = Arc::new(
+            crate::scalar::inverted::prepare_bm25_query_with_operator(
+                std::slice::from_ref(&index),
+                tokens,
+                &base_params,
+                Operator::And,
+                None,
+                None,
+            )
+            .await?,
+        );
+        let oracle = index
+            .bm25_search_prepared_after(
+                prepared.clone(),
+                Arc::new(base_params.clone().with_limit(None)),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                None,
+            )
+            .await?;
+        let oracle_bits: Vec<(u64, u32)> = oracle.iter().map(|&(a, s)| (a, s.to_bits())).collect();
+        assert_eq!(
+            oracle.first().map(|&(a, _)| a),
+            expect_addr,
+            "term={singleton_term} slop={slop}"
+        );
+
+        // Pass an explicit cursor whose score is strictly higher than the singleton hit
+        // and whose `_rowaddr` straddles the partition, forcing `search.rs` cursor pruning
+        // to extract `PostingSeed`s and reconstruct `SharedStream` singleton iterators
+        // across both Phase A (suffix) and Phase B (prefix).
+        let cursor = Some(FtsSearchAfter::new(100.0, BASE_ADDR + 80));
+        let paged = index
+            .bm25_search_prepared_after_with_memory(
+                prepared,
+                Arc::new(base_params.with_limit(Some(4))),
+                Operator::And,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                cursor,
+                1.0,
+                None,
+                Some(pool.clone()),
+                FtsSearchMemory::for_pool(&pool),
+            )
+            .await?;
+        let paged_bits: Vec<(u64, u32)> =
+            paged.rows.iter().map(|&(a, s)| (a, s.to_bits())).collect();
+        assert_eq!(
+            paged_bits, oracle_bits,
+            "cursor pagination parity failed for term={singleton_term} slop={slop}"
+        );
+        drop(paged);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    Ok(())
+}

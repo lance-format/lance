@@ -1178,3 +1178,195 @@ fn test_search_after_zero_score_and_boost_saturation_break() -> Result<()> {
     assert!(boost_calls.load(Ordering::Relaxed) <= LIMIT * 2);
     Ok(())
 }
+
+#[rstest]
+#[case::packed_delta(PositionStreamCodec::PackedDelta)]
+#[case::varint_doc_delta(PositionStreamCodec::VarintDocDelta)]
+fn test_search_after_posting_seed_positional_singleton_phrase_parity(
+    #[case] codec: PositionStreamCodec,
+) -> Result<()> {
+    use crate::scalar::inverted::encoding::encode_position_stream_block_into;
+    use crate::scalar::inverted::index::{
+        CompressedPositionStorage, PostingTailCodec, QueryPosting, SharedPositionStream,
+        SingletonPostingList,
+    };
+    use crate::scalar::inverted::search_memory::FtsSearchMemory;
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const NUM_DOCS: usize = 64;
+    const TARGET_DOC: u32 = 30;
+    const BASE_ADDR: u64 = 1_000;
+
+    let mut docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        docs.append(BASE_ADDR + i as u64, 8);
+    }
+
+    // Multi-doc positional posting for term 0 ("common") at pos 0 in every doc.
+    let all_docs: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let all_pos: Vec<Vec<u32>> = (0..NUM_DOCS).map(|_| vec![0]).collect();
+    let mut multi_list = generate_posting_list_with_positions(all_docs, all_pos, 1.0, true);
+    let mut multi_bytes = Vec::new();
+    encode_position_stream_block_into(
+        &[0u32; NUM_DOCS],
+        &[1u32; NUM_DOCS],
+        codec,
+        &mut multi_bytes,
+    )?;
+    if let PostingList::Compressed(ref mut list) = multi_list {
+        list.positions = Some(CompressedPositionStorage::SharedStream(
+            SharedPositionStream::new(codec, vec![0], multi_bytes.into()),
+        ));
+    }
+
+    // Singleton positional posting for term 1 ("rare") on TARGET_DOC with positions [2, 5] (TF=2):
+    // matches slop >= 1 (distance 1 from pos 0 to pos 2), does NOT match slop == 0.
+    let mut singleton_bytes = Vec::new();
+    encode_position_stream_block_into(&[2u32, 5], &[2u32], codec, &mut singleton_bytes)?;
+    let mut singleton_miss = SingletonPostingList::new(
+        TARGET_DOC,
+        2,
+        10.0,
+        128,
+        PostingTailCodec::VarintDelta,
+        Some(8),
+    );
+    singleton_miss.positions = Some(CompressedPositionStorage::SharedStream(
+        SharedPositionStream::new(codec, vec![0], singleton_bytes.into()),
+    ));
+
+    // Second singleton positional posting for term 1 ("exact") on TARGET_DOC with positions [1, 4] (TF=2):
+    // matches BOTH slop == 0 (pos 0 -> pos 1) and slop == 1.
+    let mut exact_bytes = Vec::new();
+    encode_position_stream_block_into(&[1u32, 4], &[2u32], codec, &mut exact_bytes)?;
+    let mut singleton_hit = SingletonPostingList::new(
+        TARGET_DOC,
+        2,
+        10.0,
+        128,
+        PostingTailCodec::VarintDelta,
+        Some(8),
+    );
+    singleton_hit.positions = Some(CompressedPositionStorage::SharedStream(
+        SharedPositionStream::new(codec, vec![0], exact_bytes.into()),
+    ));
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let memory = FtsSearchMemory::for_pool(&pool);
+
+    for (label, singleton, slop, expect_match) in [
+        ("miss_slop0", singleton_miss.clone(), 0u32, false),
+        ("hit_slop1", singleton_miss, 1u32, true),
+        ("hit_slop0", singleton_hit, 0u32, true),
+    ] {
+        // Direct (unseeded) oracle run.
+        let direct_postings = vec![
+            PostingIterator::with_query_weight(
+                "common".to_owned(),
+                0,
+                0,
+                1.0,
+                multi_list.clone(),
+                NUM_DOCS,
+            ),
+            PostingIterator::with_query_weight(
+                label.to_owned(),
+                1,
+                1,
+                1.0,
+                QueryPosting::Singleton(singleton.clone()),
+                NUM_DOCS,
+            ),
+        ];
+        let resolver = |key: u64| Ok(Some(key));
+        let params = FtsSearchParams::new()
+            .with_limit(Some(4))
+            .with_phrase_slop(Some(slop));
+        let mut oracle_wand = Wand::new(
+            Operator::And,
+            direct_postings.into_iter(),
+            &docs,
+            UnitScorer,
+        )
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(FtsSearchAfter::new(f32::MAX, 0)),
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            },
+            true,
+        );
+        let oracle_hits: Vec<(u64, u32)> = oracle_wand
+            .search(&params, &NoOpMetricsCollector)?
+            .iter()
+            .map(|h| (h.document, score_candidate(h, &UnitScorer).to_bits()))
+            .collect();
+        assert_eq!(oracle_hits.len(), usize::from(expect_match), "{label}");
+
+        // Reconstruct through `PostingSeed::into_iterator` (exact cursor Phase A/B path)
+        // with memory pool charging enabled.
+        let seeds: Vec<PostingSeed> = [
+            PostingIterator::with_query_weight(
+                "common".to_owned(),
+                0,
+                0,
+                1.0,
+                multi_list.clone(),
+                NUM_DOCS,
+            ),
+            PostingIterator::with_query_weight(
+                label.to_owned(),
+                1,
+                1,
+                1.0,
+                QueryPosting::Singleton(singleton),
+                NUM_DOCS,
+            ),
+        ]
+        .iter()
+        .map(|p| p.to_seed().expect("un-grouped posting must yield seed"))
+        .collect();
+
+        // Independently verify the singleton seed charges its `CompressedState::new_singleton`
+        // buffers (`doc_ids` + `freqs`) plus token capacity and drains cleanly on drop.
+        let singleton_probe = seeds[1].to_iterator(memory.as_deref())?;
+        let min_singleton_bytes = 2 * std::mem::size_of::<u32>() + label.len();
+        assert!(
+            pool.reserved() >= min_singleton_bytes,
+            "SharedStream singleton reconstructed from PostingSeed must charge CompressedState (reserved={}, min={min_singleton_bytes})",
+            pool.reserved()
+        );
+        drop(singleton_probe);
+        assert_eq!(pool.reserved(), 0);
+
+        let seeded_postings: Vec<PostingIterator> = seeds
+            .into_iter()
+            .map(|seed| seed.into_iterator(memory.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut seeded_wand = Wand::new(
+            Operator::And,
+            seeded_postings.into_iter(),
+            &docs,
+            UnitScorer,
+        )
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(FtsSearchAfter::new(f32::MAX, 0)),
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            },
+            true,
+        )
+        .with_doc_id_range(0, Some(NUM_DOCS as u64));
+        let seeded_hits: Vec<(u64, u32)> = seeded_wand
+            .search(&params, &NoOpMetricsCollector)?
+            .iter()
+            .map(|h| (h.document, score_candidate(h, &UnitScorer).to_bits()))
+            .collect();
+        assert_eq!(seeded_hits, oracle_hits, "{label} codec={codec:?}");
+        drop(seeded_wand);
+        assert_eq!(pool.reserved(), 0, "{label} codec={codec:?}");
+    }
+
+    Ok(())
+}

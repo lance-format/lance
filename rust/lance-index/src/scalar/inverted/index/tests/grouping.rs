@@ -219,7 +219,7 @@ async fn test_modern_posting_validation_is_cached_per_token() {
     let corrupt_batch = corrupt_builder.to_batch(vec![1.0]).unwrap();
     let corrupt_posting = PostingList::from_batch(&corrupt_batch, Some(1.0), Some(1)).unwrap();
     let error = posting_reader
-        .ensure_modern_posting_validated(0, &corrupt_posting)
+        .ensure_modern_query_posting_validated(0, &corrupt_posting.into())
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Index { .. }));

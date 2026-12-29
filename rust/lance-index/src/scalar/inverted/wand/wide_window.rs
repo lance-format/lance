@@ -20,7 +20,7 @@ use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::index::dequantize_doc_length;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, QueryPosting, RawDocInfo};
 
 use super::bounds::{next_up_f64, score_sum_cannot_compete, score_sum_upper_bound_factor};
 use super::collector::TopKCollector;
@@ -89,8 +89,9 @@ pub(super) fn wide_gate_inputs(
     let block_size = lead
         .iter()
         .map(|posting| match &posting.list {
-            PostingList::Compressed(list) => list.block_size,
-            PostingList::Plain(_) => MAX_POSTING_BLOCK_SIZE,
+            QueryPosting::Compressed(list) => list.block_size,
+            QueryPosting::Singleton(singleton) => singleton.block_size,
+            QueryPosting::Plain(_) => MAX_POSTING_BLOCK_SIZE,
         })
         .max()
         .unwrap_or(MAX_POSTING_BLOCK_SIZE) as u64;
@@ -264,34 +265,47 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // into `st.docs`, `st.freq`, and `st.pidx` up front.
         let (lead_lo, mut n, lead_shift) = {
             let posting = &self.lead[0];
-            let PostingList::Compressed(ref list) = posting.list else {
-                unreachable!("bulk AND requires compressed postings");
-            };
-            // SAFETY: bulk AND requires compressed postings; the returned
-            // pointer addresses this iterator's live decoded lead block.
-            let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
-            let docs = state.doc_ids.as_slice();
-            let lo = if docs.first().is_none_or(|&doc| doc >= target32) {
-                0
-            } else {
-                docs.partition_point(|&doc| doc < target32)
-            };
-            let hi = if lo == docs.len() || docs[docs.len() - 1] <= wide_end32 {
-                docs.len()
-            } else {
-                lo + docs[lo..].partition_point(|&doc| doc <= wide_end32)
-            };
-            if lo == hi {
-                if hi < docs.len() {
-                    return Ok((u64::from(docs[hi]), false));
+            match &posting.list {
+                QueryPosting::Compressed(list) => {
+                    // SAFETY: bulk AND requires compressed postings; the returned
+                    // pointer addresses this iterator's live decoded lead block.
+                    let state =
+                        unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
+                    let docs = state.doc_ids.as_slice();
+                    let lo = if docs.first().is_none_or(|&doc| doc >= target32) {
+                        0
+                    } else {
+                        docs.partition_point(|&doc| doc < target32)
+                    };
+                    let hi = if lo == docs.len() || docs[docs.len() - 1] <= wide_end32 {
+                        docs.len()
+                    } else {
+                        lo + docs[lo..].partition_point(|&doc| doc <= wide_end32)
+                    };
+                    if lo == hi {
+                        if hi < docs.len() {
+                            return Ok((u64::from(docs[hi]), false));
+                        }
+                        if lead_block + 1 < list.blocks.len() {
+                            return Ok((u64::from(list.block_least_doc_id(lead_block + 1)), false));
+                        }
+                        return Ok((0, true));
+                    }
+                    debug_assert!(hi - lo <= cap);
+                    (lo, hi - lo, list.block_shift())
                 }
-                if lead_block + 1 < list.blocks.len() {
-                    return Ok((u64::from(list.block_least_doc_id(lead_block + 1)), false));
+                QueryPosting::Singleton(singleton) => {
+                    let doc = singleton.doc_id;
+                    if doc < target32 {
+                        return Ok((0, true));
+                    }
+                    if doc > wide_end32 {
+                        return Ok((u64::from(doc), false));
+                    }
+                    (0, 1, singleton.block_shift())
                 }
-                return Ok((0, true));
+                QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
             }
-            debug_assert!(hi - lo <= cap);
-            (lo, hi - lo, list.block_shift())
         };
 
         // (b) Pruning uses the floor the narrow path uses and, like it, waits
@@ -355,22 +369,34 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // `lead_freqs_resolved` is false, column 0 of `st.freq` stores raw lead
         // block offsets (`lead_lo + x`); once true, it stores decoded
         // frequencies.
-        let mut lead_docs_ptr = {
+        let lead_singleton_doc: [u32; 1];
+        let lead_singleton_freq: [u32; 1];
+        let (mut lead_docs_ptr, mut lead_freqs_ptr, mut lead_freqs_resolved) = {
             let posting = &self.lead[0];
-            let PostingList::Compressed(ref list) = posting.list else {
-                unreachable!("bulk AND requires compressed postings");
-            };
-            // SAFETY: `lead_block` was decoded in step (a) and stays live on
-            // `self.lead[0]` for the entire window; if frequencies are lazily
-            // decoded later, `lead_docs_ptr` is refreshed from the returned
-            // state pointer while no `&[u32]` borrow of `self.lead[0]` is live.
-            let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
-            debug_assert!(lead_lo + n <= state.doc_ids.len());
-            // SAFETY: `lead_lo < lead_lo + n <= state.doc_ids.len()`.
-            unsafe { state.doc_ids.as_ptr().add(lead_lo) }
+            match &posting.list {
+                QueryPosting::Compressed(list) => {
+                    // SAFETY: `lead_block` was decoded in step (a) and stays live on
+                    // `self.lead[0]` for the entire window; if frequencies are lazily
+                    // decoded later, `lead_docs_ptr` is refreshed from the returned
+                    // state pointer while no `&[u32]` borrow of `self.lead[0]` is live.
+                    let state =
+                        unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, lead_block) };
+                    debug_assert!(lead_lo + n <= state.doc_ids.len());
+                    // SAFETY: `lead_lo < lead_lo + n <= state.doc_ids.len()`.
+                    (unsafe { state.doc_ids.as_ptr().add(lead_lo) }, None, false)
+                }
+                QueryPosting::Singleton(singleton) => {
+                    lead_singleton_doc = [singleton.doc_id];
+                    lead_singleton_freq = [singleton.frequency];
+                    (
+                        lead_singleton_doc.as_ptr(),
+                        Some(lead_singleton_freq.as_ptr()),
+                        true,
+                    )
+                }
+                QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
+            }
         };
-        let mut lead_freqs_ptr: Option<*const u32> = None;
-        let mut lead_freqs_resolved = false;
 
         // Position hints spare a phrase check a second decode of a follower
         // block that the follower's cursor has already left. Without a floor
@@ -404,11 +430,26 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let borrowed_lead = p == 1;
             let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
             let posting = &self.lead[rep];
-            let PostingList::Compressed(ref list) = posting.list else {
-                unreachable!("bulk AND requires compressed postings");
+            let follower_singleton_doc: [u32; 1];
+            let follower_singleton_freq: [u32; 1];
+            let (compressed_follower, num_blocks, shift, block_mask) = match &posting.list {
+                QueryPosting::Compressed(list) => {
+                    follower_singleton_doc = [0];
+                    follower_singleton_freq = [0];
+                    (
+                        Some(list),
+                        list.blocks.len(),
+                        list.block_shift(),
+                        list.block_mask(),
+                    )
+                }
+                QueryPosting::Singleton(singleton) => {
+                    follower_singleton_doc = [singleton.doc_id];
+                    follower_singleton_freq = [singleton.frequency];
+                    (None, 1, singleton.block_shift(), singleton.block_size - 1)
+                }
+                QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
             };
-            let num_blocks = list.blocks.len();
-            let shift = list.block_shift();
             let mult_p = st.mult[p];
             let mult_p_f64 = f64::from(mult_p);
             let suffix_next = if prunable { st.suffix[p + 1] } else { 0.0 };
@@ -436,12 +477,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &st.docs[..n]
                     };
                     let doc = cand_docs[i];
-                    let mut next_block_least = if fb + 1 < num_blocks {
-                        Some(list.block_least_doc_id(fb + 1))
-                    } else {
-                        None
+                    let mut next_block_least = match compressed_follower {
+                        Some(list) if fb + 1 < num_blocks => Some(list.block_least_doc_id(fb + 1)),
+                        _ => None,
                     };
-                    if let Some(next_least) = next_block_least
+                    if let (Some(list), Some(next_least)) = (compressed_follower, next_block_least)
                         && doc >= next_least
                     {
                         fb = posting.block_idx_for_doc(list, fb, doc);
@@ -663,12 +703,15 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         has_pruned = keep < seg_len;
                     }
                 }
-                let (docs_b, len_b) = {
-                    // SAFETY: bulk AND requires compressed postings; the
-                    // returned pointer addresses this iterator's live decoded
-                    // follower block.
-                    let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, fb) };
-                    (state.doc_ids.as_ptr(), state.doc_ids.len())
+                let (docs_b, len_b) = match compressed_follower {
+                    Some(list) => {
+                        // SAFETY: bulk AND requires compressed postings; the
+                        // returned pointer addresses this iterator's live decoded
+                        // follower block.
+                        let state = unsafe { &*posting.ensure_compressed_doc_ids_ptr(list, fb) };
+                        (state.doc_ids.as_ptr(), state.doc_ids.len())
+                    }
+                    None => (follower_singleton_doc.as_ptr(), 1),
                 };
                 last_decoded = Some(fb);
                 // Frequencies stay packed until the first hit: a block that no
@@ -699,17 +742,28 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     // block, so `fpos < len_b` makes `docs_b.add(fpos)` readable.
                     if fpos < len_b && unsafe { *docs_b.add(fpos) } == doc {
                         if !pack_ids && freqs.is_none() {
-                            // SAFETY: the follower block's doc ids are
-                            // already decoded; this adds its frequencies.
-                            // `decompress_frequencies` keeps `doc_ids`,
-                            // so `docs_b` stays valid for the rest of
-                            // this block.
-                            let state = unsafe { &*posting.ensure_compressed_block_ptr(list, fb) };
-                            if hints {
-                                block_deltas =
-                                    state.freqs.iter().map(|&freq| u64::from(freq)).sum();
+                            match compressed_follower {
+                                Some(list) => {
+                                    // SAFETY: the follower block's doc ids are
+                                    // already decoded; this adds its frequencies.
+                                    // `decompress_frequencies` keeps `doc_ids`,
+                                    // so `docs_b` stays valid for the rest of
+                                    // this block.
+                                    let state =
+                                        unsafe { &*posting.ensure_compressed_block_ptr(list, fb) };
+                                    if hints {
+                                        block_deltas =
+                                            state.freqs.iter().map(|&freq| u64::from(freq)).sum();
+                                    }
+                                    freqs = Some(state.freqs.as_slice());
+                                }
+                                None => {
+                                    if hints {
+                                        block_deltas = u64::from(follower_singleton_freq[0]);
+                                    }
+                                    freqs = Some(&follower_singleton_freq);
+                                }
                             }
-                            freqs = Some(state.freqs.as_slice());
                         }
                         if borrowed_lead {
                             st.docs[out] = doc;
@@ -742,7 +796,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         }
                         if pack_ids {
                             st.freq[p * cap + out] =
-                                pack_follower_index(fb, shift, list.block_mask(), fpos, num_blocks);
+                                pack_follower_index(fb, shift, block_mask, fpos, num_blocks);
                         } else {
                             let freqs = freqs.expect("frequency path decodes on the first hit");
                             st.freq[p * cap + out] = freqs[fpos];
@@ -796,6 +850,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     query_done = true;
                     break;
                 } else {
+                    let list = compressed_follower
+                        .expect("singletons only have one block and exit in the branch above");
                     max_next_j = max_next_j.max(u64::from(list.block_least_doc_id(fb + 1)));
                     fb += 1;
                     fpos = 0;
@@ -992,7 +1048,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// `position_cursor` reads this iterator's `CompressedState` and must not
     /// observe an unprepared cell.
     fn prepare_logical_position_block(posting: &PostingIterator) {
-        let PostingList::Compressed(ref list) = posting.list else {
+        let QueryPosting::Compressed(ref list) = posting.list else {
             return;
         };
         let block_idx = posting.index >> list.block_shift();
@@ -1024,8 +1080,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
             let posting = &self.lead[rep];
-            let PostingList::Compressed(ref list) = posting.list else {
-                unreachable!("bulk AND requires compressed postings");
+            let list = match &posting.list {
+                QueryPosting::Compressed(list) => list,
+                QueryPosting::Singleton(singleton) => {
+                    st.freq[p * cap..p * cap + n].fill(singleton.frequency);
+                    continue;
+                }
+                QueryPosting::Plain(_) => unreachable!("bulk AND requires compressed postings"),
             };
             let shift = list.block_shift();
             let mask = list.block_mask();
@@ -1069,8 +1130,8 @@ fn decode_lead_freqs_borrowed(
     lead_lo: usize,
     already_written: &mut [u32],
 ) -> (*const u32, *const u32) {
-    let PostingList::Compressed(ref list) = lead_posting.list else {
-        unreachable!("bulk AND requires compressed postings");
+    let QueryPosting::Compressed(ref list) = lead_posting.list else {
+        unreachable!("singleton lead frequencies are resolved upfront");
     };
     // SAFETY: no borrow of `lead_posting`'s compressed state is live across
     // this call; `lead_block` remains the live decoded block for the window.
@@ -1097,8 +1158,8 @@ fn resolve_lead_freqs_split(
     prefix: &mut [u32],
     tail: &mut [u32],
 ) {
-    let PostingList::Compressed(ref list) = lead_posting.list else {
-        unreachable!("bulk AND requires compressed postings");
+    let QueryPosting::Compressed(ref list) = lead_posting.list else {
+        unreachable!("singleton lead frequencies are resolved upfront");
     };
     // SAFETY: the lead block stays decoded for the whole wide window.
     let state = unsafe { &*lead_posting.ensure_compressed_block_ptr(list, lead_block) };

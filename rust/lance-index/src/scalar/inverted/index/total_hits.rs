@@ -4,13 +4,20 @@
 use super::*;
 use crate::scalar::inverted::documents::{CachedRowAddressOrder, ResidentAddressProjection};
 
-struct PostingDocIds(CompressedPostingListIterator);
+#[allow(clippy::large_enum_variant)]
+enum PostingDocIds {
+    Compressed(CompressedPostingListIterator),
+    Singleton(std::option::IntoIter<u32>),
+}
 
 impl Iterator for PostingDocIds {
     type Item = u32;
 
     fn next(&mut self) -> Option<u32> {
-        self.0.next().map(|(doc_id, _, _)| doc_id)
+        match self {
+            Self::Compressed(iter) => iter.next().map(|(doc_id, _, _)| doc_id),
+            Self::Singleton(iter) => iter.next(),
+        }
     }
 }
 
@@ -18,7 +25,7 @@ impl Iterator for PostingDocIds {
 // add a heap allocation per term just to shrink the single `Addresses` entry.
 #[allow(clippy::large_enum_variant)]
 enum PartitionRead {
-    Posting(PostingList),
+    Posting(QueryPosting),
     Addresses(ResidentAddressProjection),
 }
 
@@ -98,7 +105,7 @@ impl InvertedIndex {
                             .map(PartitionRead::Addresses),
                         Some(id) => part
                             .inverted_list
-                            .posting_list(id, false, &NoOpMetricsCollector)
+                            .query_posting(id, false, &NoOpMetricsCollector)
                             .await
                             .map(PartitionRead::Posting),
                     }
@@ -123,12 +130,17 @@ impl InvertedIndex {
             let cursors = postings
                 .iter()
                 .map(|posting| -> Result<_> {
-                    let PostingList::Compressed(compressed) = posting else {
-                        return Err(Error::index(
+                    match posting {
+                        QueryPosting::Compressed(compressed) => {
+                            Ok(PostingDocIds::Compressed(compressed.iter()))
+                        }
+                        QueryPosting::Singleton(singleton) => {
+                            Ok(PostingDocIds::Singleton(Some(singleton.doc_id).into_iter()))
+                        }
+                        QueryPosting::Plain(_) => Err(Error::index(
                             "unexpected plain posting in partitioned index",
-                        ));
-                    };
-                    Ok(PostingDocIds(compressed.iter()))
+                        )),
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?;
             for (advanced, doc) in cursors.into_iter().kmerge().dedup().enumerate() {

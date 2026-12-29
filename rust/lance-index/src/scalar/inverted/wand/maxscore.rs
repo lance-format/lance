@@ -15,7 +15,7 @@ use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
-use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, RawDocInfo};
 
 use super::bounds::{
     CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
@@ -49,7 +49,7 @@ impl PostingIterator {
             self.next(window_min);
         }
         match self.list {
-            PostingList::Compressed(ref list) => {
+            crate::scalar::inverted::QueryPosting::Compressed(ref list) => {
                 let shift = list.block_shift();
                 let mask = list.block_mask();
                 'blocks: while let Some(doc) = self.current_doc {
@@ -103,7 +103,25 @@ impl PostingIterator {
                     }));
                 }
             }
-            PostingList::Plain(_) => {
+            crate::scalar::inverted::QueryPosting::Singleton(ref singleton) => {
+                if self.current_doc.is_some() && u64::from(singleton.doc_id) <= up_to {
+                    let doc_id = singleton.doc_id;
+                    let freq = singleton.frequency;
+                    let doc_weight = match norm_k {
+                        Some((norms, cache)) => {
+                            bm25_doc_weight_with_norm(freq, cache[norms[doc_id as usize] as usize])
+                        }
+                        None => scorer.doc_weight(freq, docs.scoring_num_tokens(doc_id)),
+                    };
+                    let score = self.query_weight * doc_weight;
+                    let slot = (u64::from(doc_id) - window_min) as usize;
+                    acc.add(clause_idx, slot, score, freq)?;
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                }
+            }
+            crate::scalar::inverted::QueryPosting::Plain(_) => {
                 while let Some(doc) = self.doc() {
                     let doc_id = doc.doc_id();
                     if doc_id > up_to {
@@ -445,7 +463,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // of a dominant term into a tight load-mul-compare loop.
                 if clauses.len() == 1 && window_min != TERMINATED_DOC_ID && self.threshold > 0.0 {
                     let posting = &clauses[0].posting;
-                    if let PostingList::Compressed(ref list) = posting.list
+                    if let crate::scalar::inverted::QueryPosting::Compressed(ref list) =
+                        posting.list
                         && let Some(impacts) = list.impacts.as_ref()
                     {
                         // SAFETY: the posting owns this live state cell; only
@@ -680,7 +699,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
 
                 match posting.list {
-                    PostingList::Compressed(ref list) => {
+                    crate::scalar::inverted::QueryPosting::Compressed(ref list) => {
                         let shift = list.block_shift();
                         let mask = list.block_mask();
                         'stream: while let Some(cur) = posting.current_doc {
@@ -722,7 +741,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }));
                         }
                     }
-                    PostingList::Plain(_) => {
+                    crate::scalar::inverted::QueryPosting::Singleton(ref singleton) => {
+                        if posting.current_doc.is_some()
+                            && u64::from(singleton.doc_id) <= window_max
+                        {
+                            let doc_id = u64::from(singleton.doc_id);
+                            let freq = singleton.frequency;
+                            consider_candidate!(doc_id, freq);
+                            posting.index = 1;
+                            posting.block_idx = 0;
+                            posting.current_doc = None;
+                        }
+                    }
+                    crate::scalar::inverted::QueryPosting::Plain(_) => {
                         while let Some(cur) = posting.doc() {
                             let doc = cur.doc_id();
                             if doc > window_max {
@@ -1179,7 +1210,23 @@ impl PostingIterator {
         if self.current_doc_id().is_some_and(|cur| cur < docs[0]) {
             self.next_doc_id(docs[0], true);
         }
-        if matches!(self.list, PostingList::Plain(_)) {
+        if let crate::scalar::inverted::QueryPosting::Singleton(ref singleton) = self.list {
+            if self.current_doc.is_some() {
+                let target = u64::from(singleton.doc_id);
+                if let Ok(pos) = docs.binary_search(&target) {
+                    out_freqs[pos] = singleton.frequency;
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                } else if *docs.last().unwrap() >= target {
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                }
+            }
+            return;
+        }
+        if matches!(self.list, crate::scalar::inverted::QueryPosting::Plain(_)) {
             for (i, &doc) in docs.iter().enumerate() {
                 if self.doc().is_some_and(|cur| cur.doc_id() < doc) {
                     self.next(doc);
@@ -1196,12 +1243,12 @@ impl PostingIterator {
         // the merge can check both arrays with a single index per side.
         let out_freqs = &mut out_freqs[..docs.len()];
         let shift = match &self.list {
-            PostingList::Compressed(list) => list.block_shift(),
-            PostingList::Plain(_) => return,
+            crate::scalar::inverted::QueryPosting::Compressed(list) => list.block_shift(),
+            _ => return,
         };
         let length = match &self.list {
-            PostingList::Compressed(list) => list.length as usize,
-            PostingList::Plain(_) => return,
+            crate::scalar::inverted::QueryPosting::Compressed(list) => list.length as usize,
+            _ => return,
         };
         let mut i = 0usize;
         while i < docs.len() {
@@ -1221,11 +1268,11 @@ impl PostingIterator {
             }
             let block_idx = self.index >> shift;
             let mask = match &self.list {
-                PostingList::Compressed(list) => list.block_mask(),
-                PostingList::Plain(_) => return,
+                crate::scalar::inverted::QueryPosting::Compressed(list) => list.block_mask(),
+                _ => return,
             };
             let (stay, end_of_block) = match &self.list {
-                PostingList::Compressed(list) => {
+                crate::scalar::inverted::QueryPosting::Compressed(list) => {
                     // SAFETY: the prepared block pointer is valid for this
                     // iterator's live state; only shared access is used in this loop.
                     let compressed = unsafe { &*self.ensure_compressed_block_ptr(list, block_idx) };
@@ -1247,7 +1294,7 @@ impl PostingIterator {
                     let stay = (j < n).then(|| (compressed.doc_ids[j], freqs[j]));
                     (stay, j)
                 }
-                PostingList::Plain(_) => return,
+                _ => return,
             };
             if let Some((doc_id, frequency)) = stay {
                 self.index = (block_idx << shift) + end_of_block;
@@ -1263,8 +1310,10 @@ impl PostingIterator {
                     self.index = next_start;
                     self.block_idx = block_idx + 1;
                     let next_doc_id = match &self.list {
-                        PostingList::Compressed(list) => list.block_least_doc_id(block_idx + 1),
-                        PostingList::Plain(_) => return,
+                        crate::scalar::inverted::QueryPosting::Compressed(list) => {
+                            list.block_least_doc_id(block_idx + 1)
+                        }
+                        _ => return,
                     };
                     self.current_doc = Some(DocInfo::Raw(RawDocInfo {
                         doc_id: next_doc_id,
@@ -1281,7 +1330,7 @@ impl PostingIterator {
     pub(super) fn take_docs_one_block_upto(&mut self, window_max: u64, out: &mut Vec<(u64, u32)>) {
         out.clear();
         match self.list {
-            PostingList::Compressed(ref list) => {
+            crate::scalar::inverted::QueryPosting::Compressed(ref list) => {
                 let Some(cur) = self.current_doc else {
                     return;
                 };
@@ -1322,7 +1371,15 @@ impl PostingIterator {
                     frequency: 0,
                 }));
             }
-            PostingList::Plain(_) => {
+            crate::scalar::inverted::QueryPosting::Singleton(ref singleton) => {
+                if self.current_doc.is_some() && u64::from(singleton.doc_id) <= window_max {
+                    out.push((u64::from(singleton.doc_id), singleton.frequency));
+                    self.index = 1;
+                    self.block_idx = 0;
+                    self.current_doc = None;
+                }
+            }
+            crate::scalar::inverted::QueryPosting::Plain(_) => {
                 while let Some(cur) = self.doc() {
                     let doc = cur.doc_id();
                     if doc > window_max {
@@ -1341,7 +1398,7 @@ impl PostingIterator {
     /// Advance to the first doc of the next posting block, or exhaust.
     pub(super) fn skip_current_block(&mut self) -> bool {
         match self.list {
-            PostingList::Compressed(ref list) => {
+            crate::scalar::inverted::QueryPosting::Compressed(ref list) => {
                 let next_block = self.block_idx + 1;
                 if next_block < list.blocks.len() {
                     let next_doc = list.block_least_doc_id(next_block);
@@ -1359,7 +1416,13 @@ impl PostingIterator {
                     false
                 }
             }
-            PostingList::Plain(_) => {
+            crate::scalar::inverted::QueryPosting::Singleton(_) => {
+                self.index = 1;
+                self.block_idx = 0;
+                self.current_doc = None;
+                false
+            }
+            crate::scalar::inverted::QueryPosting::Plain(_) => {
                 self.current_doc = None;
                 false
             }

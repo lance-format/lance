@@ -1306,35 +1306,15 @@ impl PostingListReader {
         let groups = spawn_blocking(move || {
             let mut groups = Vec::with_capacity(batches.len());
             for (start, end, batch) in batches {
-                let mut group_batch = batch.shrink_to_fit()?;
-                if inline_metadata {
-                    // Position prewarm keeps metadata inline for hits after reopen.
-                    group_batch = group_batch
-                        .try_with_column(
-                            Field::new(MAX_SCORE_COL, DataType::Float32, false),
-                            Arc::new(Float32Array::from(
-                                loaded.max_scores[start as usize..end as usize].to_vec(),
-                            )),
-                        )?
-                        .try_with_column(
-                            Field::new(LENGTH_COL, DataType::UInt32, false),
-                            Arc::new(UInt32Array::from(
-                                loaded.lengths[start as usize..end as usize].to_vec(),
-                            )),
-                        )?;
-                }
-                let group = PostingListGroup::new_packed_with_block_size(
-                    group_batch,
+                let group = PostingListGroup::new_compact_or_packed(
+                    batch,
                     posting_tail_codec,
                     block_size,
+                    inline_metadata,
+                    Some(&loaded.max_scores[start as usize..end as usize]),
+                    Some(&loaded.lengths[start as usize..end as usize]),
+                    num_docs.map(|n| (start, n)),
                 )?;
-                if let Some(num_docs) = num_docs {
-                    group.validate_modern_doc_ids(
-                        start,
-                        Some(&loaded.lengths[start as usize..end as usize]),
-                        num_docs,
-                    )?;
-                }
                 groups.push((start, end, group));
             }
             Result::Ok(groups)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::super::wand::validate_modern_query_posting_doc_ids;
 use super::*;
 use crate::metrics::{get_cached, get_or_load};
 use arc_swap::ArcSwapWeak;
@@ -1269,7 +1270,6 @@ impl PostingListReader {
         .await
     }
 
-    #[instrument(name = "posting_list", level = "debug", skip(self, metrics))]
     pub(in super::super) async fn posting_list_with_policy(
         &self,
         token_id: u32,
@@ -1277,6 +1277,34 @@ impl PostingListReader {
         metrics: &dyn MetricsCollector,
         read_policy: PostingReadPolicy,
     ) -> Result<PostingList> {
+        self.query_posting_with_policy(token_id, is_phrase_query, metrics, read_policy)
+            .await
+            .map(QueryPosting::into_posting_list)
+    }
+
+    pub(in super::super) async fn query_posting(
+        &self,
+        token_id: u32,
+        is_phrase_query: bool,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<QueryPosting> {
+        self.query_posting_with_policy(
+            token_id,
+            is_phrase_query,
+            metrics,
+            PostingReadPolicy::ReadAhead,
+        )
+        .await
+    }
+
+    #[instrument(name = "posting_list", level = "debug", skip(self, metrics))]
+    pub(in super::super) async fn query_posting_with_policy(
+        &self,
+        token_id: u32,
+        is_phrase_query: bool,
+        metrics: &dyn MetricsCollector,
+        read_policy: PostingReadPolicy,
+    ) -> Result<QueryPosting> {
         let pinned_bounds = self.ensure_grouping_boundaries_restored().await;
         let mut posting = match self
             .group_range_for_token_with_bounds(token_id, pinned_bounds.as_deref())
@@ -1292,7 +1320,7 @@ impl PostingListReader {
                 if read_policy == PostingReadPolicy::CacheAwareExact
                     && (start != token_id || end != exact_end)
                     && let Some(posting) = self
-                        .cached_exact_posting(token_id, exact_end, start, end, metrics)
+                        .cached_exact_query_posting(token_id, exact_end, start, end, metrics)
                         .await?
                 {
                     metrics.record_index_cache_hit();
@@ -1345,14 +1373,14 @@ impl PostingListReader {
                     _ => metrics.record_index_cache_miss(),
                 }
                 let (posting, charge) = result?.0.into_parts();
-                let mut posting = posting.as_ref().clone();
+                let mut posting = QueryPosting::from(posting.as_ref().clone());
                 posting.hold_read(charge);
                 posting
             }
         };
 
         if !self.modern_posting_is_validated(token_id)? {
-            self.ensure_modern_posting_validated(token_id, &posting)
+            self.ensure_modern_query_posting_validated(token_id, &posting)
                 .await?;
         }
 
@@ -1366,18 +1394,18 @@ impl PostingListReader {
         Ok(posting)
     }
 
-    async fn cached_exact_posting(
+    async fn cached_exact_query_posting(
         &self,
         token_id: u32,
         exact_end: u32,
         start: u32,
         end: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<Option<PostingList>> {
+    ) -> Result<Option<QueryPosting>> {
         let group_key = posting_list_group_cache_key(start, end, self.has_impacts);
         if let Some(group) = self.index_cache.get_resident_with_key(&group_key).await {
             return self
-                .posting_from_group(token_id, start, end, group.as_ref(), metrics)
+                .query_posting_from_group(token_id, start, end, group.as_ref(), metrics)
                 .await
                 .map(Some);
         }
@@ -1385,7 +1413,7 @@ impl PostingListReader {
         let exact_key = posting_list_group_cache_key(token_id, exact_end, self.has_impacts);
         if let Some(group) = get_cached(&self.index_cache, &exact_key, metrics).await {
             return self
-                .posting_from_group(token_id, token_id, exact_end, group.as_ref(), metrics)
+                .query_posting_from_group(token_id, token_id, exact_end, group.as_ref(), metrics)
                 .await
                 .map(Some);
         }
@@ -1395,29 +1423,27 @@ impl PostingListReader {
         };
         // A persistent group can avoid a remote source read. Retain a compact
         // singleton after paying for that read, so later exact requests do not
-        // repeatedly decode the larger group once it leaves RAM. Taking the
-        // row copies its buffers; a slice would pin unrelated posting bytes.
-        if let PostingListGroupStorage::Packed(packed) = &group.storage {
-            let batch = arrow_select::take::take_record_batch(
-                &packed.batch,
-                &UInt32Array::from(vec![token_id - start]),
-            )?;
-            let singleton = Arc::new(PostingListGroup::new_packed_with_block_size(
-                batch,
-                packed.posting_tail_codec,
-                packed.block_size,
-            )?);
+        // repeatedly decode the larger group once it leaves RAM. Detaching the
+        // row copies only its payload; a slice would pin unrelated posting bytes.
+        if let Some(singleton) = group.take_slot((token_id - start) as usize)? {
+            let singleton = Arc::new(singleton);
             // Persistent-cache insertion can wait for spill backpressure. Do
             // not pin the superseded group while waiting to publish its copy.
             drop(group);
             self.index_cache
                 .insert_with_key(&exact_key, singleton.clone())
                 .await;
-            self.posting_from_group(token_id, token_id, exact_end, singleton.as_ref(), metrics)
-                .await
-                .map(Some)
+            self.query_posting_from_group(
+                token_id,
+                token_id,
+                exact_end,
+                singleton.as_ref(),
+                metrics,
+            )
+            .await
+            .map(Some)
         } else {
-            self.posting_from_group(token_id, start, end, group.as_ref(), metrics)
+            self.query_posting_from_group(token_id, start, end, group.as_ref(), metrics)
                 .await
                 .map(Some)
         }
@@ -1429,7 +1455,7 @@ impl PostingListReader {
         start: u32,
         end: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<PostingList> {
+    ) -> Result<QueryPosting> {
         let result = get_or_load(
             &self.index_cache,
             posting_list_group_cache_key(start, end, self.has_impacts),
@@ -1457,22 +1483,23 @@ impl PostingListReader {
         }
         let (group, _) = result?;
         let (group, charge) = group.into_parts();
-        // The query's slice keeps the whole group's buffers.
+        // The query's slice keeps the whole group's buffers (or holds read
+        // charges while unpinned).
         let mut posting = self
-            .posting_from_group(token_id, start, end, group.as_ref(), metrics)
+            .query_posting_from_group(token_id, start, end, group.as_ref(), metrics)
             .await?;
         posting.hold_read(charge);
         Ok(posting)
     }
 
-    async fn posting_from_group(
+    async fn query_posting_from_group(
         &self,
         token_id: u32,
         start: u32,
         end: u32,
         group: &PostingListGroup,
         metrics: &dyn MetricsCollector,
-    ) -> Result<PostingList> {
+    ) -> Result<QueryPosting> {
         let (max_score, length) = if group.needs_external_metadata() {
             self.posting_metadata_for_token(token_id, Some(metrics))
                 .await?
@@ -1480,17 +1507,19 @@ impl PostingListReader {
             (None, None)
         };
         let slot = (token_id - start) as usize;
-        group.posting_list(slot, max_score, length)?.ok_or_else(|| {
-            Error::index(format!(
-                "token {token_id} maps to slot {slot} outside posting group [{start}, {end})"
-            ))
-        })
+        group
+            .query_posting(slot, max_score, length)?
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "token {token_id} maps to slot {slot} outside posting group [{start}, {end})"
+                ))
+            })
     }
 
-    pub(super) async fn ensure_modern_posting_validated(
+    pub(super) async fn ensure_modern_query_posting_validated(
         &self,
         token_id: u32,
-        posting: &PostingList,
+        posting: &QueryPosting,
     ) -> Result<()> {
         let (Some(validations), Some(num_docs)) =
             (&self.modern_doc_id_validations, self.modern_num_docs)
@@ -1506,7 +1535,7 @@ impl PostingListReader {
         if validation.load(Ordering::Acquire) {
             return Ok(());
         }
-        Self::validate_modern_posting(token_id, posting, num_docs)?;
+        validate_modern_query_posting_doc_ids(posting, &format!("token id {token_id}"), num_docs)?;
         validation.store(true, Ordering::Release);
         Ok(())
     }
@@ -1638,16 +1667,27 @@ impl PostingListReader {
         metrics: &dyn MetricsCollector,
     ) -> Result<PostingListGroup> {
         let columns = self.posting_group_columns(start, end).await;
+        let single_cached_meta = if start + 1 == end && !columns.contains(&MAX_SCORE_COL) {
+            self.cached_posting_metadata(start).await
+        } else {
+            None
+        };
         let batch = self
             .reader
             .for_query(Some(metrics))
             .await?
             .read_range(start as usize..end as usize, Some(&columns))
             .await?;
-        PostingListGroup::new_packed_with_block_size(
-            batch.shrink_to_fit()?,
+        let single_score = single_cached_meta.map(|(score, _)| [score]);
+        let single_len = single_cached_meta.map(|(_, len)| [len]);
+        PostingListGroup::new_compact_or_packed(
+            batch,
             self.posting_tail_codec,
             self.block_size,
+            false,
+            single_score.as_ref().map(|s| s.as_slice()),
+            single_len.as_ref().map(|l| l.as_slice()),
+            None,
         )
     }
 
