@@ -66,14 +66,24 @@ async fn test_data_overlay_indexed_no_matches() {
 }
 
 #[rstest::rstest]
+#[case::hash_join(false, false)]
+#[case::index_join(true, false)]
+#[case::legacy_index_probe(true, true)]
 #[tokio::test]
-async fn test_data_overlay_analysis_and_cleanup(#[values(false, true)] indexed: bool) {
+async fn test_data_overlay_analysis_and_cleanup(#[case] indexed: bool, #[case] legacy_probe: bool) {
     let dir = TempStrDir::default();
-    let (ds, batch) = overlay_cleanup_dataset(&dir, indexed).await;
+    let (ds, initial) = overlay_cleanup_dataset(&dir, indexed).await;
     let version = ds.version().version;
-    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    let value_id = ds.schema().field("value").unwrap().id;
+    let mut builder = overlay_builder(Arc::new(ds), &["id"]);
+    if legacy_probe {
+        builder.use_index_join(false);
+    }
+    let job = builder.try_build().unwrap();
+    // Reverse the target order and include a key that must not be inserted.
+    let batch = record_batch!(("id", Int32, [1, 2, 0]), ("value", Int32, [21, 99, 20])).unwrap();
     let before = data_files(&dir);
-    if !indexed {
+    if !legacy_probe {
         let plan = job
             .explain_plan(Some(&batch.schema()), false)
             .await
@@ -83,9 +93,29 @@ async fn test_data_overlay_analysis_and_cleanup(#[values(false, true)] indexed: 
         assert!(plan.contains("mode=DataOverlay"), "{plan}");
         assert_eq!(data_files(&dir), before);
     }
-    let report = job.analyze_plan_report_batches(vec![batch]).await.unwrap();
+    let report = job
+        .analyze_plan_report_batches(vec![batch.clone()])
+        .await
+        .unwrap();
     assert_eq!(report.write_mode, MergeInsertWriteStrategy::DataOverlay);
     assert_eq!(report.index_used, Some(indexed));
+    if legacy_probe {
+        assert!(
+            report
+                .subplans
+                .iter()
+                .any(|plan| plan.purpose == "index_probe")
+        );
+    } else {
+        assert_eq!(report.joins.len(), 1);
+        let join = &report.joins[0];
+        assert_eq!(join.join_type, JoinType::Inner);
+        if indexed {
+            assert_eq!(join.strategy, MergeInsertJoinStrategy::Index);
+        } else {
+            assert!(matches!(join.strategy, MergeInsertJoinStrategy::Hash(_)));
+        }
+    }
     assert_eq!(report.fragments_touched, Some(2));
     let stats = report.stats.unwrap();
     assert_eq!(stats.num_updated_rows, 2);
@@ -106,7 +136,11 @@ async fn test_data_overlay_analysis_and_cleanup(#[values(false, true)] indexed: 
     assert_eq!(report.fragments_touched, None);
     assert!(report.stats.is_none());
     assert_eq!(data_files(&dir), before);
-    let err = job.execute_batches(vec![invalid]).await.unwrap_err();
+    let err = job
+        .clone()
+        .execute_batches(vec![invalid])
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, Error::Arrow { .. } | Error::InvalidInput { .. }),
         "{err}"
@@ -116,6 +150,25 @@ async fn test_data_overlay_analysis_and_cleanup(#[values(false, true)] indexed: 
     assert_eq!(
         Dataset::open(dir.as_str()).await.unwrap().version().version,
         version
+    );
+
+    let (updated, stats) = job.execute_batches(vec![batch]).await.unwrap();
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 0));
+    assert_eq!(updated.fragments().len(), 2);
+    for fragment in updated.fragments().iter() {
+        assert_eq!(fragment.overlays.len(), 1);
+        assert_eq!(fragment.overlays[0].data_file.fields.as_ref(), &[value_id]);
+    }
+    let rows = updated
+        .scan()
+        .scan_in_order(true)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(&rows["id"], &initial["id"]);
+    assert_eq!(
+        rows["value"].as_primitive::<Int32Type>(),
+        &Int32Array::from(vec![20, 21])
     );
 }
 
