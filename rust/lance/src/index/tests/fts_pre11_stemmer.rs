@@ -11,17 +11,21 @@ use lance_core::ROW_ADDR;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
+use lance_index::mem_wal::CompactedSsTable;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::scalar::inverted::builder::InvertedIndexBuilder;
 use lance_index::scalar::inverted::query::{FtsQuery, MultiMatchQuery};
 use lance_index::scalar::inverted::{
-    FtsSearchMemory, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion, TokenSetFormat,
+    FtsSearchMemory, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion, METADATA_FILE,
+    TokenSetFormat,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, RowAddrTranslator};
+use lance_index::scalar::{
+    FullTextSearchQuery, IndexStore, InvertedIndexParams, RowAddrTranslator,
+};
 use lance_table::format::IndexMetadata;
 use prost::Message;
 use uuid::Uuid;
@@ -29,6 +33,7 @@ use uuid::Uuid;
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::index::{IndexReadSchedulers, LanceIndexStoreExt};
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::index::FtsMemIndexPlugin;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::dataset::transaction::{Operation, Transaction};
@@ -929,7 +934,7 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
     maybe_preserve_legacy_posting_format_provenance(true, 0, &mut d_v0_match);
     assert_eq!(d_v0_match.posting_format_version, None);
 
-    // v0 + V2 mismatch must NOT clear posting_format_version (would mis-infer 1).
+    // v0 + V2 mismatch must NOT clear posting_format_version (would incorrectly infer 1).
     let mut d_v0_mismatch = InvertedIndexDetails {
         stem: true,
         posting_format_version: Some(2),
@@ -1024,7 +1029,8 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
         .await
         .unwrap();
 
-    // 2a. Remap partitioned v0 segment -> must retain index_version == 0 AND posting_format_version == None.
+    // 2a. Remap partitioned v0 segment and commit the remapped metadata into the manifest ->
+    // must retain index_version == 0 AND posting_format_version == None after commit.
     let remap_res = remap_index(
         &ds,
         &v0_uuid,
@@ -1043,10 +1049,38 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
         remapped_details.posting_format_version, None,
         "partitioned v0 (Arrow + V1) remap must preserve posting_format_version = None via 0 -> 1 inference"
     );
+    let remapped_meta = IndexMetadata {
+        uuid: remapped.new_id,
+        dataset_version: ds.manifest.version,
+        index_details: Some(Arc::new(remapped.index_details)),
+        index_version: remapped.index_version as i32,
+        files: remapped.files,
+        minor_version: remapped.minor_version,
+        ..v0_meta.clone()
+    };
+    let remap_tx = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![remapped_meta.clone()],
+            removed_indices: vec![v0_meta],
+        },
+        None,
+    );
+    ds.apply_commit(remap_tx, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    let committed_after_remap = ds.load_indices().await.unwrap();
+    assert_eq!(committed_after_remap.len(), 1);
+    assert_eq!(committed_after_remap[0].uuid, remapped.new_id);
+    assert_eq!(committed_after_remap[0].index_version, 0);
+    assert!(
+        raw_inverted_details_missing_posting_format_version(&committed_after_remap[0]).unwrap(),
+        "committed remapped v0 segment must still carry posting_format_version = None"
+    );
 
     // 2b. Single-segment promote (`merge_existing_index_segments` on 1 segment) -> preserves None.
     let promoted = ds
-        .merge_existing_index_segments(vec![v0_meta.clone()])
+        .merge_existing_index_segments(vec![committed_after_remap[0].clone()])
         .await
         .unwrap();
     assert_eq!(promoted.index_version, 0);
@@ -1055,13 +1089,14 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
         "single-segment promote of v0 segment must preserve posting_format_version = None"
     );
 
-    // 2c. Ordinary optimize_indices() detects the legacy v0 segment & atomically rebuilds it.
+    // 2c. Ordinary optimize_indices() on the committed remapped v0 segment detects legacy
+    // provenance & atomically rebuilds it.
     ds.optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
     let rebuilt = ds.load_indices().await.unwrap();
     assert_eq!(rebuilt.len(), 1);
-    assert_ne!(rebuilt[0].uuid, v0_uuid);
+    assert_ne!(rebuilt[0].uuid, remapped.new_id);
     assert!(
         decode_raw_inverted_details(&rebuilt[0])
             .posting_format_version
@@ -1156,4 +1191,247 @@ async fn test_direct_merge_and_publication_reject_legacy_and_mixed_epochs() {
             && opt_err.to_string().contains("rust-stemmers"),
         "expected InvalidInput rejecting mixed-epoch optimize commit, got: {opt_err}"
     );
+}
+
+#[tokio::test]
+async fn test_mem_wal_catch_up_advances_on_legacy_fts_rebuild() {
+    let dir = TempStrDir::default();
+    let mut ds = write_text_dataset(
+        dir.as_str(),
+        &[1, 2],
+        &["university", "international"],
+        false,
+    )
+    .await;
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_idx".to_string()),
+        &InvertedIndexParams::default().stem(true),
+        true,
+    )
+    .await
+    .unwrap();
+    let legacy = strip_posting_format_version(&mut ds, "text_idx", Some(2))
+        .await
+        .pop()
+        .unwrap();
+
+    ds.initialize_mem_wal()
+        .maintained_indexes(["text_idx"])
+        .execute()
+        .await
+        .unwrap();
+    let mem_wal_details = ds.mem_wal_index_details().await.unwrap().unwrap();
+    let shard_id = Uuid::new_v4();
+
+    // Append compacted rows and advance compacted MemWAL generation without rebuilding FTS yet.
+    append_text_rows(&mut ds, &[3, 4], &["organic", "school"]).await;
+    let wal_tx = Transaction::new(
+        ds.manifest.version,
+        Operation::UpdateMemWalState {
+            dir_id: mem_wal_details.dir_id,
+            compacted_sstables: vec![CompactedSsTable::new(shard_id, 5)],
+        },
+        None,
+    );
+    ds.apply_commit(wal_tx, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+    let before_catchup = ds
+        .mem_wal_index_details()
+        .await
+        .unwrap()
+        .unwrap()
+        .index_catchup;
+    assert!(
+        before_catchup.iter().all(|entry| {
+            entry.index_name != "text_idx"
+                || entry
+                    .caught_up_generations
+                    .iter()
+                    .all(|g| g.shard_id != shard_id || g.generation < 5)
+        }),
+        "text_idx must not be caught up to generation 5 before optimize_indices()"
+    );
+
+    // Ordinary optimize_indices() must atomically rebuild the legacy pre-11 FTS index across
+    // all fragments and advance MemWAL index_catchup for text_idx to generation 5.
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let rebuilt: Vec<IndexMetadata> = ds
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|idx| idx.name == "text_idx")
+        .cloned()
+        .collect();
+    assert_eq!(rebuilt.len(), 1);
+    assert_ne!(rebuilt[0].uuid, legacy.uuid);
+    assert!(
+        decode_raw_inverted_details(&rebuilt[0])
+            .posting_format_version
+            .is_some()
+    );
+    assert_eq!(
+        rebuilt[0].fragment_bitmap.as_ref(),
+        Some(ds.fragment_bitmap().as_ref())
+    );
+    let after_catchup = ds
+        .mem_wal_index_details()
+        .await
+        .unwrap()
+        .unwrap()
+        .index_catchup;
+    let caught_up_gen = after_catchup
+        .iter()
+        .find(|entry| entry.index_name == "text_idx")
+        .and_then(|entry| {
+            entry
+                .caught_up_generations
+                .iter()
+                .find(|g| g.shard_id == shard_id)
+                .map(|g| g.generation)
+        });
+    assert_eq!(
+        caught_up_gen,
+        Some(5),
+        "ordinary optimize_indices() rebuild of legacy FTS must advance MemWAL catch-up to generation 5"
+    );
+    assert_eq!(count_fts_hits(&ds, "university", true).await, 1);
+    assert_eq!(count_fts_hits(&ds, "school", true).await, 1);
+}
+
+#[tokio::test]
+async fn test_modern_french_whitespace_frostem_cross_version_boundary_and_manual_rebuild() {
+    // Verify the cross-version frostem 1.20260804.x -> 1.20260821.8 French elision case
+    // (`z'animaux` persisted as `z'animal` under frostem 1.20260804.x with `whitespace`
+    // tokenizer, queried as `animal` under frostem 1.20260821.8).
+    let dir = TempStrDir::default();
+    let mut ds = write_text_dataset(dir.as_str(), &[1], &["z'animaux"], false).await;
+    let field_id = ds.schema().field_id("text").unwrap();
+    let seg_uuid = Uuid::new_v4();
+    let store = LanceIndexStore::from_dataset_for_new(&ds, &seg_uuid).unwrap();
+
+    // Build persisted postings containing the exact frostem 1.20260804.x stem `"z'animal"`.
+    let unstemmed_params = InvertedIndexParams::default()
+        .base_tokenizer("whitespace".to_string())
+        .language("French")
+        .unwrap()
+        .stem(false);
+    let stemmed_params = InvertedIndexParams::default()
+        .base_tokenizer("whitespace".to_string())
+        .language("French")
+        .unwrap()
+        .stem(true);
+    let train_schema = Arc::new(Schema::new(vec![
+        Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let train_batch = RecordBatch::try_new(
+        train_schema.clone(),
+        vec![
+            Arc::new(StringArray::from(vec!["z'animal"])),
+            Arc::new(UInt64Array::from(vec![0u64])),
+        ],
+    )
+    .unwrap();
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        train_schema,
+        futures::stream::iter(vec![Ok(train_batch)]),
+    ));
+    let mut builder = InvertedIndexBuilder::new(unstemmed_params).at_index_version(2);
+    let mut files = builder.update(stream, &store, None).await.unwrap();
+
+    // Update on-disk metadata.lance `"params"` to stem=true (matching a real Lance 11+
+    // frostem 1.20260804.x French whitespace stemmed index).
+    let meta_reader = store.open_index_file(METADATA_FILE).await.unwrap();
+    let meta_rows = meta_reader.num_rows();
+    let meta_batch = meta_reader.read_range(0..meta_rows, None).await.unwrap();
+    let mut file_metadata = meta_reader.schema().metadata.clone();
+    file_metadata.insert(
+        "params".to_string(),
+        serde_json::to_string(&stemmed_params).unwrap(),
+    );
+    let arrow_meta_schema: Arc<Schema> = Arc::new(meta_reader.schema().into());
+    drop(meta_reader);
+    let mut meta_writer = store
+        .new_index_file(METADATA_FILE, arrow_meta_schema)
+        .await
+        .unwrap();
+    meta_writer.write_record_batch(meta_batch).await.unwrap();
+    let updated_meta_file = meta_writer
+        .finish_with_metadata(file_metadata)
+        .await
+        .unwrap();
+    if let Some(slot) = files.iter_mut().find(|f| f.path == METADATA_FILE) {
+        *slot = updated_meta_file;
+    }
+
+    let modern_details = InvertedIndexDetails::try_from(&stemmed_params).unwrap();
+    assert!(modern_details.posting_format_version.is_some());
+    let modern_meta = IndexMetadata {
+        uuid: seg_uuid,
+        name: "fr_idx".to_string(),
+        fields: vec![field_id],
+        covering_fields: vec![],
+        dataset_version: ds.manifest.version,
+        fragment_bitmap: Some(ds.fragment_bitmap().as_ref().clone()),
+        index_details: Some(Arc::new(
+            prost_types::Any::from_msg(&modern_details).unwrap(),
+        )),
+        index_version: 2,
+        created_at: Some(chrono::Utc::now()),
+        base_id: None,
+        files: Some(store.enrich_table_index_files(files)),
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+    };
+    let tx = Transaction::new(
+        ds.manifest.version,
+        Operation::CreateIndex {
+            new_indices: vec![modern_meta.clone()],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    ds.apply_commit(tx, &Default::default(), &Default::default())
+        .await
+        .unwrap();
+
+    // 1. Authorized pre-11 boundary preserved: modern posting_format_version=Some(...) is NOT
+    // classified as pre-11 legacy, does NOT fire the pre-11 query warning, and misses `z'animaux`
+    // against persisted frostem 1.20260804.x `z'animal` postings.
+    assert!(
+        !is_legacy_pre_frostem_stemmed_segment(&ds, "text", &modern_meta)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count_fts_hits(&ds, "z'animaux", false).await, 0);
+    assert!(!legacy_pre_frostem_query_warned_for_test(&seg_uuid));
+
+    // 2. Ordinary optimize_indices() keeps the modern segment untouched (no unsolicited rebuild).
+    let version_before_opt = ds.manifest.version;
+    ds.optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(ds.manifest.version, version_before_opt);
+    assert_eq!(ds.load_indices().await.unwrap()[0].uuid, seg_uuid);
+
+    // 3. Documented manual replace=True rebuild restores full recall under frostem 1.20260821.8.
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("fr_idx".to_string()),
+        &stemmed_params,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count_fts_hits(&ds, "z'animaux", false).await, 1);
+    assert_eq!(count_fts_hits(&ds, "z'animaux", true).await, 1);
 }

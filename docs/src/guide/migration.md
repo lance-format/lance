@@ -45,6 +45,19 @@ To recover, upgrade the writers, then rebuild the index with its original option
   `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
   the legacy index probe available.
 
+* `lance-tokenizer` tightened its `frostem` dependency to `~1.20260821.8`. Compared
+  to earlier `frostem` `1.20260804.x` releases (including Lance 11+ downstream
+  lockfiles), `1.20260821.8` updated French elision handling (`z'` is now stripped
+  during stemming, so `z'animaux` stems to `animal` instead of retaining `z'`) and
+  the Tamil stemmer. English and the other 16 supported languages are unchanged.
+  Modern Lance 11+ full-text indices already record `posting_format_version` and are
+  intentionally outside the pre-11.0.0 automatic rebuild boundary, so
+  `optimize_indices()` keeps their existing postings. If you have a Lance 11+
+  stemmed French full-text index using a tokenizer that preserves apostrophes (such
+  as `raw` or `whitespace`) or a Lance 11+ stemmed Tamil full-text index built with
+  `frostem` `1.20260804.x`, rebuild it manually with
+  `create_scalar_index(..., replace=True)` using the original index options.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
