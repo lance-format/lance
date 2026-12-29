@@ -104,6 +104,7 @@ mod lookup;
 mod matching;
 mod merge;
 mod ordered;
+pub use ordered::BTreeFilterCost;
 mod page_reader;
 #[cfg(test)]
 pub(crate) use page_reader::get_cached_page_reader;
@@ -1634,6 +1635,16 @@ impl BTreeIndex {
         self.index_cache.is_enabled()
     }
 
+    /// Whether a query spanning `matched_pages` may reuse or populate the
+    /// query-result cache. Shared by `search_with_options` and
+    /// `estimate_filter_cost` so both apply identical eligibility rules.
+    pub(super) fn can_cache_result(&self, matched_pages: usize) -> bool {
+        matched_pages >= MIN_MATCHED_PAGES
+            && self.results_are_row_addresses
+            && self.frag_reuse_index.is_none()
+            && self.batch_remapper.is_none()
+    }
+
     /// Return a lazy page-file reader for this query.
     ///
     /// Remote stores reuse `self.page_reader` across queries (no OS file descriptors
@@ -2886,11 +2897,7 @@ impl ScalarIndex for BTreeIndex {
             .downcast_ref::<SargableQuery>()
             .ok_or_else(|| Error::invalid_input("BTree index requires a SargableQuery"))?;
         let pages = self.matching_pages(query, options)?;
-        if pages.len() < MIN_MATCHED_PAGES
-            || !self.results_are_row_addresses
-            || self.frag_reuse_index.is_some()
-            || self.batch_remapper.is_some()
-        {
+        if !self.can_cache_result(pages.len()) {
             return self
                 .search_pages(query, options, pages, metrics)
                 .await
