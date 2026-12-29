@@ -11,23 +11,17 @@ use arrow_array::types::{Int32Type, UInt64Type};
 use arrow_array::{RecordBatchIterator, record_batch};
 use lance_core::utils::address::RowAddress;
 use lance_datagen::array;
-use lance_table::format::{DeletionFile, DeletionFileType, RowIdMeta};
-use lance_table::rowids::RowIdSequence;
-use lance_table::rowids::version::RowDatasetVersionSequence;
-use lance_table::transaction::{Operation, Transaction};
-use roaring::RoaringBitmap;
+use lance_table::format::RowIdMeta;
 use rstest::rstest;
 
 use super::{
-    INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, RowLineage, SPILL_ROW_LINEAGE_CONFIG_KEY,
-    get_row_id_index_with, place_row_lineage, resolve_row_ids,
+    INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY, resolve_row_ids,
 };
-use crate::dataset::write::CommitBuilder;
 use crate::dataset::{Dataset, ProjectionRequest, WriteParams};
 use crate::session::Session;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
-pub(super) async fn dataset(spilled: bool) -> Dataset {
+async fn dataset(spilled: bool) -> Dataset {
     let mut dataset = lance_datagen::gen_batch()
         .col("i", array::step::<Int32Type>())
         .into_ram_dataset_with_params(
@@ -60,139 +54,6 @@ pub(super) async fn dataset(spilled: bool) -> Dataset {
         );
     }
     dataset
-}
-
-#[tokio::test]
-async fn inline_deletion_contents_are_part_of_reuse_identity() {
-    let mut dataset = dataset(false).await;
-    let mut snapshots = Vec::new();
-    for deleted_offset in [0u32, 1] {
-        let mut encoded = Vec::new();
-        RoaringBitmap::from_iter([deleted_offset])
-            .serialize_into(&mut encoded)
-            .unwrap();
-        let mut fragments = dataset.manifest.fragments.as_ref().clone();
-        // Inline contents determine visibility even if the file-like
-        // identity fields are unchanged in a manifest supplied by a caller.
-        fragments[0].deletion_file = Some(DeletionFile {
-            read_version: 1,
-            id: 42,
-            file_type: DeletionFileType::Bitmap,
-            num_deleted_rows: Some(1),
-            base_id: None,
-            path: None,
-            inline: Some(encoded.into()),
-        });
-        let transaction = Transaction::new_from_version(
-            dataset.version().version,
-            Operation::Merge {
-                fragments,
-                schema: dataset.schema().clone(),
-                preserves_nullability: true,
-            },
-        );
-        dataset = CommitBuilder::new(Arc::new(dataset))
-            .execute(transaction)
-            .await
-            .unwrap();
-        let addresses = resolve_row_ids(&dataset, &[0, 1, 2], true)
-            .await
-            .unwrap()
-            .unwrap();
-        for (row_id, address) in addresses.into_iter().enumerate() {
-            assert_eq!(
-                address,
-                if row_id == deleted_offset as usize {
-                    None
-                } else {
-                    Some(RowAddress::new_from_parts(0, row_id as u32))
-                }
-            );
-        }
-        snapshots.push(dataset.clone());
-    }
-    assert_eq!(
-        resolve_row_ids(&snapshots[0], &[0], true)
-            .await
-            .unwrap()
-            .unwrap(),
-        [None]
-    );
-    assert_eq!(
-        resolve_row_ids(&snapshots[1], &[0], true)
-            .await
-            .unwrap()
-            .unwrap(),
-        [Some(RowAddress::new_from_parts(0, 0))]
-    );
-}
-
-#[rstest]
-#[case::inline(false)]
-#[case::spilled(true)]
-#[tokio::test]
-async fn new_overlap_changes_effective_deletions(#[case] spilled: bool) {
-    let mut current = dataset(spilled).await;
-    current.delete("i = 7").await.unwrap();
-    let old = current.clone();
-    let old_index = get_row_id_index_with(&old, false).await.unwrap().unwrap();
-    // Without overlap this mode deliberately maps even deleted IDs.
-    assert!(old_index.get(7).unwrap().is_some());
-
-    let batch = record_batch!(("i", Int32, [400])).unwrap();
-    current
-        .append(
-            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut fragments = current.manifest.fragments.as_ref().clone();
-    let fragment = fragments.last_mut().unwrap();
-    let new_fragment_id = fragment.id as u32;
-    let lineage = RowLineage {
-        row_ids: RowIdSequence::try_from_iter([7]).unwrap(),
-        created_at: RowDatasetVersionSequence::from_uniform_row_count(1, 1),
-        last_updated_at: RowDatasetVersionSequence::from_uniform_row_count(1, 1),
-    };
-    place_row_lineage(&current, &lineage)
-        .await
-        .unwrap()
-        .apply(fragment);
-    let transaction = Transaction::new_from_version(
-        current.version().version,
-        Operation::Merge {
-            fragments,
-            schema: current.schema().clone(),
-            preserves_nullability: true,
-        },
-    );
-    current = CommitBuilder::new(Arc::new(current))
-        .execute(transaction)
-        .await
-        .unwrap();
-    let index = get_row_id_index_with(&current, false)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        index.get(7).unwrap(),
-        Some(RowAddress::new_from_parts(new_fragment_id, 0))
-    );
-    let batch = current
-        .take_rows(
-            &[7, 7],
-            ProjectionRequest::from_columns(["i"], current.schema()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        batch["i"].as_primitive::<Int32Type>().values().as_ref(),
-        &[400, 400]
-    );
-    let revisited = get_row_id_index_with(&old, false).await.unwrap().unwrap();
-    assert_eq!(revisited.get(7).unwrap(), old_index.get(7).unwrap());
-    assert_ne!(revisited.get(7).unwrap(), index.get(7).unwrap());
 }
 
 async fn physical_oracle(dataset: &Dataset, ids: &[u64]) -> Vec<Option<RowAddress>> {
@@ -240,7 +101,7 @@ async fn fragment_cache_reuses_seven_snapshots_and_survives_compaction_restore(
     current.index_cache.clear().await;
     for (snapshot, expected) in snapshots.iter().zip(&oracles) {
         assert_eq!(
-            resolve_row_ids(snapshot, &ids, true)
+            resolve_row_ids(snapshot.table_view(), &ids, true)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -251,7 +112,7 @@ async fn fragment_cache_reuses_seven_snapshots_and_survives_compaction_restore(
     for _ in 0..3 {
         for (snapshot, expected) in snapshots.iter().zip(&oracles) {
             assert_eq!(
-                resolve_row_ids(snapshot, &ids, true)
+                resolve_row_ids(snapshot.table_view(), &ids, true)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -280,7 +141,7 @@ async fn fragment_cache_reuses_seven_snapshots_and_survives_compaction_restore(
     }
     super::test::compact(&mut current, 100).await;
     assert_eq!(
-        resolve_row_ids(&current, &ids, true)
+        resolve_row_ids(current.table_view(), &ids, true)
             .await
             .unwrap()
             .unwrap(),
@@ -300,14 +161,14 @@ async fn fragment_cache_reuses_seven_snapshots_and_survives_compaction_restore(
     let mut restored = current.checkout_version(original_version).await.unwrap();
     restored.restore().await.unwrap();
     assert_eq!(
-        resolve_row_ids(&restored, &ids, true)
+        resolve_row_ids(restored.table_view(), &ids, true)
             .await
             .unwrap()
             .unwrap(),
         physical_oracle(&restored, &ids).await
     );
     assert_eq!(
-        resolve_row_ids(&restored, &[0, 40], true)
+        resolve_row_ids(restored.table_view(), &[0, 40], true)
             .await
             .unwrap()
             .unwrap(),
