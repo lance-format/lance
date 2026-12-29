@@ -620,16 +620,22 @@ enum Step5VersionClass {
     /// walk once an indexed `DataOverlay` has been seen.
     Rewrite,
     /// History is missing/pruned or the commit is an operation whose safety
-    /// could not be proven (`Restore`, `Overwrite`, non-overlay
-    /// `CompositeOperation`, `Unknown`, unverified `Project`/`Merge`). Stops
-    /// the prefix walk so reads fail closed conservatively, WITHOUT providing
-    /// positive evidence of indexed-value damage for automatic repair.
+    /// could not be proven (`Unknown`, non-overlay `CompositeOperation`,
+    /// unverified `Project`/`Update`/`Merge`). Stops the prefix walk so reads
+    /// fail closed conservatively, WITHOUT providing positive evidence of
+    /// indexed-value damage for automatic repair.
     Unverified,
+    /// `Operation::Restore` or `Operation::Overwrite`: replaces/reverts table
+    /// state, so earlier commits in `(wm, v)` may no longer survive in the
+    /// live snapshot. Stops the query safety proof AND clears any earlier
+    /// active damaging commit from being attributed to later updates.
+    RevertOrReplace,
     /// Commit whose read transaction positively proves an indexed-value
     /// mutation or legacy empty-field-list update (`fields_for_preserving_frag_bitmap`
     /// empty, indexed field modified/replaced, or `Merge` changing indexed data
     /// files/types). Stops the prefix walk immediately AND sets
-    /// `confirmed_damaged = true` for automatic repair.
+    /// `confirmed_damaged = true` for rows whose update version still reflects
+    /// this commit without an intervening revert/replace.
     ConfirmedDamaging,
 }
 
@@ -835,6 +841,9 @@ async fn classify_step5_version(
                 },
             )
         }
+        Operation::Restore { .. } | Operation::Overwrite { .. } => {
+            Ok(Step5VersionClass::RevertOrReplace)
+        }
         _ => Ok(Step5VersionClass::Unverified),
     }
 }
@@ -1030,20 +1039,17 @@ fn live_overlay_offsets_by_version(
 struct Step5Outcome {
     safe_updates: HashSet<u64>,
     live_overlays: HashSet<u64>,
-    /// Earliest version in `(wm, end_v]` whose committed transaction was
-    /// positively classified as `Step5VersionClass::Unsafe`.
-    first_confirmed_unsafe: Option<u64>,
-    /// Observed `u_ver > end_v` values directly probed and positively
-    /// classified as `Step5VersionClass::Unsafe` when the prefix walk stopped
-    /// at the lookup budget without seeing `Unsafe`.
-    direct_confirmed_unsafe: HashSet<u64>,
+    /// Update versions `v > wm` proven to reflect a surviving
+    /// `ConfirmedDamaging` commit (either `v` itself is `ConfirmedDamaging`,
+    /// or an earlier `ConfirmedDamaging` commit in `(wm, v)` survived to `v`
+    /// with every intervening commit verified not to be `Restore`, `Overwrite`,
+    /// or missing/unverified history).
+    confirmed_unsafe_versions: HashSet<u64>,
 }
 
 impl Step5Outcome {
     fn is_confirmed_unsafe_update(&self, u_ver: u64) -> bool {
-        self.first_confirmed_unsafe
-            .is_some_and(|unsafe_v| u_ver >= unsafe_v)
-            || self.direct_confirmed_unsafe.contains(&u_ver)
+        self.confirmed_unsafe_versions.contains(&u_ver)
     }
 }
 
@@ -1255,46 +1261,68 @@ async fn compute_legacy_row_id_staleness(
             };
             let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
             let mut outcome = Step5Outcome::default();
+            let mut safe_prefix_open = true;
             let mut seen_indexed_overlay = false;
+            let mut active_confirmed_unsafe = false;
             for v in (wm + 1)..=end_v {
-                match classify_step5_version(dataset, segment, v, &mut cache).await? {
-                    Step5VersionClass::SafeUnrelatedUpdate => {
-                        if seen_indexed_overlay {
-                            break;
+                let class = classify_step5_version(dataset, segment, v, &mut cache).await?;
+                if safe_prefix_open {
+                    match class {
+                        Step5VersionClass::SafeUnrelatedUpdate => {
+                            if seen_indexed_overlay {
+                                safe_prefix_open = false;
+                            } else {
+                                outcome.safe_updates.insert(v);
+                            }
                         }
-                        outcome.safe_updates.insert(v);
-                    }
-                    Step5VersionClass::SafeUnrelatedOverlay => {
-                        if seen_indexed_overlay {
+                        Step5VersionClass::SafeUnrelatedOverlay => {
+                            if seen_indexed_overlay {
+                                outcome.live_overlays.insert(v);
+                            } else {
+                                outcome.safe_updates.insert(v);
+                            }
+                        }
+                        Step5VersionClass::LiveDataOverlay => {
+                            seen_indexed_overlay = true;
                             outcome.live_overlays.insert(v);
-                        } else {
-                            outcome.safe_updates.insert(v);
+                        }
+                        Step5VersionClass::SafeNonUpdating => {}
+                        Step5VersionClass::Rewrite => {
+                            if seen_indexed_overlay {
+                                safe_prefix_open = false;
+                            }
+                        }
+                        Step5VersionClass::Unverified
+                        | Step5VersionClass::RevertOrReplace
+                        | Step5VersionClass::ConfirmedDamaging => {
+                            safe_prefix_open = false;
                         }
                     }
-                    Step5VersionClass::LiveDataOverlay => {
-                        seen_indexed_overlay = true;
-                        outcome.live_overlays.insert(v);
-                    }
-                    Step5VersionClass::SafeNonUpdating => {}
-                    Step5VersionClass::Rewrite => {
-                        if seen_indexed_overlay {
-                            break;
-                        }
-                    }
-                    Step5VersionClass::Unverified => break,
+                }
+                match class {
                     Step5VersionClass::ConfirmedDamaging => {
-                        outcome.first_confirmed_unsafe = Some(v);
-                        break;
+                        outcome.confirmed_unsafe_versions.insert(v);
+                        active_confirmed_unsafe = true;
+                    }
+                    Step5VersionClass::RevertOrReplace | Step5VersionClass::Unverified => {
+                        // A Restore/Overwrite (or missing/unverified history)
+                        // may have reverted earlier damaging commits; do not
+                        // attribute subsequent updates to them.
+                        active_confirmed_unsafe = false;
+                    }
+                    _ => {
+                        if active_confirmed_unsafe {
+                            outcome.confirmed_unsafe_versions.insert(v);
+                        }
                     }
                 }
             }
-            // If the contiguous prefix walk stopped at the lookup budget
-            // without encountering a positively damaging commit, directly probe
-            // observed `u_ver > end_v` commits so a real unsafe update beyond
-            // the budget still sets `confirmed_damaged = true` while a healthy
-            // unrelated update or overlay does not trigger an unnecessary
-            // rebuild.
-            if outcome.first_confirmed_unsafe.is_none() && max_u_ver > end_v {
+            // For observed `u_ver > end_v` beyond the prefix walk budget, do
+            // not blindly extrapolate an earlier damaging commit across
+            // uninspected versions (an intervening Restore could have reverted
+            // it); instead directly probe observed `u_ver > end_v` commits for
+            // positive `ConfirmedDamaging` evidence.
+            if max_u_ver > end_v {
                 for &u_ver in observed_u_vers
                     .iter()
                     .filter(|&&v| v > end_v)
@@ -1303,7 +1331,7 @@ async fn compute_legacy_row_id_staleness(
                     if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
                         == Step5VersionClass::ConfirmedDamaging
                     {
-                        outcome.direct_confirmed_unsafe.insert(u_ver);
+                        outcome.confirmed_unsafe_versions.insert(u_ver);
                     }
                 }
             }
@@ -1386,8 +1414,7 @@ mod tests {
         let outcome = Step5Outcome {
             safe_updates: [4].into_iter().collect(),
             live_overlays: [6].into_iter().collect(),
-            first_confirmed_unsafe: Some(5),
-            direct_confirmed_unsafe: HashSet::new(),
+            confirmed_unsafe_versions: [5, 6].into_iter().collect(),
         };
         let mut live_overlays = HashMap::new();
         live_overlays.insert(6u64, RoaringBitmap::from_iter([7u32, 9u32, 10u32]));

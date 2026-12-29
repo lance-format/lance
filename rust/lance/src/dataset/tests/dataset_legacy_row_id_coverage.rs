@@ -40,6 +40,19 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::provenance::legacy_row_id_has_suspect_fragments;
 
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path);
+        } else {
+            std::fs::copy(entry.path(), dst_path).unwrap();
+        }
+    }
+}
+
 fn to_format_tx(tx: &Transaction) -> lance_table::format::Transaction {
     lance_table::format::pb::Transaction::try_from(tx)
         .unwrap()
@@ -1431,20 +1444,8 @@ async fn test_legacy_inverted_v0_staleness_and_optimize_repair() {
         "non-SRID Inverted build must be in row-ID domain"
     );
 
-    fn copy_index_dir(src: &std::path::Path, dst: &std::path::Path) {
-        std::fs::create_dir_all(dst).unwrap();
-        for entry in std::fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let dst_path = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_index_dir(&entry.path(), &dst_path);
-            } else {
-                std::fs::copy(entry.path(), dst_path).unwrap();
-            }
-        }
-    }
     let idx_uuid = saved_indices[0].uuid.to_string();
-    copy_index_dir(
+    copy_dir_recursive(
         &std::path::Path::new(legacy_src_dir.as_str())
             .join("_indices")
             .join(&idx_uuid),
@@ -1835,18 +1836,22 @@ async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair(
 }
 
 /// Regression tests for ENT-5368 writer-fence safety on healthy legacy v0 indexes:
-/// 1. Healthy Core 12 `min()` merge whose publication commit falls outside the
-///    64-version backward publication scan: reads stay exact, `plan_optimize_indices`
-///    is empty, and `optimize_indices()` leaves legacy domain and writer feature
-///    flags untouched.
+/// 1. Healthy Core 12 `min()` merge (with real on-disk merged BTree files) whose
+///    publication commit falls outside the 64-version backward publication scan:
+///    reads stay exact, `plan_optimize_indices` is empty, and `optimize_indices()`
+///    leaves legacy domain and writer feature flags untouched.
 /// 2. Metadata-only unrelated column drop (`Operation::Project`) followed by an
 ///    unrelated-column `UPDATE`: `Project` preserves indexed columns without
 ///    stopping the safety proof, reads stay exact, and `optimize_indices()` is a
 ///    no-op with unchanged legacy domain and writer feature flags.
-/// 3. Stopped safety proof from an `Unverified` commit (pruned `.txn` history)
-///    followed by an unrelated-column `UPDATE`: reads fail closed with exact
-///    parity while `confirmed_damaged` stays false and `optimize_indices()`
-///    triggers no rebuild or writer fence.
+/// 3. Stopped safety proof from genuinely missing transaction history
+///    (`read_transaction_by_version == None`) followed by an unrelated-column
+///    `UPDATE`: reads fail closed with exact parity while `confirmed_damaged`
+///    stays false and `optimize_indices()` triggers no rebuild or writer fence.
+/// 4. Reverted indexed-column `UPDATE` via `Operation::Restore`, followed by an
+///    unrelated-column `UPDATE`: reads fail closed with exact parity while
+///    `confirmed_damaged` stays false and `optimize_indices()` triggers no
+///    rebuild or writer fence.
 #[tokio::test]
 async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence() {
     let n = 20i32;
@@ -1857,7 +1862,8 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
     let batch = make_kv_batch(&ids, &ks, &gs, &texts);
 
     // 1. Healthy Core 12 `min()` merge + 70 config commits pushing `V_pub` past
-    //    `MAX_PUBLICATION_SCAN = 64`:
+    //    `MAX_PUBLICATION_SCAN = 64` (with genuine merged row-ID-domain BTree
+    //    physical files covering all 22 rows `rowid 0..22`):
     {
         let dir = TempStrDir::default();
         let mut ds = Dataset::write(
@@ -1887,6 +1893,63 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         )
         .await
         .unwrap();
+
+        // Build a real row-ID-domain BTree segment on all 22 rows (single
+        // non-SRID fragment has row addresses `0..22`, matching exact SRID
+        // `_rowid` values `0..20` on fragment 0 and `20..22` on fragment 1)
+        // and copy its physical index directory under the merged UUID.
+        let helper_dir = TempStrDir::default();
+        let mut all_ids = ids.clone();
+        all_ids.extend_from_slice(&[40, 41]);
+        let mut all_ks = ks.clone();
+        all_ks.extend_from_slice(&[40, 41]);
+        let mut all_gs = gs.clone();
+        all_gs.extend_from_slice(&[40, 41]);
+        let mut all_texts = texts.clone();
+        all_texts.extend_from_slice(&["e", "e"]);
+        let merged_batch = make_kv_batch(&all_ids, &all_ks, &all_gs, &all_texts);
+        let mut helper_ds = Dataset::write(
+            RecordBatchIterator::new([Ok(merged_batch.clone())], merged_batch.schema()),
+            helper_dir.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1000,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        helper_ds
+            .create_index(
+                &["k"],
+                IndexType::BTree,
+                Some("k_idx".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+        let helper_idx = helper_ds
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .iter()
+            .find(|i| i.name == "k_idx")
+            .unwrap()
+            .clone();
+        let merged_uuid = helper_idx.uuid;
+        copy_dir_recursive(
+            &std::path::Path::new(helper_dir.as_str())
+                .join("_indices")
+                .join(merged_uuid.to_string()),
+            &std::path::Path::new(dir.as_str())
+                .join("_indices")
+                .join(merged_uuid.to_string()),
+        );
+
         let read_ver = ds.manifest.version;
         let mut stored = ds
             .table_view()
@@ -1897,8 +1960,8 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
             .as_ref()
             .clone();
         let old_seg = stored.iter().find(|i| i.name == "k_idx").unwrap().clone();
-        let mut merged_seg = old_seg.clone();
-        merged_seg.uuid = uuid::Uuid::new_v4();
+        let mut merged_seg = helper_idx;
+        merged_seg.index_version = BTREE_ROW_ID_DOMAIN_VERSION as i32;
         merged_seg.dataset_version = build_version;
         let all_frags: RoaringBitmap = ds.fragments().iter().map(|f| f.id as u32).collect();
         merged_seg.fragment_bitmap = Some(all_frags);
@@ -1917,6 +1980,15 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         );
         persist_fixture_with_transaction(&mut ds, stored, Some(to_format_tx(&merge_tx))).await;
 
+        // Verify the real physical merged BTree works cleanly before pushing V_pub past budget.
+        assert!(
+            ds.legacy_row_id_scalar_staleness("k_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_filter_parity(&ds, &["k = 40", "k = 0", "k != 40", "k != 0"]).await;
+
         // Push `V_pub` past the 64-version backward publication scan.
         for step in 0..70 {
             let value = step.to_string();
@@ -1927,6 +1999,10 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
 
         assert_filter_parity(&ds, &["k = 40", "k = 0", "k != 40", "k != 0"]).await;
         let staleness = ds.legacy_row_id_scalar_staleness("k_idx").await.unwrap();
+        assert!(
+            !staleness.is_empty(),
+            "unresolved publication watermark must still fail closed on reads"
+        );
         assert!(
             staleness.values().all(|s| !s.confirmed_damaged),
             "unresolved Core 12 min() merge publication watermark must NOT set confirmed_damaged"
@@ -2016,10 +2092,9 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         assert!(!after_idx[0].results_are_row_addrs());
     }
 
-    // 3. Stopped safety proof (`Step5VersionClass::Unverified` via pruned `.txn`
-    //    file) followed by an unrelated-column `UPDATE`: reads fail closed
-    //    conservatively, while `confirmed_damaged` stays false and
-    //    `optimize_indices()` remains a strict no-op.
+    // 3. Stopped safety proof (`Step5VersionClass::Unverified` via genuinely
+    //    missing transaction history — neither external `.txn` nor inline
+    //    `transaction_section`) followed by an unrelated-column `UPDATE`:
     {
         let dir = TempStrDir::default();
         let mut ds = Dataset::write(
@@ -2041,16 +2116,24 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
             .await;
 
-        ds.update_config([("step", "1")]).await.unwrap();
-        // Remove the transaction file for the config commit so Step 5 hits
-        // `Step5VersionClass::Unverified` before reaching the unrelated update.
-        let tx_file = ds.manifest.transaction_file.as_ref().unwrap().clone();
-        std::fs::remove_file(
-            std::path::Path::new(dir.as_str())
-                .join("_transactions")
-                .join(tx_file),
-        )
-        .unwrap();
+        let stored = ds
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        // `persist_fixture` clears both `transaction_file` and `transaction_section`.
+        persist_fixture(&mut ds, stored).await;
+        let missing_tx_ver = ds.manifest.version;
+        assert!(
+            ds.read_transaction_by_version(missing_tx_ver)
+                .await
+                .unwrap()
+                .is_none(),
+            "precondition: version {missing_tx_ver} must have genuinely missing transaction history"
+        );
 
         let mut updated = UpdateBuilder::new(Arc::new(ds))
             .update_where("id = 0")
@@ -2093,6 +2176,92 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         assert_eq!(updated.manifest.version, version_before);
         assert_eq!(updated.manifest.writer_feature_flags, flags_before);
         let after_idx = updated.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 4. Reverted indexed-column `UPDATE` (`Operation::Restore` back to the
+    //    healthy pre-update snapshot) followed by an unrelated-column `UPDATE`:
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+            .await;
+        let healthy_ver = ds.manifest.version;
+
+        // Perform a damaging indexed-column update on `k`, then revert via Restore.
+        let after_k_update = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("k", "999")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let mut restored = after_k_update.checkout_version(healthy_ver).await.unwrap();
+        restored.restore().await.unwrap();
+
+        // Now perform a healthy unrelated-column update on `g`.
+        let mut after_unrelated = UpdateBuilder::new(Arc::new(restored))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "55")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+
+        assert_filter_parity(&after_unrelated, &["k = 0", "k = 999", "k != 0", "g = 55"]).await;
+        let staleness = after_unrelated
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap();
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "reverted indexed-column Update followed by Restore + unrelated Update must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&after_unrelated, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            plan.tasks.is_empty(),
+            "reverted update + Restore must NOT schedule automatic rebuild / writer fence"
+        );
+        let version_before = after_unrelated.manifest.version;
+        let flags_before = after_unrelated.manifest.writer_feature_flags;
+        let uuid_before = after_unrelated.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        after_unrelated
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_unrelated.manifest.version, version_before);
+        assert_eq!(after_unrelated.manifest.writer_feature_flags, flags_before);
+        let after_idx = after_unrelated.load_indices_by_name("k_idx").await.unwrap();
         assert_eq!(after_idx[0].uuid, uuid_before);
         assert!(!after_idx[0].results_are_row_addrs());
     }
