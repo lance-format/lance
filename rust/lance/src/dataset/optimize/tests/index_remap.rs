@@ -2036,8 +2036,9 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
         .unwrap_err();
     assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
 
-    // 2) Direct `ScalarIndex::update` on the released v0 fixture must likewise preserve
-    // index_version = 0 and omit `lance:label_list_nulls`.
+    // 2) Direct `ScalarIndex::update` on the released v0 fixture must preserve
+    // index_version = 0 for `IS NULL` while retaining newly added NULL row 101
+    // for negated label queries (`track_nulls = true`).
     let mut builder =
         arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
     builder.values().append_value(42);

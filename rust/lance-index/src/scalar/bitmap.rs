@@ -699,8 +699,8 @@ impl CacheCodecImpl for BitmapIndexState {
     /// versions 1 and 2 predate the row-address migration and so have no
     /// header section at all, and are read back as row-id domain.
     ///
-    /// [`deserialize`](Self::deserialize) delegates to
-    /// [`deserialize_version`](Self::deserialize_version) using `r.version()`.
+    /// [`deserialize`](Self::deserialize) delegates to `deserialize_version`
+    /// using `r.version()`.
     /// `LabelListIndexState` v4+ records the nested `BitmapIndexState` version
     /// explicitly so its own codec version can evolve independently.
     const CURRENT_VERSION: u32 = 3;
