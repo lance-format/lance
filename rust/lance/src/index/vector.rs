@@ -24,8 +24,14 @@ pub mod ivf;
 pub(crate) mod merge;
 mod partition_artifact;
 pub mod pq;
+pub(crate) mod selection;
 pub mod sq;
 pub mod utils;
+
+pub(crate) use selection::{
+    ResolvedVectorSelection, SegmentSelectionContext, UnknownCoveragePolicy,
+    resolve_vector_selection,
+};
 
 #[cfg(test)]
 mod fixture_test;

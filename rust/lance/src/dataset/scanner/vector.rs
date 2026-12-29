@@ -216,226 +216,100 @@ impl Scanner {
         // Sanity check
         let (vector_type, element_type) = get_vector_type(self.dataset.schema(), &q.column)?;
 
-        let column_id = self.dataset.schema().field_id(q.column.as_str())?;
         let use_index = q.use_index;
         let indices = if use_index {
             self.dataset.load_indices().await?
         } else {
             Arc::new(vec![])
         };
+        let requested_fragments = self
+            .fragments
+            .as_ref()
+            .map(|fragments| RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32)));
+        let selection = if use_index {
+            crate::index::vector::resolve_vector_selection(
+                &self.dataset,
+                &q.column,
+                q.metric_type,
+                self.index_segments.as_deref(),
+                requested_fragments.as_ref(),
+                crate::index::vector::UnknownCoveragePolicy::Exclude,
+                crate::index::vector::SegmentSelectionContext::Scanner,
+                &indices,
+            )
+            .await?
+        } else {
+            crate::index::vector::ResolvedVectorSelection {
+                index_name: None,
+                chosen_metric: None,
+                chosen_segments: Vec::new(),
+                relevant_segments: Vec::new(),
+                relevant_metric: None,
+                saw_candidate: false,
+            }
+        };
         // The metric of the index chosen for this query. When that index ends up unused
         // because no searched fragment is in its coverage, or the fragment-reuse check drops
         // it, the flat branch below still ranks by it if the query names no metric, so
         // `_distance` keeps one scale whichever fragments are searched.
-        let mut chosen_index_metric = None;
+        let chosen_index_metric = selection.chosen_metric;
         // Every segment of the index chosen for this query, before fragment scoping.
-        let mut chosen_index_segments = Vec::new();
-        let mut index_and_segments = if use_index {
-            if let Some(requested_segments) = self.index_segments.as_ref() {
-                let requested_segment_set =
-                    requested_segments.iter().copied().collect::<HashSet<_>>();
-                let requested_index_segments = indices
-                    .iter()
-                    .filter(|idx| requested_segment_set.contains(&idx.uuid))
-                    .cloned()
-                    .collect::<Vec<_>>();
-
-                if requested_index_segments.len() != requested_segment_set.len() {
-                    let found_segment_set = requested_index_segments
-                        .iter()
-                        .map(|idx| idx.uuid)
-                        .collect::<HashSet<_>>();
-                    let missing_segments = requested_segment_set
-                        .difference(&found_segment_set)
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>();
-                    return Err(Error::invalid_input(format!(
-                        "with_index_segments referenced unknown index segments: {missing_segments:?}",
-                    )));
-                }
-
-                if requested_index_segments
-                    .iter()
-                    .any(|idx| idx.fields.first() != Some(&column_id))
-                {
-                    return Err(Error::invalid_input(format!(
-                        "with_index_segments contained a segment that does not belong to vector column '{}'",
-                        q.column
-                    )));
-                }
-
-                let index_name = requested_index_segments[0].name.clone();
-                if requested_index_segments
-                    .iter()
-                    .any(|idx| idx.name != index_name)
-                {
-                    return Err(Error::invalid_input(
-                        "with_index_segments must reference segments from a single logical index"
-                            .to_string(),
-                    ));
-                }
-
-                // From the details alone: opening a segment the scope may exclude would add
-                // I/O and a failure mode to what can end as a flat search.
-                chosen_index_metric = requested_index_segments
-                    .iter()
-                    .find_map(crate::index::vector::details::metric_type_from_index_metadata);
-                chosen_index_segments = requested_index_segments.clone();
-                let selected_index_segments =
-                    self.retain_relevant_index_segments(requested_index_segments);
-                if selected_index_segments.is_empty() {
-                    None
-                } else {
-                    let index_metric = if is_definition_only_segment(&selected_index_segments[0]) {
-                        // A definition-only index has no files to open.
-                        crate::index::vector::details::metric_type_from_index_metadata(
-                            &selected_index_segments[0],
-                        ).ok_or_else(|| Error::not_supported(format!(
-                            "vector search requires current vector index details for definition-only segment {}",
-                            selected_index_segments[0].uuid
-                        )))?
-                    } else {
-                        let idx = self
-                            .dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &selected_index_segments[0].uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?;
-                        idx.metric_type()
-                    };
-                    let use_this_index = match q.metric_type {
-                        Some(user_metric) => {
-                            if user_metric == index_metric {
-                                true
-                            } else {
-                                return Err(Error::invalid_input(format!(
-                                    "with_index_segments requested metric {:?} but the selected index segments use {:?}",
-                                    user_metric, index_metric
-                                )));
-                            }
-                        }
-                        None => true,
-                    };
-                    if use_this_index {
-                        Some((index_name, selected_index_segments, index_metric))
-                    } else {
-                        None
-                    }
-                }
+        let chosen_index_segments = selection.chosen_segments;
+        let mut index_and_segments = if let (Some(index_name), Some(index_metric)) =
+            (selection.index_name.as_ref(), selection.relevant_metric)
+        {
+            let index_segments = selection.relevant_segments;
+            if self.index_segments.is_some() {
+                Some((index_name.clone(), index_segments, index_metric))
             } else {
-                // An index can only answer a query on the column it is keyed on, which
-                // is always `fields[0]`. Not `contains`: `fields` also lists columns the
-                // index merely carries values for, which it cannot search. Not a boundary
-                // derived from `covering_fields` either -- that is computed from a field
-                // older writers drop, so it would widen to the carried columns exactly
-                // when the declaration is lost.
-                let candidates = indices.iter().filter(|i| {
-                    i.fields.first() == Some(&column_id)
-                        && crate::index::segment::index_type_is_known(i)
-                        && (q.metric_type != Some(MetricType::Cosine)
-                            || crate::index::segment::segment_may_be_vector(i))
-                });
-
-                // A column may carry several vector indices with different metrics. The
-                // query's metric has to take part in *selecting* one, not merely veto the
-                // first candidate: picking the first keyed index and then rejecting it on
-                // a metric mismatch brute-forced the whole column even when another index
-                // on it had exactly the requested metric (issue #9873).
-                let mut selected: Option<(&IndexMetadata, MetricType)> = None;
-                let mut saw_candidate = false;
-                for index in candidates {
-                    saw_candidate = true;
-                    // Resolve the metric from index metadata first (fast path for newer
-                    // indices); open the index only for legacy candidates without details.
-                    let index_metric = if let Some(metric) =
-                        crate::index::vector::details::metric_type_from_index_metadata(index)
-                    {
-                        metric
-                    } else {
-                        self.dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &index.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?
-                            .metric_type()
-                    };
-                    match q.metric_type {
-                        // No metric requested: the first keyed index answers, as before.
-                        None => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        Some(user_metric) if user_metric == index_metric => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        // Metric mismatch: keep looking at the column's other indices.
-                        Some(_) => continue,
-                    }
-                }
-
-                match selected {
-                    Some((index, index_metric)) => {
-                        chosen_index_metric = Some(index_metric);
-                        chosen_index_segments =
-                            self.dataset.load_indices_by_name(&index.name).await?;
-                        let index_segments =
-                            self.retain_relevant_index_segments(chosen_index_segments.clone());
-                        let index_frags = self.get_indexed_frags(&index_segments);
-                        if !index_segments.is_empty()
-                            && (!index_frags.is_empty()
-                                || (self.quantized_refine_factor.is_some()
-                                    && self.dataset.fragments().is_empty()))
-                        {
-                            Some((index.name.clone(), index_segments, index_metric))
-                        } else {
-                            None
-                        }
-                    }
-                    None => {
-                        if saw_candidate {
-                            // Every index on this column uses a different metric than the
-                            // query asked for, so none can accelerate it.
-                            log::warn!(
-                                "Requested metric {:?} does not match any index on column '{}', falling back to brute-force search",
-                                q.metric_type,
-                                q.column
-                            );
-                        } else if !self.fast_search {
-                            // `fast_search` skips the flat scan. The estimate uses manifest row
-                            // counts (no I/O) and ignores filters, so it is approximate.
-                            let searched_fragments = self
-                                .fragments
-                                .as_deref()
-                                .unwrap_or(self.dataset.fragments().as_slice());
-                            let num_rows: u64 = searched_fragments
-                                .iter()
-                                .filter_map(Fragment::num_rows)
-                                .map(|rows| rows as u64)
-                                .sum();
-                            // A warning must never fail the query.
-                            let bytes_per_row = (infer_vector_dim(&vector_type).unwrap_or_default()
-                                * element_type.primitive_width().unwrap_or_default())
-                                as u64;
-                            let estimated_bytes = num_rows.saturating_mul(bytes_per_row);
-                            if estimated_bytes > FLAT_SEARCH_WARN_BYTES {
-                                log::warn!(
-                                    "No vector index on column '{}', falling back to brute-force search over {} rows (~{} MiB of vectors); create a vector index on this column to speed up nearest-neighbor queries",
-                                    q.column,
-                                    num_rows,
-                                    estimated_bytes / (1024 * 1024)
-                                );
-                            }
-                        }
-                        None
-                    }
+                let index_frags = self.get_indexed_frags(&index_segments);
+                if !index_segments.is_empty()
+                    && (!index_frags.is_empty()
+                        || (self.quantized_refine_factor.is_some()
+                            && self.dataset.fragments().is_empty()))
+                {
+                    Some((index_name.clone(), index_segments, index_metric))
+                } else {
+                    None
                 }
             }
         } else {
+            if use_index && self.index_segments.is_none() && selection.index_name.is_none() {
+                if selection.saw_candidate {
+                    // Every index on this column uses a different metric than the
+                    // query asked for, so none can accelerate it.
+                    log::warn!(
+                        "Requested metric {:?} does not match any index on column '{}', falling back to brute-force search",
+                        q.metric_type,
+                        q.column
+                    );
+                } else if !self.fast_search {
+                    // `fast_search` skips the flat scan. The estimate uses manifest row
+                    // counts (no I/O) and ignores filters, so it is approximate.
+                    let searched_fragments = self
+                        .fragments
+                        .as_deref()
+                        .unwrap_or(self.dataset.fragments().as_slice());
+                    let num_rows: u64 = searched_fragments
+                        .iter()
+                        .filter_map(Fragment::num_rows)
+                        .map(|rows| rows as u64)
+                        .sum();
+                    // A warning must never fail the query.
+                    let bytes_per_row = (infer_vector_dim(&vector_type).unwrap_or_default()
+                        * element_type.primitive_width().unwrap_or_default())
+                        as u64;
+                    let estimated_bytes = num_rows.saturating_mul(bytes_per_row);
+                    if estimated_bytes > FLAT_SEARCH_WARN_BYTES {
+                        log::warn!(
+                            "No vector index on column '{}', falling back to brute-force search over {} rows (~{} MiB of vectors); create a vector index on this column to speed up nearest-neighbor queries",
+                            q.column,
+                            num_rows,
+                            estimated_bytes / (1024 * 1024)
+                        );
+                    }
+                }
+            }
             None
         };
 
@@ -1856,25 +1730,6 @@ impl Scanner {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn retain_relevant_index_segments(
-        &self,
-        index_segments: Vec<IndexMetadata>,
-    ) -> Vec<IndexMetadata> {
-        if let Some(fragments) = &self.fragments {
-            let target_fragments = RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32));
-            index_segments
-                .into_iter()
-                .filter(|idx| {
-                    idx.fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|fragmap| !(fragmap & &target_fragments).is_empty())
-                })
-                .collect()
-        } else {
-            index_segments
-        }
     }
 
     /// Retain only fragments that are in the user-specified fragment list.

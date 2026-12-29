@@ -18,7 +18,7 @@
 //!   `max_page_bytes` enforcement.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1313,129 +1313,51 @@ impl Scanner {
             .into());
         }
 
-        let column_id = self.dataset.schema().field_id(q.column.as_str())?;
         let indices = if q.use_index {
             self.dataset.load_indices().await?
         } else {
             Arc::new(Vec::new())
         };
+        let requested_fragments = self
+            .fragments
+            .as_ref()
+            .map(|fragments| RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32)));
+        let selection = if q.use_index {
+            crate::index::vector::resolve_vector_selection(
+                &self.dataset,
+                &q.column,
+                q.metric_type,
+                self.index_segments.as_deref(),
+                requested_fragments.as_ref(),
+                crate::index::vector::UnknownCoveragePolicy::Exclude,
+                crate::index::vector::SegmentSelectionContext::Scanner,
+                &indices,
+            )
+            .await?
+        } else {
+            crate::index::vector::ResolvedVectorSelection {
+                index_name: None,
+                chosen_metric: None,
+                chosen_segments: Vec::new(),
+                relevant_segments: Vec::new(),
+                relevant_metric: None,
+                saw_candidate: false,
+            }
+        };
 
-        let mut chosen_index_metric = None;
-        let index_and_segments = if q.use_index {
-            if let Some(requested_segments) = self.index_segments.as_ref() {
-                let requested_set: HashSet<_> = requested_segments.iter().copied().collect();
-                let requested_meta: Vec<IndexMetadata> = indices
-                    .iter()
-                    .filter(|idx| requested_set.contains(&idx.uuid))
-                    .cloned()
-                    .collect();
-                if requested_meta.len() != requested_set.len() {
-                    return Err(Error::invalid_input(
-                        "with_index_segments referenced unknown index segments".to_owned(),
-                    )
-                    .into());
-                }
-                if requested_meta
-                    .iter()
-                    .any(|idx| idx.fields.first() != Some(&column_id))
-                {
-                    return Err(Error::invalid_input(format!(
-                        "with_index_segments contained a segment that does not belong to vector column '{}'",
-                        q.column
-                    ))
-                    .into());
-                }
-                let index_name = requested_meta[0].name.clone();
-                if requested_meta.iter().any(|idx| idx.name != index_name) {
-                    return Err(Error::invalid_input(
-                        "with_index_segments must reference segments from a single logical index"
-                            .to_owned(),
-                    )
-                    .into());
-                }
-                chosen_index_metric = requested_meta
-                    .iter()
-                    .find_map(crate::index::vector::details::metric_type_from_index_metadata);
-                let selected = self.retain_relevant_index_segments(requested_meta);
-                if selected.is_empty() {
-                    None
-                } else {
-                    let index_metric = if is_definition_only_segment(&selected[0]) {
-                        crate::index::vector::details::metric_type_from_index_metadata(&selected[0])
-                            .ok_or_else(|| {
-                                Error::not_supported(format!(
-                                    "vector search requires current vector index details for definition-only segment {}",
-                                    selected[0].uuid
-                                ))
-                            })?
-                    } else {
-                        self.dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &selected[0].uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?
-                            .metric_type()
-                    };
-                    if let Some(user_metric) = q.metric_type
-                        && user_metric != index_metric
-                    {
-                        return Err(Error::invalid_input(format!(
-                            "with_index_segments requested metric {user_metric:?} but the selected index segments use {index_metric:?}"
-                        ))
-                        .into());
-                    }
-                    Some((index_name, selected, index_metric))
-                }
+        let chosen_index_metric = selection.chosen_metric;
+        let index_and_segments = if let (Some(index_name), Some(index_metric)) =
+            (selection.index_name, selection.relevant_metric)
+        {
+            let index_segments = selection.relevant_segments;
+            if self.index_segments.is_some() {
+                Some((index_name, index_segments, index_metric))
             } else {
-                let candidates = indices.iter().filter(|i| {
-                    i.fields.first() == Some(&column_id)
-                        && crate::index::segment::index_type_is_known(i)
-                        && (q.metric_type != Some(MetricType::Cosine)
-                            || crate::index::segment::segment_may_be_vector(i))
-                });
-                let mut selected: Option<(&IndexMetadata, MetricType)> = None;
-                for index in candidates {
-                    let index_metric = if let Some(metric) =
-                        crate::index::vector::details::metric_type_from_index_metadata(index)
-                    {
-                        metric
-                    } else {
-                        self.dataset
-                            .open_vector_index(
-                                q.column.as_str(),
-                                &index.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?
-                            .metric_type()
-                    };
-                    match q.metric_type {
-                        None => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        Some(user_metric) if user_metric == index_metric => {
-                            selected = Some((index, index_metric));
-                            break;
-                        }
-                        Some(_) => continue,
-                    }
-                }
-                match selected {
-                    Some((index, index_metric)) => {
-                        chosen_index_metric = Some(index_metric);
-                        let all_segs = self.dataset.load_indices_by_name(&index.name).await?;
-                        let index_segments = self.retain_relevant_index_segments(all_segs);
-                        let index_frags = self.get_indexed_frags(&index_segments);
-                        if !index_segments.is_empty() && !index_frags.is_empty() {
-                            Some((index.name.clone(), index_segments, index_metric))
-                        } else {
-                            None
-                        }
-                    }
-                    None => None,
+                let index_frags = self.get_indexed_frags(&index_segments);
+                if !index_segments.is_empty() && !index_frags.is_empty() {
+                    Some((index_name, index_segments, index_metric))
+                } else {
+                    None
                 }
             }
         } else {
