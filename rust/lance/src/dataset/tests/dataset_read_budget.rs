@@ -6343,14 +6343,18 @@ async fn test_budgeted_partitions_constrained_io_buffer_reordered_readiness() {
 
     // (a) Deliberately gate Fragment 0 until `peak_live_units > P = 2` so
     // lower-priority streams are deterministically admitted ahead of Fragment 0
-    // while Fragment 0 holds highest ScanScheduler priority (0) under an
-    // explicit 256 KiB I/O buffer (< 1 fragment).
+    // while Fragment 0 holds highest ScanScheduler priority (0). Use an
+    // explicit 1.5 MiB I/O buffer (~1.5 fragments): large enough for Fragment 1
+    // (~1 MiB) to deliver and ramp `current_unit_cap` past `P = 2` while
+    // Fragment 0's footer read is gated (`min_in_flight = 0`), yet small enough
+    // that one in-flight ~1 MiB fragment blocks lower-priority reads on
+    // `bytes_avail`.
     let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
     let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
     let mut options = FilteredReadOptions::basic_full_read(&dataset)
         .with_batch_size(32)
         .with_fragment_readahead(FRAGS)
-        .with_io_buffer_size(256 * 1024);
+        .with_io_buffer_size(1536 * 1024);
     options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
     let plan = Arc::new(FilteredReadExec::try_new(dataset.clone(), options, None).unwrap());
     let ctx = context();
