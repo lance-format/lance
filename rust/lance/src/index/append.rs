@@ -5984,8 +5984,6 @@ mod tests {
         } else {
             OptimizeOptions::default()
         };
-        // Splitting the build would infer a new type independently
-        // of the null-only segments already committed.
         let options = options.max_rows_per_task(Some(1));
         dataset.optimize_indices(&options).await.unwrap();
 

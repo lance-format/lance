@@ -447,15 +447,11 @@ pub struct OptimizeIndexTask {
     pub group: u32,
     /// The fragments to index, by id in the dataset at `read_version`.
     pub fragments: Vec<u32>,
-    /// The segment whose model and parameters the new segment copies. This
-    /// can be a model-only segment for a split vector rebuild. For JSON, the
-    /// target type in this training template is resolved across all siblings.
-    /// The original physical details remain in the source segments.
+    /// The model and parameters for this build, including the resolved
+    /// value type for JSON. A split vector rebuild may use a model-only segment.
     #[serde(with = "index_metadata_hex")]
     pub reference: IndexMetadata,
-    /// The committed segments this task may fold into its output. A JSON
-    /// type migration includes the active groups and every other segment
-    /// that needs new keys. A split task only includes sources it absorbs.
+    /// The committed segments this task may fold into its output.
     #[serde(with = "index_metadata_hex::vec")]
     pub old_segments: Vec<IndexMetadata>,
     /// How many of `old_segments` to fold in, as
@@ -1203,7 +1199,6 @@ pub(crate) async fn plan_optimize_indices_or_skip(
     Ok(Some(plan))
 }
 
-/// A legacy segment's key type may be unavailable until it is opened.
 async fn plan_json_type(
     dataset: &Dataset,
     segments: &[&IndexMetadata],

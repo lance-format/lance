@@ -473,8 +473,7 @@ async fn test_json_optimize_reads_overlay_for_type_inference(
         let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
             .unwrap();
-        // A new type replaces the entire index in one task. An already typed
-        // overlay can refresh in the merge stage without a build task.
+        // An overlay that preserves the type can refresh during the merge.
         assert_eq!(plan.merges.len(), 1);
         if initial == "{}" {
             assert_eq!(plan.tasks.len(), 1);

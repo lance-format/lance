@@ -122,9 +122,8 @@ pub struct OptimizeOptions {
     /// index whose committed segments still store row ids from before their
     /// type moved to the row-address domain: that cohort migrates in one task,
     /// because a split would rebuild only the segments it absorbs and the
-    /// commit refuses a result that mixes both domains. An ordinary optimize
-    /// also replaces all JSON segments in one task when the path first learns
-    /// a different type. See `lance::index::optimize`.
+    /// commit refuses a result that mixes both domains. Ordinary optimization
+    /// also runs JSON type migrations in one task. See `lance::index::optimize`.
     pub max_rows_per_task: Option<u64>,
 
     /// Upper bound on the rows one committed segment holds. Default: unbounded.
@@ -269,6 +268,7 @@ impl OptimizeOptions {
     /// `max_rows` is a hard cap per index: a segment that does not fit what is
     /// left waits, and one larger than `max_rows` waits until a pass is given
     /// a budget it fits. A budget of zero is invalid.
+    /// JSON segments that require a type change must be upgraded together.
     ///
     /// An upgrade keeps the segments of an index as they are: each rebuilt
     /// segment is replaced by one segment over the same fragments. Only
@@ -282,10 +282,7 @@ impl OptimizeOptions {
     ///
     /// [`Self::max_rows_per_task`] splits a rebuild as it splits an ordinary
     /// optimize: a fragment over the bound is a task of its own, and a type
-    /// that cannot merge task outputs is rebuilt in one task. JSON tasks
-    /// share the value type resolved before dispatch, even for null-only inputs.
-    /// If a change of JSON value type requires replacing multiple segments,
-    /// the index waits until all such segments can be upgraded together.
+    /// that cannot merge task outputs is rebuilt in one task.
     ///
     /// A segment under a tagged fragment reuse history, awaiting a
     /// compaction remap, or without recorded coverage is rebuilt over the

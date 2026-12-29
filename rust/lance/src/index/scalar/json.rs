@@ -167,21 +167,18 @@ fn resolve_training_type(
     recorded_target_type(details)
 }
 
-/// The planner owns the set of source rows available for type inference.
 pub(in crate::index) enum TypeInputs<'a> {
     Optimize(&'a [Fragment]),
     Upgrade(&'a RoaringBitmap),
 }
 
-/// Inspect all physical keys, but defer if resolving the logical type
-/// requires a data scan outside the admitted upgrade coverage.
+/// Resolve one type across all segments. Defer an upgrade if inference
+/// needs rows outside the selected segments.
 pub(in crate::index) async fn plan_type(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     inputs: TypeInputs<'_>,
 ) -> Result<Option<TypePlan>> {
-    // Once work is admitted, every sibling can participate in a type
-    // migration. Check all of them before opening any physical source.
     let mut details = segments
         .iter()
         .map(|s| maintenance_target(s, Maintenance::Train))
