@@ -5521,3 +5521,132 @@ async fn test_label_list_non_nullable_v0_merge_supports_is_null() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_label_list_non_nullable_v0_merge_existing_segments_upgrades_to_v1() {
+    use crate::dataset::transaction::Operation;
+    use lance_select::RowSetOps;
+
+    let test_uri = TempStrDir::default();
+    let make_non_null_batch = |start: i32| {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        for i in 0..4 {
+            builder
+                .values()
+                .append_value(if i % 2 == 0 { "a" } else { "b" });
+            builder.append(true);
+        }
+        let tags = Arc::new(builder.finish());
+        let ids = Arc::new(Int32Array::from_iter_values(start..start + 4));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("tags", tags.data_type().clone(), false),
+        ]));
+        RecordBatch::try_new(schema, vec![ids, tags]).unwrap()
+    };
+
+    let b0 = make_non_null_batch(0);
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0.clone())], b0.schema()),
+        &*test_uri,
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["tags"],
+            IndexType::LabelList,
+            Some("tags_idx".to_string()),
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let b1 = make_non_null_batch(4);
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(b1.clone())], b1.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    // Mark both non-nullable segments as legacy v0 and merge them directly via
+    // `merge_existing_index_segments` (no `optimize_indices` rebuild fallback).
+    let old = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    assert_eq!(old.len(), 2);
+    let mut v0 = old.clone();
+    for seg in &mut v0 {
+        seg.index_version = 0;
+    }
+    Dataset::commit(
+        &*test_uri,
+        Operation::CreateIndex {
+            new_indices: v0,
+            removed_indices: old,
+        },
+        Some(dataset.manifest.version),
+        None,
+        None,
+        dataset.session(),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut dataset = Dataset::open(&*test_uri).await.unwrap();
+    let segments = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    let merged = dataset
+        .merge_existing_index_segments(segments)
+        .await
+        .unwrap();
+    assert_eq!(merged.index_version, 1);
+
+    dataset
+        .commit_existing_index_segments("tags_idx", "tags", vec![merged])
+        .await
+        .unwrap();
+
+    let committed = dataset.load_indices_by_name("tags_idx").await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].index_version, 1);
+
+    let opened = crate::index::scalar::open_scalar_index(
+        &dataset,
+        "tags",
+        &committed[0],
+        &NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let lance_index::scalar::SearchResult::Exact(set) = opened
+        .search(
+            &lance_index::scalar::LabelListQuery::IsNull,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Exact result for LabelListQuery::IsNull on merged non-nullable v1");
+    };
+    assert!(set.true_rows().is_empty());
+    assert!(set.null_rows().is_empty());
+
+    for filter in [
+        "array_has_any(tags, ['a'])",
+        "tags IS NULL",
+        "tags IS NOT NULL",
+    ] {
+        assert_eq!(
+            scan_ids_sorted(&dataset, filter, true).await,
+            scan_ids_sorted(&dataset, filter, false).await,
+            "mismatch on `{filter}`"
+        );
+    }
+}

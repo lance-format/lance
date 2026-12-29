@@ -23,10 +23,13 @@ use lance_index::scalar::CreatedIndex;
 use lance_index::scalar::bitmap::BitmapIndex;
 use lance_index::scalar::btree::BTreeIndex;
 use lance_index::scalar::json::JsonIndex;
-use lance_index::scalar::label_list::LabelListIndex;
+use lance_index::scalar::label_list::{
+    LABEL_LIST_NULLS_MIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION, LabelListIndex,
+    LabelListIndexPlugin,
+};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::list_element::ListElementIndex;
-use lance_index::scalar::registry::VALUE_COLUMN_NAME;
+use lance_index::scalar::registry::{BasicTrainer, VALUE_COLUMN_NAME};
 use lance_index::scalar::{ScalarIndex, TrainingCriteria, TrainingOrdering};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
@@ -482,7 +485,7 @@ impl RowMergePlan {
             && !super::label_list::segments_support_merge(dataset, segments)?
         {
             return Err(Error::invalid_input(
-                "LabelList segments need a common row domain and list-null metadata; rebuild the index first",
+                "LabelList segments need a common row domain and list-null metadata for nullable lists; rebuild the index first",
             ));
         }
         let created = match self.kind {
@@ -497,6 +500,51 @@ impl RowMergePlan {
                 BitmapIndex::merge_segments(&sources, data, store, &self.source_filters).await?
             }
             RowMergeKind::ListElement | RowMergeKind::LabelList => {
+                if self.kind == RowMergeKind::LabelList {
+                    let field = segments[0]
+                        .keyed_field()
+                        .and_then(|id| dataset.schema().field_by_id(id))
+                        .ok_or_else(|| {
+                            Error::invalid_input(format!(
+                                "LabelList segment {} is missing its indexed field",
+                                segments[0].uuid
+                            ))
+                        })?;
+                    if !field.nullable
+                        && segments
+                            .iter()
+                            .any(|segment| segment.index_version < LABEL_LIST_NULLS_MIN_VERSION)
+                    {
+                        // Legacy v0 segments on non-nullable columns stay at v0 in
+                        // `LabelListIndex::merge_segments` because the lower-level API
+                        // lacks dataset schema nullability proof. Rebuild the covered
+                        // live fragments here so both `optimize_indices` and direct
+                        // `merge_existing_index_segments` safely upgrade them to v1
+                        // with exact list-null metadata while preserving row-id domain.
+                        let fragments =
+                            super::fragments_by_id(dataset, self.output_coverage.iter().collect())?;
+                        let criteria =
+                            TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
+                        let stream = super::scan_training_data(
+                            dataset,
+                            column,
+                            &criteria,
+                            Some(super::TrainingRows::Fragments(fragments)),
+                            super::TrainingScanOptions::default(),
+                        )
+                        .await?;
+                        let plugin = LabelListIndexPlugin;
+                        let arrow_field = ArrowField::from(field);
+                        let request = plugin.new_training_request("", &arrow_field)?;
+                        let mut created = plugin
+                            .train_index(stream, store, request, None, progress)
+                            .await?;
+                        if !segments[0].results_are_row_addrs() {
+                            created.index_version = LABEL_LIST_ROW_ID_DOMAIN_VERSION;
+                        }
+                        return Ok(created);
+                    }
+                }
                 let opened = open_dyn_sources(dataset, column, segments, staged).await?;
                 let data = self
                     .take_training_stream(

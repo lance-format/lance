@@ -1156,7 +1156,7 @@ async fn merge_scalar_indices<'a>(
                 .iter()
                 .any(|segment| !segment.local_fragment_aliases.is_empty()));
 
-    // LabelList must rebuild if any source predates list-null support
+    // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
     let label_list_requires_rebuild = index_type == IndexType::LabelList
         && !legacy_domain_mismatch

@@ -1967,6 +1967,7 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
     use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
     use lance_index::scalar::{IndexStore, LabelListQuery, ScalarIndex};
+    use lance_select::RowSetOps;
 
     let dir =
         crate::utils::test::copy_test_data_to_tmp("v3.0.1/nullable_label_list/data.lance").unwrap();
@@ -2067,17 +2068,6 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
         .await
         .unwrap();
     assert_eq!(created_update.index_version, 0);
-    let update_reader = update_store
-        .open_index_file(BITMAP_LOOKUP_NAME)
-        .await
-        .unwrap();
-    assert!(
-        !update_reader
-            .schema()
-            .metadata
-            .contains_key(LABEL_LIST_NULLS_METADATA_KEY),
-        "direct ScalarIndex::update on v0 fixture must not fabricate list-nulls metadata"
-    );
     let reopened_update = LabelListIndexPlugin
         .load_index(
             update_store,
@@ -2096,6 +2086,21 @@ async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
         .await
         .unwrap_err();
     assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+    // Known NULL row 101 from the update batch must still be reported in `null_rows`
+    // for negated label lookups (`track_nulls = true`).
+    let lance_index::scalar::SearchResult::Exact(found) = reopened_update
+        .search_with_options(
+            &LabelListQuery::HasAnyLabel(vec![datafusion::common::ScalarValue::Int64(Some(42))]),
+            lance_index::scalar::SearchOptions::default().with_track_nulls(true),
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Exact");
+    };
+    assert!(found.true_rows().contains(100));
+    assert!(found.null_rows().contains(101));
 }
 
 #[tokio::test]
