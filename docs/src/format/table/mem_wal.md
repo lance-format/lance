@@ -339,9 +339,9 @@ For example, `int32` values are four little-endian bytes and `utf8` values are r
 `replay_after_wal_entry_position` is the most recent 1-based WAL position covered by an SSTable.
 The default value 0 means no WAL entry has been covered and recovery starts at position 1.
 
-`wal_entry_position_last_seen` is a best-effort hint for the most recent WAL position observed at manifest update time.
-It is not authoritative because it is not updated on every WAL write.
-Recovery must still probe or list WAL files to find the actual tail.
+`wal_entry_position_last_seen` is a best-effort hint for a WAL position within the contiguous durable prefix observed at manifest update time.
+It may lag behind the true tail because it is not updated on every WAL write, so recovery must still probe or list WAL files to find the actual tail.
+However, writers must never advance `wal_entry_position_last_seen` past the first missing WAL position (gap) in the contiguous durable prefix — otherwise a claiming writer probing forward from the hint could place its primary fence sentinel beyond an earlier gap and cause MemTable replay to abort.
 
 `current_generation` is the generation number to assign to the next SSTable created by flushing the MemTable.
 Each entry in `sstables` records a published SSTable's `generation` and `path`.
@@ -542,7 +542,7 @@ To claim a shard:
 6. Unless this is the first epoch (`writer_epoch == 1`, a fresh shard with no predecessor), write a fence sentinel at the first empty WAL position at or after `replay_after_wal_entry_position + 1`, **before replaying**:
     - Re-check the latest manifest epoch before attempting the put-if-not-exists; abort if a higher epoch has claimed the shard.
     - If the put collides, re-check the manifest epoch (aborting if fenced), find the next empty WAL position, and retry.
-    - After the primary fence sentinel lands at `p_fence`, inspect for any post-gap entries beyond `p_fence` left by a crashed pipelined writer (across all listed positions when using a directory listing, or across `(p_fence, p_fence + 4)` — the protocol ceiling of 4 in-flight PUTs — when probing from a manifest hint).
+    - After the primary fence sentinel lands at `p_fence`, inspect for any post-gap entries beyond `p_fence` left by a crashed pipelined writer (across all listed positions when using a directory listing, or across `(p_fence, p_fence + 4)` — the protocol ceiling of 4 in-flight PUTs — when probing forward from the contiguous-prefix `wal_entry_position_last_seen` hint).
       If any exist, fill every subsequent empty slot with a fence sentinel and write a closing fence sentinel at `p_tail` past the highest existing entry, re-checking the manifest epoch before each put and advancing past any colliding slot.
       Otherwise `p_tail = p_fence`.
 7. When recovering MemTable state, replay the WAL from `replay_after_wal_entry_position + 1` up to (and stopping at) `p_fence`, then re-check the manifest epoch before accepting writes:
