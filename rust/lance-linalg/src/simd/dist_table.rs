@@ -4475,7 +4475,7 @@ mod tests {
             // Low nibble 0 -> rows 0..16, high nibble 1 -> rows 16..32.
             let codes = vec![0x10u8; n * code_len];
             let mut dist_table = vec![0u8; BATCH_SIZE * code_len];
-            for table in dist_table.chunks_exact_mut(16) {
+            for table in dist_table.as_chunks_mut::<16>().0 {
                 table[0] = 160;
                 table[1] = 180;
             }
