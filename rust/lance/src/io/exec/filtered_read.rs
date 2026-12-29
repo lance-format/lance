@@ -1243,8 +1243,11 @@ impl FilteredReadExec {
                         }
                     }
 
-                    if options.has_pushed_static_filter
-                        && let Some(full_filter) = &options.full_filter
+                    if let Some(pushed_static_expr) = options
+                        .pushed_static_filters
+                        .iter()
+                        .cloned()
+                        .reduce(Expr::and)
                         && !initial_candidates
                             .as_ref()
                             .is_some_and(RoaringBitmap::is_empty)
@@ -1252,7 +1255,7 @@ impl FilteredReadExec {
                         let mut static_cache = None;
                         let mut static_candidates = dataset
                             .candidate_fragment_ids_for_expr_cached(
-                                full_filter,
+                                &pushed_static_expr,
                                 options.use_scalar_index,
                                 options.ignored_scalar_index_names.as_ref(),
                                 &mut static_cache,

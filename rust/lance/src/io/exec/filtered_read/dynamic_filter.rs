@@ -3,7 +3,7 @@
 
 //! DataFusion dynamic and static physical filter pushdown support for [`FilteredReadExec`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
 use arrow_array::RecordBatch;
@@ -749,11 +749,20 @@ pub(super) fn non_manifest_fragment_bitmap(
     let Some(fragments) = explicit_fragments else {
         return unverified;
     };
-    let manifest_fragments = dataset.table_view().current_fragment_bitmap();
+    let current_fragments: HashMap<u64, &Fragment> = dataset
+        .fragments()
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect();
     for fragment in fragments {
-        let id = fragment.id as u32;
-        if !manifest_fragments.contains(id) {
-            unverified.insert(id);
+        // Conservatively retain explicit descriptors whose ID is absent from the
+        // current manifest OR whose descriptor differs (e.g. an older fragment
+        // snapshot with the same ID prior to partial deletions or index rebuild).
+        let matches_current = current_fragments
+            .get(&fragment.id)
+            .is_some_and(|current| *current == fragment);
+        if !matches_current {
+            unverified.insert(fragment.id as u32);
         }
     }
     unverified

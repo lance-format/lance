@@ -3047,6 +3047,34 @@ async fn test_not_approx_safe_cast_and_float_nan_soundness() {
         vec![1],
         "Static float comparison must preserve DataFusion -NaN physical comparison semantics"
     );
+
+    // (d) Step 2A R2 #2: Existing session-planned float predicate `f <= 1.0` composed with a
+    // newly pushed static integer predicate `id >= 1` must NOT send the existing float predicate
+    // through Lance's `signed_zero` ZoneMap pruning rewrite (`f >= -inf`), preserving `-NaN`.
+    let existing_float_opts = FilteredReadOptions::new(nan_ds.full_projection())
+        .with_filter(None, Some(logical_col("f").lt_eq(logical_lit(1.0_f32))))
+        .unwrap()
+        .with_physical_filters(&ctx.state())
+        .unwrap();
+    let composed_read: Arc<dyn ExecutionPlan> =
+        Arc::new(FilteredReadExec::try_new(nan_ds.clone(), existing_float_opts, None).unwrap());
+    let id_ge_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("id", 0)),
+        Operator::GtEq,
+        lit(ScalarValue::Int32(Some(1))),
+    ));
+    let composed_filter: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(id_ge_1, composed_read).unwrap(),
+    );
+    let composed_opt = FilterPushdown::new()
+        .optimize(composed_filter, &ConfigOptions::default())
+        .unwrap();
+    let composed_out = collect(composed_opt, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&composed_out, 0),
+        vec![1],
+        "Pushing integer predicate onto read with existing float filter must preserve -NaN fragment"
+    );
 }
 
 /// Test 13 (Step 2A #5 & Excellence):
@@ -3142,11 +3170,120 @@ async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_chil
         "non-manifest explicit fragment must be conservatively retained under static pruning"
     );
 
-    // (b) Broad index child covering fragments 0..4 (`v >= 0` on BTree index) + selective pushed
-    // static ZoneMap filter targeting fragment 3 (`k >= 150 AND k < 200`) must prune fragments
-    // 0, 1, 2 with 0 data GETs and 0 DV GETs.
+    // (a2) Step 2A R2 #1: Matching fragment ID (`id == 0`) whose explicit descriptor differs from
+    // the current manifest (retained pre-deletion fragment 0 containing `k=0..49`, while current
+    // manifest deleted `k < 10` and rebuilt ZoneMap excluding `k=5`) MUST be conservatively
+    // retained under BOTH dynamic and static pruning with scalar indexing ENABLED.
+    let dir_partial = TempStrDir::default();
+    let _ds_partial = write_multi_fragment_fact(dir_partial.as_str(), 3, 50, false).await;
+    let old_partial_ds = Dataset::open(dir_partial.as_str()).await.unwrap();
+    let old_partial_frag0 = old_partial_ds.fragments()[0].clone();
+    let mut updated_partial_ds = Dataset::open(dir_partial.as_str()).await.unwrap();
+    updated_partial_ds.delete("k < 10").await.unwrap();
+    updated_partial_ds
+        .create_index(
+            &["k"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            false,
+        )
+        .await
+        .unwrap();
+    let updated_partial_ds = Arc::new(updated_partial_ds);
+    assert_eq!(
+        updated_partial_ds.fragments()[0].id,
+        old_partial_frag0.id,
+        "manifest still contains fragment ID 0 after partial deletion"
+    );
+    assert_ne!(
+        updated_partial_ds.fragments()[0],
+        old_partial_frag0,
+        "current manifest fragment 0 descriptor differs from retained pre-deletion descriptor"
+    );
+    let mismatched_frags = vec![old_partial_frag0, updated_partial_ds.fragments()[1].clone()];
+    let pred_k_5_idx: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("k", 0)),
+        Operator::Eq,
+        lit(ScalarValue::Int32(Some(5))),
+    ));
+    let dyn_k_5_idx = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
+        pred_k_5_idx.clone(),
+    ));
+    dyn_k_5_idx.mark_complete();
+    let read_mismatched_dyn = Arc::new(
+        FilteredReadExec::try_new(
+            updated_partial_ds.clone(),
+            FilteredReadOptions::new(updated_partial_ds.full_projection())
+                .with_fragments(Arc::new(mismatched_frags.clone())),
+            None,
+        )
+        .unwrap(),
+    );
+    let pushed_mismatched_dyn = read_mismatched_dyn
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: dyn_k_5_idx,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let out_mismatched_dyn = collect(pushed_mismatched_dyn, ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_mismatched_dyn, 0),
+        vec![5],
+        "same-ID stale explicit fragment must not be pruned by current ZoneMap under dynamic pruning"
+    );
+
+    let read_mismatched_static = Arc::new(
+        FilteredReadExec::try_new(
+            updated_partial_ds.clone(),
+            FilteredReadOptions::new(updated_partial_ds.full_projection())
+                .with_fragments(Arc::new(mismatched_frags)),
+            None,
+        )
+        .unwrap(),
+    );
+    let pushed_mismatched_static = read_mismatched_static
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: pred_k_5_idx,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let out_mismatched_static = collect(pushed_mismatched_static, ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_mismatched_static, 0),
+        vec![5],
+        "same-ID stale explicit fragment must not be pruned by current ZoneMap under static pruning"
+    );
+
+    // (b) Broad index child covering fragments 0..4 (`category >= 0` on BTree index) + real partial
+    // deletion vectors on EVERY fragment + selective pushed static ZoneMap filter targeting
+    // fragment 3 (`k >= 150 AND k < 200`) must prune fragments 0, 1, 2 with 0 data GETs and 0 DV GETs.
     let dir_idx = TempStrDir::default();
     let mut ds_idx = write_multi_fragment_fact(dir_idx.as_str(), 4, 50, true).await;
+    ds_idx.delete("k % 10 = 0").await.unwrap();
     ds_idx
         .create_index(
             &["category"],
@@ -3158,6 +3295,13 @@ async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_chil
         .await
         .unwrap();
     let (idx_ds, io_probe) = open_with_io_probe(dir_idx.as_str(), None).await;
+    for frag in idx_ds.fragments().iter() {
+        assert!(
+            frag.deletion_file.is_some(),
+            "fragment {} must have a real deletion vector file for non-vacuous DV zero-GET check",
+            frag.id
+        );
+    }
     let idx_info = idx_ds.scalar_index_info().await.unwrap();
     let idx_planner = Planner::new(Arc::new(idx_ds.schema().into()));
     let broad_expr = idx_planner.parse_filter("category >= 0").unwrap();
@@ -3210,10 +3354,8 @@ async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_chil
         .unwrap();
     io_probe.lock().unwrap().clear();
     let out_idx_static = collect(pushed_idx_static, ctx.task_ctx()).await.unwrap();
-    assert_eq!(
-        sorted_i32_col(&out_idx_static, 0),
-        (150..200).collect::<Vec<_>>()
-    );
+    let expected_live: Vec<i32> = (150..200).filter(|k| k % 10 != 0).collect();
+    assert_eq!(sorted_i32_col(&out_idx_static, 0), expected_live);
     let probe = io_probe.lock().unwrap();
     for frag_id in 0..3usize {
         assert_eq!(
@@ -3227,4 +3369,8 @@ async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_chil
             "fragment {frag_id} must have 0 DV GETs when pruned by selective static filter alongside broad index child"
         );
     }
+    assert!(
+        probe.dv_gets_for_fragment(&idx_ds.fragments()[3]) > 0,
+        "matching fragment 3 must actually read its DV file (proving DV probe is active)"
+    );
 }

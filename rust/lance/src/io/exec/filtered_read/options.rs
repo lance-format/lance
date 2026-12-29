@@ -199,9 +199,10 @@ pub struct FilteredReadOptions {
     /// `SortExec` TopK). Evaluated post-projection on the node's output schema and used
     /// for execute-time whole-fragment pruning; never encoded on the protobuf wire.
     pub(super) pushed_dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// True when a static physical filter was pushed down after planning so execute-time
-    /// fragment pruning can still eliminate non-matching fragments without `ScalarIndexExec`.
-    pub(super) has_pushed_static_filter: bool,
+    /// Wire-safe static logical predicates pushed down after planning so execute-time
+    /// fragment pruning evaluates ONLY the newly pushed guarded conjuncts (never
+    /// re-running Lance's `signed_zero` rewrite over pre-existing `full_filter` predicates).
+    pub(super) pushed_static_filters: Vec<Expr>,
     /// Scanner scalar-index policy threaded into execute-time fragment pruning.
     pub(crate) use_scalar_index: bool,
     /// Scanner ignored scalar index names threaded into execute-time fragment pruning.
@@ -301,7 +302,7 @@ impl FilteredReadOptions {
             full_filter: None,
             physical_filters: Vec::new(),
             pushed_dynamic_filters: Vec::new(),
-            has_pushed_static_filter: false,
+            pushed_static_filters: Vec::new(),
             use_scalar_index: true,
             ignored_scalar_index_names: Arc::new(HashSet::new()),
             io_buffer_size_bytes: None,
@@ -524,7 +525,7 @@ impl FilteredReadOptions {
             ));
         }
         self.physical_filters.clear();
-        self.has_pushed_static_filter = false;
+        self.pushed_static_filters.clear();
         self.refine_filter = refine_filter;
         self.full_filter = full_filter;
         Ok(self)
@@ -535,7 +536,7 @@ impl FilteredReadOptions {
         // This infallible setter does not validate the refine/full pairing, so
         // statistics must check for refine filters even without a full filter.
         self.physical_filters.clear();
-        self.has_pushed_static_filter = false;
+        self.pushed_static_filters.clear();
         self.refine_filter = filter_plan.refine_expr;
         self.full_filter = filter_plan.full_expr;
         self
@@ -567,8 +568,8 @@ impl FilteredReadOptions {
         };
         let new_refine = if has_index_input {
             Some(match &old_refine {
-                Some(old) => old.clone().and(pushed_logical),
-                None => pushed_logical,
+                Some(old) => old.clone().and(pushed_logical.clone()),
+                None => pushed_logical.clone(),
             })
         } else {
             None
@@ -614,7 +615,7 @@ impl FilteredReadOptions {
         self.full_filter = Some(new_full);
         self.refine_filter = new_refine;
         self.physical_filters = new_physical_filters;
-        self.has_pushed_static_filter = true;
+        self.pushed_static_filters.push(pushed_logical);
         Ok(())
     }
 
