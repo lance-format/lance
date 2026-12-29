@@ -398,7 +398,7 @@ mod tests {
             .await
             .unwrap();
         // This handle does not see the append, so the commit has to rebase over it.
-        let mut stale = CommitBuilder::new(Arc::new(stale))
+        let stale = CommitBuilder::new(Arc::new(stale))
             .with_feature_change(change(Some("17"), &[], &[]))
             .execute(empty_commit())
             .await
