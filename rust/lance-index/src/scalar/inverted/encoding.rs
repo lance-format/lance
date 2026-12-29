@@ -1009,6 +1009,58 @@ fn packed_position_group(src: &[u8], offset: usize) -> Result<(u8, &[u8], usize)
     Ok((num_bits, payload, payload_end))
 }
 
+/// Keep cache setup and varint decoding out of the common cached seek.
+/// Decode the complete tail to report malformed suffixes on first access.
+#[inline(never)]
+fn fill_packed_tail(
+    src: &[u8],
+    group_offsets: &[usize],
+    full_groups: usize,
+    count: usize,
+    dst: &mut Vec<u32>,
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
+    dst.clear();
+    reserve_vec(dst, count, memory)?;
+    dst.reserve(count);
+    let start = *group_offsets.get(full_groups).ok_or_else(|| {
+        Error::index(format!(
+            "missing packed position tail offset after {full_groups} full groups"
+        ))
+    })?;
+    // If the encoded and decoded lengths match, every valid delta fits in
+    // one byte. Check the continuation bits before widening the entire slice.
+    let bytes = src.get(start..).ok_or_else(|| {
+        Error::index(format!(
+            "packed position tail offset {start} exceeds block size {}",
+            src.len()
+        ))
+    })?;
+    if bytes.len() == count && bytes.iter().copied().max().unwrap_or(0) < 128 {
+        dst.extend(bytes.iter().map(|&byte| u32::from(byte)));
+        return Ok(());
+    }
+    // Two continuation bits mean at least three bytes. Leave those values
+    // and inputs with fewer than two bytes to the checked scalar decoder.
+    let mut offset = 0;
+    for _ in 0..count {
+        let value = if let Some(&[lo, hi]) = bytes[offset..].first_chunk::<2>()
+            && (lo & hi) < 128
+        {
+            offset += 1 + usize::from(lo >> 7);
+            if lo < 128 {
+                u32::from(lo)
+            } else {
+                u32::from(lo & 127) | (u32::from(hi) << 7)
+            }
+        } else {
+            decode_varint_u32(bytes, &mut offset)?
+        };
+        dst.push(value);
+    }
+    Ok(())
+}
+
 /// Decode one document's positions out of a PackedDelta position block
 /// without decoding the rest of the block. Full 128-delta groups are
 /// self-describing (`[num_bits u8][16 * num_bits packed bytes]`), so group
@@ -1112,17 +1164,14 @@ pub(super) fn seek_packed_doc_positions(
     if delta_range.end > packed_deltas_end {
         let tail_len = total_deltas - packed_deltas_end;
         if tail_cache.len() != tail_len {
-            tail_cache.clear();
-            reserve_vec(tail_cache, tail_len, memory)?;
-            tail_cache.reserve(tail_len);
-            let mut offset = *group_offsets.get(num_full_groups).ok_or_else(|| {
-                Error::index(format!(
-                    "missing packed position tail offset after {num_full_groups} full groups"
-                ))
-            })?;
-            for _ in 0..tail_len {
-                tail_cache.push(decode_varint_u32(src, &mut offset)?);
-            }
+            fill_packed_tail(
+                src,
+                group_offsets,
+                num_full_groups,
+                tail_len,
+                tail_cache,
+                memory,
+            )?;
         }
         for index in delta_range.start.max(packed_deltas_end)..delta_range.end {
             push_delta(tail_cache[index - packed_deltas_end], dst)?;
@@ -1718,6 +1767,119 @@ mod tests {
         let decompressed_positions = decompress_positions(&compressed);
         assert_eq!(positions, decompressed_positions);
         assert_eq!(positions.len(), num_positions);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tail_preserves_varint_boundaries_and_errors() -> Result<()> {
+        let mut decoded = Vec::new();
+        for values in [
+            &[0, 1, 127][..],
+            &[127, 128, 16_383, 16_384, u32::MAX, 0, 128],
+            &[128, 127, 128, 127, 0, 0, 127],
+        ] {
+            let mut encoded = vec![0xff; 3];
+            for &value in values {
+                encode_varint_u32(&mut encoded, value);
+            }
+            decoded.clear();
+            fill_packed_tail(&encoded, &[3], 0, values.len(), &mut decoded, None)?;
+            assert_eq!(decoded, values);
+
+            // Decode the entire tail even if the requested document is near
+            // its start. A truncated last value must still report an error.
+            encoded.pop();
+            decoded.clear();
+            assert!(fill_packed_tail(&encoded, &[3], 0, values.len(), &mut decoded, None).is_err());
+        }
+        for bad in [&[0, 0x80][..], &[0x80; 5], &[0x80, 0x80, 0x80]] {
+            decoded.clear();
+            assert!(fill_packed_tail(bad, &[0], 0, 2, &mut decoded, None).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tail_matches_scalar_decoder_on_noncanonical_input() -> Result<()> {
+        // Preserve the scalar decoder's treatment of non-minimal encodings,
+        // high bits in byte five, and unused bytes after the last value.
+        let mut decoded = Vec::new();
+        for bytes in [
+            &[0x80, 0, 0x81, 0][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x7f, 0],
+            &[0, 1, 0x80],
+        ] {
+            let mut start = 0;
+            let expected = [
+                decode_varint_u32(bytes, &mut start)?,
+                decode_varint_u32(bytes, &mut start)?,
+            ];
+            fill_packed_tail(bytes, &[0], 0, 2, &mut decoded, None)?;
+            assert_eq!(decoded, expected);
+        }
+        assert!(fill_packed_tail(&[0], &[2], 0, 1, &mut decoded, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tail_retries_after_memory_is_released() -> Result<()> {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        use std::sync::Arc;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
+        let busy = MemoryConsumer::new("other").register(&pool);
+        busy.try_grow(64).unwrap();
+        let reservation = MemoryConsumer::new("tail").register(&pool);
+        let mut tail = Vec::new();
+        let bytes = [1, 2, 3, 4];
+        assert!(fill_packed_tail(&bytes, &[0], 0, 4, &mut tail, Some(&reservation)).is_err());
+        assert_eq!(tail.capacity(), 0);
+
+        drop(busy);
+        fill_packed_tail(&bytes, &[0], 0, 4, &mut tail, Some(&reservation))?;
+        assert_eq!(tail, [1, 2, 3, 4]);
+        assert_eq!(pool.reserved(), tail.capacity() * size_of::<u32>());
+        Ok(())
+    }
+
+    #[test]
+    fn packed_tail_retries_after_a_truncated_suffix() -> Result<()> {
+        let mut offsets = vec![0];
+        let mut group = [0; BLOCK_SIZE];
+        let mut current = None;
+        let mut tail = Vec::new();
+        let mut out = Vec::new();
+        // Reading only the first value must still validate the whole tail.
+        for _ in 0..2 {
+            assert!(
+                seek_packed_doc_positions(
+                    &[42, 0x80],
+                    2,
+                    0..1,
+                    &mut offsets,
+                    &mut group,
+                    &mut current,
+                    &mut tail,
+                    &mut out,
+                    None,
+                )
+                .is_err()
+            );
+            assert!(tail.len() < 2);
+        }
+        seek_packed_doc_positions(
+            &[42, 0x80, 1],
+            2,
+            0..1,
+            &mut offsets,
+            &mut group,
+            &mut current,
+            &mut tail,
+            &mut out,
+            None,
+        )?;
+        assert_eq!(out, [42]);
+        assert_eq!(tail, [42, 128]);
         Ok(())
     }
 
