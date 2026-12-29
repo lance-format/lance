@@ -19,6 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use futures::StreamExt as _;
+use tokio::io::AsyncWriteExt as _;
+
 use lance_core::storage::Path;
 use lance_core::{Error, Result};
 use lance_index::INDEX_FILE_NAME;
@@ -66,6 +69,10 @@ struct PublishedOutput {
 /// small enough that admission memory does not grow with the index.
 const HASH_READ_CHUNK: u64 = 8 * 1024 * 1024;
 
+/// Files published concurrently. Each holds one hash chunk plus its decoded
+/// writer buffer, so this stays small.
+const PUBLISH_CONCURRENCY: usize = 2;
+
 /// Hash one object in bounded chunks.
 async fn hash_object(storage: &Storage, path: &Path, size: u64) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
@@ -82,6 +89,40 @@ async fn hash_object(storage: &Storage, path: &Path, size: u64) -> Result<[u8; 3
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Copy one local object and hash the bytes in the same pass.
+///
+/// A direct local copy is a kernel-level read+write; verifying the destination
+/// afterwards adds a third pass over the bytes. Streaming lets publication hash
+/// exactly what it writes, so the validate-to-publish check costs one read.
+async fn copy_and_hash_local(
+    storage: &Storage,
+    source: &Path,
+    destination: &Path,
+    size: u64,
+) -> Result<[u8; 32]> {
+    let mut writer = storage.create(destination).await?;
+    let mut hasher = blake3::Hasher::new();
+    let mut offset = 0;
+    while offset < size {
+        let end = (offset + HASH_READ_CHUNK).min(size);
+        let bytes = storage
+            .read_range(source, offset..end)
+            .await
+            .map_err(|err| Error::io(format!("cannot publish {source}: {err}")))?;
+        hasher.update(&bytes);
+        writer
+            .write_all(&bytes)
+            .await
+            .map_err(|err| Error::io(format!("cannot write {destination}: {err}")))?;
+        offset = end;
+    }
+    writer
+        .shutdown()
+        .await
+        .map_err(|err| Error::io(format!("cannot finalize {destination}: {err}")))?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// Copy a validated output into a coordinator-owned directory.
 ///
 /// The destination UUID is minted here and never disclosed to a worker, so the
@@ -95,23 +136,44 @@ async fn publish_validated_output(
     let uuid = Uuid::new_v4();
     let dest_dir = dataset.indices_dir().join(uuid.to_string());
 
-    for (file, expected_hash) in validated.files.iter().zip(&validated.hashes) {
-        let source = validated.source_dir.clone().join(file.path.as_str());
-        let destination = dest_dir.clone().join(file.path.as_str());
-        storage.copy(&source, &destination).await.map_err(|err| {
-            Error::invalid_input(format!(
-                "cannot publish validated index file {} into {dest_dir}: {err}",
-                file.path
-            ))
-        })?;
-        let copied_hash = hash_object(&storage, &destination, file.size_bytes).await?;
-        if &copied_hash != expected_hash {
-            return Err(Error::invalid_input(format!(
-                "index merge output changed between validation and publication: \
-                 {source} no longer matches the validated bytes; re-run the task"
-            )));
-        }
+    // Publication is independent per file, so overlap its copy and verify pass
+    // across files. Direct local stores can hash while copying; object stores
+    // keep the native (server-side) copy and verify the destination, because a
+    // read+write copy would move bytes through the coordinator.
+    let mut publishes = futures::stream::iter(0..validated.files.len())
+        .map(|index| {
+            let file = &validated.files[index];
+            let expected_hash = &validated.hashes[index];
+            let source = validated.source_dir.clone().join(file.path.as_str());
+            let destination = dest_dir.clone().join(file.path.as_str());
+            let store = &storage;
+            let dest_dir = &dest_dir;
+            async move {
+                let copied_hash = if store.has_direct_local_paths() {
+                    copy_and_hash_local(store, &source, &destination, file.size_bytes).await?
+                } else {
+                    store.copy(&source, &destination).await.map_err(|err| {
+                        Error::invalid_input(format!(
+                            "cannot publish validated index file {} into {dest_dir}: {err}",
+                            file.path
+                        ))
+                    })?;
+                    hash_object(store, &destination, file.size_bytes).await?
+                };
+                if &copied_hash != expected_hash {
+                    return Err(Error::invalid_input(format!(
+                        "index merge output changed between validation and publication: \
+                         {source} no longer matches the validated bytes; re-run the task"
+                    )));
+                }
+                Ok(())
+            }
+        })
+        .buffered(PUBLISH_CONCURRENCY);
+    while let Some(result) = publishes.next().await {
+        result?;
     }
+    drop(publishes);
 
     let mut published = list_index_files_with_sizes(storage.as_ref(), &dest_dir)
         .await
