@@ -6170,3 +6170,167 @@ async fn test_budgeted_partitions_cancel_with_retained_plan_and_tight_memory_30p
     );
     assert_released_eventually(&tight_ds).await;
 }
+
+/// Regression test for Blob v2 paired FIFO ticket ordering across a
+/// multi-fragment, multi-partition scan with 1-batch
+/// `materialization_readahead_bytes` and a tight session `read_memory_limit`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_partitions_blob_v2_one_batch_materialization_no_deadlock() {
+    let dir = TempStrDir::default();
+    const FRAGS: usize = 8;
+    const ROWS_PER_FRAG: usize = 16;
+    const PAYLOAD_BYTES: usize = 64 * 1024;
+    const BATCH_SIZE: u32 = 8; // 512 KiB per materialized batch
+    const ONE_BATCH_BYTES: u64 = (BATCH_SIZE as u64) * (PAYLOAD_BYTES as u64);
+    write_blob_v2_dataset_sized(&dir, FRAGS, ROWS_PER_FRAG, PAYLOAD_BYTES).await;
+
+    let unbudgeted = open(&dir, None).await;
+    let mut scan = unbudgeted.scan();
+    scan.project(&["id", "blobs"])
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .batch_size(BATCH_SIZE as usize);
+    let expected = by_id(vec![scan.try_into_batch().await.unwrap()]).unwrap();
+
+    for _round in 0..4 {
+        let gate = Arc::new(GatingStoreWrapper::new("/data/"));
+        let dataset = open_with_wrapper(&dir, ONE_BATCH_BYTES, gate.clone()).await;
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["id", "blobs"], OnMissing::Error)
+            .unwrap()
+            .with_blob_handling(BlobHandling::AllBinary);
+        let mut options = FilteredReadOptions::new(projection)
+            .with_batch_size(BATCH_SIZE)
+            .with_fragment_readahead(FRAGS)
+            .with_materialization_readahead_bytes(ONE_BATCH_BYTES);
+        options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        let ctx = context();
+        let streams: Vec<_> = (0..4)
+            .map(|p| plan.execute(p, ctx.clone()).unwrap())
+            .collect();
+        gate.release();
+
+        let drained = within(
+            30,
+            futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            by_id(drained.into_iter().flatten().collect()).unwrap(),
+            expected
+        );
+        assert_released_eventually(&dataset).await;
+    }
+}
+
+/// Regression test for constrained explicit `io_buffer_size` with a session
+/// read budget and more admitted units than decode workers (`M > P`): when
+/// lower-priority fragments open and enter the pool ahead of Fragment 0,
+/// Fragment 0's highest-priority scheduled response fills the constrained I/O
+/// buffer and blocks lower-priority reads until Fragment 0 is polled. Decode
+/// workers must never park behind lower-priority streams and starve Fragment 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_constrained_io_buffer_reordered_readiness() {
+    let dir = TempStrDir::default();
+    const FRAGS: usize = 6;
+    const ROWS_PER_FRAG: usize = 256;
+    const PAYLOAD_BYTES: usize = 4 * 1024; // ~1 MiB per fragment
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Binary, false),
+    ]));
+    let batches: Vec<RecordBatch> = (0..FRAGS)
+        .map(|f| {
+            let base = f * ROWS_PER_FRAG;
+            let ids = Arc::new(Int32Array::from_iter_values(
+                base as i32..(base + ROWS_PER_FRAG) as i32,
+            ));
+            let vals: Vec<Vec<u8>> = (0..ROWS_PER_FRAG)
+                .map(|r| vec![((base + r) % 251) as u8; PAYLOAD_BYTES])
+                .collect();
+            let refs: Vec<&[u8]> = vals.iter().map(Vec::as_slice).collect();
+            RecordBatch::try_new(schema.clone(), vec![ids, Arc::new(BinaryArray::from(refs))])
+                .unwrap()
+        })
+        .collect();
+    Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        &dir,
+        Some(WriteParams {
+            max_rows_per_file: ROWS_PER_FRAG,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let unbudgeted = open(&dir, None).await;
+    let expected = by_id(vec![unbudgeted.scan().try_into_batch().await.unwrap()]).unwrap();
+    let frag0_path = unbudgeted.fragments()[0].files[0].path.clone();
+
+    // (a) Deliberately delay Fragment 0 behind Fragments 1..5 so lower-priority
+    // streams enter the pool first while Fragment 0 holds highest ScanScheduler
+    // priority (0) under an explicit 256 KiB I/O buffer (< 1 fragment).
+    let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
+    let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(64)
+        .with_fragment_readahead(FRAGS)
+        .with_io_buffer_size(256 * 1024);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let streams: Vec<_> = (0..2)
+        .map(|p| plan.execute(p, ctx.clone()).unwrap())
+        .collect();
+
+    let drain_fut =
+        futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>()));
+    let release_task = {
+        let gate = gate.clone();
+        tokio::spawn(async move {
+            gate.wait_entered().await;
+            // Let Fragments 1..5 finish opening and enter the pool ahead of Fragment 0.
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            gate.release();
+        })
+    };
+
+    let drained = within(30, drain_fut).await.unwrap();
+    release_task.await.unwrap();
+    assert_eq!(
+        by_id(drained.into_iter().flatten().collect()).unwrap(),
+        expected
+    );
+    assert_released_eventually(&dataset).await;
+
+    // (b) Repeat unthrottled under an even tighter 128 KiB I/O buffer with
+    // P = 2 and M = 6 admitted units.
+    for _round in 0..3 {
+        let ds = open(&dir, Some(64 * 1024 * 1024)).await;
+        let mut opts = FilteredReadOptions::basic_full_read(&ds)
+            .with_batch_size(64)
+            .with_fragment_readahead(FRAGS)
+            .with_io_buffer_size(128 * 1024);
+        opts.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+        let plan = FilteredReadExec::try_new(ds.clone(), opts, None).unwrap();
+        let streams: Vec<_> = (0..2)
+            .map(|p| plan.execute(p, ctx.clone()).unwrap())
+            .collect();
+        let drained = within(
+            30,
+            futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            by_id(drained.into_iter().flatten().collect()).unwrap(),
+            expected
+        );
+        assert_released_eventually(&ds).await;
+    }
+}

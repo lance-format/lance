@@ -5,6 +5,32 @@
 
 use super::*;
 
+/// Scan-wide Blob v2 payload reader paired with a ticket-ordering mutex so
+/// concurrent callers always allocate `BudgetReader::admission` and
+/// `BlobMaterializationContext::admission` tickets in the same FIFO order.
+#[derive(Clone)]
+pub(super) struct SharedPayloadReader {
+    reader: BudgetReader,
+    ticket_order: Arc<Mutex<()>>,
+}
+
+impl SharedPayloadReader {
+    pub(super) fn new(reader: BudgetReader) -> Self {
+        Self {
+            reader,
+            ticket_order: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(super) fn materialization_admission(
+        &self,
+        materialization_context: &BlobMaterializationContext,
+    ) -> crate::dataset::blob::BlobMaterializationAdmission {
+        let _order = self.ticket_order.lock().unwrap();
+        materialization_context.admission(Some(self.reader.admission()))
+    }
+}
+
 /// What every fragment of one read is opened with.
 #[derive(Clone)]
 pub(super) struct FragmentOpener {
@@ -279,7 +305,7 @@ impl OpenedFragmentRead {
         &self,
         ranges: Vec<Range<u64>>,
         unit_reservation: Option<Arc<UnitReservation>>,
-        shared_payload_reader: Option<BudgetReader>,
+        shared_payload_reader: Option<SharedPayloadReader>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
@@ -299,8 +325,11 @@ impl OpenedFragmentRead {
         let fragment_id = self.fragment_id;
         let fragment_id_column = self.fragment_id_column.clone();
         let unit_reservation_for_output = unit_reservation.clone();
-        let payload_reader = shared_payload_reader
-            .or_else(|| unit_reservation.as_ref().map(|unit| unit.payload_reader()));
+        let unit_payload_reader = if shared_payload_reader.is_none() {
+            unit_reservation.as_ref().map(|unit| unit.payload_reader())
+        } else {
+            None
+        };
         // A unit records its requests so its reservation covers what it loads.
         let unit_reader = unit_reservation
             .as_ref()
@@ -355,8 +384,11 @@ impl OpenedFragmentRead {
                     let dataset = dataset.clone();
                     let output_read_schema = output_read_schema.clone();
                     let materialization_context = materialization_context.clone();
-                    let admission = materialization_context
-                        .admission(payload_reader.as_ref().map(BudgetReader::admission));
+                    let admission = match &shared_payload_reader {
+                        Some(shared) => shared.materialization_admission(&materialization_context),
+                        None => materialization_context
+                            .admission(unit_payload_reader.as_ref().map(BudgetReader::admission)),
+                    };
                     let unit_reservation = unit_reservation.clone();
                     batch_fut
                         .and_then(move |batch| async move {
@@ -427,5 +459,139 @@ impl OpenedFragmentRead {
             fragment_stream.boxed()
         };
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::blob_field;
+    use crate::dataset::WriteParams;
+    use arrow_array::{Int32Array, RecordBatchIterator};
+    use arrow_schema::{DataType, Field};
+    use lance_core::datatypes::BlobHandling;
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_file::version::LanceFileVersion;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+    use std::time::Duration;
+
+    /// Regression test for Blob v2 paired FIFO ticket ordering: concurrent
+    /// callers allocating `(payload_reader.admission(), materialization_context.admission())`
+    /// through `SharedPayloadReader::materialization_admission` must never
+    /// invert ticket order and deadlock under 1-batch materialization capacity
+    /// + a tight session read budget, even when callers begin reserving in
+    /// reverse order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_shared_payload_reader_paired_ticket_ordering_no_inversion() {
+        const WORKERS: usize = 8;
+        const ROWS_PER_BATCH: usize = 8;
+        const PAYLOAD_BYTES: usize = 64 * 1024;
+        const ONE_BATCH_BYTES: u64 = (ROWS_PER_BATCH * PAYLOAD_BYTES) as u64;
+
+        let dir = TempStrDir::default();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            blob_field("blobs", true),
+        ]));
+        let ids = Arc::new(Int32Array::from_iter_values(0..ROWS_PER_BATCH as i32));
+        let mut builder = crate::blob::BlobArrayBuilder::new(ROWS_PER_BATCH);
+        for r in 0..ROWS_PER_BATCH {
+            builder.push_bytes(vec![r as u8; PAYLOAD_BYTES]).unwrap();
+        }
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![ids, builder.finish().unwrap()]).unwrap();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: ROWS_PER_BATCH,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let dataset = Arc::new(Dataset::open(&dir).await.unwrap());
+        let projection = dataset
+            .empty_projection()
+            .union_columns(["id", "blobs"], OnMissing::Error)
+            .unwrap()
+            .with_blob_handling(BlobHandling::AllBinary);
+        let output_schema = Arc::new(projection.to_schema());
+        let read_schema =
+            crate::dataset::blob::blob_v2_descriptor_schema(&projection.to_bare_schema());
+        let reader = dataset.get_fragments()[0]
+            .open(
+                &read_schema,
+                FragReadConfig::default().with_row_address(true),
+            )
+            .await
+            .unwrap();
+        let desc_batch = reader
+            .read_ranges(vec![0..ROWS_PER_BATCH as u64].into(), ROWS_PER_BATCH as u32)
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+
+        // Run multiple synchronized rounds where all workers race to allocate
+        // paired tickets simultaneously, then reserve in staggered/reverse
+        // order under exact 1-batch materialization capacity and tight read
+        // memory budget.
+        for _round in 0..8 {
+            let budget = Arc::new(ReadMemoryBudget::new(ONE_BATCH_BYTES));
+            let shared = SharedPayloadReader::new(budget.reader(QueryId::unique()));
+            let mat_ctx = BlobMaterializationContext::new(None, Some(ONE_BATCH_BYTES));
+            let alloc_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+            let reserve_barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+
+            let tasks = (0..WORKERS).map(|idx| {
+                let dataset = dataset.clone();
+                let desc_batch = desc_batch.clone();
+                let output_schema = output_schema.clone();
+                let shared = shared.clone();
+                let mat_ctx = mat_ctx.clone();
+                let alloc_barrier = alloc_barrier.clone();
+                let reserve_barrier = reserve_barrier.clone();
+                tokio::spawn(async move {
+                    alloc_barrier.wait().await;
+                    let admission = shared.materialization_admission(&mat_ctx);
+                    reserve_barrier.wait().await;
+                    // Deliberately stagger earlier workers so later workers
+                    // hit `admission.reserve(...)` first; any FIFO inversion
+                    // between payload and materialization tickets deadlocks.
+                    if idx < WORKERS / 2 {
+                        tokio::time::sleep(Duration::from_millis((WORKERS - idx) as u64)).await;
+                    }
+                    let materialized =
+                        crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                            &dataset,
+                            output_schema.as_ref(),
+                            desc_batch,
+                            &mat_ctx,
+                            admission,
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(materialized.batch().num_rows(), ROWS_PER_BATCH);
+                    drop(materialized);
+                })
+            });
+
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                futures::future::try_join_all(tasks),
+            )
+            .await
+            .expect(
+                "paired ticket allocation must not deadlock under 1-batch materialization capacity",
+            )
+            .unwrap();
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
     }
 }

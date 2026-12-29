@@ -6,16 +6,19 @@
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
+use std::task::Context;
 
 use futures::stream::FuturesUnordered;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use super::opened_fragment::SharedPayloadReader;
 use super::*;
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
 pub(super) type ReadyBatch = (MaterializedBlobBatch, Arc<UnitCredit>);
+type ReadyTask = (Arc<UnitCredit>, MaterializedReadBatchesFut);
 type UnitBatchStream = BoxStream<'static, Result<MaterializedReadBatchesFut>>;
 type AdmittedUnitStream = (u64, Arc<UnitCredit>, UnitBatchStream);
 type UnitReadOutput = (u64, Arc<UnitCredit>, Result<UnitBatchStream>);
@@ -100,35 +103,147 @@ impl Drop for MultipartConsumer {
     }
 }
 
+enum PoolItem {
+    ReadyTask(ReadyTask),
+    Stream(AdmittedUnitStream),
+}
+
+enum PendingStreamEvent {
+    Batch {
+        idx: usize,
+        batch_fut: MaterializedReadBatchesFut,
+    },
+    Eof {
+        idx: usize,
+    },
+    Error {
+        idx: usize,
+        err: Error,
+    },
+}
+
+fn insert_pending_stream(
+    pending_streams: &mut Vec<AdmittedUnitStream>,
+    stream: AdmittedUnitStream,
+) {
+    let pos = pending_streams.partition_point(|(seq, _, _)| *seq <= stream.0);
+    pending_streams.insert(pos, stream);
+}
+
+fn poll_pending_streams(
+    pending_streams: &mut [AdmittedUnitStream],
+    cursor: &mut usize,
+    oldest_first: bool,
+    cx: &mut Context<'_>,
+) -> Poll<PendingStreamEvent> {
+    let len = pending_streams.len();
+    if len == 0 {
+        return Poll::Pending;
+    }
+    let start = if oldest_first { 0 } else { *cursor % len };
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            pending_streams[idx].2.poll_next_unpin(cx)
+        }));
+        match res {
+            Ok(Poll::Ready(Some(Ok(batch_fut)))) => {
+                *cursor = (idx + 1) % len;
+                return Poll::Ready(PendingStreamEvent::Batch { idx, batch_fut });
+            }
+            Ok(Poll::Ready(Some(Err(err)))) => {
+                return Poll::Ready(PendingStreamEvent::Error { idx, err });
+            }
+            Ok(Poll::Ready(None)) => {
+                return Poll::Ready(PendingStreamEvent::Eof { idx });
+            }
+            Ok(Poll::Pending) => {}
+            Err(_) => {
+                return Poll::Ready(PendingStreamEvent::Error {
+                    idx,
+                    err: Error::internal("polling budgeted unit stream panicked".to_string()),
+                });
+            }
+        }
+    }
+    Poll::Pending
+}
+
 #[derive(Default)]
 struct StreamPoolState {
+    ready_tasks: VecDeque<ReadyTask>,
     streams: VecDeque<AdmittedUnitStream>,
+    /// Number of admitted unit streams currently outside `self.streams`
+    /// (held by a decode worker during its non-blocking `now_or_never` poll,
+    /// queued in `pending_tx -> pending_rx`, or polled by `produce` in
+    /// `pending_streams`).
     in_flight: usize,
+    producer_exhausted: bool,
     closed: bool,
 }
 
-/// Concurrent pool of admitted unit batch streams shared by all decode workers.
+/// Concurrent pool of admitted unit batch streams and ready decode tasks
+/// shared by all decode workers.
 ///
-/// Workers pop a stream, pull one batch future in parallel across cores, and
-/// immediately return the stream before awaiting decode so `F < P` fragments
-/// still saturate all `P` workers while `F >= P` micro-batch scans avoid
-/// single-task producer serialization and extra channel hops.
+/// For non-Blob-v2 scans, workers pop a stream, perform a non-blocking
+/// `now_or_never()` poll across cores (immediately returning the stream before
+/// awaiting decode on ready batches), and hand off any `Poll::Pending` stream
+/// to the producer so workers never park behind an unpolled higher-priority
+/// stream when `io_buffer_size` is constrained and admitted units exceed `P`.
+/// For Blob v2 materialization scans, the producer polls streams sequentially
+/// in FIFO ticket order and enqueues ready tasks so paired payload and
+/// materialization tickets never invert or starve behind `P` workers.
 struct AdmittedStreamPool {
     state: Mutex<StreamPoolState>,
-    notify: Notify,
+    worker_notify: Notify,
+    producer_notify: Notify,
 }
 
 impl AdmittedStreamPool {
     fn new() -> Self {
         Self {
             state: Mutex::new(StreamPoolState::default()),
-            notify: Notify::new(),
+            worker_notify: Notify::new(),
+            producer_notify: Notify::new(),
         }
     }
 
-    fn push(&self, stream: AdmittedUnitStream) {
+    fn maybe_close(state: &mut StreamPoolState) -> bool {
+        if !state.closed
+            && state.producer_exhausted
+            && state.ready_tasks.is_empty()
+            && state.streams.is_empty()
+            && state.in_flight == 0
+        {
+            state.closed = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn push_stream(&self, stream: AdmittedUnitStream) {
         self.state.lock().unwrap().streams.push_back(stream);
-        self.notify.notify_one();
+        self.worker_notify.notify_one();
+    }
+
+    fn register_external_stream(&self) {
+        self.state.lock().unwrap().in_flight += 1;
+    }
+
+    fn push_ready_task(&self, task: ReadyTask) {
+        self.state.lock().unwrap().ready_tasks.push_back(task);
+        self.worker_notify.notify_one();
+    }
+
+    fn resolve_pending_batch(&self, task: ReadyTask, stream: AdmittedUnitStream) {
+        let mut state = self.state.lock().unwrap();
+        state.in_flight -= 1;
+        state.ready_tasks.push_back(task);
+        state.streams.push_back(stream);
+        drop(state);
+        self.worker_notify.notify_one();
+        self.worker_notify.notify_one();
     }
 
     fn return_stream(&self, stream: AdmittedUnitStream) {
@@ -136,31 +251,50 @@ impl AdmittedStreamPool {
         state.in_flight -= 1;
         state.streams.push_back(stream);
         drop(state);
-        self.notify.notify_one();
+        self.worker_notify.notify_one();
     }
 
     fn finish_stream(&self) {
         let mut state = self.state.lock().unwrap();
         state.in_flight -= 1;
-        let done = state.closed && state.streams.is_empty() && state.in_flight == 0;
+        let closed = Self::maybe_close(&mut state);
         drop(state);
-        if done {
-            self.notify.notify_waiters();
+        if closed {
+            self.worker_notify.notify_waiters();
+            self.producer_notify.notify_one();
         }
     }
 
-    fn close(&self) {
+    fn mark_producer_exhausted(&self) {
         let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        let done = state.streams.is_empty() && state.in_flight == 0;
+        state.producer_exhausted = true;
+        let closed = Self::maybe_close(&mut state);
         drop(state);
-        if done {
-            self.notify.notify_waiters();
+        if closed {
+            self.worker_notify.notify_waiters();
+            self.producer_notify.notify_one();
         }
     }
 
-    fn try_pop(&self, oldest_first: bool) -> Option<Option<AdmittedUnitStream>> {
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap().closed
+    }
+
+    fn ready_tasks_len(&self) -> usize {
+        self.state.lock().unwrap().ready_tasks.len()
+    }
+
+    fn try_pop(&self, oldest_first: bool) -> Option<Option<PoolItem>> {
         let mut state = self.state.lock().unwrap();
+        if let Some(task) = state.ready_tasks.pop_front() {
+            let closed = Self::maybe_close(&mut state);
+            drop(state);
+            self.producer_notify.notify_one();
+            if closed {
+                self.worker_notify.notify_waiters();
+            }
+            return Some(Some(PoolItem::ReadyTask(task)));
+        }
         if !state.streams.is_empty() {
             let item = if oldest_first {
                 let min_idx = state
@@ -176,21 +310,21 @@ impl AdmittedStreamPool {
             };
             if let Some(stream) = item {
                 state.in_flight += 1;
-                return Some(Some(stream));
+                return Some(Some(PoolItem::Stream(stream)));
             }
         }
-        if state.closed && state.in_flight == 0 {
+        if state.closed {
             return Some(None);
         }
         None
     }
 
-    async fn pop(&self, oldest_first: bool) -> Option<AdmittedUnitStream> {
+    async fn pop(&self, oldest_first: bool) -> Option<PoolItem> {
         loop {
             if let Some(result) = self.try_pop(oldest_first) {
                 return result;
             }
-            let notified = self.notify.notified();
+            let notified = self.worker_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(result) = self.try_pop(oldest_first) {
@@ -228,6 +362,7 @@ impl SharedAdmittedTasks {
         readahead: usize,
         explicit_fragment_readahead: bool,
         partitions: usize,
+        has_blob_v2: bool,
         scan_budget: ScanBudget,
         read_budget: Option<Arc<lance_io::read_budget::ReadMemoryBudget>>,
         shared_decode_metrics: Option<SharedDecodeMetrics>,
@@ -249,6 +384,7 @@ impl SharedAdmittedTasks {
         let ramp_target = unit_readahead_cap.saturating_sub(initial_units);
         let ready_cap = partitions.clamp(4, 32);
         let (ready_tx, ready_rx) = async_channel::bounded(ready_cap);
+        let (pending_tx, mut pending_rx) = mpsc::unbounded_channel::<AdmittedUnitStream>();
         let stream_pool = Arc::new(AdmittedStreamPool::new());
         let cancel = CancellationToken::new();
         let producer_live = Arc::new(AtomicUsize::new(0));
@@ -257,7 +393,7 @@ impl SharedAdmittedTasks {
         #[cfg(test)]
         let peak_live_units = Arc::new(AtomicUsize::new(0));
 
-        let shared_payload_reader = scan_budget.payload_reader();
+        let shared_payload_reader = SharedPayloadReader::new(scan_budget.payload_reader());
         let mut units =
             FilteredReadStream::split_multipart_units(units, scan_budget, read_budget.clone());
         let producer_completed = completed_batches.clone();
@@ -271,6 +407,7 @@ impl SharedAdmittedTasks {
             for _ in 0..decode_concurrency {
                 let pool = stream_pool.clone();
                 let tx = ready_tx.clone();
+                let pending_tx = pending_tx.clone();
                 let cancel = worker_cancel.clone();
                 let worker_budget = read_budget.clone();
                 let decode_metrics = shared_decode_metrics.clone();
@@ -282,45 +419,60 @@ impl SharedAdmittedTasks {
                             let oldest_first = worker_budget
                                 .as_ref()
                                 .is_some_and(|b| b.waiting_readers() > 0);
-                            let Some((unit_seq, credit, mut stream)) = pool.pop(oldest_first).await
-                            else {
+                            let Some(item) = pool.pop(oldest_first).await else {
                                 return;
                             };
-                            let next_item = AssertUnwindSafe(stream.next()).catch_unwind().await;
-                            let batch_fut = match next_item {
-                                Ok(Some(Ok(batch_fut))) => {
-                                    let credit_for_decode = credit.clone();
-                                    pool.return_stream((unit_seq, credit, stream));
-                                    (credit_for_decode, batch_fut)
-                                }
-                                Ok(Some(Err(err))) => {
-                                    drop(stream);
-                                    drop(credit);
-                                    pool.finish_stream();
-                                    let _ = tx.send(Err(err)).await;
-                                    cancel.cancel();
-                                    return;
-                                }
-                                Ok(None) => {
-                                    drop(stream);
-                                    drop(credit);
-                                    pool.finish_stream();
-                                    continue;
-                                }
-                                Err(_) => {
-                                    drop(stream);
-                                    drop(credit);
-                                    pool.finish_stream();
-                                    let _ = tx
-                                        .send(Err(Error::internal(
-                                            "polling budgeted unit stream panicked".to_string(),
-                                        )))
-                                        .await;
-                                    cancel.cancel();
-                                    return;
+                            let (credit, batch_fut) = match item {
+                                PoolItem::ReadyTask(task) => task,
+                                PoolItem::Stream((unit_seq, credit, mut stream)) => {
+                                    let next_item =
+                                        std::panic::catch_unwind(AssertUnwindSafe(|| {
+                                            stream.next().now_or_never()
+                                        }));
+                                    match next_item {
+                                        Ok(Some(Some(Ok(batch_fut)))) => {
+                                            let credit_for_decode = credit.clone();
+                                            pool.return_stream((unit_seq, credit, stream));
+                                            (credit_for_decode, batch_fut)
+                                        }
+                                        Ok(Some(Some(Err(err)))) => {
+                                            drop(stream);
+                                            drop(credit);
+                                            pool.finish_stream();
+                                            let _ = tx.send(Err(err)).await;
+                                            cancel.cancel();
+                                            return;
+                                        }
+                                        Ok(Some(None)) => {
+                                            drop(stream);
+                                            drop(credit);
+                                            pool.finish_stream();
+                                            continue;
+                                        }
+                                        Ok(None) => {
+                                            if pending_tx.send((unit_seq, credit, stream)).is_err()
+                                            {
+                                                pool.finish_stream();
+                                                return;
+                                            }
+                                            continue;
+                                        }
+                                        Err(_) => {
+                                            drop(stream);
+                                            drop(credit);
+                                            pool.finish_stream();
+                                            let _ = tx
+                                                .send(Err(Error::internal(
+                                                    "polling budgeted unit stream panicked"
+                                                        .to_string(),
+                                                )))
+                                                .await;
+                                            cancel.cancel();
+                                            return;
+                                        }
+                                    }
                                 }
                             };
-                            let (credit, batch_fut) = batch_fut;
                             #[cfg(test)]
                             let batch_fut = match &probe {
                                 Some(probe) => probe.clone().observe(batch_fut),
@@ -344,6 +496,7 @@ impl SharedAdmittedTasks {
                                         if batch.batch().num_rows() > 0
                                             && tx.send(Ok((batch, credit.clone()))).await.is_err()
                                         {
+                                            cancel.cancel();
                                             return;
                                         }
                                     }
@@ -360,15 +513,23 @@ impl SharedAdmittedTasks {
                 ));
                 decode_workers.push(worker);
             }
+            drop(pending_tx);
 
             let mut units_exhausted = false;
+            let mut marked_exhausted = false;
+            let mut pending_rx_closed = has_blob_v2;
             let mut next_unit_seq = 0u64;
             let mut pending_reads: FuturesUnordered<SpawnedTask<UnitReadOutput>> =
                 FuturesUnordered::new();
+            let mut pending_streams: Vec<AdmittedUnitStream> = Vec::new();
+            let mut pending_streams_cursor = 0usize;
 
             loop {
-                if units_exhausted && pending_reads.is_empty() {
-                    stream_pool.close();
+                if units_exhausted && pending_reads.is_empty() && !marked_exhausted {
+                    marked_exhausted = true;
+                    stream_pool.mark_producer_exhausted();
+                }
+                if marked_exhausted && stream_pool.is_closed() {
                     for worker in decode_workers {
                         if let Err(join_err) = worker.await {
                             let _ = ready_tx
@@ -382,6 +543,16 @@ impl SharedAdmittedTasks {
                     return;
                 }
 
+                while !pending_rx_closed {
+                    match pending_rx.try_recv() {
+                        Ok(stream) => insert_pending_stream(&mut pending_streams, stream),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            pending_rx_closed = true;
+                        }
+                    }
+                }
+
                 let current_unit_cap = || {
                     initial_units
                         .saturating_add(producer_completed.load(Ordering::Acquire))
@@ -390,6 +561,13 @@ impl SharedAdmittedTasks {
                 let can_pull_unit =
                     !units_exhausted && producer_live.load(Ordering::Acquire) < current_unit_cap();
                 let waiting_for_unit_slot = !units_exhausted && !can_pull_unit;
+
+                let can_poll_pending = !pending_streams.is_empty()
+                    && (!has_blob_v2 || stream_pool.ready_tasks_len() < decode_concurrency);
+                let waiting_for_task_slot = has_blob_v2
+                    && !pending_streams.is_empty()
+                    && stream_pool.ready_tasks_len() >= decode_concurrency;
+                let waiting_for_pool = marked_exhausted || waiting_for_task_slot;
 
                 let wakeup_fut = producer_wakeup.notified();
                 tokio::pin!(wakeup_fut);
@@ -400,14 +578,89 @@ impl SharedAdmittedTasks {
                     }
                 }
 
+                let pool_fut = stream_pool.producer_notify.notified();
+                tokio::pin!(pool_fut);
+                if waiting_for_pool {
+                    pool_fut.as_mut().enable();
+                    if (marked_exhausted && stream_pool.is_closed())
+                        || (waiting_for_task_slot
+                            && stream_pool.ready_tasks_len() < decode_concurrency)
+                    {
+                        continue;
+                    }
+                }
+
+                let oldest_first = read_budget
+                    .as_ref()
+                    .is_some_and(|b| b.waiting_readers() > 0);
+
                 tokio::select! {
+                    maybe_pending = pending_rx.recv(), if !pending_rx_closed => {
+                        match maybe_pending {
+                            Some(stream) => insert_pending_stream(&mut pending_streams, stream),
+                            None => pending_rx_closed = true,
+                        }
+                    }
+                    stream_event = futures::future::poll_fn(|cx| {
+                        poll_pending_streams(
+                            &mut pending_streams,
+                            &mut pending_streams_cursor,
+                            oldest_first,
+                            cx,
+                        )
+                    }), if can_poll_pending => {
+                        match stream_event {
+                            PendingStreamEvent::Batch { idx, batch_fut } => {
+                                if has_blob_v2 {
+                                    let credit = pending_streams[idx].1.clone();
+                                    stream_pool.push_ready_task((credit, batch_fut));
+                                } else {
+                                    let (unit_seq, credit, stream) = pending_streams.remove(idx);
+                                    if idx < pending_streams_cursor {
+                                        pending_streams_cursor -= 1;
+                                    }
+                                    stream_pool.resolve_pending_batch(
+                                        (credit.clone(), batch_fut),
+                                        (unit_seq, credit, stream),
+                                    );
+                                }
+                            }
+                            PendingStreamEvent::Eof { idx } => {
+                                let (_unit_seq, credit, stream) = pending_streams.remove(idx);
+                                if idx < pending_streams_cursor {
+                                    pending_streams_cursor -= 1;
+                                }
+                                drop(stream);
+                                drop(credit);
+                                stream_pool.finish_stream();
+                            }
+                            PendingStreamEvent::Error { idx, err } => {
+                                let (_unit_seq, credit, stream) = pending_streams.remove(idx);
+                                drop(stream);
+                                drop(credit);
+                                stream_pool.finish_stream();
+                                let _ = ready_tx.send(Err(err)).await;
+                                worker_cancel.cancel();
+                                return;
+                            }
+                        }
+                    }
                     Some(read_res) = pending_reads.next(), if !pending_reads.is_empty() => {
                         match read_res {
                             Ok((unit_seq, credit, Ok(stream))) => {
-                                stream_pool.push((unit_seq, credit, stream));
+                                if has_blob_v2 {
+                                    stream_pool.register_external_stream();
+                                    insert_pending_stream(
+                                        &mut pending_streams,
+                                        (unit_seq, credit, stream),
+                                    );
+                                } else {
+                                    stream_pool.push_stream((unit_seq, credit, stream));
+                                }
                             }
                             Ok((_unit_seq, _credit, Err(err))) => {
                                 let _ = ready_tx.send(Err(err)).await;
+                                worker_cancel.cancel();
                                 return;
                             }
                             Err(join_err) => {
@@ -416,6 +669,7 @@ impl SharedAdmittedTasks {
                                         "reading budgeted unit panicked: {join_err}"
                                     ))))
                                     .await;
+                                worker_cancel.cancel();
                                 return;
                             }
                         }
@@ -443,6 +697,7 @@ impl SharedAdmittedTasks {
                             }
                             Ok(Some(Err(err))) => {
                                 let _ = ready_tx.send(Err(err)).await;
+                                worker_cancel.cancel();
                                 return;
                             }
                             Ok(None) => {
@@ -454,11 +709,13 @@ impl SharedAdmittedTasks {
                                         "producing read units panicked".to_string(),
                                     )))
                                     .await;
+                                worker_cancel.cancel();
                                 return;
                             }
                         }
                     }
                     () = &mut wakeup_fut, if waiting_for_unit_slot => {}
+                    () = &mut pool_fut, if waiting_for_pool => {}
                 }
             }
         });
@@ -516,6 +773,9 @@ impl FilteredReadStream {
                 Self::budgeted_whole_read_stream(opener, scoped_fragments, readahead, scan_budget);
             return (tasks, None);
         }
+        let has_blob_v2 = scoped_fragments
+            .iter()
+            .any(|fragment| fragment.schemas.materialize_blob_v2_binary);
         let read_budget = opener.dataset.session.read_budget().cloned();
         let (unordered, open_readahead) = match threading_mode {
             FilteredReadThreadingMode::MultiplePartitions(partitions) => {
@@ -548,6 +808,7 @@ impl FilteredReadStream {
                     readahead,
                     explicit_fragment_readahead,
                     partitions,
+                    has_blob_v2,
                     scan_budget,
                     read_budget,
                     shared_decode_metrics,
@@ -636,7 +897,7 @@ impl FilteredReadStream {
         unit: FragmentUnit,
         unit_seq: u64,
         credit: Arc<UnitCredit>,
-        payload_reader: BudgetReader,
+        payload_reader: SharedPayloadReader,
     ) -> SpawnedTask<UnitReadOutput> {
         let read = async move {
             let (fragment, mut unit) = unit;
