@@ -3702,6 +3702,9 @@ async fn assigned_rtree_unsupported(#[case] sql: &str) {
 #[rstest]
 #[tokio::test]
 async fn assigned_rtree_scope_snapshot_and_assignment(#[values(false, true)] stable: bool) {
+    mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+        1_700_000_000,
+    ));
     let pinned = assigned_rtree_fixture("memory://", stable).await;
     let segments = pinned.load_indices_by_name("geometry_idx").await.unwrap();
     let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
