@@ -30,7 +30,6 @@ mod element;
 mod geo;
 mod nvl;
 
-pub use element::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 pub(crate) use element::{read_columns_in_expr, rewrite_element_lambdas};
 
 #[derive(Default)]
