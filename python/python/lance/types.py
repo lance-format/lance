@@ -27,6 +27,7 @@ from pyarrow import RecordBatch
 
 from .dependencies import (
     _check_for_hugging_face,
+    _check_for_numpy,
     _check_for_pandas,
     _check_for_polars,
     _is_pydantic_base_model,
@@ -369,20 +370,25 @@ def _check_fractions(
                 _check_whole_numbers(column, field.type, field.name)
 
 
+def _is_numpy_array(value: Any) -> bool:
+    # NumPy is optional: np.ndarray raises when it is not installed.
+    return _check_for_numpy(value) and isinstance(value, np.ndarray)
+
+
 def _is_typed_column(column: Any) -> bool:
     """Whether Arrow converts *column* with a safe cast, not object by object.
 
     This only holds for a whole column: Arrow reads a NumPy array inside a row
     one object at a time.
     """
-    return (isinstance(column, np.ndarray) or _check_for_pandas(column)) and getattr(
+    return (_is_numpy_array(column) or _check_for_pandas(column)) and getattr(
         getattr(column, "dtype", None), "kind", "O"
     ) != "O"
 
 
 def _unwrap_scalar_array(value: Any) -> Any:
     # Arrow reads a zero-dimensional array as the value it holds.
-    while isinstance(value, np.ndarray) and value.ndim == 0:
+    while _is_numpy_array(value) and value.ndim == 0:
         value = value[()]
     return value
 
