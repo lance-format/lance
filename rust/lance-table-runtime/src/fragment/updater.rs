@@ -13,7 +13,8 @@ use futures::{StreamExt, TryStreamExt, join};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::list_merge_check::ListMergeCheck;
 use lance_core::datatypes::{
-    BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema, format_field_path_minimal,
+    BlobHandling, Field as LanceField, FieldId, OnMissing, OnTypeMismatch, Schema,
+    format_field_path_minimal,
 };
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
@@ -1272,7 +1273,7 @@ impl Updater {
         }
         // Read a blob as its description, as a scan does. The reader cannot
         // decode a blob field that is still in its logical form.
-        let project = |schema: &Schema, leaf_ids: &[i32]| {
+        let project = |schema: &Schema, leaf_ids: &[FieldId]| {
             let mut projection = schema.project_by_ids(leaf_ids, true);
             projection.fields = projection
                 .fields
@@ -1512,7 +1513,10 @@ fn field_paths(schema: &Schema, names: &[String]) -> (String, String) {
 /// beside it or beside a struct above it. Any other new field is left out, so that
 /// adding it reads nothing back. So is one in a struct that cannot be null, because
 /// the writer refuses a null there.
-fn new_children(write_schema: &Schema, stored: &Schema) -> (Vec<i32>, Vec<i32>, Vec<String>) {
+fn new_children(
+    write_schema: &Schema,
+    stored: &Schema,
+) -> (Vec<FieldId>, Vec<FieldId>, Vec<String>) {
     /// The cheapest leaf below `field` to read, or the first one where the field
     /// has no fixed-width leaf. Blobs, packed structs and maps are read whole.
     fn first_leaf(mut field: &LanceField) -> &LanceField {
@@ -1548,8 +1552,8 @@ fn new_children(write_schema: &Schema, stored: &Schema) -> (Vec<i32>, Vec<i32>, 
         field: &LanceField,
         stored: &Schema,
         holder: Option<Holder>,
-        stored_leaf_ids: &mut Vec<i32>,
-        leaf_ids: &mut Vec<i32>,
+        stored_leaf_ids: &mut Vec<FieldId>,
+        leaf_ids: &mut Vec<FieldId>,
     ) {
         let Some(stored_field) = stored.field_by_id(field.id) else {
             // A new field. It has nothing to line up with if it is a new column.
@@ -2218,7 +2222,7 @@ mod tests {
         ARROW_JSON_EXT_NAME, JSON_EXT_NAME, convert_json_columns, encode_json, try_decode_json,
     };
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
-    use lance_core::datatypes::Schema as LanceSchema;
+    use lance_core::datatypes::{FieldId, Schema as LanceSchema};
     use lance_datagen::RowCount;
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
     use lance_io::storage::{BackendWrapper, StorageBackend};
@@ -4884,7 +4888,7 @@ mod tests {
 
         let mut final_schema = table.schema().clone();
         let old_id = final_schema.field("s.item.p").unwrap().id;
-        let new_id = final_schema.max_field_id().unwrap() + 1;
+        let new_id = FieldId::from(final_schema.max_field_id().unwrap().get() + 1);
         final_schema.mut_field_by_id(old_id).unwrap().id = new_id;
         let write_schema = final_schema.project_by_ids(&[new_id], true);
 

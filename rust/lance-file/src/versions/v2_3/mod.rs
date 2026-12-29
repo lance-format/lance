@@ -14,7 +14,7 @@ use std::{
 use bytes::Bytes;
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
 };
 use lance_encoding::{
     compression_config::CompressionParams,
@@ -58,11 +58,11 @@ pub fn physical_column_count(field: &Field) -> usize {
 }
 
 /// Build persisted field-to-column entries for a v2.3 data file.
-pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
+pub fn data_file_columns(schema: &Schema) -> (Vec<FieldId>, Vec<i32>) {
     structural::data_file_columns(schema)
 }
 
-pub(super) fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
+pub(super) fn field_id_to_column_index(schema: &Schema) -> BTreeMap<FieldId, u32> {
     structural::field_id_to_column_index(schema)
 }
 

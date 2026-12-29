@@ -27,7 +27,7 @@ use std::sync::Arc;
 use super::lineage_field;
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
@@ -111,7 +111,7 @@ impl RowLineageSpill {
     }
 
     /// The reserved field ids of the spilled columns, in column order.
-    pub fn field_ids(&self) -> impl Iterator<Item = i32> {
+    pub fn field_ids(&self) -> impl Iterator<Item = FieldId> {
         let flags = [self.row_ids, self.created_at, self.last_updated_at];
         [
             ROW_ID_FIELD_ID,
@@ -301,7 +301,7 @@ pub async fn place_row_lineage(dataset: &Table, lineage: &RowLineage) -> Result<
     // not `Send`, so holding it across the write below would make this future
     // non-`Send` and every caller of `compact_files` along with it --
     // including the Python bindings, which spawn that future.
-    let mut columns: Vec<(i32, &str, ArrayRef)> = Vec::with_capacity(3);
+    let mut columns: Vec<(FieldId, &str, ArrayRef)> = Vec::with_capacity(3);
     if can_spill && inline_row_ids.len() > limit {
         let ids = UInt64Array::from(lineage.row_ids.iter().collect::<Vec<u64>>());
         columns.push((ROW_ID_FIELD_ID, ROW_ID, Arc::new(ids)));
@@ -328,7 +328,7 @@ pub async fn place_row_lineage(dataset: &Table, lineage: &RowLineage) -> Result<
     } else {
         Some(write_lineage_file(dataset, &columns).await?)
     };
-    let holds = |field_id: i32| {
+    let holds = |field_id: FieldId| {
         spilled
             .as_ref()
             .is_some_and(|file| file.fields.contains(&field_id))
@@ -414,7 +414,7 @@ pub async fn place_carried_row_lineage(
 
     // Materialized before the write, as in `place_row_lineage`, so the future
     // stays `Send`.
-    let mut columns: Vec<(i32, &str, ArrayRef)> = Vec::with_capacity(2);
+    let mut columns: Vec<(FieldId, &str, ArrayRef)> = Vec::with_capacity(2);
     if spill_row_ids {
         let ids = UInt64Array::from(row_ids.iter().collect::<Vec<u64>>());
         columns.push((ROW_ID_FIELD_ID, ROW_ID, Arc::new(ids)));
@@ -448,7 +448,7 @@ pub async fn place_carried_row_lineage(
 /// [`DataFile`] that locates them, listing the columns' field ids in order.
 async fn write_lineage_file(
     dataset: &Table,
-    columns: &[(i32, &str, ArrayRef)],
+    columns: &[(FieldId, &str, ArrayRef)],
 ) -> Result<DataFile> {
     let file_version = dataset.manifest.data_storage_format.version;
     let filename = format!("{}.lance", generate_random_filename());

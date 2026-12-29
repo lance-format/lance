@@ -21,7 +21,7 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::datatypes::Schema as LanceSchema;
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 use lance_index::IndexType;
 use lance_index::scalar::inverted::InvertedIndexParams;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -2624,7 +2624,7 @@ async fn test_read_only_recovery_maintained_indexes_non_pk_wal_only_and_compat()
     let _ctx = MemIndexBuildContext {
         name: "compat_idx",
         schema: &lance_schema,
-        field_ids: &[0],
+        field_ids: &[FieldId::from(0)],
         columns: &["id".to_string()],
         capacity_rows: 100,
         capacity_batches: 10,

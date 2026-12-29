@@ -187,7 +187,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use lance_arrow::FixedSizeListArrayExt;
-    use lance_core::datatypes::Schema as LanceSchema;
+    use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 
     use crate::dataset::mem_wal::index::{
         FlushContext, FlushOutcome, IndexStore, MemIndex, MemIndexSpec, MemMatches, MemQuery,
@@ -362,7 +362,7 @@ mod tests {
             4,
         )
         .unwrap();
-        store.enable_pk_index(&[("pk".to_string(), 0)]);
+        store.enable_pk_index(&[("pk".to_string(), FieldId::from(0))]);
         store.add_index(
             "vec_idx".to_string(),
             Arc::new(MockSupersededVectorIndex::new("vec")),

@@ -14,6 +14,7 @@ use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{Dataset, Error, Result};
 use lance_arrow::RecordBatchExt;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::{IndexCriteria, IndexType, scalar::ScalarIndexParams};
@@ -1096,7 +1097,10 @@ async fn test_new_datasets_use_legacy_field_ids_until_explicit_migration() {
     dataset.migrate_to_non_reusable_field_ids().await.unwrap();
     assert_eq!(dataset.version().version, created_version + 1);
     assert!(dataset.manifest.uses_non_reusable_field_ids());
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(0));
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(0))
+    );
     assert_eq!(
         dataset.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
         0
@@ -1144,11 +1148,17 @@ async fn test_non_reusable_field_id_restore_boundary_and_high_water_mark() {
         )
         .await
         .unwrap();
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(1));
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(1))
+    );
 
     let mut activation_snapshot = dataset.checkout_version(activation_version).await.unwrap();
     activation_snapshot.restore().await.unwrap();
-    assert_eq!(activation_snapshot.manifest.max_allocated_field_id, Some(1));
+    assert_eq!(
+        activation_snapshot.manifest.max_allocated_field_id,
+        Some(FieldId::from(1))
+    );
     assert_eq!(
         activation_snapshot.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
         0
@@ -1182,7 +1192,10 @@ async fn test_non_reusable_field_id_restore_boundary_and_high_water_mark() {
     dataset.checkout_latest().await.unwrap();
     assert_eq!(dataset.version().version, current_version);
     assert_eq!(dataset.schema().field("replacement").unwrap().id, legacy_id);
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(1));
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(1))
+    );
     assert_eq!(dataset.manifest.fragments.len(), 2);
     assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
 }
@@ -1232,9 +1245,18 @@ async fn test_overwrite_assigns_all_new_field_ids() {
     .await
     .unwrap();
 
-    assert_eq!(overwritten.schema().field("id").unwrap().id, 1);
-    assert_eq!(overwritten.schema().field("replacement").unwrap().id, 2);
-    assert_eq!(overwritten.manifest.max_allocated_field_id, Some(2));
+    assert_eq!(
+        overwritten.schema().field("id").unwrap().id,
+        FieldId::from(1)
+    );
+    assert_eq!(
+        overwritten.schema().field("replacement").unwrap().id,
+        FieldId::from(2)
+    );
+    assert_eq!(
+        overwritten.manifest.max_allocated_field_id,
+        Some(FieldId::from(2))
+    );
 }
 
 #[tokio::test]
@@ -1258,8 +1280,14 @@ async fn test_raw_arrow_overwrite_assigns_new_ids_to_reordered_fields() {
         .await
         .unwrap();
 
-    assert_eq!(overwritten.schema().field("b").unwrap().id, 2);
-    assert_eq!(overwritten.schema().field("a").unwrap().id, 3);
+    assert_eq!(
+        overwritten.schema().field("b").unwrap().id,
+        FieldId::from(2)
+    );
+    assert_eq!(
+        overwritten.schema().field("a").unwrap().id,
+        FieldId::from(3)
+    );
     assert_eq!(overwritten.manifest.fragments.len(), 2);
     assert_eq!(overwritten.scan().try_into_batch().await.unwrap(), expected);
     assert!(
@@ -1268,7 +1296,7 @@ async fn test_raw_arrow_overwrite_assigns_new_ids_to_reordered_fields() {
             .fragments
             .iter()
             .flat_map(|fragment| &fragment.files)
-            .all(|file| file.fields.as_ref() == [2, 3])
+            .all(|file| file.fields.as_ref() == [FieldId::from(2), FieldId::from(3)])
     );
 }
 
@@ -1300,9 +1328,9 @@ async fn test_repeated_overwrite_assigns_new_nested_field_ids(
             .unwrap();
         dataset = Dataset::open(dir.as_str()).await.unwrap();
         let expected_ids = if activate {
-            vec![first_id, first_id + 1]
+            vec![FieldId::from(first_id), FieldId::from(first_id + 1)]
         } else {
-            vec![0, 1]
+            vec![FieldId::from(0), FieldId::from(1)]
         };
         assert_eq!(
             dataset
@@ -1314,7 +1342,7 @@ async fn test_repeated_overwrite_assigns_new_nested_field_ids(
         );
         assert_eq!(
             dataset.manifest.max_allocated_field_id,
-            activate.then_some(first_id + 1)
+            activate.then_some(FieldId::from(first_id + 1))
         );
         assert_eq!(dataset.manifest.fragments.len(), 2);
         assert_eq!(dataset.scan().try_into_batch().await.unwrap(), batch);
@@ -1336,17 +1364,26 @@ async fn test_non_reusable_field_id_rename_and_nullability_preserve_identity() {
         .unwrap();
 
     let renamed = dataset.schema().field("renamed").unwrap();
-    assert_eq!(renamed.id, 0);
+    assert_eq!(renamed.id, FieldId::from(0));
     assert!(renamed.nullable);
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(0));
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(0))
+    );
 
     dataset
         .alter_columns(&[ColumnAlteration::new("renamed".to_string()).cast_to(DataType::Int32)])
         .await
         .unwrap();
 
-    assert_eq!(dataset.schema().field("renamed").unwrap().id, 1);
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(1));
+    assert_eq!(
+        dataset.schema().field("renamed").unwrap().id,
+        FieldId::from(1)
+    );
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(1))
+    );
 }
 
 #[tokio::test]
@@ -1370,9 +1407,12 @@ async fn test_non_reusable_field_id_multi_cast_uses_schema_order() {
         .await
         .unwrap();
 
-    assert_eq!(dataset.schema().field("a").unwrap().id, 2);
-    assert_eq!(dataset.schema().field("b").unwrap().id, 3);
-    assert_eq!(dataset.manifest.max_allocated_field_id, Some(3));
+    assert_eq!(dataset.schema().field("a").unwrap().id, FieldId::from(2));
+    assert_eq!(dataset.schema().field("b").unwrap().id, FieldId::from(3));
+    assert_eq!(
+        dataset.manifest.max_allocated_field_id,
+        Some(FieldId::from(3))
+    );
     dataset.validate().await.unwrap();
     assert_eq!(dataset.manifest.fragments.len(), 2);
     assert_eq!(
@@ -1422,13 +1462,16 @@ async fn test_new_dataset_keeps_supplied_field_ids() {
     assert_eq!(
         ids(&dataset),
         vec![
-            ("a".to_string(), 0),
-            ("b".to_string(), 3),
-            ("c".to_string(), 4)
+            ("a".to_string(), FieldId::from(0)),
+            ("b".to_string(), FieldId::from(3)),
+            ("c".to_string(), FieldId::from(4))
         ]
     );
     let fragment = dataset.get_fragments()[0].metadata().clone();
-    assert_eq!(fragment.files[0].fields.as_ref(), &[0, 3, 4]);
+    assert_eq!(
+        fragment.files[0].fields.as_ref(),
+        &[FieldId::from(0), FieldId::from(3), FieldId::from(4)]
+    );
 
     dataset
         .add_columns(
@@ -1442,7 +1485,7 @@ async fn test_new_dataset_keeps_supplied_field_ids() {
         )
         .await
         .unwrap();
-    assert_eq!(dataset.schema().field("d").unwrap().id, 5);
+    assert_eq!(dataset.schema().field("d").unwrap().id, FieldId::from(5));
     let batch = dataset.scan().try_into_batch().await.unwrap();
     assert_eq!(batch.column_by_name("b").unwrap().null_count(), 0);
 }
@@ -1489,7 +1532,7 @@ async fn test_overwrite_refuses_supplied_ids_that_permute_written_ones() {
     let Operation::Overwrite { schema, .. } = &mut transaction.operation else {
         panic!("expected Overwrite");
     };
-    assert_eq!(schema.field_ids(), vec![2, 3]);
+    assert_eq!(schema.field_ids(), vec![FieldId::from(2), FieldId::from(3)]);
     *schema = lance_core::datatypes::Schema::try_from(supplied.as_ref()).unwrap();
 
     let err = CommitBuilder::new(dataset)
@@ -1533,7 +1576,7 @@ async fn test_memwal_flush_keeps_base_ids_past_the_new_table_limit(
             .unwrap();
         assert_eq!(
             dataset.schema().field("value").unwrap().id,
-            lance_core::datatypes::NEW_TABLE_FIELD_ID_LIMIT
+            FieldId::from(lance_core::datatypes::NEW_TABLE_FIELD_ID_LIMIT)
         );
     }
     dataset.initialize_mem_wal().execute().await.unwrap();

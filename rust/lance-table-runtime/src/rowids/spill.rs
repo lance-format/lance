@@ -11,7 +11,7 @@ use std::{ops::Range, sync::Arc};
 use arrow_array::{Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field as ArrowField};
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt, stream};
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result};
 use lance_encoding::decoder::{ColumnInfo, DecoderPlugins, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
@@ -49,7 +49,7 @@ const ROW_ID_PAGES_IN_FLIGHT: usize = 5;
 
 /// The hidden row lineage columns by name and reserved field id, in the order
 /// a data file written by compaction stores them.
-const LINEAGE_COLUMNS: [(&str, i32); 3] = [
+const LINEAGE_COLUMNS: [(&str, FieldId); 3] = [
     (ROW_ID, ROW_ID_FIELD_ID),
     (ROW_CREATED_AT_VERSION, ROW_CREATED_AT_VERSION_FIELD_ID),
     (
@@ -61,7 +61,7 @@ const LINEAGE_COLUMNS: [(&str, i32); 3] = [
 /// The hidden column a spilled lineage sequence is stored in: a non-nullable
 /// `UInt64` named after the sequence in `LINEAGE_COLUMNS`, under its
 /// reserved `field_id`.
-pub fn lineage_field(field_id: i32) -> Result<lance_core::datatypes::Field> {
+pub fn lineage_field(field_id: FieldId) -> Result<lance_core::datatypes::Field> {
     let (name, _) = LINEAGE_COLUMNS
         .into_iter()
         .find(|(_, id)| *id == field_id)
@@ -94,7 +94,7 @@ pub async fn read_spilled_row_ids_from_context(
 pub async fn read_spilled_versions_from_context(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<RowDatasetVersionSequence> {
     let versions = read_spilled_column(ctx, fragment, field_id, None)
         .boxed()
@@ -114,7 +114,7 @@ pub async fn read_spilled_row_ids(table: &Table, fragment: &Fragment) -> Result<
 pub async fn read_spilled_versions(
     table: &Table,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<RowDatasetVersionSequence> {
     read_spilled_versions_from_context(&table.read_context(), fragment, field_id).await
 }
@@ -143,7 +143,7 @@ impl DecodedLineage {
 fn spilled_projection<'a>(
     ctx: &FragmentReadContext,
     fragment: &'a Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<(&'a DataFile, ReaderProjection)> {
     let data_file = fragment.row_lineage_file(field_id)?.ok_or_else(|| {
         Error::corrupt_file(
@@ -221,7 +221,7 @@ fn validate_spilled_projection(
 pub(super) async fn read_spilled_column(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
     scheduler: Option<Arc<ScanScheduler>>,
 ) -> Result<DecodedLineage> {
     let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
@@ -339,7 +339,7 @@ pub(super) async fn read_spilled_column(
 pub async fn open_spilled_column(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
     read_config: &FragReadConfig,
 ) -> Result<ProjectedFileReader> {
     let (data_file, projection) = spilled_projection(ctx, fragment, field_id)?;
@@ -535,7 +535,7 @@ async fn collect_spilled_values(
     file_rows: u64,
     fragment: &Fragment,
     file_path: &str,
-    field_id: i32,
+    field_id: FieldId,
     stage_ordered: bool,
 ) -> Result<DecodedLineage> {
     let mut staged = stage_ordered.then(|| RowIdBuffer::new(file_rows as usize));

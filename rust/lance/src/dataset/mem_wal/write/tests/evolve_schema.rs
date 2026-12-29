@@ -12,6 +12,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::datatypes::FieldId;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use uuid::Uuid;
@@ -482,7 +483,7 @@ mod evolve {
         ))
         .await
         .unwrap();
-        let ids = |schema: &crate::datatypes::Schema| -> Vec<(String, i32)> {
+        let ids = |schema: &crate::datatypes::Schema| -> Vec<(String, FieldId)> {
             schema
                 .fields_pre_order()
                 .map(|field| (field.name.clone(), field.id))
@@ -490,7 +491,7 @@ mod evolve {
         };
         let table_ids = ids(dataset.schema());
         assert!(
-            table_ids.iter().map(|(_, id)| *id).collect::<Vec<_>>()
+            table_ids.iter().map(|(_, id)| id.get()).collect::<Vec<_>>()
                 != (0..table_ids.len() as i32).collect::<Vec<_>>(),
             "the drop leaves a gap in the table's ids: {table_ids:?}"
         );
@@ -500,7 +501,7 @@ mod evolve {
             .collect();
         assert_eq!(generation_ids, table_ids);
         // The data files carry the same ids, so readers find each column.
-        let file_ids: Vec<i32> = flushed.get_fragments()[0].metadata().files[0]
+        let file_ids: Vec<FieldId> = flushed.get_fragments()[0].metadata().files[0]
             .fields
             .to_vec();
         for (name, id) in &table_ids {

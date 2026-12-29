@@ -72,7 +72,7 @@ impl AlterField {
         if let Some(name) = &self.name {
             let field = state.schema().field_by_id(field_id).ok_or_else(missing)?;
             if *name != field.name {
-                let parent_id = (field.parent_id >= 0).then_some(field.parent_id);
+                let parent_id = (field.parent_id.get() >= 0).then_some(field.parent_id);
                 state.check_field_name(parent_id, name, "AlterField")?;
             }
         }
@@ -146,6 +146,7 @@ mod tests {
     };
     use crate::transaction::action::{Action, AddField, ConfigUpdate};
     use crate::transaction::test_support::sample_index_metadata;
+    use lance_core::datatypes::FieldId;
     use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 
     #[test]
@@ -153,7 +154,7 @@ mod tests {
         let (next, indices) = apply_with_indices(
             &backed_manifest(),
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(0))
+                AlterField::new(FieldRef::Committed(FieldId::from(0)))
                     .with_name("renamed")
                     .with_nullable(true),
             )],
@@ -176,7 +177,7 @@ mod tests {
             &manifest,
             vec![Action::ConfigUpdate(
                 ConfigUpdate::default().with_field_metadata(
-                    FieldRef::Committed(0),
+                    FieldRef::Committed(FieldId::from(0)),
                     UpdateMap {
                         update_entries: vec![(LANCE_UNENFORCED_PRIMARY_KEY, Some("true")).into()],
                         replace: false,
@@ -189,7 +190,7 @@ mod tests {
         let error = apply(
             &keyed,
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(0)).with_nullable(true),
+                AlterField::new(FieldRef::Committed(FieldId::from(0))).with_nullable(true),
             )],
         )
         .unwrap_err();
@@ -205,7 +206,7 @@ mod tests {
         let error = apply(
             &backed_manifest(),
             vec![Action::AlterField(
-                AlterField::new(FieldRef::Committed(7)).with_name("nope"),
+                AlterField::new(FieldRef::Committed(FieldId::from(7))).with_name("nope"),
             )],
         )
         .unwrap_err();
@@ -218,7 +219,9 @@ mod tests {
     fn test_alter_field_rejects_renaming_onto_a_sibling() {
         let taken = Action::AddField(AddField::new(0, added_field("taken")));
         let rename = |name: &str| {
-            Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name(name))
+            Action::AlterField(
+                AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name(name),
+            )
         };
 
         let error = apply(&backed_manifest(), vec![taken.clone(), rename("taken")]).unwrap_err();

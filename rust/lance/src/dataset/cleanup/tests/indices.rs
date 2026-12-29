@@ -4,6 +4,7 @@
 //! Cleanup tests for indices.
 
 use super::*;
+use lance_core::datatypes::FieldId;
 
 async fn write_dummy_index_artifact(dataset: &Dataset, uuid: Uuid) -> Result<()> {
     let index_dir = dataset.indices_dir().join(uuid.to_string());
@@ -55,7 +56,7 @@ fn dummy_index_metadata(
     IndexMetadata {
         uuid,
         name: "some_index".to_string(),
-        fields: vec![field_id],
+        fields: vec![FieldId::from(field_id)],
         covering_fields: vec![],
         dataset_version: dataset.version().version,
         fragment_bitmap: Some(fragment_bitmap.into_iter().collect()),
@@ -91,7 +92,7 @@ async fn cleanup_removes_preexisting_empty_index_directories() {
     .unwrap();
     std::fs::create_dir_all(fixture.local_index_dir(referenced_uuid)).unwrap();
 
-    let referenced_index = dummy_index_metadata(&dataset, field_id, referenced_uuid, [0_u32]);
+    let referenced_index = dummy_index_metadata(&dataset, field_id.get(), referenced_uuid, [0_u32]);
     let create_index_tx = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
@@ -330,7 +331,7 @@ async fn cleanup_recent_replaced_index_with_short_retention() {
     let old_uuid = Uuid::new_v4();
     let current_uuid = Uuid::new_v4();
 
-    let old_index = dummy_index_metadata(&dataset, field_id, old_uuid, [0_u32, 1]);
+    let old_index = dummy_index_metadata(&dataset, field_id.get(), old_uuid, [0_u32, 1]);
     dataset
         .apply_commit(
             Transaction::new(
@@ -348,7 +349,7 @@ async fn cleanup_recent_replaced_index_with_short_retention() {
         .unwrap();
 
     MockClock::set_system_time(TimeDelta::try_minutes(1).unwrap().to_std().unwrap());
-    let current_index = dummy_index_metadata(&dataset, field_id, current_uuid, [0_u32, 1]);
+    let current_index = dummy_index_metadata(&dataset, field_id.get(), current_uuid, [0_u32, 1]);
     dataset
         .apply_commit(
             Transaction::new(

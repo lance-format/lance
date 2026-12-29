@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_file::reader::ReaderProjection;
 use lance_table::format::{DataFile, Manifest};
 
@@ -15,7 +15,7 @@ use super::read_context::{FragmentReadContext, ReadMetadata};
 /// format version), the table schema and the read projection.
 #[derive(Debug)]
 pub(super) struct FileOpenState {
-    pub(super) fields: Arc<[i32]>,
+    pub(super) fields: Arc<[FieldId]>,
     pub(super) column_indices: Arc<[i32]>,
     pub(super) file_major_version: u32,
     pub(super) file_minor_version: u32,
@@ -23,7 +23,7 @@ pub(super) struct FileOpenState {
     pub(super) data_file_schema: OnceLock<Arc<Schema>>,
     /// The file schema restricted to the read projection.
     pub(super) schema_per_file: Arc<Schema>,
-    pub(super) field_id_to_column_idx: Arc<BTreeMap<u32, u32>>,
+    pub(super) field_id_to_column_idx: Arc<BTreeMap<FieldId, u32>>,
     /// `None` when `schema_per_file` is empty, or when the file's footer
     /// decides which blob columns use the legacy layout (2.2 files).
     pub(super) physical: Option<PhysicalProjection>,
@@ -31,7 +31,7 @@ pub(super) struct FileOpenState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct PhysicalProjection {
-    pub(super) legacy_blobs: Arc<HashSet<i32>>,
+    pub(super) legacy_blobs: Arc<HashSet<FieldId>>,
     pub(super) reader_projection: ReaderProjection,
 }
 

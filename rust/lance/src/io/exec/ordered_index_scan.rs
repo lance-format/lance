@@ -265,7 +265,7 @@ impl OrderedIndexScanExec {
                  is keyed on field ids {:?}",
                 first.uuid,
                 first.name,
-                first.keyed_fields()
+                crate::index::numeric_field_ids(first.keyed_fields())
             )));
         };
         let schema = dataset.schema();
@@ -301,10 +301,10 @@ impl OrderedIndexScanExec {
                      field ids {:?}",
                     first.uuid,
                     first.name,
-                    first.keyed_fields(),
+                    crate::index::numeric_field_ids(first.keyed_fields()),
                     segment.uuid,
                     segment.name,
-                    segment.keyed_fields()
+                    crate::index::numeric_field_ids(segment.keyed_fields())
                 )));
             }
             let Some(coverage) = &segment.fragment_bitmap else {
@@ -1024,6 +1024,7 @@ impl ExecutionPlan for OrderedIndexScanExec {
 
 #[cfg(test)]
 mod tests {
+    use lance_core::datatypes::FieldId;
     use std::cmp::Ordering;
     use std::collections::{HashMap, HashSet};
     use std::iter::StepBy;
@@ -1426,7 +1427,7 @@ mod tests {
     #[rstest]
     #[case::no_fragment_coverage(|segment: &mut IndexMetadata| segment.fragment_bitmap = None)]
     #[case::two_columns(|segment: &mut IndexMetadata| segment.fields.push(segment.fields[0]))]
-    #[case::unknown_field(|segment: &mut IndexMetadata| segment.fields = vec![999])]
+    #[case::unknown_field(|segment: &mut IndexMetadata| segment.fields = vec![FieldId::from(999)])]
     #[tokio::test]
     async fn malformed_segment_is_rejected(#[case] malform: fn(&mut IndexMetadata)) {
         let dataset = fixture(false, false, None).await;

@@ -112,7 +112,16 @@ pub(crate) fn index_description_to_java<'a>(
     let field_ids = description
         .field_ids()
         .iter()
-        .map(|id| u32_to_jint("fieldIds", *id))
+        .map(|id| {
+            u32::try_from(id.get())
+                .map_err(|_| {
+                    Error::input_error(format!(
+                        "fieldIds field id {} does not fit in u32",
+                        id.get()
+                    ))
+                })
+                .and_then(|id| u32_to_jint("fieldIds", id))
+        })
         .collect::<Result<Vec<_>>>()?;
     let field_ids_list = int_list(env, field_ids)?;
     let name = env.new_string(description.name())?;
@@ -228,8 +237,8 @@ pub(crate) fn index_metadata_to_java<'a>(
 ) -> Result<JObject<'a>> {
     let uuid = index_meta.uuid.into_java(env)?;
 
-    let fields = int_list(env, index_meta.fields.iter().copied())?;
-    let covering_fields = int_list(env, index_meta.covering_fields.iter().copied())?;
+    let fields = int_list(env, index_meta.fields.iter().map(|id| id.get()))?;
+    let covering_fields = int_list(env, index_meta.covering_fields.iter().map(|id| id.get()))?;
     let name = env.new_string(&index_meta.name)?;
 
     let fragments = match &index_meta.fragment_bitmap {
@@ -501,6 +510,7 @@ fn infer_index_type_from_files(index_meta: &IndexMetadata) -> Option<&'static st
 mod tests {
     use super::*;
     use lance::table::format::IndexFile;
+    use lance_core::FieldId;
     use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_index::mem_wal::MEM_WAL_INDEX_NAME;
 
@@ -508,7 +518,7 @@ mod tests {
         IndexMetadata {
             uuid: Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: None,

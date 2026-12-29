@@ -570,6 +570,7 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use datafusion_physical_plan::test::TestMemoryExec;
     use futures::TryStreamExt;
+    use lance_core::datatypes::FieldId;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing_subscriber::prelude::*;
 
@@ -582,7 +583,7 @@ mod tests {
     fn membership(ids: &[i32]) -> GenMembership {
         let store = BatchStore::with_capacity(16);
         let mut index = IndexStore::new();
-        index.enable_pk_index(&[("id".to_string(), 0)]);
+        index.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for &id in ids {
             let b = int_batch(&[id]);
             let (bp, off, _) = store.append(b.clone()).unwrap();
@@ -697,11 +698,11 @@ mod tests {
         pick(batch, rows).project(pk_indices).unwrap()
     }
 
-    fn pk_spec(pk_columns: &[&str]) -> Vec<(String, i32)> {
+    fn pk_spec(pk_columns: &[&str]) -> Vec<(String, FieldId)> {
         pk_columns
             .iter()
             .enumerate()
-            .map(|(i, name)| ((*name).to_string(), i as i32))
+            .map(|(i, name)| ((*name).to_string(), FieldId::from(i as i32)))
             .collect()
     }
 

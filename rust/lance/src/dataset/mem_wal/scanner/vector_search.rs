@@ -1144,6 +1144,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use datafusion::{physical_plan::collect, prelude::SessionContext};
     use lance_arrow::{RecordBatchExt, SchemaExt};
+    use lance_core::datatypes::FieldId;
     use lance_datafusion::exec::collect_execution_metrics;
     use lance_datafusion::utils::{PARTITIONS_SEARCHED_METRIC, ROWS_SCANNED_METRIC};
     use std::collections::HashMap;
@@ -1442,7 +1443,7 @@ mod tests {
         let build_planner = || {
             let batch_store = Arc::new(BatchStore::with_capacity(16));
             let mut index_store = IndexStore::new();
-            index_store.enable_pk_index(&[("id".to_string(), 0)]);
+            index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
             index_store.add_hnsw(
                 "vector_hnsw".to_string(),
                 1,
@@ -1544,7 +1545,7 @@ mod tests {
         // Active memtable with HNSW index over the "vector" column.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -1684,7 +1685,7 @@ mod tests {
         let update = tombstone_vector_batch(&mem_schema, &[(1, new_vector, tombstone)]);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let (_, row_offset, batch_position) = batch_store.append(update.clone()).unwrap();
         index_store
             .insert_with_batch_position(&update, row_offset, Some(batch_position))
@@ -1753,7 +1754,7 @@ mod tests {
         // Active memtable with ids 0..=3 (id=1 is the exact match, id=0 ties id=2).
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -1864,7 +1865,7 @@ mod tests {
         let build_collector = || {
             let batch_store = Arc::new(BatchStore::with_capacity(16));
             let mut index_store = IndexStore::new();
-            index_store.enable_pk_index(&[("id".to_string(), 0)]);
+            index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
             // An HNSW index must exist, or the arm falls back to brute force for
             // an unrelated reason and the routing guard goes untested.
             index_store.add_hnsw(
@@ -2343,7 +2344,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -2473,7 +2474,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -2563,7 +2564,7 @@ mod tests {
         let make_gen = |id: i32, vector: [f32; 4], generation: u64| {
             let batch_store = Arc::new(BatchStore::with_capacity(16));
             let mut index_store = IndexStore::new();
-            index_store.enable_pk_index(&[("id".to_string(), 0)]);
+            index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
             index_store.add_hnsw(
                 "vector_hnsw".to_string(),
                 1,
@@ -2675,7 +2676,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -2756,7 +2757,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -2871,7 +2872,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -3013,7 +3014,7 @@ mod tests {
         // "right" vector close to the query, plus an unrelated pk=2.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -3145,7 +3146,7 @@ mod tests {
         // Active memtable: id=3 with HNSW index.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -3438,7 +3439,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -3556,7 +3557,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -3684,7 +3685,7 @@ mod tests {
         // active arm surfaces pk=2 and drops fresh pk=1.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -4240,7 +4241,7 @@ mod tests {
         // Active (gen 1): pk 1,2,3 re-inserted with a far vector (the fresh value).
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -4349,7 +4350,7 @@ mod tests {
         // Active memtable: ids 3 and 4.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -4948,7 +4949,10 @@ mod tests {
         // Active: (1,1) re-inserted far (fresh) + an unrelated nearby (2,2).
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id1".to_string(), 0), ("id2".to_string(), 1)]);
+        index_store.enable_pk_index(&[
+            ("id1".to_string(), FieldId::from(0)),
+            ("id2".to_string(), FieldId::from(1)),
+        ]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -5088,7 +5092,10 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id1".to_string(), 0), ("id2".to_string(), 1)]);
+        index_store.enable_pk_index(&[
+            ("id1".to_string(), FieldId::from(0)),
+            ("id2".to_string(), FieldId::from(1)),
+        ]);
         let (_, row_offset, batch_position) = batch_store.append(batch.clone()).unwrap();
         index_store
             .insert_with_batch_position(&batch, row_offset, Some(batch_position))
@@ -5180,7 +5187,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,
@@ -5296,7 +5303,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_hnsw(
             "vector_hnsw".to_string(),
             1,

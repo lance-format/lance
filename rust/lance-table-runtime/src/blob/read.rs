@@ -26,6 +26,7 @@ use self::selection::{collect_blob_selection, validate_blob_column};
 use super::file::{BlobFile, BlobSource};
 use crate::Table;
 use crate::take::TakeSelection;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 
 impl Table {
@@ -250,13 +251,13 @@ impl Default for ReadBlobsOptions {
 pub struct ReadBlobsBuilder {
     table: Arc<Table>,
     column: String,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     selection: ReadBlobsSelection,
     options: ReadBlobsOptions,
 }
 
 impl ReadBlobsBuilder {
-    pub(crate) fn new(table: Arc<Table>, column: String, blob_field_id: u32) -> Self {
+    pub(crate) fn new(table: Arc<Table>, column: String, blob_field_id: FieldId) -> Self {
         Self {
             table,
             column,

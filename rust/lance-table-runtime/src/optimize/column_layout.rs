@@ -15,17 +15,17 @@
 
 use std::collections::HashSet;
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_table::format::Fragment;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 
 use crate::Table;
 
-fn is_user_slot(id: i32) -> bool {
-    id >= 0 || id == TOMBSTONE_FIELD_ID
+fn is_user_slot(id: FieldId) -> bool {
+    id.get() >= 0 || id == TOMBSTONE_FIELD_ID
 }
 
-pub(super) fn is_dead_user_slot(id: i32, schema_ids: &HashSet<i32>) -> bool {
+pub(super) fn is_dead_user_slot(id: FieldId, schema_ids: &HashSet<FieldId>) -> bool {
     is_user_slot(id) && !schema_ids.contains(&id)
 }
 
@@ -63,7 +63,7 @@ pub fn column_layout_stats(
     schema: &Schema,
     fragments: &[Fragment],
 ) -> Vec<FragmentColumnLayoutStats> {
-    let schema_ids: HashSet<i32> = schema.fields_pre_order().map(|field| field.id).collect();
+    let schema_ids: HashSet<FieldId> = schema.fields_pre_order().map(|field| field.id).collect();
     fragments
         .iter()
         .map(|fragment| {
@@ -156,7 +156,7 @@ mod tests {
         Schema::try_from(&ArrowSchema::new(fields)).unwrap()
     }
 
-    fn data_file(fields: Vec<i32>, size: Option<u64>) -> DataFile {
+    fn data_file(fields: Vec<FieldId>, size: Option<u64>) -> DataFile {
         let indices = (0..fields.len() as i32).collect();
         DataFile::new(
             "data.lance",
@@ -203,7 +203,7 @@ mod tests {
     fn column_layout_stats_counts_dropped_and_tombstone_slots_as_dead() {
         let schema = test_schema(&["a"]);
         let a_id = schema.field("a").unwrap().id;
-        let dropped_id = schema.max_field_id().unwrap() + 1;
+        let dropped_id = FieldId::from(schema.max_field_id().unwrap().get() + 1);
 
         let mut fragment = Fragment::new(3);
         fragment.files = vec![

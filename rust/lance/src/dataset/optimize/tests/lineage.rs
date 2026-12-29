@@ -3,6 +3,8 @@
 
 //! Compaction tests for the lineage contract area.
 
+use lance_core::datatypes::FieldId;
+
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 
 use super::*;
@@ -115,7 +117,7 @@ async fn per_fragment_plan_spills_only_the_fragments_over_budget() {
             Fragment::new(id as u64)
                 .with_file(
                     format!("{id}.lance"),
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     ConcreteFileVersion::V2_0,
                     None,
@@ -815,7 +817,7 @@ fn place_row_lineage_in_files_follows_written_sizes(
         assert!(columns.is_empty(), "{columns:?}");
     }
     // Each written file carries the user column and the spilled columns.
-    let fields = std::iter::once(0)
+    let fields = std::iter::once(FieldId::from(0))
         .chain(spill.field_ids())
         .collect::<Vec<_>>();
     let column_indices = (0..fields.len() as i32).collect::<Vec<_>>();
@@ -887,13 +889,13 @@ fn place_row_lineage_in_files_follows_written_sizes(
 /// another. Field -2 is the tombstone and -3..=-5 are the lineage columns;
 /// the schema holds fields 0 and 1, and 5 and 6 were dropped.
 #[rstest]
-#[case::in_file_carrier(vec![vec![0, 1, -3, -4, -5]], false)]
-#[case::lineage_only_file(vec![vec![0, 1], vec![-3, -4, -5]], false)]
-#[case::tombstoned_carrier(vec![vec![-2, -2, -3, -4, -5], vec![0, 1]], true)]
-#[case::carrier_of_dropped_columns(vec![vec![5, 6, -3, -4, -5], vec![0, 1]], true)]
-#[case::dead_file_without_lineage(vec![vec![-2, 6], vec![0, 1]], false)]
+#[case::in_file_carrier(vec![vec![FieldId::from(0), FieldId::from(1), FieldId::from(-3), FieldId::from(-4), FieldId::from(-5)]], false)]
+#[case::lineage_only_file(vec![vec![FieldId::from(0), FieldId::from(1)], vec![FieldId::from(-3), FieldId::from(-4), FieldId::from(-5)]], false)]
+#[case::tombstoned_carrier(vec![vec![FieldId::from(-2), FieldId::from(-2), FieldId::from(-3), FieldId::from(-4), FieldId::from(-5)], vec![FieldId::from(0), FieldId::from(1)]], true)]
+#[case::carrier_of_dropped_columns(vec![vec![FieldId::from(5), FieldId::from(6), FieldId::from(-3), FieldId::from(-4), FieldId::from(-5)], vec![FieldId::from(0), FieldId::from(1)]], true)]
+#[case::dead_file_without_lineage(vec![vec![FieldId::from(-2), FieldId::from(6)], vec![FieldId::from(0), FieldId::from(1)]], false)]
 fn compaction_reclaims_lineage_carriers_of_dead_user_columns(
-    #[case] files: Vec<Vec<i32>>,
+    #[case] files: Vec<Vec<FieldId>>,
     #[case] expected: bool,
 ) {
     let mut fragment = Fragment::new(0);
@@ -907,7 +909,7 @@ fn compaction_reclaims_lineage_carriers_of_dead_user_columns(
             None,
         );
     }
-    let schema_field_ids = HashSet::from([0, 1]);
+    let schema_field_ids = HashSet::from([FieldId::from(0), FieldId::from(1)]);
     assert_eq!(
         pins_dead_user_columns_for_lineage(&fragment, &schema_field_ids),
         expected

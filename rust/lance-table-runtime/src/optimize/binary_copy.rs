@@ -4,8 +4,9 @@
 use crate::fragment::generate_random_filename;
 use crate::{Table, WriteParams, WriteSeedHook};
 use bytes::Bytes;
+use lance_core::datatypes::Schema;
 use lance_core::deepsize::DeepSizeOf;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, PageInfo as DecPageInfo};
 use lance_file::reader::CachedFileMetadata;
 use lance_file::version::ConcreteFileVersion;

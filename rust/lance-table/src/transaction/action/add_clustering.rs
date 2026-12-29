@@ -17,9 +17,10 @@ use std::collections::HashSet;
 /// reject this action because their allocations are invisible to that chain.
 ///
 /// ```
+/// use lance_core::FieldId;
 /// use lance_table::transaction::action::{AddClustering, FieldRef};
 /// let clustering = AddClustering::try_new(
-///     0, vec![FieldRef::Committed(1)], "org.example.cluster".into(), 1,
+///     0, vec![FieldRef::Committed(FieldId::from(1))], "org.example.cluster".into(), 1,
 /// )?;
 /// assert_eq!(clustering.local(), 0);
 /// # Ok::<(), lance_core::Error>(())
@@ -52,7 +53,7 @@ impl AddClustering {
         }
         let mut seen = HashSet::with_capacity(columns.len());
         for column in &columns {
-            if matches!(column, FieldRef::Committed(id) if *id < 0) {
+            if matches!(column, FieldRef::Committed(id) if !id.is_schema()) {
                 return Err(Error::invalid_input(format!(
                     "AddClustering.columns contains reserved {column}; clustering requires schema fields"
                 )));
@@ -173,6 +174,7 @@ mod tests {
     use crate::transaction::{Operation, ReadVersionState, Transaction, UpdateMap};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_arrow::BLOB_META_KEY;
+    use lance_core::FieldId;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
@@ -202,11 +204,11 @@ mod tests {
 
     #[rstest]
     #[case::empty_columns(vec![], "provider", 1, "columns must not be empty")]
-    #[case::duplicate_committed(vec![FieldRef::Committed(0); 2], "provider", 1, "repeats field 0")]
+    #[case::duplicate_committed(vec![FieldRef::Committed(FieldId::from(0)); 2], "provider", 1, "repeats field 0")]
     #[case::duplicate_local(vec![FieldRef::Local(0); 2], "provider", 1, "repeats local field token 0")]
-    #[case::reserved(vec![FieldRef::Committed(-3)], "provider", 1, "reserved field -3")]
-    #[case::empty_provider(vec![FieldRef::Committed(0)], "", 1, "provider must not be empty")]
-    #[case::zero_version(vec![FieldRef::Committed(0)], "provider", 0, "version must be nonzero")]
+    #[case::reserved(vec![FieldRef::Committed(FieldId::from(-3))], "provider", 1, "reserved field -3")]
+    #[case::empty_provider(vec![FieldRef::Committed(FieldId::from(0))], "", 1, "provider must not be empty")]
+    #[case::zero_version(vec![FieldRef::Committed(FieldId::from(0))], "provider", 0, "version must be nonzero")]
     fn test_invalid_definition_is_rejected_by_constructor_and_decoder(
         #[case] columns: Vec<FieldRef>,
         #[case] provider: &str,
@@ -236,7 +238,7 @@ mod tests {
             read.version,
             Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "cluster",
-                vec![add(0, vec![FieldRef::Committed(0)])],
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
             )])),
             None,
         );
@@ -252,7 +254,7 @@ mod tests {
             next.clustering,
             vec![ClusteringDefinition {
                 id: 1,
-                columns: vec![0],
+                columns: vec![FieldId::from(0)],
                 provider: "org.example.cluster".into(),
                 version: 1,
             }]
@@ -275,14 +277,14 @@ mod tests {
         let first = initial
             .apply_step_checked(&UserStep::new(
                 "first definition",
-                vec![add(0, vec![FieldRef::Committed(0)])],
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
             ))
             .unwrap();
         let error = first
             .apply_step_checked(&UserStep::new(
                 "rejected definition and reference",
                 vec![
-                    add(1, vec![FieldRef::Committed(0)]),
+                    add(1, vec![FieldRef::Committed(FieldId::from(0))]),
                     fragment(Ref::Local(99)),
                 ],
             ))
@@ -294,7 +296,7 @@ mod tests {
         let second = first
             .apply_step_checked(&UserStep::new(
                 "reuse rejected token",
-                vec![add(1, vec![FieldRef::Committed(0)])],
+                vec![add(1, vec![FieldRef::Committed(FieldId::from(0))])],
             ))
             .unwrap();
         let reset = second
@@ -338,14 +340,18 @@ mod tests {
             )]))
             .unwrap();
         if is_already_active {
-            read = apply(&read, vec![add(0, vec![FieldRef::Committed(1)])]).unwrap();
+            read = apply(
+                &read,
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(1))])],
+            )
+            .unwrap();
         }
         let state =
             WorkingManifest::at_read_version(Arc::new(read), vec![], &default_build_config())
                 .unwrap()
                 .apply_step_checked(&UserStep::new(
                     "allocate clustering",
-                    vec![add(0, vec![FieldRef::Committed(1)])],
+                    vec![add(0, vec![FieldRef::Committed(FieldId::from(1))])],
                 ))
                 .unwrap();
         let mut actions = vec![fragment(Ref::Local(0))];
@@ -356,7 +362,10 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     file,
-                    vec![FieldRef::Committed(0), FieldRef::Committed(child)],
+                    vec![
+                        FieldRef::Committed(FieldId::from(0)),
+                        FieldRef::Committed(FieldId::from(child)),
+                    ],
                     None,
                     true,
                 )
@@ -389,7 +398,7 @@ mod tests {
 
     #[rstest]
     #[case::schema_metadata(None)]
-    #[case::field_metadata(Some(FieldRef::Committed(0)))]
+    #[case::field_metadata(Some(FieldRef::Committed(FieldId::from(0))))]
     #[case::local_field(Some(FieldRef::Local(0)))]
     fn test_legacy_schema_changes_cannot_be_undone_to_allow_clustering(
         #[case] field: Option<FieldRef>,
@@ -420,7 +429,7 @@ mod tests {
             CompositeOperation::new(vec![UserStep::new("change and restore", concurrent)]);
         let pending = CompositeOperation::new(vec![UserStep::new(
             "cluster",
-            vec![add(0, vec![FieldRef::Committed(0)])],
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
         )]);
         assert!(matches!(
             Footprint::from(&pending).check(&Window::new(
@@ -458,10 +467,14 @@ mod tests {
     ) {
         let mut read = manifest_with_legacy_blob();
         if let Some(high_water) = field_high_water {
-            read = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap();
-            read.max_allocated_field_id = Some(high_water);
+            read = apply(
+                &read,
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
+            )
+            .unwrap();
+            read.max_allocated_field_id = Some(FieldId::from(high_water));
         }
-        let key_id = read.max_field_id() + 1;
+        let key_id = read.max_field_id().get() + 1;
         let actions = vec![
             Action::AddField(AddField::new(0, added_field("temporary"))),
             add(0, vec![FieldRef::Local(0)]),
@@ -473,7 +486,7 @@ mod tests {
                         column_indices: Arc::from([0]),
                         ..DataFile::new_unstarted("blob.lance", ConcreteFileVersion::V2_2)
                     },
-                    vec![FieldRef::Committed(1)],
+                    vec![FieldRef::Committed(FieldId::from(1))],
                     None,
                     true,
                 )
@@ -501,7 +514,10 @@ mod tests {
             return;
         }
         let next = result.unwrap();
-        assert_eq!(next.clustering.last().unwrap().columns, vec![key_id]);
+        assert_eq!(
+            next.clustering.last().unwrap().columns,
+            vec![FieldId::from(key_id)]
+        );
         assert!(next.schema.field_by_id(key_id).is_none());
         let blob = next.schema.field_by_id(1).unwrap();
         assert!(blob.is_blob_v2());
@@ -510,7 +526,7 @@ mod tests {
                 .iter()
                 .map(|child| child.id)
                 .collect::<Vec<_>>(),
-            vec![key_id + 1, key_id + 2]
+            vec![FieldId::from(key_id + 1), FieldId::from(key_id + 2)]
         );
         assert_eq!(next.max_allocated_field_id, next.schema.max_field_id());
     }
@@ -525,7 +541,7 @@ mod tests {
                     column_indices: Arc::from([0]),
                     ..DataFile::new_unstarted("blob.lance", ConcreteFileVersion::V2_2)
                 },
-                vec![FieldRef::Committed(1)],
+                vec![FieldRef::Committed(FieldId::from(1))],
                 None,
                 true,
             )
@@ -537,7 +553,7 @@ mod tests {
         assert!(!Footprint::from(&concurrent).changes_schema());
         let pending = CompositeOperation::new(vec![UserStep::new(
             "cluster unrelated key",
-            vec![add(0, vec![FieldRef::Committed(0)])],
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
         )]);
         assert!(matches!(
             Footprint::from(&pending).check(&Window::new(
@@ -615,7 +631,10 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(next.max_clustering_id, id);
-            assert_eq!(next.clustering.last().unwrap().columns, vec![id as i32]);
+            assert_eq!(
+                next.clustering.last().unwrap().columns,
+                vec![FieldId::from(id as i32)]
+            );
             assert_eq!(
                 &next.clustering[..landing.clustering.len()],
                 landing.clustering.as_slice()
@@ -628,7 +647,7 @@ mod tests {
                 landing.fragments.as_slice()
             );
             assert_eq!(indices[0].clustering_id, Some(id));
-            assert_eq!(indices[0].fields, vec![id as i32]);
+            assert_eq!(indices[0].fields, vec![FieldId::from(id as i32)]);
             assert_eq!(indices[0].fragment_bitmap, Some(Default::default()));
             assert_eq!(indices[0].dataset_version, read.version);
         }
@@ -638,7 +657,7 @@ mod tests {
     fn test_reset_preserves_definitions_and_allocation_marks() {
         let read = apply(
             &unbacked_manifest(),
-            vec![add(0, vec![FieldRef::Committed(0)])],
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
         )
         .unwrap();
         let next = apply(
@@ -660,20 +679,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert_eq!(next.clustering[1].columns, vec![1]);
-        assert_eq!(next.clustering[2].columns, vec![2]);
+        assert_eq!(next.clustering[1].columns, vec![FieldId::from(1)]);
+        assert_eq!(next.clustering[2].columns, vec![FieldId::from(2)]);
         assert_eq!(next.max_clustering_id, 3);
-        assert_eq!(next.max_allocated_field_id, Some(2));
-        assert_eq!(next.schema.fields[0].id, 2);
+        assert_eq!(next.max_allocated_field_id, Some(FieldId::from(2)));
+        assert_eq!(next.schema.fields[0].id, FieldId::from(2));
         assert_eq!(next.fragments[0].clustering_id, Some(2));
     }
 
     #[rstest]
-    #[case::missing_column(vec![add(0, vec![FieldRef::Committed(1)])], "read version")]
+    #[case::missing_column(vec![add(0, vec![FieldRef::Committed(FieldId::from(1))])], "read version")]
     #[case::unminted_column(vec![add(0, vec![FieldRef::Local(0)])], "token 0")]
-    #[case::duplicate_token(vec![add(0, vec![FieldRef::Committed(0)]), add(0, vec![FieldRef::Committed(0)])], "token 0")]
-    #[case::duplicate_after_reset(vec![add(0, vec![FieldRef::Committed(0)]), Action::ResetTable(ResetTable), Action::AddField(AddField::new(0, added_field("new"))), add(0, vec![FieldRef::Local(0)])], "token 0")]
-    #[case::before_mint(vec![fragment(Ref::Local(0)), add(0, vec![FieldRef::Committed(0)])], "token 0")]
+    #[case::duplicate_token(vec![add(0, vec![FieldRef::Committed(FieldId::from(0))]), add(0, vec![FieldRef::Committed(FieldId::from(0))])], "token 0")]
+    #[case::duplicate_after_reset(vec![add(0, vec![FieldRef::Committed(FieldId::from(0))]), Action::ResetTable(ResetTable), Action::AddField(AddField::new(0, added_field("new"))), add(0, vec![FieldRef::Local(0)])], "token 0")]
+    #[case::before_mint(vec![fragment(Ref::Local(0)), add(0, vec![FieldRef::Committed(FieldId::from(0))])], "token 0")]
     #[case::zero(vec![fragment(Ref::Committed(0))], "clustering id 0")]
     #[case::oversized(vec![fragment(Ref::Committed(u64::from(u32::MAX) + 1))], "read version")]
     fn test_invalid_state_is_rejected(#[case] actions: Vec<Action>, #[case] message: &str) {
@@ -686,7 +705,11 @@ mod tests {
     fn test_exhaustion_rejects_without_reusing_an_id() {
         let mut read = unbacked_manifest();
         read.max_clustering_id = u32::MAX;
-        let error = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap_err();
+        let error = apply(
+            &read,
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(error.to_string().contains("clustering id"), "{error}");
         assert!(error.to_string().contains(&u32::MAX.to_string()), "{error}");
@@ -706,15 +729,15 @@ mod tests {
         )
         .unwrap();
         assert!(next.schema.fields.is_empty());
-        assert_eq!(next.max_allocated_field_id, Some(1));
+        assert_eq!(next.max_allocated_field_id, Some(FieldId::from(1)));
         assert_eq!(next.max_clustering_id, 1);
-        assert_eq!(next.clustering[0].columns, vec![1]);
+        assert_eq!(next.clustering[0].columns, vec![FieldId::from(1)]);
         let next = apply(
             &next,
             vec![Action::AddField(AddField::new(0, added_field("after")))],
         )
         .unwrap();
-        assert_eq!(next.schema.fields[0].id, 2);
+        assert_eq!(next.schema.fields[0].id, FieldId::from(2));
     }
 
     #[test]
@@ -724,9 +747,12 @@ mod tests {
         let mut current = read.clone();
         current.version += 1;
         current.schema.fields[0].logical_type = "string".into();
-        let error =
-            apply_after_reading(&read, &current, vec![add(0, vec![FieldRef::Committed(0)])])
-                .unwrap_err();
+        let error = apply_after_reading(
+            &read,
+            &current,
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(
             error.to_string().contains("type identity changed"),
@@ -747,13 +773,13 @@ mod tests {
             .into_iter()
             .map(|id| ClusteringDefinition {
                 id,
-                columns: vec![0],
+                columns: vec![FieldId::from(0)],
                 provider: "provider".into(),
                 version: 1,
             })
             .collect();
         read.max_clustering_id = mark;
-        let actions = vec![add(0, vec![FieldRef::Committed(0)])];
+        let actions = vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])];
         let result = if is_staged {
             WorkingManifest::at_read_version(Arc::new(read), vec![], &default_build_config())
                 .unwrap()
@@ -774,7 +800,7 @@ mod tests {
         let mut duplicate = fragment.files[0].clone();
         duplicate.path = "data/duplicate.lance".into();
         fragment.files.push(duplicate);
-        let actions = vec![add(0, vec![FieldRef::Committed(0)])];
+        let actions = vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])];
         let result = if is_staged {
             WorkingManifest::at_read_version(
                 Arc::new(read.clone()),
@@ -804,7 +830,7 @@ mod tests {
         read.max_clustering_id = 7;
         read.clustering = vec![ClusteringDefinition {
             id: 7,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "historical".into(),
             version: 1,
         }];
@@ -814,7 +840,7 @@ mod tests {
             &read,
             &target,
             vec![
-                add(0, vec![FieldRef::Committed(0)]),
+                add(0, vec![FieldRef::Committed(FieldId::from(0))]),
                 fragment(Ref::Committed(1)),
             ],
         )
@@ -825,7 +851,7 @@ mod tests {
             &read,
             &target,
             vec![
-                add(0, vec![FieldRef::Committed(0)]),
+                add(0, vec![FieldRef::Committed(FieldId::from(0))]),
                 fragment(Ref::Local(0)),
             ],
         )
@@ -837,13 +863,17 @@ mod tests {
     #[test]
     fn test_landing_manifest_cannot_substitute_for_the_read_version() {
         let read = unbacked_manifest();
-        let landing = apply(&read, vec![add(0, vec![FieldRef::Committed(0)])]).unwrap();
+        let landing = apply(
+            &read,
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
+        )
+        .unwrap();
         assert!(landing.uses_non_reusable_field_ids());
         let transaction = Transaction::new(
             read.version,
             Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "cluster",
-                vec![add(0, vec![FieldRef::Committed(0)])],
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
             )])),
             None,
         );
@@ -875,14 +905,16 @@ mod tests {
             vec![Action::AddField(AddField::new(0, added_field("key")))],
         )
         .unwrap();
-        let dropped = vec![Action::DropField(DropField::new(FieldRef::Committed(1)))];
+        let dropped = vec![Action::DropField(DropField::new(FieldRef::Committed(
+            FieldId::from(1),
+        )))];
         let added = vec![Action::AddField(AddField::new(0, added_field("key")))];
         let middle = apply(&read, dropped.clone()).unwrap();
         let landing = apply(&middle, added.clone()).unwrap();
         assert_eq!(read.schema, landing.schema);
         let pending = CompositeOperation::new(vec![UserStep::new(
             "cluster",
-            vec![add(0, vec![FieldRef::Committed(1)])],
+            vec![add(0, vec![FieldRef::Committed(FieldId::from(1))])],
         )]);
         let committed = [dropped, added]
             .into_iter()
@@ -937,7 +969,7 @@ mod tests {
             read.version,
             Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
                 "cluster",
-                vec![add(0, vec![FieldRef::Committed(0)])],
+                vec![add(0, vec![FieldRef::Committed(FieldId::from(0))])],
             )])),
             None,
         );
@@ -952,7 +984,10 @@ mod tests {
             }),
         );
         if is_accepted {
-            assert_eq!(result.unwrap().0.clustering[0].columns, vec![0]);
+            assert_eq!(
+                result.unwrap().0.clustering[0].columns,
+                vec![FieldId::from(0)]
+            );
         } else {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");

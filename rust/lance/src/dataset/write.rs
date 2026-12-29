@@ -480,6 +480,7 @@ mod tests {
     use crate::index::DatasetIndexExt;
     use arrow_array::ArrayRef;
     use lance_core::Error;
+    use lance_core::datatypes::FieldId;
     use lance_file::version::LanceFileVersion;
     use std::collections::HashMap;
     #[cfg(windows)]
@@ -831,7 +832,7 @@ mod tests {
         dataset.add_columns(add("c"), None, None).await.unwrap();
         let reopened = Dataset::open(uri).await.unwrap();
         let c = reopened.schema().field("c").unwrap();
-        assert_eq!(c.id, if expect_active { 2 } else { 1 });
+        assert_eq!(c.id, FieldId::from(if expect_active { 2 } else { 1 }));
     }
 
     /// A staged create commits through the public `CommitBuilder`, so the
@@ -886,7 +887,7 @@ mod tests {
         // Drop the highest-ID column and add another: it gets a fresh ID.
         let mut dataset = Dataset::open(uri).await.unwrap();
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.schema().field("b").unwrap().id, 1);
+        assert_eq!(dataset.schema().field("b").unwrap().id, FieldId::from(1));
         dataset.drop_columns(&["b"]).await.unwrap();
         dataset
             .add_columns(
@@ -897,7 +898,7 @@ mod tests {
             .await
             .unwrap();
         let reopened = Dataset::open(uri).await.unwrap();
-        assert_eq!(reopened.schema().field("c").unwrap().id, 2);
+        assert_eq!(reopened.schema().field("c").unwrap().id, FieldId::from(2));
     }
 
     /// A clone copies its source's manifest rather than building one, so it
@@ -1686,12 +1687,15 @@ mod tests {
         // 1: a.b
         // (hole at 2)
         // 3: d
-        schema.mut_field_by_id(0).unwrap().id = 3;
-        schema.mut_field_by_id(1).unwrap().id = 0;
-        schema.mut_field_by_id(2).unwrap().id = 1;
+        schema.mut_field_by_id(0).unwrap().id = FieldId::from(3);
+        schema.mut_field_by_id(1).unwrap().id = FieldId::from(0);
+        schema.mut_field_by_id(2).unwrap().id = FieldId::from(1);
 
         let field_ids = schema.fields_pre_order().map(|f| f.id).collect::<Vec<_>>();
-        assert_eq!(field_ids, vec![3, 0, 1]);
+        assert_eq!(
+            field_ids,
+            vec![FieldId::from(3), FieldId::from(0), FieldId::from(1)]
+        );
 
         let data = RecordBatch::try_new(
             Arc::new(arrow_schema.clone()),
@@ -1739,9 +1743,12 @@ mod tests {
                 .fields_pre_order()
                 .map(|field| field.id)
                 .collect::<Vec<_>>(),
-            vec![3, 0, 1]
+            vec![FieldId::from(3), FieldId::from(0), FieldId::from(1)]
         );
-        assert_eq!(fragment.files[0].fields.as_ref(), &[0, 1, 3]);
+        assert_eq!(
+            fragment.files[0].fields.as_ref(),
+            &[FieldId::from(0), FieldId::from(1), FieldId::from(3)]
+        );
 
         let path = base_path
             .clone()
@@ -1754,8 +1761,8 @@ mod tests {
             None,
             written_schema.clone(),
             0,
-            0,
-            3,
+            FieldId::from(0),
+            FieldId::from(3),
             None,
         )
         .await

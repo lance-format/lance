@@ -424,6 +424,7 @@ pub(in crate::system_index::frag_reuse) fn tagged_retention(
 
 #[cfg(test)]
 mod tests {
+    use lance_core::FieldId;
     use std::sync::Arc;
 
     use uuid::Uuid;
@@ -539,7 +540,7 @@ mod tests {
     fn index_covering(dataset_version: u64, covered: &[u32]) -> IndexMetadata {
         IndexMetadata {
             uuid: Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             name: "test_idx".into(),
             dataset_version,

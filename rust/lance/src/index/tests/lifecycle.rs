@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use lance_core::datatypes::FieldId;
 
 #[tokio::test]
 async fn test_drop_index() {
@@ -1085,7 +1086,7 @@ async fn test_commit_existing_index_segments_rejects_duplicate_segment_ids() {
     let base = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"base",
@@ -1158,7 +1159,7 @@ async fn test_build_index_metadata_from_segments_accepts_carried_fields() {
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -1209,7 +1210,7 @@ async fn test_build_index_metadata_from_segments_rejects_mixed_covering_declarat
     let mut covered = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"covered",
@@ -1224,7 +1225,7 @@ async fn test_build_index_metadata_from_segments_rejects_mixed_covering_declarat
     let plain = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [1_u32],
         b"plain",
@@ -1276,7 +1277,7 @@ async fn test_build_index_metadata_from_segments_rejects_wrong_field_provenance(
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -1320,7 +1321,7 @@ async fn test_build_index_metadata_from_segments_rejects_a_repeated_covering_fie
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -1360,7 +1361,7 @@ async fn test_commit_existing_index_segments_rejects_wrong_field_provenance() {
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        vector_field_id,
+        vector_field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -1398,7 +1399,7 @@ async fn test_commit_existing_index_segments_rejects_future_dataset_version() {
     let mut metadata = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"segment",
@@ -1438,7 +1439,7 @@ async fn test_commit_existing_index_segments_rejects_overlapping_fragment_covera
     let seg0 = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32, 1_u32],
         b"seg0",
@@ -1447,7 +1448,7 @@ async fn test_commit_existing_index_segments_rejects_overlapping_fragment_covera
     let seg1 = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [1_u32],
         b"seg1",
@@ -1486,7 +1487,7 @@ async fn test_commit_existing_index_segments_rejects_mixed_index_detail_types() 
     let seg0 = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"seg0",
@@ -1756,7 +1757,7 @@ async fn test_commit_existing_index_segments_rejects_partial_replacement_of_wide
     let original = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32, 1_u32],
         b"original",
@@ -1770,7 +1771,7 @@ async fn test_commit_existing_index_segments_rejects_partial_replacement_of_wide
     let replacement = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"replacement",
@@ -2164,7 +2165,7 @@ async fn test_commit_existing_index_segments_removes_empty_segment() {
     let empty = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         uuid,
         std::iter::empty::<u32>(),
         b"empty",
@@ -2177,7 +2178,7 @@ async fn test_commit_existing_index_segments_removes_empty_segment() {
     let seg = write_vector_segment_metadata(
         &dataset,
         "vector_idx",
-        field_id,
+        field_id.get(),
         Uuid::new_v4(),
         [0_u32],
         b"seg",
@@ -2251,9 +2252,11 @@ async fn test_unsupported_index_survives_an_unrelated_commit(#[case] kind: Unrea
 
 #[rstest]
 #[case::row_id(lance_table::format::ROW_ID_FIELD_ID)]
-#[case::unknown_reserved_field(-100)]
+#[case::unknown_reserved_field(FieldId::from(-100))]
 #[tokio::test]
-async fn test_reserved_field_index_does_not_break_queries_or_maintenance(#[case] field_id: i32) {
+async fn test_reserved_field_index_does_not_break_queries_or_maintenance(
+    #[case] field_id: FieldId,
+) {
     let test_uri = "memory://";
     let reader = || {
         gen_batch()
@@ -3255,7 +3258,7 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     #[case] commits: bool,
 ) {
     let mut dataset = write_btree_table("memory://", &[], None).await;
-    let ids = |names: &[&str]| -> Vec<i32> {
+    let ids = |names: &[&str]| -> Vec<FieldId> {
         names
             .iter()
             .map(|name| dataset.schema().field_id(name).unwrap())
@@ -3434,7 +3437,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
     let mut dataset = write_btree_table("memory://", &["a", "c"], None).await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
-    let plain = |keyed: i32| {
+    let plain = |keyed: FieldId| {
         indices
             .iter()
             .find(|index| index.fields == [keyed])
@@ -3479,7 +3482,7 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
             stored_winner.fields.clone(),
             stored_winner.covering_fields.clone()
         ),
-        (vec![a], vec![b]),
+        (vec![a.get()], vec![b.get()]),
         "the winner's suffix entry must be stored as its keys"
     );
 
@@ -3514,7 +3517,7 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
     let mut dataset = write_btree_table(dir.as_str(), &["a", "c"], None).await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
-    let plain = |keyed: i32| {
+    let plain = |keyed: FieldId| {
         indices
             .iter()
             .find(|index| index.fields == [keyed])

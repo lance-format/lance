@@ -17,18 +17,18 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use lance_core::{
     Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
 };
 
 use crate::reader::ReaderProjection;
 
 fn append_field_ids(
     fields: &[Field],
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
     column_indices: &mut Vec<u32>,
 ) {
     for field in fields {
-        if let Some(column_index) = field_id_to_column_index.get(&(field.id as u32)).copied() {
+        if let Some(column_index) = field_id_to_column_index.get(&field.id).copied() {
             column_indices.push(column_index);
         }
         if !field.is_blob() && !field.is_packed_struct() {
@@ -39,7 +39,7 @@ fn append_field_ids(
 
 pub fn projection_from_field_ids(
     schema: &Schema,
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> ReaderProjection {
     let mut column_indices = Vec::new();
     append_field_ids(
@@ -83,25 +83,25 @@ pub fn physical_column_count(field: &Field) -> usize {
 }
 
 /// Build persisted field-to-column entries for a v1 data file.
-pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
+pub fn data_file_columns(schema: &Schema) -> (Vec<FieldId>, Vec<i32>) {
     let mut field_ids = Vec::new();
     let mut column_indices = Vec::new();
     append_physical_fields(&schema.fields, &mut field_ids, &mut column_indices, &mut 0);
     (field_ids, column_indices)
 }
 
-fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
+fn field_id_to_column_index(schema: &Schema) -> BTreeMap<FieldId, u32> {
     let (field_ids, column_indices) = data_file_columns(schema);
     field_ids
         .into_iter()
         .zip(column_indices)
-        .map(|(field_id, column_index)| (field_id as u32, column_index as u32))
+        .map(|(field_id, column_index)| (field_id, column_index as u32))
         .collect()
 }
 
 fn append_physical_fields(
     fields: &[Field],
-    field_ids: &mut Vec<i32>,
+    field_ids: &mut Vec<FieldId>,
     column_indices: &mut Vec<i32>,
     next_column: &mut i32,
 ) {

@@ -25,7 +25,7 @@ use arrow_array::{
 use arrow_schema::{ArrowError, DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
 use lance_arrow::{DataTypeExt, as_fixed_size_binary_array};
 use lance_core::Result;
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use num_traits::{Float, Zero, bounds::Bounded};
 use std::str;
 
@@ -577,14 +577,14 @@ pub fn supports_stats_collection(datatype: &DataType) -> bool {
 
 #[derive(Debug)]
 pub struct StatisticsCollector {
-    builders: BTreeMap<i32, (Field, StatisticsBuilder)>,
+    builders: BTreeMap<FieldId, (Field, StatisticsBuilder)>,
 }
 
 impl StatisticsCollector {
     /// Try to create a new statistics collection. If no fields in the schema
     /// support statistics, will just return None.
     pub fn try_new(schema: &Schema) -> Option<Self> {
-        let builders: BTreeMap<i32, (Field, StatisticsBuilder)> = visit_fields(schema)
+        let builders: BTreeMap<FieldId, (Field, StatisticsBuilder)> = visit_fields(schema)
             .filter(|f| supports_stats_collection(&f.data_type()))
             .map(|f| (f.id, (f.clone(), StatisticsBuilder::new(&f.data_type()))))
             .collect();
@@ -595,7 +595,7 @@ impl StatisticsCollector {
         }
     }
 
-    pub fn get_builder(&mut self, field_id: i32) -> Option<&mut StatisticsBuilder> {
+    pub fn get_builder(&mut self, field_id: FieldId) -> Option<&mut StatisticsBuilder> {
         self.builders.get_mut(&field_id).map(|(_, b)| b)
     }
 

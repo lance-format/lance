@@ -7,6 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_h
 use super::proto::{non_empty, required};
 use super::{AddIndexSegment, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
@@ -154,12 +155,18 @@ impl AdjustIndexCoverage {
 
         let segment = state.index_segment_mut(self.parts.uuid, &self.parts.name)?;
         if segment.fields != fields || segment.covering_fields != covering_fields {
+            let numeric = |fields: &[FieldId]| fields.iter().map(|id| id.get()).collect::<Vec<_>>();
             return Err(ApplyError::rejected(format!(
-                "AdjustIndexCoverage for segment {} of index '{}' declares fields {fields:?} \
-                 (carried {covering_fields:?}), which does not match the segment's fields {:?} \
+                "AdjustIndexCoverage for segment {} of index '{}' declares fields {:?} \
+                 (carried {:?}), which does not match the segment's fields {:?} \
                  (carried {:?}); declare the segment's keyed and carried fields as an \
                  AddIndexSegment would",
-                self.parts.uuid, self.parts.name, segment.fields, segment.covering_fields
+                self.parts.uuid,
+                self.parts.name,
+                numeric(&fields),
+                numeric(&covering_fields),
+                numeric(&segment.fields),
+                numeric(&segment.covering_fields)
             )));
         }
         let Some(bitmap) = segment.fragment_bitmap.as_mut() else {
@@ -345,7 +352,7 @@ mod tests {
                 name: name.into(),
                 add_fragments: add,
                 remove_fragments: remove,
-                fields: vec![FieldRef::Committed(0)],
+                fields: vec![FieldRef::Committed(FieldId::from(0))],
                 covering_fields: Vec::new(),
             })
             .unwrap(),
@@ -360,7 +367,7 @@ mod tests {
             name: "by_a".into(),
             add_fragments: vec![Ref::Committed(4), Ref::Local(9)],
             remove_fragments: Vec::new(),
-            fields: vec![FieldRef::Committed(0)],
+            fields: vec![FieldRef::Committed(FieldId::from(0))],
             covering_fields: Vec::new(),
         })
         .unwrap_err();
@@ -381,7 +388,7 @@ mod tests {
             uuid: Some((&segment.uuid).into()),
             name: segment.name.clone(),
             add_fragments: vec![Ref::Committed(1).into()],
-            fields: vec![FieldRef::Committed(0).into()],
+            fields: vec![FieldRef::Committed(FieldId::from(0)).into()],
             ..Default::default()
         };
         let adjustment = AdjustIndexCoverage::try_from(message.clone()).unwrap();
@@ -449,7 +456,7 @@ mod tests {
         let mut actions = compaction(&[0], 0, true, None);
         let removal = actions.remove(0);
         actions.push(adjust(uuid, "by_a", vec![Ref::Local(0)], vec![0]));
-        actions.extend(rewrite(0, 0));
+        actions.extend(rewrite(0, FieldId::from(0)));
         actions.push(removal);
         let error = apply_with_indices(&table(1, true), actions, vec![segment]).unwrap_err();
 
@@ -660,17 +667,20 @@ mod tests {
                 name: "by_a".into(),
                 add_fragments: vec![Ref::Local(0)],
                 remove_fragments: vec![1],
-                fields: fields.into_iter().map(FieldRef::Committed).collect(),
+                fields: fields
+                    .into_iter()
+                    .map(|id| FieldRef::Committed(FieldId::from(id)))
+                    .collect(),
                 covering_fields: covering_fields
                     .into_iter()
-                    .map(FieldRef::Committed)
+                    .map(|id| FieldRef::Committed(FieldId::from(id)))
                     .collect(),
             })
             .unwrap(),
         )
     }
 
-    fn rewrite(fragment: u64, field: i32) -> Vec<Action> {
+    fn rewrite(fragment: u64, field: FieldId) -> Vec<Action> {
         vec![
             Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(fragment),
@@ -701,7 +711,8 @@ mod tests {
         second.files[0].path = "data/1.lance".into();
         manifest.fragments = Arc::new(vec![manifest.fragments[0].clone(), second]);
 
-        let (_, indices) = apply_with_indices(&manifest, rewrite(1, 0), vec![segment]).unwrap();
+        let (_, indices) =
+            apply_with_indices(&manifest, rewrite(1, FieldId::from(0)), vec![segment]).unwrap();
 
         assert_eq!(indices[0].fragment_bitmap, Some([0].into_iter().collect()));
     }
@@ -727,13 +738,16 @@ mod tests {
         let mut manifest = table(2, true);
         manifest.schema.fields.push({
             let mut carried = crate::transaction::action::test_support::added_field("carried");
-            carried.id = 1;
+            carried.id = FieldId::from(1);
             carried
         });
         let segment = IndexMetadata {
             uuid: Uuid::from_u128(1),
-            fields: segment_fields,
-            covering_fields: segment_covering_fields,
+            fields: segment_fields.into_iter().map(FieldId::from).collect(),
+            covering_fields: segment_covering_fields
+                .into_iter()
+                .map(FieldId::from)
+                .collect(),
             ..covering("by_a", [0, 1])
         };
 

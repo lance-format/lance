@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::datatypes::FieldId;
 use lance_datagen::ArrayGeneratorExt;
 
 #[rstest::rstest]
@@ -1305,7 +1306,7 @@ fn test_concurrent_insert_different_new_list_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(tags_array2)]).unwrap();
 
     // Build bloom filters for the list keys.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 
@@ -1352,7 +1353,7 @@ fn test_concurrent_insert_same_new_list_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(tags_array2)]).unwrap();
 
     // Build bloom filters for the list key.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 
@@ -1389,7 +1390,7 @@ fn test_concurrent_insert_same_new_nested_list_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(nested_tags2)]).unwrap();
 
     // Build bloom filters for the nested list key.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 
@@ -1437,7 +1438,7 @@ fn test_concurrent_insert_different_new_struct_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(struct_array2)]).unwrap();
 
     // Build bloom filters for the struct key.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 
@@ -1485,7 +1486,7 @@ fn test_concurrent_insert_same_new_struct_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(struct_array2)]).unwrap();
 
     // Build bloom filters for the struct key.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 
@@ -1523,7 +1524,7 @@ fn test_concurrent_insert_same_new_nested_struct_key() {
     let batch2 = RecordBatch::try_new(schema, vec![Arc::new(outer_struct2)]).unwrap();
 
     // Build bloom filters for the nested struct key.
-    let field_ids = vec![0_i32];
+    let field_ids = vec![FieldId::from(0)];
     let mut builder1 = KeyExistenceFilterBuilder::new(field_ids.clone());
     let mut builder2 = KeyExistenceFilterBuilder::new(field_ids);
 

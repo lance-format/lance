@@ -50,7 +50,7 @@ impl MergeInsertBuilder {
             primary_key
                 .iter()
                 .map(|field| {
-                    if field.parent_id >= 0 {
+                    if field.parent_id.is_schema() {
                         return Err(nested_key(&schema.field_path(field.id)?));
                     }
                     Ok(field.name.clone())

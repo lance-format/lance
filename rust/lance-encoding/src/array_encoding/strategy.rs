@@ -569,7 +569,7 @@ impl ArrayFieldEncodingStrategy {
         let options = context.options;
         let data_type = field.data_type();
         if Self::is_primitive_type(&data_type) {
-            let column_index = column_index.next_column_index(field.id as u32);
+            let column_index = column_index.next_column_index(field.id);
             if field.metadata.contains_key(BLOB_META_KEY) {
                 let mut packed_meta = HashMap::new();
                 packed_meta.insert(PACKED_STRUCT_META_KEY.to_string(), "true".to_string());
@@ -593,7 +593,7 @@ impl ArrayFieldEncodingStrategy {
         } else {
             match data_type {
                 DataType::List(_child) | DataType::LargeList(_child) => {
-                    let list_idx = column_index.next_column_index(field.id as u32);
+                    let list_idx = column_index.next_column_index(field.id);
                     let inner_encoding =
                         self.create_field_encoder_raw(&field.children[0], column_index, context)?;
                     let offsets_encoder =
@@ -612,11 +612,11 @@ impl ArrayFieldEncodingStrategy {
                         Ok(Box::new(PrimitiveFieldEncoder::try_new(
                             options,
                             self.array_encoding_strategy.clone(),
-                            column_index.next_column_index(field.id as u32),
+                            column_index.next_column_index(field.id),
                             field.clone(),
                         )?))
                     } else {
-                        let header_idx = column_index.next_column_index(field.id as u32);
+                        let header_idx = column_index.next_column_index(field.id);
                         let children_encoders = field
                             .children
                             .iter()
@@ -635,7 +635,7 @@ impl ArrayFieldEncodingStrategy {
                         Ok(Box::new(PrimitiveFieldEncoder::try_new(
                             options,
                             self.array_encoding_strategy.clone(),
-                            column_index.next_column_index(field.id as u32),
+                            column_index.next_column_index(field.id),
                             field.clone(),
                         )?))
                     } else {

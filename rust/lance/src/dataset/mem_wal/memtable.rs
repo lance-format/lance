@@ -17,7 +17,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::r#struct::StructArrayExt;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Error, Result};
 use tokio::sync::RwLock;
@@ -103,7 +103,7 @@ pub struct MemTable {
     /// the key columns in hand.
     pk_bytes: usize,
     /// Primary key field IDs (for bloom filter updates).
-    pk_field_ids: Vec<i32>,
+    pk_field_ids: Vec<FieldId>,
 
     /// Index registry (optional, for indexed writes).
     /// Wrapped in Arc for sharing with async index handler.
@@ -215,7 +215,11 @@ impl MemTable {
     /// * `schema` - Arrow schema for the data
     /// * `generation` - Initial generation number (typically 1 for new, or from recovery)
     /// * `pk_field_ids` - Field IDs that form the primary key (for bloom filter)
-    pub fn new(schema: Arc<ArrowSchema>, generation: u64, pk_field_ids: Vec<i32>) -> Result<Self> {
+    pub fn new(
+        schema: Arc<ArrowSchema>,
+        generation: u64,
+        pk_field_ids: Vec<FieldId>,
+    ) -> Result<Self> {
         Self::with_capacity(
             schema,
             generation,
@@ -236,7 +240,7 @@ impl MemTable {
     pub fn with_cache_config(
         schema: Arc<ArrowSchema>,
         generation: u64,
-        pk_field_ids: Vec<i32>,
+        pk_field_ids: Vec<FieldId>,
         cache_config: CacheConfig,
     ) -> Result<Self> {
         Self::with_capacity(
@@ -260,7 +264,7 @@ impl MemTable {
     pub fn with_capacity(
         schema: Arc<ArrowSchema>,
         generation: u64,
-        pk_field_ids: Vec<i32>,
+        pk_field_ids: Vec<FieldId>,
         cache_config: CacheConfig,
         batch_capacity: usize,
     ) -> Result<Self> {
@@ -282,7 +286,7 @@ impl MemTable {
     pub fn with_capacity_at(
         schema: Arc<ArrowSchema>,
         generation: u64,
-        pk_field_ids: Vec<i32>,
+        pk_field_ids: Vec<FieldId>,
         cache_config: CacheConfig,
         batch_capacity: usize,
         global_offset: usize,

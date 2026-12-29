@@ -917,6 +917,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{FixedSizeListArray, Int32Array, RecordBatch, RecordBatchIterator};
+    use lance_core::FieldId;
 
     use super::super::{DISTANCE_COLUMN, LsmDataSourceCollector, LsmVectorSearchPlanner};
     use crate::dataset::Dataset;
@@ -1037,9 +1038,9 @@ mod tests {
         );
 
         // Gen 1: valid indexed SSTable (`id=2` [0.8, 0.6], `id=3` [0.9, 0.9] overridden in Gen 2).
-        let mut mt1 = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+        let mut mt1 = MemTable::new(schema.clone(), 1, vec![FieldId::from(0)]).unwrap();
         let mut mt1_indexes = IndexStore::from_specs(&specs, &lance_schema, 32, 4).unwrap();
-        mt1_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        mt1_indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         mt1.set_indexes(mt1_indexes);
         let d1 = mt1
             .insert(make_batch(&[
@@ -1063,9 +1064,9 @@ mod tests {
         } else {
             Some([Some(1.0), None])
         };
-        let mut mt2 = MemTable::new(schema.clone(), 2, vec![0]).unwrap();
+        let mut mt2 = MemTable::new(schema.clone(), 2, vec![FieldId::from(0)]).unwrap();
         let mut mt2_indexes = IndexStore::from_specs(&specs, &lance_schema, 32, 4).unwrap();
-        mt2_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        mt2_indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         mt2.set_indexes(mt2_indexes);
         let d2 = mt2
             .insert(make_batch(&[
@@ -1109,7 +1110,7 @@ mod tests {
         // Active MemTable (Gen 3): valid `id=4` ([1.0, 0.9]) + ineligible `id=13` ([+inf, 1.0]).
         let mt3_batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut mt3_index_store = IndexStore::from_specs(&specs, &lance_schema, 32, 4).unwrap();
-        mt3_index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        mt3_index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let mt3_batch = make_batch(&[
             (4, Some([Some(1.0), Some(0.9)])),
             (13, Some([Some(f32::INFINITY), Some(1.0)])),

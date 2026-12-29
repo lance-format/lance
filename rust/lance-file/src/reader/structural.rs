@@ -8,7 +8,8 @@ use lance_core::{
     Error, Result,
     cache::LanceCache,
     datatypes::{
-        BLOB_DESC_TYPE, BlobV2Layout, Field, NullabilityComparison, Schema, SchemaCompareOptions,
+        BLOB_DESC_TYPE, BlobV2Layout, Field, FieldId, NullabilityComparison, Schema,
+        SchemaCompareOptions,
     },
 };
 use lance_derive::async_trait;
@@ -313,7 +314,7 @@ fn visit_column_fields<'a>(
 }
 
 /// Build persisted field-to-column entries for the v2.1+ leaf layout.
-pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
+pub fn data_file_columns(schema: &Schema) -> (Vec<FieldId>, Vec<i32>) {
     let mut field_ids = Vec::new();
     let mut column_indices = Vec::new();
     visit_physical_fields(&schema.fields, &mut |field| {
@@ -397,16 +398,17 @@ fn is_marked(child: &Field) -> bool {
 /// parent id other than `stored`'s does not make the name authoritative.
 fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
     let mut parts = marker.splitn(3, ':');
-    let parent_id = parts.next()?.parse::<i32>().ok()?;
-    let id = parts.next()?.parse::<i32>().ok()?;
+    let parent_id = FieldId::from(parts.next()?.parse::<i32>().ok()?);
+    let id = FieldId::from(parts.next()?.parse::<i32>().ok()?);
     let name = parts.next()?;
     let by_name = stored.child(name);
-    let by_id = (id >= 0)
+    let by_id = id
+        .is_schema()
         .then(|| stored.children.iter().find(|source| source.id == id))
         .flatten();
     match (by_name, by_id) {
         (Some(by_name), Some(by_id)) if !std::ptr::eq(by_name, by_id) => None,
-        (by_name, by_id) if parent_id >= 0 && parent_id == stored.id => by_name.or(by_id),
+        (by_name, by_id) if parent_id.is_schema() && parent_id == stored.id => by_name.or(by_id),
         (by_name, _) => by_name,
     }
 }
@@ -421,8 +423,8 @@ fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field>
 /// (`s`, `a`, `b` renumbered from 0, 1, 2 to 1, 2, 3 gives `a` the stored id of
 /// `b`), so the struct's own id must match before its children's ids are used.
 fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
-    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
-    projected.id >= 0
+    let has_ids = |field: &Field| field.children.iter().all(|child| child.id.is_schema());
+    projected.id.is_schema()
         && projected.id == stored.id
         && has_ids(projected)
         && has_ids(stored)
@@ -794,13 +796,13 @@ impl ReaderProjection {
 }
 
 /// Build the field-id lookup for the v2.1+ leaf layout.
-pub fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
+pub fn field_id_to_column_index(schema: &Schema) -> BTreeMap<FieldId, u32> {
     let (field_ids, column_indices) = data_file_columns(schema);
     field_ids
         .into_iter()
         .zip(column_indices)
         .filter_map(|(field_id, column_index)| {
-            (column_index >= 0).then_some((field_id as u32, column_index as u32))
+            (column_index >= 0).then_some((field_id, column_index as u32))
         })
         .collect()
 }
@@ -808,18 +810,18 @@ pub fn field_id_to_column_index(schema: &Schema) -> BTreeMap<u32, u32> {
 /// Build the leaf-column projection selected by a v2.1+ exact reader.
 pub fn projection_from_field_ids(
     schema: &Schema,
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> ReaderProjection {
     fn append_physical_columns(
         fields: &mut [Field],
-        field_id_to_column_index: &BTreeMap<u32, u32>,
+        field_id_to_column_index: &BTreeMap<FieldId, u32>,
         column_indices: &mut Vec<u32>,
     ) {
         for field in fields {
             if field.logical_type.is_struct()
                 && !field.is_blob()
                 && field.is_packed_struct()
-                && !field_id_to_column_index.contains_key(&(field.id as u32))
+                && !field_id_to_column_index.contains_key(&field.id)
             {
                 // v11 only packed literal `true`. A struct without its own
                 // physical column must decode its children, even if its metadata
@@ -835,7 +837,7 @@ pub fn projection_from_field_ids(
                     field_id_to_column_index,
                     column_indices,
                 );
-            } else if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
+            } else if let Some(&index) = field_id_to_column_index.get(&field.id) {
                 column_indices.push(index);
             }
         }
@@ -858,7 +860,7 @@ pub fn projection_from_field_ids(
 pub fn projection_from_column_names(
     schema: &Schema,
     column_names: &[&str],
-    field_id_to_column_index: &BTreeMap<u32, u32>,
+    field_id_to_column_index: &BTreeMap<FieldId, u32>,
 ) -> Result<ReaderProjection> {
     let mut marked = schema.clone();
     mark_packed_child_sources(&mut marked.fields);

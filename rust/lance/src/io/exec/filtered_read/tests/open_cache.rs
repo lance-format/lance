@@ -4,6 +4,7 @@
 //! Fragment reads through the scan's shared reader-open cache.
 
 use super::*;
+use lance_core::datatypes::FieldId;
 
 async fn plan_scoped_fragments(
     fixture: &TestFixture,
@@ -294,7 +295,7 @@ async fn test_filtered_read_across_evolved_layouts() {
     .unwrap();
     dataset.delete("i % 50 = 0").await.unwrap();
 
-    let layouts: HashSet<&[i32]> = dataset
+    let layouts: HashSet<&[FieldId]> = dataset
         .fragments()
         .iter()
         .flat_map(|f| f.files.iter().map(|file| file.fields.as_ref()))

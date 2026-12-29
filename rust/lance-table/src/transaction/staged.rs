@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use lance_core::{Error, Result};
+use lance_core::{Error, FieldId, Result};
 
 use super::action::{
     Action, AddDataFile, AddFragment, AddFragmentParts, AssertCellsUnchanged, AssertUniqueKeys,
@@ -282,7 +282,7 @@ impl<'a> StagedStep<'a> {
     pub fn tombstone_field_data(
         &mut self,
         fragment_id: u64,
-        field_ids: impl IntoIterator<Item = i32>,
+        field_ids: impl IntoIterator<Item = FieldId>,
     ) -> &mut Self {
         let fields: Vec<FieldRef> = field_ids
             .into_iter()
@@ -348,7 +348,7 @@ impl<'a> StagedStep<'a> {
     /// on commit so concurrent `RewriteColumns` on that column cannot silently slip past.
     pub fn assert_cells_unchanged(
         &mut self,
-        field_ids: impl IntoIterator<Item = i32>,
+        field_ids: impl IntoIterator<Item = FieldId>,
         selections: Vec<RowSelection>,
     ) -> Result<&mut Self> {
         if selections.is_empty() {
@@ -503,7 +503,7 @@ fn data_file_action(
         .collect();
     let base = file.base_id.map(|base_id| working.base_ref_for_id(base_id));
     let file = DataFile {
-        fields: Arc::<[i32]>::from([]),
+        fields: Arc::<[FieldId]>::from([]),
         base_id: None,
         ..file
     };
@@ -530,14 +530,14 @@ mod tests {
             false,
         )]);
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
-        schema.fields[0].id = 0;
+        schema.fields[0].id = FieldId::from(0);
 
         let mut fragments = Vec::new();
         let mut next_row_id = 0u64;
         for frag_id in 0..num_base_frags {
             let mut frag = Fragment::new(frag_id).with_file(
                 format!("data/base_{frag_id}.lance"),
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -580,7 +580,7 @@ mod tests {
                 .with_metadata(metadata),
         ]);
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
-        schema.fields[0].id = 0;
+        schema.fields[0].id = FieldId::from(0);
         let mut manifest = Manifest::new(
             schema,
             Arc::new(Vec::new()),
@@ -592,7 +592,8 @@ mod tests {
     }
 
     fn new_fragment(path: &str, rows: usize, version: ConcreteFileVersion) -> Fragment {
-        let mut frag = Fragment::new(0).with_file(path, vec![0], vec![0], version, None);
+        let mut frag =
+            Fragment::new(0).with_file(path, vec![FieldId::from(0)], vec![0], version, None);
         frag.physical_rows = Some(rows);
         frag
     }
@@ -965,15 +966,15 @@ mod tests {
             arrow_schema::Field::new("v", arrow_schema::DataType::Int32, true),
         ]);
         let mut schema = Schema::try_from(&arrow_schema).unwrap();
-        schema.fields[0].id = 0;
-        schema.fields[1].id = 1;
+        schema.fields[0].id = FieldId::from(0);
+        schema.fields[1].id = FieldId::from(1);
 
         let mut base_frag = Fragment::new(0);
         base_frag.physical_rows = Some(2);
         base_frag.files = vec![
             DataFile::new(
                 "data/c_id.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -981,7 +982,7 @@ mod tests {
             ),
             DataFile::new(
                 "data/c_v.lance",
-                vec![1],
+                vec![FieldId::from(1)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1016,7 +1017,7 @@ mod tests {
         local_frag.files = vec![
             DataFile::new(
                 "data/l_id.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1024,7 +1025,7 @@ mod tests {
             ),
             DataFile::new(
                 "data/l_v.lance",
-                vec![1],
+                vec![FieldId::from(1)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1036,12 +1037,12 @@ mod tests {
         let mut step = changes.step("rewrite_both");
         assert_eq!(step.fragment_ref(0), Ref::Committed(0));
         assert_eq!(step.fragment_ref(1), Ref::Local(0));
-        step.tombstone_field_data(0, vec![1]);
+        step.tombstone_field_data(0, vec![FieldId::from(1)]);
         step.add_data_file(
             0,
             DataFile::new(
                 "data/c_v_rewritten.lance",
-                vec![1],
+                vec![FieldId::from(1)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1049,12 +1050,12 @@ mod tests {
             ),
         )
         .unwrap();
-        step.tombstone_field_data(1, vec![1]);
+        step.tombstone_field_data(1, vec![FieldId::from(1)]);
         step.add_data_file(
             1,
             DataFile::new(
                 "data/l_v_rewritten.lance",
-                vec![1],
+                vec![FieldId::from(1)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1071,7 +1072,7 @@ mod tests {
         ))
         .unwrap();
         step.assert_cells_unchanged(
-            [0],
+            [FieldId::from(0)],
             vec![RowSelection {
                 fragment_id: 0,
                 rows: SelectedRows::Full,
@@ -1160,7 +1161,7 @@ mod tests {
         let mut bad_step = changes.step("bad_pin");
         bad_step
             .assert_cells_unchanged(
-                [1],
+                [FieldId::from(1)],
                 vec![RowSelection {
                     fragment_id: 0,
                     rows: SelectedRows::Full,
@@ -1175,7 +1176,7 @@ mod tests {
         let mut good_step = changes.step("pin_list");
         good_step
             .assert_cells_unchanged(
-                [0, 1, 3],
+                [0, 1, 3].map(FieldId::from),
                 vec![RowSelection {
                     fragment_id: 0,
                     rows: SelectedRows::Full,
@@ -1226,7 +1227,7 @@ mod tests {
         let mut frag = Fragment::new(0)
             .with_file(
                 "data/id_col.lance",
-                vec![0],
+                vec![FieldId::from(0)],
                 vec![0],
                 ConcreteFileVersion::V2_1,
                 None,
@@ -1271,7 +1272,7 @@ mod tests {
         let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: uuid::Uuid::new_v4(),
             name: "id_idx".into(),
-            fields: vec![FieldRef::Committed(0)],
+            fields: vec![FieldRef::Committed(FieldId::from(0))],
             covering_fields: Vec::new(),
             index_details: None,
             index_version: 1,

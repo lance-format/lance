@@ -14,7 +14,7 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
+use lance_core::datatypes::{FieldId, LANCE_UNENFORCED_PRIMARY_KEY};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
@@ -1685,7 +1685,7 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
     IndexMetadata {
         uuid: Uuid::new_v4(),
         name: name.to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: Vec::new(),
         dataset_version: 1,
         fragment_bitmap,
@@ -2018,8 +2018,13 @@ async fn clustering_allocation_rejects_detached_commits(
         let activate = action_set(
             &read,
             vec![Action::AddClustering(
-                AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1)
-                    .unwrap(),
+                AddClustering::try_new(
+                    0,
+                    vec![FieldRef::Committed(FieldId::from(0))],
+                    "provider".into(),
+                    1,
+                )
+                .unwrap(),
             )],
         );
         read = Arc::new(
@@ -2037,7 +2042,13 @@ async fn clustering_allocation_rejects_detached_commits(
     let pending = action_set(
         &read,
         vec![Action::AddClustering(
-            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+            AddClustering::try_new(
+                0,
+                vec![FieldRef::Committed(FieldId::from(1))],
+                "provider".into(),
+                1,
+            )
+            .unwrap(),
         )],
     );
     let files_before = read
@@ -2079,7 +2090,7 @@ async fn clustering_allocation_rejects_detached_commits(
         .unwrap();
     let definition = committed.manifest.clustering.last().unwrap();
     assert_eq!(definition.id, read.manifest.max_clustering_id + 1);
-    assert_eq!(definition.columns, vec![1]);
+    assert_eq!(definition.columns, vec![FieldId::from(1)]);
 }
 
 #[rstest::rstest]
@@ -2100,7 +2111,9 @@ async fn clustering_rejects_legacy_id_reuse_with_equal_endpoint_schemas(
     } else {
         action_set(
             &read,
-            vec![Action::DropField(DropField::new(FieldRef::Committed(1)))],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                FieldId::from(1),
+            )))],
         )
     };
     let dropped = CommitBuilder::new(read.clone())
@@ -2135,7 +2148,13 @@ async fn clustering_rejects_legacy_id_reuse_with_equal_endpoint_schemas(
     let pending = action_set(
         &read,
         vec![Action::AddClustering(
-            AddClustering::try_new(0, vec![FieldRef::Committed(1)], "provider".into(), 1).unwrap(),
+            AddClustering::try_new(
+                0,
+                vec![FieldRef::Committed(FieldId::from(1))],
+                "provider".into(),
+                1,
+            )
+            .unwrap(),
         )],
     );
     let error = CommitBuilder::new(Arc::new(readded))
@@ -2165,13 +2184,22 @@ async fn clustering_replays_legacy_keys_after_a_schema_free_commit() {
     let pending = action_set(
         &read,
         vec![Action::AddClustering(
-            AddClustering::try_new(0, vec![FieldRef::Committed(0)], "provider".into(), 1).unwrap(),
+            AddClustering::try_new(
+                0,
+                vec![FieldRef::Committed(FieldId::from(0))],
+                "provider".into(),
+                1,
+            )
+            .unwrap(),
         )],
     );
     let committed = commit_after(read, concurrent, pending).await.unwrap();
     assert_eq!(committed.version_id(), 3);
     assert!(committed.manifest.uses_non_reusable_field_ids());
-    assert_eq!(committed.manifest.clustering[0].columns, vec![0]);
+    assert_eq!(
+        committed.manifest.clustering[0].columns,
+        vec![FieldId::from(0)]
+    );
 }
 
 /// Commit `theirs` on top of `read`, then `ours`, which read `read` too.
@@ -2218,7 +2246,7 @@ async fn nested_table(nullable: bool, children: &[&str]) -> Table {
         .unwrap()
 }
 
-fn declare_primary_key(field: i32) -> Action {
+fn declare_primary_key(field: FieldId) -> Action {
     Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
         FieldRef::Committed(field),
         UpdateMap {
@@ -2249,11 +2277,15 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
             let read = nested_table(true, &["k1", "k2"]).await;
             let theirs = action_set(
                 &read,
-                vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
+                vec![Action::DropField(DropField::new(FieldRef::Committed(
+                    FieldId::from(2),
+                )))],
             );
             let ours = action_set(
                 &read,
-                vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+                vec![Action::DropField(DropField::new(FieldRef::Committed(
+                    FieldId::from(3),
+                )))],
             );
             (read, theirs, ours, "but its type takes at least one child")
         }
@@ -2263,10 +2295,10 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
             let theirs = action_set(
                 &read,
                 vec![Action::AlterField(
-                    AlterField::new(FieldRef::Committed(1)).with_nullable(true),
+                    AlterField::new(FieldRef::Committed(FieldId::from(1))).with_nullable(true),
                 )],
             );
-            let ours = action_set(&read, vec![declare_primary_key(2)]);
+            let ours = action_set(&read, vec![declare_primary_key(FieldId::from(2))]);
             (read, theirs, ours, "must not be nullable")
         }
     };
@@ -2300,8 +2332,8 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
             )))],
         )
     };
-    let ours = drop_child(&read, 3);
-    let theirs = drop_child(&read, 2);
+    let ours = drop_child(&read, FieldId::from(3));
+    let theirs = drop_child(&read, FieldId::from(2));
     let mut latest = Arc::new(
         CommitBuilder::new(read)
             .with_experimental_composite_operations(true)
@@ -2642,7 +2674,7 @@ async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_comm
         &read,
         vec![Action::TombstoneFieldData(TombstoneFieldData::new(
             Ref::Committed(0),
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
         ))],
     );
 
@@ -2666,7 +2698,9 @@ async fn standalone_action_set_without_a_read_version_is_rejected(
     let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
     let mut transaction = action_set(
         &table,
-        vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+        vec![Action::DropField(DropField::new(FieldRef::Committed(
+            FieldId::from(3),
+        )))],
     );
     transaction.read_version = 0;
 
@@ -2772,7 +2806,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
         AddDataFile::try_new_unchecked(
             Ref::Local(0),
             data_file,
-            vec![FieldRef::Committed(0)],
+            vec![FieldRef::Committed(FieldId::from(0))],
             None,
             true,
         )
@@ -2782,7 +2816,7 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
             uuid: Uuid::new_v4(),
             name: "a_idx".into(),
-            fields: vec![FieldRef::Committed(0)],
+            fields: vec![FieldRef::Committed(FieldId::from(0))],
             covering_fields: Vec::new(),
             index_details: None,
             index_version: 1,

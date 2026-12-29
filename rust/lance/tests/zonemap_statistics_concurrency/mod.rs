@@ -19,6 +19,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::transaction::Operation;
 use lance::index::DatasetIndexExt;
 use lance::session::Session;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_index::IndexType;
@@ -612,7 +613,7 @@ async fn test_zonemap_statistics_early_exit_skips_index_reads() {
         let mut overlay = base
             .get_fragment(0)
             .unwrap()
-            .write_overlay(&base.schema().project_by_ids(&[0], true))
+            .write_overlay(&base.schema().project_by_ids(&[FieldId::from(0)], true))
             .await
             .unwrap();
         let values = record_batch!(("_rowaddr", UInt64, [0]), ("x", Int64, [999])).unwrap();

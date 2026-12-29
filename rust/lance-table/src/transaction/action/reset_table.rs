@@ -141,7 +141,11 @@ mod tests {
         // and its ids continue past the ones the old table used.
         assert_eq!(next.schema.fields.len(), 1);
         let field = next.schema.field("fresh").unwrap();
-        assert_ne!(field.id, 0, "a fresh field must not reuse a dropped id");
+        assert_ne!(
+            field.id.get(),
+            0,
+            "a fresh field must not reuse a dropped id"
+        );
         assert_eq!(next.fragments.len(), 1);
         assert_ne!(next.fragments[0].id, 0);
         assert_eq!(next.fragments[0].files[0].fields.as_ref(), &[field.id]);
@@ -244,6 +248,6 @@ mod tests {
         let next = apply(&manifest, actions).unwrap();
 
         assert_eq!(next.max_fragment_id(), Some(fragment_mark));
-        assert_eq!(next.max_field_id(), field_mark);
+        assert_eq!(next.max_field_id().get(), field_mark);
     }
 }

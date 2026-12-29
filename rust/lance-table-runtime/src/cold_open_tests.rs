@@ -12,7 +12,7 @@ use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, CacheLoader, CacheMetricsKind, InternalCacheKey,
     LanceCache, MokaCacheBackend, QuickCacheBackend,
 };
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
@@ -341,7 +341,7 @@ async fn write_table_with_index(
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vec_idx".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -1020,7 +1020,7 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
     let new_idx = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_new_gen".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -1690,7 +1690,7 @@ async fn test_r1_latest_version_open_without_with_version_coalesces_prefix_and_h
     let alt_index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vec_idx_latest_replacement_longer_name".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -1924,7 +1924,7 @@ async fn test_r1_checkout_latest_and_main_tag_propagate_refreshed_etag_on_replac
     let index_a = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_gen_a".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 2,
         fragment_bitmap: None,
@@ -1941,7 +1941,7 @@ async fn test_r1_checkout_latest_and_main_tag_propagate_refreshed_etag_on_replac
     let index_b = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "idx_gen_b_replacement_name".into(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 2,
         fragment_bitmap: None,

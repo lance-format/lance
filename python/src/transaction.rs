@@ -15,6 +15,7 @@ use lance::dataset::transaction::{
     UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
 use lance::datatypes::{Field, Schema};
+use lance_core::datatypes::FieldId;
 use lance_table::format::key_existence::{
     BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS, BLOOM_FILTER_DEFAULT_PROBABILITY, FilterType,
     KeyExistenceFilter,
@@ -98,7 +99,7 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
     fn extract(ob: Borrowed<'_, '_, PyAny>) -> PyResult<Self> {
         let uuid = ob.getattr("uuid")?.to_string();
         let name = ob.getattr("name")?.extract()?;
-        let fields = ob.getattr("fields")?.extract()?;
+        let fields: Vec<i32> = ob.getattr("fields")?.extract()?;
         let dataset_version = ob.getattr("dataset_version")?.extract()?;
         let index_version = ob.getattr("index_version")?.extract()?;
         let fragment_ids = ob.getattr("fragment_ids")?;
@@ -153,8 +154,8 @@ impl FromPyObject<'_, '_> for PyLance<IndexMetadata> {
         Ok(Self(IndexMetadata {
             uuid: Uuid::parse_str(&uuid).map_err(|e| PyValueError::new_err(e.to_string()))?,
             name,
-            fields,
-            covering_fields,
+            fields: fields.into_iter().map(FieldId::from).collect(),
+            covering_fields: covering_fields.into_iter().map(FieldId::from).collect(),
             dataset_version,
             fragment_bitmap,
             index_details,
@@ -182,8 +183,13 @@ impl<'py> IntoPyObject<'py> for PyLance<&IndexMetadata> {
 
         let uuid = self.0.uuid.to_string();
         let name = &self.0.name;
-        let fields = &self.0.fields;
-        let covering_fields = &self.0.covering_fields;
+        let fields = self.0.fields.iter().map(|id| id.get()).collect::<Vec<_>>();
+        let covering_fields = self
+            .0
+            .covering_fields
+            .iter()
+            .map(|id| id.get())
+            .collect::<Vec<_>>();
         let dataset_version = self.0.dataset_version;
         let index_version = self.0.index_version;
         let fragment_ids = PyBitmap::new(self.0.fragment_bitmap.clone().unwrap_or_default());
@@ -500,7 +506,11 @@ impl PyInsertedRowsFilter {
             .getattr("_from_state")?
             .unbind();
         let args = (
-            self.inner.field_ids.clone(),
+            self.inner
+                .field_ids
+                .iter()
+                .map(|id| id.get())
+                .collect::<Vec<_>>(),
             self.kind(),
             self.payload(),
             num_bits,
@@ -538,7 +548,7 @@ impl PyInsertedRowsFilter {
     /// Field ids of the join key, in key order.
     #[getter]
     fn field_ids(&self) -> Vec<i32> {
-        self.inner.field_ids.clone()
+        self.inner.field_ids.iter().map(|id| id.get()).collect()
     }
 
     /// ``exact`` or ``bloom``.
@@ -682,7 +692,10 @@ fn build_inserted_rows_filter(
             )));
         }
     };
-    let filter = KeyExistenceFilter { field_ids, filter };
+    let filter = KeyExistenceFilter {
+        field_ids: field_ids.into_iter().map(FieldId::from).collect(),
+        filter,
+    };
     filter.validate().infer_error()?;
     Ok(filter)
 }
@@ -803,10 +816,19 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
 
                 let new_fragments = extract_vec(&ob.getattr("new_fragments")?)?;
 
-                let fields_modified = ob.getattr("fields_modified")?.extract()?;
+                let fields_modified = ob
+                    .getattr("fields_modified")?
+                    .extract::<Vec<u32>>()?
+                    .into_iter()
+                    .map(|id| FieldId::from(id as i32))
+                    .collect::<Vec<_>>();
 
-                let fields_for_preserving_frag_bitmap =
-                    ob.getattr("fields_for_preserving_frag_bitmap")?.extract()?;
+                let fields_for_preserving_frag_bitmap = ob
+                    .getattr("fields_for_preserving_frag_bitmap")?
+                    .extract::<Vec<u32>>()?
+                    .into_iter()
+                    .map(|id| FieldId::from(id as i32))
+                    .collect::<Vec<_>>();
                 let mode: String = ob.getattr("update_mode")?.extract()?;
                 let update_mode = match mode.as_str() {
                     "" => None,
@@ -994,7 +1016,7 @@ impl FromPyObject<'_, '_> for PyLance<Operation> {
                         let item = item?;
                         // Extract as a tuple and then get individual elements
                         let tuple = item.cast::<pyo3::types::PyTuple>()?;
-                        let field_id = tuple.get_item(0)?.extract::<i32>()?;
+                        let field_id = FieldId::from(tuple.get_item(0)?.extract::<i32>()?);
                         let update_map = tuple.get_item(1)?;
                         if let Some(map) = extract_update_map(&update_map)? {
                             field_metadata_updates.insert(field_id, map);
@@ -1091,9 +1113,16 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                 let removed_fragment_ids = removed_fragment_ids.into_pyobject(py)?;
                 let updated_fragments = export_vec(py, updated_fragments.as_slice())?;
                 let new_fragments = export_vec(py, new_fragments.as_slice())?;
-                let fields_modified = fields_modified.into_pyobject(py)?;
-                let fields_for_preserving_frag_bitmap =
-                    fields_for_preserving_frag_bitmap.into_pyobject(py)?;
+                let fields_modified = fields_modified
+                    .iter()
+                    .map(|id| id.get() as u32)
+                    .collect::<Vec<_>>()
+                    .into_pyobject(py)?;
+                let fields_for_preserving_frag_bitmap = fields_for_preserving_frag_bitmap
+                    .iter()
+                    .map(|id| id.get() as u32)
+                    .collect::<Vec<_>>()
+                    .into_pyobject(py)?;
                 let update_mode = match update_mode {
                     Some(mode) => match mode {
                         lance::dataset::transaction::UpdateMode::RewriteRows => "rewrite_rows",
@@ -1270,7 +1299,7 @@ impl<'py> IntoPyObject<'py> for PyLance<&Operation> {
                         let dict = pyo3::types::PyDict::new(py);
                         for (field_id, update_map) in field_metadata_updates {
                             let map_obj = export_update_map(py, &Some(update_map.clone()))?;
-                            dict.set_item(field_id, map_obj)?;
+                            dict.set_item(field_id.get(), map_obj)?;
                         }
                         dict.into()
                     };

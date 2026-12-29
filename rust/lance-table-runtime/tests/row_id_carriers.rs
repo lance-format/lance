@@ -4,7 +4,9 @@
 use std::{num::NonZero, sync::Arc};
 
 use arrow_array::record_batch;
-use lance_core::{Error, Result, cache::LanceCache, datatypes::Schema, utils::address::RowAddress};
+use lance_core::{
+    Error, FieldId, Result, cache::LanceCache, datatypes::Schema, utils::address::RowAddress,
+};
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::storage::Storage;
 use lance_table::{
@@ -48,7 +50,7 @@ async fn table_with_spilled_ids(tmp: &tempfile::TempDir) -> Result<Table> {
     fragment.row_id_meta = Some(RowIdMeta::Column);
     fragment.files.push(DataFile::new(
         "shared.lance",
-        vec![0, ROW_ID_FIELD_ID],
+        vec![FieldId::from(0), ROW_ID_FIELD_ID],
         vec![0, 1],
         version,
         NonZero::new(size),

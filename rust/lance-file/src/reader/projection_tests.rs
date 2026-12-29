@@ -20,7 +20,10 @@ use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use futures::{StreamExt, prelude::stream::TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
-use lance_core::{ArrowResult, datatypes::Schema};
+use lance_core::{
+    ArrowResult,
+    datatypes::{FieldId, Schema},
+};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
 use lance_encoding::decoder::{DecoderConfig, DecoderPlugins, FilterExpression};
 use lance_io::{ReadBatchParams, utils::CachedFileSize};
@@ -676,7 +679,7 @@ async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
     assert_eq!(projection.column_indices, [TARGET_INDEX as u32]);
     let field = &mut Arc::make_mut(&mut projection.schema).fields[0];
     field.name = "output".into();
-    field.id = 0;
+    field.id = FieldId::from(0);
 
     let io = Arc::new(crate::LanceEncodingsIo::new(scheduler));
     let reader = ProjectedFileReader::try_open_with_metadata_index(
@@ -1383,7 +1386,7 @@ async fn test_raw_reader_reads_blob_v2_descriptor_children(
     for name in ["blob_a", "blob_b"] {
         let blob = schema.field(name).unwrap();
         assert!(blob.is_blob_v2());
-        assert!(blob.parent_id == -1);
+        assert!(blob.parent_id == FieldId::UNASSIGNED);
         assert_eq!(
             blob.children.len(),
             lance_core::datatypes::BLOB_V2_DESC_LANCE_FIELD
@@ -2525,9 +2528,9 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
     let mut schema = metadata.file_schema.project(&["p.b"]).unwrap();
     // Keep the physical column of `p` but give the projected parent an id the
     // file does not have.
-    let unknown_id = schema.max_field_id().unwrap() + 100;
-    let column = mapping[&(schema.fields[0].id as u32)];
-    mapping.insert(unknown_id as u32, column);
+    let unknown_id = FieldId::from(schema.max_field_id().unwrap().get() + 100);
+    let column = mapping[&schema.fields[0].id];
+    mapping.insert(unknown_id, column);
     schema.fields[0].id = unknown_id;
     let projection =
         versions::reader_projection_from_field_ids(version, &schema, &mapping).unwrap();
@@ -2658,7 +2661,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
     .unwrap();
     let projection = if case == "new_ids_reversed" {
         let mut schema = reader.schema().as_ref().clone();
-        schema.try_reassign_field_ids(Some(100)).unwrap();
+        schema
+            .try_reassign_field_ids(Some(FieldId::from(100)))
+            .unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.b", "s.a"]).unwrap()
     } else if case == "reassigned_only_b" || case == "reassigned_reversed" {
         let columns: &[&str] = if case == "reassigned_only_b" {
@@ -2696,9 +2701,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let variant = match variant.strip_prefix("_new_parent_id") {
             Some(variant) => {
                 let parent = &mut schema.fields[0];
-                parent.id = 100;
+                parent.id = FieldId::from(100);
                 for child in &mut parent.children {
-                    child.parent_id = 100;
+                    child.parent_id = parent.id;
                 }
                 variant
             }
@@ -2713,7 +2718,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
         versions::reader_projection_from_column_names(version, &schema, columns).unwrap()
     } else if case == "shifted_ids_only_a" {
         let mut schema = reader.schema().as_ref().clone();
-        schema.try_reassign_field_ids(Some(0)).unwrap();
+        schema
+            .try_reassign_field_ids(Some(FieldId::from(0)))
+            .unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.a"]).unwrap()
     } else {
         let mut projection =
@@ -2721,9 +2728,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
                 .unwrap();
         let parent = &mut Arc::make_mut(&mut projection.schema).fields[0];
         if case == "swapped_new_parent_id" {
-            parent.id = 100;
+            parent.id = FieldId::from(100);
             for child in &mut parent.children {
-                child.parent_id = 100;
+                child.parent_id = parent.id;
             }
         }
         let fields = &mut parent.children;

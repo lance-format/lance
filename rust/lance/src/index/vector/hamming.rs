@@ -38,6 +38,7 @@ use rand::seq::index::sample;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
+use crate::index::numeric_field_ids;
 use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::index::{
     DatasetIndexExt, loading::DatasetIndexInternalExt, prewarm::filter_index_segments_by_ids,
@@ -181,11 +182,11 @@ async fn open_hash_index_segments(
              (carried {:?}) while segment {} covers {:?} (carried {:?})",
             index_name,
             metadatas[0].uuid,
-            fields,
-            metadatas[0].covering_fields,
+            numeric_field_ids(&fields),
+            numeric_field_ids(&metadatas[0].covering_fields),
             mismatched.uuid,
-            mismatched.fields,
-            mismatched.covering_fields
+            numeric_field_ids(&mismatched.fields),
+            numeric_field_ids(&mismatched.covering_fields)
         )));
     }
 

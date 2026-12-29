@@ -14,17 +14,18 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_index::scalar::registry::ScalarIndexPlugin;
 use lance_table::format::IndexMetadata;
 
+use super::numeric_field_ids;
 use super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY;
 use crate::{Error, Result};
 
 /// Query inputs in their declared order, excluding carried and additional fields.
 /// Unknown plugins and legacy details keep their complete keyed declaration;
 /// neither is evidence that a multi-field declaration has just one input.
-pub fn input_field_ids(index: &IndexMetadata) -> Result<Cow<'_, [i32]>> {
+pub fn input_field_ids(index: &IndexMetadata) -> Result<Cow<'_, [FieldId]>> {
     input_field_ids_for(
         &index.fields,
         &index.covering_fields,
@@ -34,7 +35,7 @@ pub fn input_field_ids(index: &IndexMetadata) -> Result<Cow<'_, [i32]>> {
 
 /// The fields an index is listed under: its query inputs or, when its
 /// declaration does not resolve, the keyed fields it was committed with.
-pub fn described_field_ids(index: &IndexMetadata) -> Cow<'_, [i32]> {
+pub fn described_field_ids(index: &IndexMetadata) -> Cow<'_, [FieldId]> {
     input_field_ids(index).unwrap_or_else(|error| {
         log::warn!(
             "Index '{}' ({}) cannot be used, so it is described by its declared fields: {error}",
@@ -47,10 +48,10 @@ pub fn described_field_ids(index: &IndexMetadata) -> Cow<'_, [i32]> {
 
 /// Resolve a staged segment's declaration using the same rules as its metadata.
 pub fn input_field_ids_for<'a>(
-    fields: &'a [i32],
-    covering_fields: &[i32],
+    fields: &'a [FieldId],
+    covering_fields: &[FieldId],
     details: Option<&prost_types::Any>,
-) -> Result<Cow<'a, [i32]>> {
+) -> Result<Cow<'a, [FieldId]>> {
     let plugin = details.and_then(|details| {
         SCALAR_INDEX_PLUGIN_REGISTRY
             .get_plugin_by_details(details)
@@ -60,11 +61,11 @@ pub fn input_field_ids_for<'a>(
 }
 
 fn resolve_input_field_ids<'a>(
-    fields: &'a [i32],
-    covering_fields: &[i32],
+    fields: &'a [FieldId],
+    covering_fields: &[FieldId],
     details: Option<&prost_types::Any>,
     plugin: Option<&dyn ScalarIndexPlugin>,
-) -> Result<Cow<'a, [i32]>> {
+) -> Result<Cow<'a, [FieldId]>> {
     let keyed = IndexMetadata::keyed_fields_of(fields, covering_fields);
     let (Some(details), Some(plugin)) = (details, plugin) else {
         return Ok(Cow::Borrowed(keyed));
@@ -76,8 +77,9 @@ fn resolve_input_field_ids<'a>(
     validate_additional_fields(fields, &additional)?;
     if let Some(id) = additional.iter().find(|id| !keyed.contains(id)) {
         return Err(Error::invalid_input(format!(
-            "plugin '{}' declares additional field {id} outside its indexed fields {keyed:?}",
+            "plugin '{}' declares additional field {id} outside its indexed fields {:?}",
             plugin.name(),
+            numeric_field_ids(keyed),
         )));
     }
     Ok(Cow::Owned(
@@ -93,9 +95,9 @@ fn resolve_input_field_ids<'a>(
 /// The plugin must already have recorded any dataset field IDs in its details.
 pub fn fields_with_dependencies(
     schema: &Schema,
-    inputs: &[i32],
+    inputs: &[FieldId],
     details: &prost_types::Any,
-) -> Result<Vec<i32>> {
+) -> Result<Vec<FieldId>> {
     let additional = match SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details) {
         Ok(plugin) => plugin.additional_field_ids(details)?,
         // Vector extensions and unknown types retain their existing declaration.
@@ -117,29 +119,34 @@ pub fn fields_with_dependencies(
     Ok(fields)
 }
 
-fn validate_additional_fields(fields: &[i32], additional: &[i32]) -> Result<()> {
+fn validate_additional_fields(fields: &[FieldId], additional: &[FieldId]) -> Result<()> {
     let mut seen = HashSet::with_capacity(fields.len());
     if let Some(id) = fields.iter().find(|id| !seen.insert(**id)) {
         return Err(Error::invalid_input(format!(
-            "index field declaration {fields:?} repeats field {id}"
+            "index field declaration {:?} repeats field {id}",
+            numeric_field_ids(fields),
         )));
     }
     let mut seen = HashSet::with_capacity(additional.len());
     for id in additional {
-        if *id < 0 || !seen.insert(*id) {
+        if !id.is_schema() || !seen.insert(*id) {
             return Err(Error::invalid_input(format!(
-                "index additional fields {additional:?} must be unique user field IDs; invalid field {id}"
+                "index additional fields {:?} must be unique user field IDs; invalid field {id}",
+                numeric_field_ids(additional),
             )));
         }
         if !fields.contains(id) {
             return Err(Error::invalid_input(format!(
-                "index additional field {id} is absent from its field declaration {fields:?}"
+                "index additional field {id} is absent from its field declaration {:?}",
+                numeric_field_ids(fields),
             )));
         }
     }
     if fields.first().is_none_or(|id| additional.contains(id)) {
         return Err(Error::invalid_input(format!(
-            "index additional fields {additional:?} consume the primary input of {fields:?}"
+            "index additional fields {:?} consume the primary input of {:?}",
+            numeric_field_ids(additional),
+            numeric_field_ids(fields),
         )));
     }
     Ok(())
@@ -158,7 +165,7 @@ mod tests {
     use super::*;
 
     #[derive(Debug)]
-    struct DependencyPlugin(Vec<i32>);
+    struct DependencyPlugin(Vec<FieldId>);
 
     #[async_trait]
     impl ScalarIndexPlugin for DependencyPlugin {
@@ -182,7 +189,7 @@ mod tests {
             0
         }
 
-        fn additional_field_ids(&self, _: &prost_types::Any) -> Result<Vec<i32>> {
+        fn additional_field_ids(&self, _: &prost_types::Any) -> Result<Vec<FieldId>> {
             Ok(self.0.clone())
         }
 
@@ -218,13 +225,13 @@ mod tests {
     #[test]
     fn test_plugin_field_dependencies_without_builtin_type_checks() {
         let details = details();
-        let plugin = DependencyPlugin(vec![4, 2]);
-        let fields = [0, 4, 2];
+        let plugin = DependencyPlugin(vec![FieldId::from(4), FieldId::from(2)]);
+        let fields = [FieldId::from(0), FieldId::from(4), FieldId::from(2)];
         assert_eq!(
             resolve_input_field_ids(&fields, &[], Some(&details), Some(&plugin))
                 .unwrap()
                 .as_ref(),
-            [0],
+            [FieldId::from(0)],
         );
         // Without the external plugin, preserve the entire declaration.
         assert_eq!(
@@ -233,7 +240,10 @@ mod tests {
                 .as_ref(),
             fields,
         );
-        assert_eq!(fields, [0, 4, 2]);
+        assert_eq!(
+            fields,
+            [FieldId::from(0), FieldId::from(4), FieldId::from(2)]
+        );
     }
 
     #[test]
@@ -266,7 +276,7 @@ mod tests {
 
     #[test]
     fn test_legacy_fields_are_preserved_without_details() {
-        let fields = [0, 2];
+        let fields = [FieldId::from(0), FieldId::from(2)];
         assert_eq!(
             input_field_ids_for(&fields, &[], None).unwrap().as_ref(),
             fields
@@ -292,7 +302,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            fields_with_dependencies(&schema, &[input], &details(dependency)).unwrap(),
+            fields_with_dependencies(&schema, &[input], &details(dependency.get())).unwrap(),
             [input, dependency],
         );
         let error = fields_with_dependencies(&schema, &[input], &details(999)).unwrap_err();
@@ -301,30 +311,39 @@ mod tests {
     }
 
     #[rstest]
-    #[case::suffix_covering(&[0, 2, 9], &[9])]
-    #[case::independent_covering(&[0, 2], &[9])]
+    #[case::suffix_covering(&[FieldId::from(0), FieldId::from(2), FieldId::from(9)], &[FieldId::from(9)])]
+    #[case::independent_covering(&[FieldId::from(0), FieldId::from(2)], &[FieldId::from(9)])]
     fn test_resolver_preserves_covering_semantics(
-        #[case] fields: &[i32],
-        #[case] covering: &[i32],
+        #[case] fields: &[FieldId],
+        #[case] covering: &[FieldId],
     ) {
-        let plugin = DependencyPlugin(vec![2]);
+        let plugin = DependencyPlugin(vec![FieldId::from(2)]);
         assert_eq!(
             resolve_input_field_ids(fields, covering, Some(&details()), Some(&plugin))
                 .unwrap()
                 .as_ref(),
-            [0],
+            [FieldId::from(0)],
         );
     }
 
     #[rstest]
-    #[case::missing_dependency(vec![0], vec![2])]
-    #[case::duplicate_dependency(vec![0, 2], vec![2, 2])]
-    #[case::duplicate_persisted_field(vec![0, 2, 2], vec![2])]
-    #[case::primary_input(vec![0, 2], vec![0])]
-    #[case::negative_dependency(vec![0, -1], vec![-1])]
+    #[case::missing_dependency(vec![FieldId::from(0)], vec![FieldId::from(2)])]
+    #[case::duplicate_dependency(
+        vec![FieldId::from(0), FieldId::from(2)],
+        vec![FieldId::from(2), FieldId::from(2)]
+    )]
+    #[case::duplicate_persisted_field(
+        vec![FieldId::from(0), FieldId::from(2), FieldId::from(2)],
+        vec![FieldId::from(2)]
+    )]
+    #[case::primary_input(vec![FieldId::from(0), FieldId::from(2)], vec![FieldId::from(0)])]
+    #[case::negative_dependency(
+        vec![FieldId::from(0), FieldId::from(-1)],
+        vec![FieldId::from(-1)]
+    )]
     fn test_resolver_rejects_malformed_declarations(
-        #[case] fields: Vec<i32>,
-        #[case] additional: Vec<i32>,
+        #[case] fields: Vec<FieldId>,
+        #[case] additional: Vec<FieldId>,
     ) {
         let plugin = DependencyPlugin(additional);
         let error =

@@ -45,6 +45,14 @@ To recover, upgrade the writers, then rebuild the index with its original option
   `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
   the legacy index probe available.
 
+* Rust callers now use `lance_core::FieldId` for schema field IDs, including
+  `Field.id`, `DataFile.fields`, and `IndexMetadata.fields`. For example, change
+  `schema.project_by_ids(&[7], true)` to
+  `schema.project_by_ids(&[FieldId::from(7)], true)` after importing
+  `lance_core::FieldId`. Use `id.get()` when passing an ID to an API that still
+  expects an `i32`. Physical column indices, on-disk IDs, and the Python and
+  Java APIs keep their integer representations.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word

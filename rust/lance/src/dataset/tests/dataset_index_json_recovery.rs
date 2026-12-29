@@ -550,7 +550,7 @@ async fn test_index_scan_statistics_legacy_json_overlay_scope(
             dataset,
             &format!("json-{fragment_id}"),
             *fragment_id,
-            &keyed_fields,
+            &keyed_fields.iter().map(|id| id.get()).collect::<Vec<_>>(),
             OverlayCoverage::Shared(Arc::new([0].into_iter().collect())),
             vec![overlay_json.clone()],
         )
@@ -3721,7 +3721,7 @@ mod zone_coverage_verification {
             ds,
             "val_overlay",
             2,
-            &[val_field_id],
+            &[val_field_id.get()],
             OverlayCoverage::dense([0].into_iter().collect()),
             vec![Arc::new(Int64Array::from(vec![200])) as ArrayRef],
         )

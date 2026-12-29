@@ -118,7 +118,7 @@ fn supplies_whole(target: &DataType, source: &DataType) -> bool {
 }
 
 fn collect_field_ids(field: &Field, ids: &mut HashSet<i32>) {
-    ids.insert(field.id);
+    ids.insert(field.id.get());
     for child in &field.children {
         collect_field_ids(child, ids);
     }
@@ -205,7 +205,7 @@ async fn price_fragment(
     let total: u128 = stored.iter().map(|(_, bytes)| *bytes as u128).sum();
     let patch: u128 = stored
         .iter()
-        .filter(|(field_id, _)| patched_ids.contains(&(*field_id as i32)))
+        .filter(|(field_id, _)| patched_ids.contains(&field_id.get()))
         .map(|(_, bytes)| *bytes as u128)
         .sum();
     Ok(Some((

@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::{Error, Result};
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{Fragment, RowIdMeta};
@@ -57,7 +57,7 @@ pub(crate) struct RowIdFragmentMove {
     /// Committed IDs of the fragments produced by this move.
     pub(crate) new_frags: Vec<u32>,
     /// Field IDs modified by this move (empty for `Rewrite`).
-    pub(crate) modified_fields: Vec<i32>,
+    pub(crate) modified_fields: Vec<FieldId>,
     /// Whether `old_frags` were retired by this move (`true` for `Rewrite`,
     /// `false` for `Update` where updated fragments can stay live).
     pub(crate) retires_old_frags: bool,
@@ -160,10 +160,11 @@ pub(super) fn extract_row_id_fragment_moves(
                 return Ok(Vec::new());
             }
 
-            let modified_fields: Vec<i32> = fields_for_preserving_frag_bitmap
+            let modified_fields: Vec<FieldId> = fields_for_preserving_frag_bitmap
                 .iter()
                 .chain(fields_modified.iter())
-                .filter_map(|id| i32::try_from(*id).ok())
+                .copied()
+                .filter(|id| id.get() >= 0)
                 .collect();
 
             Ok(vec![RowIdFragmentMove {
@@ -181,7 +182,7 @@ pub(super) fn extract_row_id_fragment_moves(
 /// `schema`.
 pub(super) fn move_affects_indexed_fields(
     mv: &RowIdFragmentMove,
-    indexed_fields: &[i32],
+    indexed_fields: &[FieldId],
     schema: &LanceSchema,
 ) -> bool {
     mv.modified_fields
@@ -200,7 +201,7 @@ pub(super) fn move_affects_indexed_fields(
 pub(super) async fn collect_row_id_moves_by_version<T: TableVersion>(
     history: &mut History<'_, T>,
     min_build_version: u64,
-    indexed_fields: &[i32],
+    indexed_fields: &[FieldId],
 ) -> Result<BTreeMap<u64, Vec<RowIdFragmentMove>>> {
     let current_version = history.table.manifest().version;
     let versions: Vec<u64> = history

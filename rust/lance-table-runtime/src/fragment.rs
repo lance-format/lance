@@ -23,7 +23,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use futures::join;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_core::utils::deletion::{DeletionVector, deletions_before_live_row};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -110,7 +110,7 @@ impl FileFragment {
     }
 
     /// Gets the data file for a given field
-    pub fn data_file_for_field(&self, field_id: u32) -> Option<&DataFile> {
+    pub fn data_file_for_field(&self, field_id: FieldId) -> Option<&DataFile> {
         self.metadata.data_file_for_field(field_id)
     }
 
@@ -251,13 +251,13 @@ impl FileFragment {
     pub async fn validate(&self) -> Result<()> {
         let mut seen_fields = HashSet::new();
         for data_file in &self.metadata.files {
-            let last = -1;
+            let last = FieldId::UNASSIGNED;
             for field_id in data_file.fields.iter() {
                 // Negative ids are not schema fields: the tombstone marks a
                 // field superseded by a later data file, and the others are
                 // hidden system columns such as spilled row lineage. None has
                 // an ordering, and a tombstone can repeat.
-                if *field_id < 0 {
+                if field_id.get() < 0 {
                     continue;
                 }
                 if *field_id <= last {
@@ -328,7 +328,7 @@ impl FileFragment {
         let user_data_files = self.metadata.files.iter().filter(|data_file| {
             let fields = &data_file.fields;
             let holds_schema_field = fields.iter().any(|id| schema_field_ids.contains(id));
-            let holds_user_field = fields.iter().any(|id| *id >= 0);
+            let holds_user_field = fields.iter().any(|id| id.get() >= 0);
             let holds_spilled_lineage = fields.iter().any(|id| spilled_field_ids.contains(id));
             holds_schema_field || (holds_user_field && !holds_spilled_lineage)
         });

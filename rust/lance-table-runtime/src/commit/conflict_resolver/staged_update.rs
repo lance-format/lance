@@ -5,7 +5,7 @@ use super::*;
 use crate::commit::transactions::read_rebase_parent_manifest;
 use crate::io::deletion::deletion_mask_shrank;
 use arrow_schema::DataType;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{FieldId, Schema};
 use lance_select::RowAddrSelection;
 use lance_table::format::DeletionFile;
 use lance_table::format::key_existence::{FilterType, KeyExistenceFilter};
@@ -66,11 +66,11 @@ pub(super) fn needs_row_history(
 }
 
 impl TransactionRebase<'_> {
-    pub(super) fn writes_key_fields(&self, fields: &[u32], keys: &KeyExistenceFilter) -> bool {
+    pub(super) fn writes_key_fields(&self, fields: &[FieldId], keys: &KeyExistenceFilter) -> bool {
         !fields.is_empty()
             && self.row_history.as_ref().is_none_or(|history| {
                 fields.iter().any(|&field| {
-                    field_affects_index(field as i32, &keys.field_ids, history.read.schema())
+                    field_affects_index(field, &keys.field_ids, history.read.schema())
                 })
             })
     }
@@ -363,16 +363,14 @@ fn changes_key_domain(
     inserted_row_count: Option<u64>,
 ) -> Result<bool> {
     let keys = &filter.field_ids;
-    let affects_key = |field: &i32| *field >= 0 && field_affects_index(*field, keys, read);
+    let affects_key = |field: &FieldId| field.get() >= 0 && field_affects_index(*field, keys, read);
     match operation {
         Operation::Update {
             fields_modified,
             inserted_rows_filter: Some(other),
             new_fragments,
             ..
-        } => Ok(fields_modified
-            .iter()
-            .any(|&field| affects_key(&(field as i32)))
+        } => Ok(fields_modified.iter().any(|&field| affects_key(&field))
             || (inserted_row_count != Some(0)
                 && !new_fragments.is_empty()
                 && !key_filters_cover_inserts(read, filter, other))),

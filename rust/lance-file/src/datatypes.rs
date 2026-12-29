@@ -3,7 +3,7 @@
 
 use arrow_schema::DataType;
 use lance_arrow::ARROW_EXT_NAME_KEY;
-use lance_core::datatypes::{Dictionary, Encoding, Field, LogicalType, Schema};
+use lance_core::datatypes::{Dictionary, Encoding, Field, FieldId, LogicalType, Schema};
 use lance_core::{Error, Result};
 use std::collections::HashMap;
 
@@ -26,8 +26,8 @@ impl From<&pb::Field> for Field {
         }
         Self {
             name: field.name.clone(),
-            id: field.id,
-            parent_id: field.parent_id,
+            id: FieldId::from(field.id),
+            parent_id: FieldId::from(field.parent_id),
             logical_type: LogicalType::from(field.logical_type.as_str()),
             metadata: lance_metadata,
             encoding: match field.encoding {
@@ -64,8 +64,8 @@ impl From<&Field> for pb::Field {
             .map(|(key, value)| (key.clone(), value.clone().into_bytes()))
             .collect();
         Self {
-            id: field.id,
-            parent_id: field.parent_id,
+            id: field.id.get(),
+            parent_id: field.parent_id.get(),
             name: field.name.clone(),
             logical_type: field.logical_type.to_string(),
             encoding: match field.encoding {
@@ -105,7 +105,7 @@ struct FieldNode {
 fn first_field_index_by_id(
     nodes: &[FieldNode],
     root_indices: &[usize],
-    field_id: i32,
+    field_id: FieldId,
 ) -> Option<usize> {
     let mut to_visit = Vec::with_capacity(nodes.len());
     to_visit.extend(root_indices.iter().rev().copied());
@@ -181,13 +181,17 @@ impl TryFrom<&Fields> for Schema {
                         // manifests. Match the legacy tree traversal only for
                         // these ambiguous parent references so valid schemas
                         // retain the linear fast path.
-                        first_field_index_by_id(&nodes, &root_indices, proto_field.parent_id)
-                            .ok_or_else(|| {
-                                Error::internal(format!(
-                                    "Duplicate field id {} has no existing arena node",
-                                    proto_field.parent_id
-                                ))
-                            })?
+                        first_field_index_by_id(
+                            &nodes,
+                            &root_indices,
+                            FieldId::from(proto_field.parent_id),
+                        )
+                        .ok_or_else(|| {
+                            Error::internal(format!(
+                                "Duplicate field id {} has no existing arena node",
+                                proto_field.parent_id
+                            ))
+                        })?
                     }
                     None => {
                         return Err(Error::schema(format!(
@@ -412,6 +416,8 @@ impl From<Encoding> for pb::Encoding {
 mod tests {
     use std::collections::HashMap;
 
+    use lance_core::datatypes::FieldId;
+
     use arrow_schema::DataType;
     use arrow_schema::Field as ArrowField;
     use arrow_schema::Fields as ArrowFields;
@@ -506,12 +512,12 @@ mod tests {
         assert_eq!(schema.fields.len(), NUM_STRUCTS);
         for (struct_index, field) in schema.fields.iter().enumerate() {
             let parent_id = (struct_index * 3) as i32;
-            assert_eq!(field.id, parent_id);
+            assert_eq!(field.id, FieldId::from(parent_id));
             assert_eq!(field.name, format!("struct_{struct_index}"));
             assert_eq!(field.children.len(), 2);
-            assert_eq!(field.children[0].id, parent_id + 1);
+            assert_eq!(field.children[0].id, FieldId::from(parent_id + 1));
             assert_eq!(field.children[0].name, format!("left_{struct_index}"));
-            assert_eq!(field.children[1].id, parent_id + 2);
+            assert_eq!(field.children[1].id, FieldId::from(parent_id + 2));
             assert_eq!(field.children[1].name, format!("right_{struct_index}"));
         }
     }
@@ -540,7 +546,7 @@ mod tests {
         assert_eq!(schema.fields.len(), 1);
         let mut field = &schema.fields[0];
         for depth in 0..DEPTH {
-            assert_eq!(field.id, depth as i32);
+            assert_eq!(field.id, FieldId::from(depth as i32));
             assert_eq!(field.name, format!("level_{depth}"));
             if depth + 1 == DEPTH {
                 assert!(field.children.is_empty());

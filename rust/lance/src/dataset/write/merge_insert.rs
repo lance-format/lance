@@ -79,7 +79,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::SchemaCompareOptions,
+    datatypes::{FieldId, SchemaCompareOptions},
     error::{InvalidInputSnafu, box_error},
 };
 use lance_datafusion::exec::{ExecutionAnalysis, LanceExecutionOptions, OneShotPartitionStream};
@@ -531,7 +531,7 @@ pub(in crate::dataset) struct MergeInsertParams {
 pub(in crate::dataset) fn resolve_top_level_field_id(
     schema: &lance_core::datatypes::Schema,
     name: &str,
-) -> Option<i32> {
+) -> Option<FieldId> {
     schema
         .fields
         .iter()
@@ -572,14 +572,14 @@ impl MergeInsertParams {
     pub(in crate::dataset) fn primary_key_field_ids(
         &self,
         schema: &lance_core::datatypes::Schema,
-    ) -> Option<Vec<i32>> {
-        let field_ids: Vec<i32> = self
+    ) -> Option<Vec<FieldId>> {
+        let field_ids: Vec<FieldId> = self
             .on
             .iter()
             .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
             .map(|field| field.id)
             .collect();
-        let pk_field_ids: Vec<i32> = schema
+        let pk_field_ids: Vec<FieldId> = schema
             .unenforced_primary_key()
             .iter()
             .map(|field| field.id)
@@ -1080,7 +1080,7 @@ fn target_blob_handling(dataset: &Dataset) -> lance_core::datatypes::BlobHandlin
             .schema()
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .map(|field| field.id as u32)
+            .map(|field| field.id)
             .collect(),
     )
 }

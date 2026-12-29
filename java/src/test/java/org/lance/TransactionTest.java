@@ -666,6 +666,34 @@ public class TransactionTest {
   }
 
   @Test
+  public void testUpdateFieldIdsRoundTrip(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("update_field_ids").toString();
+    long[] modified = {0, Integer.MAX_VALUE, 0x80000000L, 0xFFFFFFFFL};
+    long[] preserved = {0xFFFFFFFFL, 0x80000000L, Integer.MAX_VALUE, 0};
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      try (Dataset dataset = testDataset.createEmptyDataset();
+          Transaction update =
+              new Transaction.Builder()
+                  .readVersion(dataset.version())
+                  .operation(
+                      Update.builder()
+                          .fieldsModified(modified)
+                          .fieldsForPreservingFragBitmap(preserved)
+                          .updateMode(Optional.of(Update.UpdateMode.RewriteRows))
+                          .build())
+                  .build();
+          Dataset committed = new CommitBuilder(dataset).execute(update);
+          Transaction read = committed.readTransaction().orElseThrow()) {
+        Update operation = assertInstanceOf(Update.class, read.operation());
+        assertArrayEquals(modified, operation.fieldsModified());
+        assertArrayEquals(preserved, operation.fieldsForPreservingFragBitmap());
+      }
+    }
+  }
+
+  @Test
   public void testBloomFilterRoundTripAndValidation(@TempDir Path tempDir) {
     byte[] bitmap = new byte[32];
     bitmap[0] = 1;

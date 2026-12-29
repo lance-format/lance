@@ -283,7 +283,7 @@ pub(super) fn prepare_reader(
             .schema()
             .fields_pre_order()
             .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .map(|field| field.id as u32)
+            .map(|field| field.id)
             .collect(),
     );
     let mut projection = table.schema().clone();

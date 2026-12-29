@@ -16,7 +16,7 @@ fn base_update_manifest(stable_row_ids: bool) -> Manifest {
             let mut f = Fragment::new(id).with_physical_rows(3);
             f.add_file(
                 format!("f{id}.lance"),
-                vec![0, 1],
+                vec![FieldId::from(0), FieldId::from(1)],
                 vec![0, 1],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(512),
@@ -78,7 +78,7 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
     let mut moved = Fragment::new(0).with_physical_rows(2);
     moved.add_file(
         "moved.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_0,
         NonZero::new(256),
@@ -91,14 +91,14 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
     let mut inserted = Fragment::new(0).with_physical_rows(2);
     inserted.add_file(
         "inserted.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_0,
         NonZero::new(256),
     );
 
     let mut id_idx = sample_index_metadata("id_idx");
-    id_idx.fields = vec![0];
+    id_idx.fields = vec![FieldId::from(0)];
     id_idx.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2, 3]));
     let (v3, v3_indices) = Transaction::new(
         base.version,
@@ -109,7 +109,7 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
             fields_modified: vec![],
             mem_wal_dir_id: None,
             compacted_sstables: Vec::new(),
-            fields_for_preserving_frag_bitmap: vec![1],
+            fields_for_preserving_frag_bitmap: vec![FieldId::from(1)],
             update_mode: Some(RewriteRows),
             inserted_rows_filter: None,
             updated_fragment_offsets: None,
@@ -159,7 +159,7 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
             removed_fragment_ids: vec![],
             updated_fragments: vec![staged2],
             new_fragments: vec![],
-            fields_modified: vec![1],
+            fields_modified: vec![FieldId::from(1)],
             mem_wal_dir_id: None,
             compacted_sstables: Vec::new(),
             fields_for_preserving_frag_bitmap: vec![],
@@ -191,7 +191,7 @@ async fn test_update_build_manifest_modes_and_encoded_reuse(
     let mut pure_ins = Fragment::new(0).with_physical_rows(2);
     pure_ins.add_file(
         "ins.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_0,
         NonZero::new(128),
