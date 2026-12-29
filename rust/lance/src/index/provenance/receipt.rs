@@ -107,6 +107,7 @@ impl StagedCoverageRecord {
             && self.fields == segment.fields
             && self.covering_fields == segment.covering_fields
             && self.index_version == segment.index_version
+            && segment.local_fragment_aliases.is_empty()
             && (self.index_details == index_file_details(segment)
                 || self.index_details == segment.index_details.as_deref().map(hash_index_details))
             && !self.files.is_empty()
@@ -399,7 +400,10 @@ pub(super) async fn read_staged_coverage_record(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>> {
-    if segment.base_id.is_some() || segment.files.as_deref().is_some_and(<[_]>::is_empty) {
+    if segment.base_id.is_some()
+        || (!segment_has_inverted_details(segment)
+            && segment.files.as_deref().is_some_and(<[_]>::is_empty))
+    {
         return Ok(None);
     }
     if let Some(local) = LOCAL_OPTIMIZE_COVERAGE
@@ -473,6 +477,90 @@ pub(super) async fn check_staged_coverage_record(
     Ok(verified)
 }
 
+/// Check on-disk FTS files against `record.files`, rejecting any missing file
+/// or identity conflict with an actionable `InvalidInput` error. Returns
+/// `Ok(true)` only when `record.files == actual_files`.
+pub(super) async fn verify_fts_receipt_files(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    record: &StagedCoverageRecord,
+) -> Result<bool> {
+    let store = dataset.storage_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let actual_files = match staged_index_file_identities(
+        &store,
+        &directory,
+        segment.files.as_deref().unwrap_or_default(),
+    )
+    .await
+    {
+        Ok(files) => files,
+        Err(error) if matches!(error.find_root(), Error::NotFound { .. }) => {
+            return Err(Error::invalid_input(format!(
+                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+    if record.files != actual_files {
+        if record.files.len() != actual_files.len()
+            || record
+                .files
+                .iter()
+                .zip(&actual_files)
+                .any(|(expected, actual)| expected.conflicts_with(actual))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
+            )));
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Validate a staged FTS receipt when the segment declares the current
+/// dataset snapshot. File tampering is always a hard error; metadata,
+/// snapshot, or fragment-bitmap mismatches return the unverified coverage
+/// while allowing unversioned local stores whose digest and files match.
+pub(super) async fn validate_same_snapshot_fts_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    record: &StagedCoverageRecord,
+    snapshot: Option<Arc<Dataset>>,
+) -> Result<RoaringBitmap> {
+    let files_exact = verify_fts_receipt_files(dataset, segment, record).await?;
+    if !files_exact || !record.matches_segment(segment) {
+        return Ok(coverage.clone());
+    }
+    let built = match snapshot {
+        Some(snapshot) if snapshot.uri() == dataset.uri() => snapshot,
+        Some(_) => return Ok(coverage.clone()),
+        None => {
+            let same_snapshot = match (&dataset.manifest_location().e_tag, &record.snapshot_etag) {
+                (Some(actual), Some(expected)) => actual == expected,
+                _ => {
+                    record.snapshot_digest.is_some()
+                        && staged_snapshot_digest(dataset, &record.fragments).await?
+                            == record.snapshot_digest
+                }
+            };
+            if !same_snapshot {
+                return Ok(coverage.clone());
+            }
+            Arc::new(dataset.clone())
+        }
+    };
+    if built.manifest_location().path.as_ref() != record.snapshot_path {
+        return Ok(coverage.clone());
+    }
+    let recorded: RoaringBitmap = record.fragments.iter().copied().collect();
+    Ok(coverage - &recorded)
+}
+
 /// Verify that this receipt's data snapshot and file identities belong to the
 /// exact segment that will be published.
 pub(super) async fn validate_staged_coverage_record(
@@ -482,6 +570,10 @@ pub(super) async fn validate_staged_coverage_record(
     snapshot: Option<Arc<Dataset>>,
     read_dataset: Option<&Dataset>,
 ) -> Result<Option<Dataset>> {
+    let is_fts = segment_has_inverted_details(segment);
+    if is_fts && !verify_fts_receipt_files(dataset, segment, record).await? {
+        return Ok(None);
+    }
     if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
         return Ok(None);
     }
@@ -522,28 +614,19 @@ pub(super) async fn validate_staged_coverage_record(
     if built.manifest_location().path.as_ref() != record.snapshot_path {
         return Ok(None);
     }
-    let actual_files = staged_index_file_identities(
-        &store,
-        &directory,
-        segment.files.as_deref().unwrap_or_default(),
-    )
-    .await?;
-    if record.files != actual_files {
-        if segment_has_inverted_details(segment)
-            && (record.files.len() != actual_files.len()
-                || record
-                    .files
-                    .iter()
-                    .zip(&actual_files)
-                    .any(|(expected, actual)| expected.conflicts_with(actual)))
-        {
-            return Err(Error::invalid_input(format!(
-                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
-            )));
+    if !is_fts {
+        let actual_files = staged_index_file_identities(
+            &store,
+            &directory,
+            segment.files.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        if record.files != actual_files {
+            return Ok(None);
         }
-        return Ok(None);
     }
-    if actual_files
+    if record
+        .files
         .iter()
         .any(|file| file.etag().is_none() && file.version().is_none())
     {
