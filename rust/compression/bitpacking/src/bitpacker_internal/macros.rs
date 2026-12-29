@@ -20,12 +20,10 @@ macro_rules! pack_unpack_with_bits {
                 load_unaligned,
                 store_unaligned};
 
-            // One generic function rather than one module per width: items expanded inside
-            // `unroll!` are type-checked separately for every width, row and backend.
-            // The row arithmetic below is constant for each `NUM_BITS`, so LLVM folds it.
+            // Generic over the width for compile time; see `impl_x86_backend!` in `simd_x86.rs`.
             #[$cpufeature]
             pub(crate) unsafe fn pack<const NUM_BITS: usize, TDeltaComputer: Transformer>(input_arr: &[u32], output_arr: &mut [u8], mut delta_computer: TDeltaComputer) -> usize {
-                // Keeps every shift count below 32, which the NEON shift helpers rely on.
+                // Bounds the shift counts: above 32, the NEON shift helpers are undefined behavior.
                 const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
                 let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
                 assert_eq!(input_arr.len(), BLOCK_LEN, "Input block too small {}, (expected {})", input_arr.len(), BLOCK_LEN);
@@ -75,11 +73,10 @@ macro_rules! pack_unpack_with_bits {
 
             #[$cpufeature]
             pub(crate) unsafe fn unpack<const NUM_BITS: usize, Output: Sink>(compressed: &[u8], output: Output) -> usize {
-                // Keeps every shift count below 32, which the NEON shift helpers rely on.
+                // Bounds the shift counts, as in `pack`.
                 const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
-                // A sink larger than two registers arrives by pointer. Moving it into a local
-                // lets LLVM keep its state in registers when this function is not inlined;
-                // otherwise every output store forces the state to be reloaded from memory.
+                // Large sinks are passed by pointer. A local copy lets LLVM keep the sink's state in
+                // registers instead of reloading it after every store.
                 let mut output = output;
                 let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
                 assert!(compressed.len() >= num_bytes_per_block, "Compressed array seems too small. ({} < {}) ", compressed.len(), num_bytes_per_block);

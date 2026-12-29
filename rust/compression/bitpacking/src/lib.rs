@@ -1726,6 +1726,8 @@ impl BitPackingUninit for u64 {
     }
 }
 
+// In these generic kernels `PACKED_LEN` is `1024 * W / T`, which stable Rust cannot compute from `W`
+// in a signature. The per-width wrappers below tie the two together.
 fn unpack_8<const W: usize, const PACKED_LEN: usize>(
     input: &[u8; PACKED_LEN],
     output: &mut [MaybeUninit<u8>; 1024],

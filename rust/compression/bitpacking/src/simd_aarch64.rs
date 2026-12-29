@@ -205,8 +205,7 @@ macro_rules! impl_neon_word_type {
             });
         }
 
-        // One generic function rather than one per width: the row arithmetic below is
-        // constant for each `W`, so LLVM folds it and the unused branches.
+        // Generic over the width for compile time; see `impl_x86_backend!` in `simd_x86.rs`.
         #[allow(unused_assignments)]
         #[inline]
         unsafe fn $pack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {

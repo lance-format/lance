@@ -56,9 +56,10 @@ const fn row_base(row: usize) -> usize {
     (crate::FL_ORDER[row / 8] * 16) + ((row % 8) * 128)
 }
 
-// The kernels are generic over the packed width `W` and compute per-row values with `let` rather
-// than `const`. A `const` item inside the row expansion is type-checked and evaluated separately
-// for every row, width and backend, which used to dominate this crate's compile time.
+// Kernels are generic over the packed width `W` rather than macro-expanded per width: type-checking
+// every per-width copy, with its per-row `const` items, is very slow. Shift counts are ordinary
+// arguments because stable Rust cannot derive an immediate from `W`, but they are constant for each
+// `W`, so LLVM still emits immediate shifts.
 macro_rules! impl_x86_backend {
     (
         mod_name: $mod_name:ident,
@@ -454,10 +455,6 @@ macro_rules! impl_x86_backend {
 }
 
 // --- AVX-512 row primitives (`[__m512i; 2]` = 128 bytes) ---
-//
-// Shift counts are ordinary arguments because stable Rust cannot derive an immediate from the
-// kernels' `W` parameter. They are constant for each `W`, so once these are inlined LLVM still
-// emits immediate shifts.
 
 use core::arch::x86_64::*;
 
