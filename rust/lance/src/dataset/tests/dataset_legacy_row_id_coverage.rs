@@ -49,6 +49,7 @@ use crate::index::frag_reuse_reader::tests::{persist_fixture, persist_fixture_wi
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::provenance::legacy_row_id_has_suspect_fragments;
+use crate::index::vector::VectorIndexParams;
 use crate::{Dataset, Error};
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
@@ -2602,6 +2603,21 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
         )
         .await
         .unwrap();
+        // Build a vector index covering both fragments so `.fast_search()`
+        // exercises `fts_rerank` rather than short-circuiting inside vector
+        // search. `text_idx` still covers only fragment 0 (id=2 stays unindexed
+        // in FTS).
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut indexed_vec_query = flat_l2_vector_query(3);
+        indexed_vec_query.use_index = true;
 
         let before_partial_top1 = extract_fts_id_scores(
             &ds.scan()
@@ -2648,7 +2664,7 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
                 .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
                 .unwrap()
                 .prefilter(true)
-                .filter_query(QueryFilter::Vector(flat_l2_vector_query(3)))
+                .filter_query(QueryFilter::Vector(indexed_vec_query.clone()))
                 .unwrap()
                 .try_into_batch()
                 .await
@@ -2696,13 +2712,13 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
                 .await
                 .unwrap(),
         );
-        let after_partial_fast_all3 = extract_fts_id_scores(
+        let after_partial_fast_indexed_vecs = extract_fts_id_scores(
             &ds.scan()
                 .fast_search()
                 .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
                 .unwrap()
                 .prefilter(true)
-                .filter_query(QueryFilter::Vector(flat_l2_vector_query(3)))
+                .filter_query(QueryFilter::Vector(indexed_vec_query))
                 .unwrap()
                 .try_into_batch()
                 .await
@@ -2717,8 +2733,9 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "unrelated g-only update on partially indexed table must preserve top-1 id and BM25 score"
         );
         assert_eq!(
-            before_partial_fast_all3, after_partial_fast_all3,
-            "fast_search vector rerank must retain flat execution and exact parity across withdrawal"
+            after_partial_fast_indexed_vecs,
+            before_partial_fast_all3[1..],
+            "fast_search vector rerank after FTS withdrawal must retain flat execution over indexed vector candidates [1, 2] with exact 3-doc corpus BM25 scores"
         );
     }
 

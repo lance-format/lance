@@ -27,7 +27,7 @@ use futures::future::{BoxFuture, Shared};
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
-use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
+use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
@@ -36,7 +36,6 @@ use crate::index::scalar::inverted::{
     load_segments_with_index_name, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::row_addr_mask::apply_mask;
 use crate::io::exec::utils::{FilteredRowIdsToPrefilter, IndexMetrics, SelectionVectorToPrefilter};
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::document_tokenizer::LanceTokenizer;
@@ -46,7 +45,8 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
     InvertedIndexParams, MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
-    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema, prepare_bm25_query_with_operator,
+    flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask, fts_schema,
+    prepare_bm25_query_with_operator,
 };
 use lance_select::MaskDomain;
 use tracing::instrument;
@@ -1331,7 +1331,34 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         }
                     };
 
-                flat_bm25_search_stream_with_fuzzy_and_scorer(
+                // Candidate selection is loaded before scanning the flat corpus so
+                // non-selected rows still contribute to corpus-wide BM25 statistics
+                // without being retained in flat match buffers, and even an empty
+                // selection still publishes the shared corpus scorer.
+                let emit_mask = match candidate_filter {
+                    PreFilterSource::FilteredRowIds(input) => Some(
+                        FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
+                            .load()
+                            .await?
+                            .into_domain(&ds, MaskDomain::RowAddress)
+                            .await?,
+                    ),
+                    PreFilterSource::ScalarIndexQuery(input) => Some(
+                        SelectionVectorToPrefilter::try_new(
+                            &input,
+                            partition,
+                            context,
+                            ds.clone(),
+                        )?
+                        .load()
+                        .await?
+                        .into_domain(&ds, MaskDomain::RowAddress)
+                        .await?,
+                    ),
+                    PreFilterSource::None => None,
+                };
+
+                flat_bm25_search_stream_with_fuzzy_scorer_and_emit_mask(
                     unindexed_input,
                     document_column,
                     query.terms,
@@ -1354,6 +1381,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         last_as_prefix: query.last_as_prefix,
                         prepared_query,
                     },
+                    emit_mask,
                 )
                 .await
             }
@@ -1364,38 +1392,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     if let Some(producer) = shared_scorer_producer {
                         producer.publish_with_prepared(Arc::new(scorer), prepared_query);
                     }
-                    // Candidate selection is deliberately inside this node: even
-                    // an empty selection must not remove the corpus producer.
-                    let mask = match candidate_filter {
-                        PreFilterSource::FilteredRowIds(input) => {
-                            FilteredRowIdsToPrefilter::new(input.execute(partition, context)?)
-                                .load()
-                                .await?
-                        }
-                        PreFilterSource::ScalarIndexQuery(input) => {
-                            SelectionVectorToPrefilter::try_new(
-                                &input,
-                                partition,
-                                context,
-                                ds.clone(),
-                            )?
-                            .load()
-                            .await?
-                        }
-                        PreFilterSource::None => return Ok(stream),
-                    };
-                    // This node emits the row addresses the FTS path ranks
-                    // on, so a source that produced row ids is translated.
-                    let mask = mask.into_domain(&ds, MaskDomain::RowAddress).await?;
-                    let schema = stream.schema();
-                    let stream = stream.map(move |batch| {
-                        let _timer = metrics.baseline_metrics.elapsed_compute().timer();
-                        // The mask was translated into the row-address space
-                        // above, which is what this node emits.
-                        apply_mask(&mask, batch?, ROW_ADDR)
-                    });
-                    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream))
-                        as SendableRecordBatchStream)
+                    Ok(stream)
                 }
                 Err(error) => {
                     if let Some(producer) = shared_scorer_producer {
