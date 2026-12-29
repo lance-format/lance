@@ -192,7 +192,14 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     }
     let dataset = filtered_read.dataset().clone();
     let view = dataset.table_view();
+    let dataset_fragments = view.current_fragment_bitmap();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
+        // Legacy manifests with duplicate fragment IDs can resolve differently
+        // between TableView::find_fragments and CountFromMaskExec; keep scoped
+        // reads on the original scan path.
+        if dataset_fragments.len() != dataset.fragments().len() as u64 {
+            return Ok(None);
+        }
         let mut fragment_scope = RoaringBitmap::new();
         let mut ids = Vec::with_capacity(fragments.len());
         for fragment in fragments.iter() {
@@ -220,7 +227,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     };
     let target_fragments = fragment_scope
         .clone()
-        .unwrap_or_else(|| view.current_fragment_bitmap().into_owned());
+        .unwrap_or_else(|| dataset_fragments.into_owned());
     let prefilter_input = filtered_read.index_input().cloned();
 
     // If there is a prefilter, inspect its ScalarIndexExpr leaves:
@@ -818,6 +825,100 @@ mod tests {
         count_scan.filter("ordered < 100").unwrap();
         let (_plan, count) = run_count(&mut count_scan).await;
         assert_eq!(count, scanned_rows);
+    }
+
+    #[tokio::test]
+    async fn scoped_count_sees_appended_fragment_after_manifest_replacement() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let mut old_ds = fixture.dataset.as_ref().clone();
+
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(3),
+                lance_datagen::BatchCount::from(1),
+            );
+        let new_ds = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Replacing the pub manifest field directly leaves table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let fragment = old_ds.fragments().last().unwrap().clone();
+        let mut scanner = old_ds.scan();
+        scanner.with_fragments(vec![fragment]);
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 3);
+
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(
+            count,
+            scanned_rows as i64,
+            "scoped count after manifest replacement: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_count_falls_back_for_legacy_duplicate_fragment_ids() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(3),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut dataset = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragments = dataset.fragments().clone();
+        let mut duplicate = fragments[4].clone();
+        duplicate.id = fragments[0].id;
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        manifest.writer_version = None;
+        manifest.fragments = Arc::new(vec![
+            fragments[1].clone(),
+            fragments[0].clone(),
+            duplicate,
+            fragments[2].clone(),
+            fragments[3].clone(),
+        ]);
+        let table = dataset
+            .table_view()
+            .with_manifest_view(dataset.manifest.clone());
+        let dataset = Dataset::from_table(table, dataset.session.clone());
+        assert_eq!(dataset.fragment_bitmap().len(), 4);
+
+        let mut scanner = dataset.scan();
+        scanner.with_fragments(vec![fragments[0].clone()]);
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 10);
+
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(count, scanned_rows as i64);
+        assert!(
+            !plan_contains_pushdown(&plan),
+            "duplicate-ID manifest must stay on scan path: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
     }
 
     #[tokio::test]
