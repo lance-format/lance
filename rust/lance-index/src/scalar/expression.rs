@@ -347,17 +347,32 @@ fn single_search(answer: &IndexedExpression) -> Option<&ScalarIndexSearch> {
 // Chooses one answer for a predicate from `queries`, the answers of the index
 // segments on a column in registration order.
 //
-// The first answer wins, unless it needs a recheck and a later index answers
-// the whole predicate exactly and covers at least the same fragments. Both
-// coverages must be known, so the first answer always wins on a column that
-// has coverage for fewer than two indices.
+fn is_bitmap_preferred_point_query(search: &ScalarIndexSearch) -> bool {
+    matches!(
+        search.sargable_query(),
+        Some(SargableQuery::Equals(_) | SargableQuery::IsIn(_) | SargableQuery::IsNull())
+    )
+}
+
+// The first answer wins, unless:
+// 1. It needs a recheck and a later index answers the whole predicate exactly
+//    and covers at least the same fragments, OR
+// 2. It is an exact BTree answer to a point/membership/null lookup (`=`, `IN`,
+//    `IS NULL`) and a later exact Bitmap index covers at least the same
+//    fragments. Bitmap serves each key via a single prebuilt bitmap lookup
+//    rather than scanning potentially thousands of BTree pages, while BTree
+//    remains preferred for range and prefix lookups.
+//
+// Both coverages must be known, so the first answer always wins on a column
+// that has coverage for fewer than two indices.
 //
 // Execution combines all segments with the chosen name, so an index is exact
 // only if every one of its segments is. A ZoneMap without a null bitmap makes
 // the whole IS NULL lookup inexact, even when a segment with exact null
 // positions was registered first. `is_null_lookup` applies that to the first
 // answer. Other lookups keep the first answer's own flag, so an exact first
-// answer does not visit the later parsers.
+// answer does not visit the later parsers unless it is eligible for the Bitmap
+// point-lookup preference above.
 fn choose_query(
     fragment_bitmaps: &HashMap<String, Arc<RoaringBitmap>>,
     mut queries: impl Iterator<Item = IndexedExpression>,
@@ -368,10 +383,14 @@ fn choose_query(
         return Some(first);
     };
     let has_choice = fragment_bitmaps.len() > 1;
+    let can_prefer_bitmap = has_choice
+        && first.refine_expr.is_none()
+        && is_bitmap_preferred_point_query(search)
+        && (search.needs_recheck || search.index_type.eq_ignore_ascii_case("BTree"));
     let needs_later_answers = if search.needs_recheck {
         has_choice
     } else {
-        is_null_lookup
+        is_null_lookup || can_prefer_bitmap
     };
     if !needs_later_answers {
         return Some(first);
@@ -383,17 +402,16 @@ fn choose_query(
             .filter_map(single_search)
             .any(|segment| segment.index_name == search.index_name && segment.needs_recheck);
     }
-    if !search.needs_recheck || !has_choice {
+    if !has_choice {
         return Some(first);
     }
     let Some(covered) = fragment_bitmaps.get(&search.index_name) else {
         return Some(first);
     };
-    // An answer with a refine expression covers only part of the predicate,
-    // so it is not known to beat the first answer.
-    let exact = later.iter().position(|answer| {
+
+    let is_exact_covering_candidate = |answer: &IndexedExpression, index_name: &str| {
         single_search(answer).is_some_and(|candidate| {
-            candidate.index_name != search.index_name
+            candidate.index_name != index_name
                 && fragment_bitmaps
                     .get(&candidate.index_name)
                     .is_some_and(|fragments| fragments.is_superset(covered))
@@ -404,7 +422,29 @@ fn choose_query(
                     })
                 })
         })
-    });
+    };
+
+    // Prefer an exact Bitmap over an exact BTree (or an inexact first answer)
+    // for point/membership/null lookups when coverage is at least as broad.
+    if can_prefer_bitmap {
+        let bitmap = later.iter().position(|answer| {
+            is_exact_covering_candidate(answer, &search.index_name)
+                && single_search(answer)
+                    .is_some_and(|candidate| candidate.index_type.eq_ignore_ascii_case("Bitmap"))
+        });
+        if let Some(position) = bitmap {
+            return later.into_iter().nth(position);
+        }
+    }
+
+    if !search.needs_recheck {
+        return Some(first);
+    }
+    // An answer with a refine expression covers only part of the predicate,
+    // so it is not known to beat the first answer.
+    let exact = later
+        .iter()
+        .position(|answer| is_exact_covering_candidate(answer, &search.index_name));
     match exact {
         Some(position) => later.into_iter().nth(position),
         None => Some(first),
@@ -6826,6 +6866,111 @@ mod tests {
             };
             assert_eq!(search.index_name, expected_index, "{pattern}");
         }
+    }
+
+    #[rstest]
+    #[case::equal_coverage(Some(0..2), Some(0..2), true)]
+    #[case::bitmap_covers_more(Some(0..2), Some(0..3), true)]
+    #[case::bitmap_covers_less(Some(0..2), Some(0..1), false)]
+    #[case::unknown_coverage(None, None, false)]
+    fn test_multi_index_prefers_bitmap_over_btree_for_point_lookups(
+        #[case] btree_fragments: Option<std::ops::Range<u32>>,
+        #[case] bitmap_fragments: Option<std::ops::Range<u32>>,
+        #[case] prefers_bitmap: bool,
+    ) {
+        let mut multi = MultiQueryParser::single(Box::new(SargableQueryParser::new(
+            "x_btree".to_string(),
+            "BTree".to_string(),
+            false,
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "x_bitmap".to_string(),
+            "Bitmap".to_string(),
+            false,
+        )));
+        if let Some(fragments) = btree_fragments {
+            multi.set_fragment_bitmap("x_btree", Arc::new(RoaringBitmap::from_iter(fragments)));
+        }
+        if let Some(fragments) = bitmap_fragments {
+            multi.set_fragment_bitmap("x_bitmap", Arc::new(RoaringBitmap::from_iter(fragments)));
+        }
+
+        let expected = if prefers_bitmap {
+            "x_bitmap"
+        } else {
+            "x_btree"
+        };
+        let index_of = |expr: Option<IndexedExpression>| match expr.and_then(|e| e.scalar_query) {
+            Some(ScalarIndexExpr::Query(search)) => search.index_name,
+            _ => panic!("expected scalar index query"),
+        };
+
+        // Point / membership / null lookups prefer Bitmap when coverage suffices.
+        assert_eq!(
+            index_of(multi.visit_comparison("x", &ScalarValue::Int64(Some(7)), &Operator::Eq)),
+            expected
+        );
+        assert_eq!(
+            index_of(multi.visit_in_list(
+                "x",
+                &[ScalarValue::Int64(Some(7)), ScalarValue::Int64(Some(9))]
+            )),
+            expected
+        );
+        assert_eq!(index_of(multi.visit_is_null("x")), expected);
+
+        // Range lookups always keep BTree regardless of Bitmap coverage.
+        assert_eq!(
+            index_of(multi.visit_comparison("x", &ScalarValue::Int64(Some(7)), &Operator::GtEq)),
+            "x_btree"
+        );
+        assert_eq!(
+            index_of(multi.visit_between(
+                "x",
+                &Bound::Included(ScalarValue::Int64(Some(1))),
+                &Bound::Included(ScalarValue::Int64(Some(10))),
+            )),
+            "x_btree"
+        );
+    }
+
+    #[test]
+    fn test_multi_index_prefers_bitmap_over_btree_after_zonemap() {
+        let mut multi = MultiQueryParser::single(Box::new(SargableQueryParser::new(
+            "x_zonemap".to_string(),
+            "ZoneMap".to_string(),
+            true,
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "x_btree".to_string(),
+            "BTree".to_string(),
+            false,
+        )));
+        multi.add(Box::new(SargableQueryParser::new(
+            "x_bitmap".to_string(),
+            "Bitmap".to_string(),
+            false,
+        )));
+        let frags = Arc::new(RoaringBitmap::from_iter(0..2_u32));
+        for name in ["x_zonemap", "x_btree", "x_bitmap"] {
+            multi.set_fragment_bitmap(name, frags.clone());
+        }
+
+        let eq = multi
+            .visit_comparison("x", &ScalarValue::Int64(Some(7)), &Operator::Eq)
+            .unwrap();
+        let Some(ScalarIndexExpr::Query(search)) = eq.scalar_query else {
+            panic!("expected scalar query");
+        };
+        assert_eq!(search.index_name, "x_bitmap");
+
+        let range = multi
+            .visit_comparison("x", &ScalarValue::Int64(Some(7)), &Operator::Gt)
+            .unwrap();
+        let Some(ScalarIndexExpr::Query(search)) = range.scalar_query else {
+            panic!("expected scalar query");
+        };
+        assert_eq!(search.index_name, "x_btree");
     }
 
     #[test]
