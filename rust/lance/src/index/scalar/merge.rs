@@ -9,11 +9,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
+use lance_index::IndexType;
 use lance_index::progress::IndexBuildProgress;
+use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{OldIndexDataFilter, TrainingCriteria};
+use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, TrainingCriteria};
 use lance_select::{RowAddrTreeMap, RowSetOps};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -67,6 +69,37 @@ pub(super) struct SummaryMergePlan {
     pub output_coverage: RoaringBitmap,
     pub retained_fragments: Vec<RoaringBitmap>,
     pub training_fragments: Vec<Fragment>,
+}
+
+/// A JSON path has the same address ordering as its column, but only the
+/// extracted values participate in zone training.
+#[derive(Clone, Copy)]
+pub(super) struct SummaryTraining<'a> {
+    pub criteria: &'a TrainingCriteria,
+    pub json: Option<&'a JsonIndex>,
+}
+
+impl SummaryTraining<'_> {
+    pub async fn scan(
+        self,
+        dataset: &Dataset,
+        column: &str,
+        rows: TrainingRows,
+        options: TrainingScanOptions,
+    ) -> Result<SendableRecordBatchStream> {
+        let scan = scan_training_data(dataset, column, self.criteria, Some(rows), options).await?;
+        match self.json {
+            Some(json) => json.prepare_update_data(scan).await,
+            None => Ok(scan),
+        }
+    }
+
+    pub fn wrap(self, created: CreatedIndex) -> Result<CreatedIndex> {
+        match self.json {
+            Some(json) => json.wrap_target(created),
+            None => Ok(created),
+        }
+    }
 }
 
 /// Bind one physical strategy to the source order its filters describe.
@@ -200,9 +233,23 @@ impl<'a> ScalarMergePlan<'a> {
             retained_fragments,
             training_fragments,
         };
-        let strategy = if segment_has_zonemap_details(segments[0]) {
+        let json_target = super::json::summary_target_type(segments[0]);
+        if json_target.is_some() {
+            sources.reject_legacy_segments_on_stable(dataset, "JSON")?;
+            let operation = if plan.training_fragments.is_empty() {
+                super::json::Maintenance::Reuse
+            } else {
+                super::json::Maintenance::Train
+            };
+            super::json::validate_merge_sources(segments, operation)?;
+        }
+        let strategy = if segment_has_zonemap_details(segments[0])
+            || json_target == Some(IndexType::ZoneMap)
+        {
             MergeStrategy::ZoneMap(plan)
-        } else if segment_has_bloomfilter_details(segments[0]) {
+        } else if segment_has_bloomfilter_details(segments[0])
+            || json_target == Some(IndexType::BloomFilter)
+        {
             MergeStrategy::BloomFilter(plan)
         } else {
             return Err(Error::internal(format!(
@@ -239,7 +286,7 @@ impl<'a> ScalarMergePlan<'a> {
             })
             .min();
         let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
-        let (coverage, created) = match strategy {
+        let (coverage, mut created) = match strategy {
             MergeStrategy::Rows(mut plan) => {
                 let created = plan
                     .execute(dataset, sources, &store, staged, progress)
@@ -273,6 +320,14 @@ impl<'a> ScalarMergePlan<'a> {
                 (plan.output_coverage, created)
             }
         };
+        // Match the domain of newly trained JSON segments for both row and
+        // summary targets on tables where addresses and row ids coincide.
+        if !dataset.manifest.uses_stable_row_ids()
+            && IndexDetailsType::from_url(&created.index_details.type_url)
+                == Some(IndexDetailsType::Json)
+        {
+            lance_index::scalar::json::relabel_as_row_id_domain(&mut created)?;
+        }
         Ok(MergeOutput {
             coverage,
             index: super::BuiltScalarIndex::from_created(created, &store),
@@ -382,16 +437,74 @@ pub(in crate::index) fn refresh_fragments(
     live_coverage: &HashMap<Uuid, RoaringBitmap>,
     mut missing: RoaringBitmap,
 ) -> Result<Vec<Fragment>> {
+    collect_overlay_fragments(dataset, segments, Some(live_coverage), &mut missing)?;
+    super::fragments_by_id(dataset, missing.iter().collect())
+}
+
+fn collect_overlay_fragments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
+    fragments: &mut RoaringBitmap,
+) -> Result<()> {
     visit_overlay_sources(
         dataset,
         segments,
-        Some(live_coverage),
+        live_coverage,
         None,
         |_, segment, overlaid| {
-            collect_overlay_stale_frags(segment, overlaid, &mut missing, dataset.schema())
+            collect_overlay_stale_frags(segment, overlaid, fragments, dataset.schema())
+        },
+    )
+}
+
+/// The rows whose values changed since the covering segments were built.
+/// A summary may need to rewrite a whole fragment, but only these offsets
+/// supply new values to a logical consumer such as JSON type inference.
+pub(super) fn overlay_rows(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
+) -> Result<RowAddrTreeMap> {
+    let mut offsets = HashMap::new();
+    visit_overlay_sources(
+        dataset,
+        segments,
+        live_coverage,
+        None,
+        |_, segment, overlaid| {
+            collect_overlay_stale_rows_for_segment(
+                segment,
+                overlaid,
+                &mut offsets,
+                dataset.schema(),
+            )
         },
     )?;
-    super::fragments_by_id(dataset, missing.iter().collect())
+    let mut rows = RowAddrTreeMap::new();
+    for (fragment, bitmap) in offsets {
+        rows.insert_bitmap(fragment, bitmap);
+    }
+    Ok(rows)
+}
+
+/// Combine partial and whole fragments in physical row order. Whole fragments
+/// subsume any offsets in them. Avoid a row prefilter for fragment-only scans.
+pub(super) fn training_rows(
+    dataset: &Dataset,
+    mut rows: RowAddrTreeMap,
+    fragments: RoaringBitmap,
+) -> Result<TrainingRows> {
+    if rows.is_empty() {
+        return Ok(TrainingRows::Fragments(super::fragments_by_id(
+            dataset,
+            fragments.iter().collect(),
+        )?));
+    }
+    for id in fragments {
+        rows.insert_fragment(id);
+    }
+    Ok(TrainingRows::RowAddrs(rows))
 }
 
 impl RefreshScope {
@@ -401,33 +514,23 @@ impl RefreshScope {
         live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
         mut rescan_fragments: RoaringBitmap,
     ) -> Result<Self> {
-        let mut stale_offsets = HashMap::new();
-        visit_overlay_sources(
-            dataset,
-            selected_old_indices,
-            live_coverage,
-            None,
-            |_, segment, overlaid| {
-                // Summary indices replace whole fragments. Retain only their ids.
-                if segment_has_zonemap_details(segment) || segment_has_bloomfilter_details(segment)
-                {
-                    collect_overlay_stale_frags(
-                        segment,
-                        overlaid,
-                        &mut rescan_fragments,
-                        dataset.schema(),
-                    )
-                } else {
-                    collect_overlay_stale_rows_for_segment(
-                        segment,
-                        overlaid,
-                        &mut stale_offsets,
-                        dataset.schema(),
-                    )
-                }
-            },
-        )?;
-        if !(stale_offsets.is_empty() && rescan_fragments.is_empty())
+        let summary = selected_old_indices.first().is_some_and(|segment| {
+            segment_has_zonemap_details(segment)
+                || segment_has_bloomfilter_details(segment)
+                || super::json::summary_target_type(segment).is_some()
+        });
+        let stale_rows = if summary {
+            collect_overlay_fragments(
+                dataset,
+                selected_old_indices,
+                live_coverage,
+                &mut rescan_fragments,
+            )?;
+            RowAddrTreeMap::new()
+        } else {
+            overlay_rows(dataset, selected_old_indices, live_coverage)?
+        };
+        if !(stale_rows.is_empty() && rescan_fragments.is_empty())
             && let Some(source) = selected_old_indices.first()
             && !source.covering_fields.is_empty()
             // FTS fetches carried values from the merge snapshot by document address.
@@ -437,10 +540,6 @@ impl RefreshScope {
                 "cannot refresh index '{}' with covering fields {:?} from a single-column training stream",
                 source.name, source.covering_fields
             )));
-        }
-        let mut stale_rows = RowAddrTreeMap::new();
-        for (fragment_id, offsets) in stale_offsets {
-            stale_rows.insert_bitmap(fragment_id, offsets);
         }
         Ok(Self {
             stale_rows,
@@ -458,27 +557,6 @@ impl RefreshScope {
         fragments
     }
 
-    /// Select the current values without computing an old-index filter.
-    pub(in crate::index) fn training_rows(
-        &self,
-        dataset: &Dataset,
-        unindexed: &[Fragment],
-    ) -> TrainingRows {
-        let fragments = unindexed.iter().chain(
-            self.rescan_fragments
-                .iter()
-                .filter_map(|id| dataset.find_fragment(u64::from(id))),
-        );
-        if self.stale_rows.is_empty() {
-            return TrainingRows::Fragments(fragments.cloned().collect());
-        }
-        let mut selection = self.stale_rows.clone();
-        for fragment in fragments {
-            selection.insert_fragment(fragment.id as u32);
-        }
-        TrainingRows::RowAddrs(selection)
-    }
-
     /// Old entries use the index's identifier domain. Training reads physical rows of this snapshot.
     pub(in crate::index) async fn row_replacements(
         &self,
@@ -494,7 +572,10 @@ impl RefreshScope {
         } else {
             self.stale_rows.clone()
         };
-        Ok((stale_rows, self.training_rows(dataset, unindexed)))
+        let mut fragments = self.rescan_fragments.clone();
+        fragments.extend(unindexed.iter().map(|f| f.id as u32));
+        let selection = training_rows(dataset, self.stale_rows.clone(), fragments)?;
+        Ok((stale_rows, selection))
     }
 
     pub(in crate::index) fn fragments_to_scan(

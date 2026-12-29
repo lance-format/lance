@@ -421,7 +421,7 @@ impl ZoneMapMaintenance {
                 .filter_map(|id| dataset.manifest.fragment_by_id(u64::from(id)).cloned())
                 .collect::<Vec<_>>();
             let count = rebuild.replaced.len();
-            if fragments.is_empty() && count == 0 {
+            if fragments.is_empty() && count <= 1 {
                 continue;
             }
             // Without a segment to replace, pass the latest one for reference.
@@ -435,14 +435,12 @@ impl ZoneMapMaintenance {
             }
             plan_unsplit_index(
                 &mut plan,
-                dataset,
-                &name,
+                inputs.last().expect("maintenance has a reference segment"),
                 &inputs,
-                fragments,
+                &fragments,
                 &OptimizeOptions::merge(count),
                 false,
-            )
-            .await?;
+            );
         }
         Ok(plan.tasks)
     }

@@ -30,7 +30,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use super::merge::SummaryMergePlan;
+use super::merge::{SummaryMergePlan, SummaryTraining};
 use super::segment_merge::{downcast_sources, open_dyn_sources};
 use crate::index::append::SeedHarvester;
 use crate::index::frag_reuse::StagedRemappingPlans;
@@ -188,22 +188,32 @@ pub(in crate::index) async fn requires_rebuild_from_metadata(
         return Ok(true);
     }
     // A legacy reference outside the sources only supplies append settings.
-    if reference.index_version != ZoneMapIndexVersion::CURRENT as i32
-        || segments
-            .iter()
-            .all(|segment| segment.uuid == reference.uuid)
-    {
+    if reference.index_version != ZoneMapIndexVersion::CURRENT as i32 {
         return Ok(false);
+    }
+    Ok(!same_merge_parameters(dataset, reference, segments).await?)
+}
+
+pub(super) async fn same_merge_parameters(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    segments: &[&IndexMetadata],
+) -> Result<bool> {
+    if segments
+        .iter()
+        .all(|segment| segment.uuid == reference.uuid)
+    {
+        return Ok(true);
     }
     let expected = stored_merge_parameters(dataset, reference).await?;
     for &segment in segments {
         if segment.uuid != reference.uuid
             && stored_merge_parameters(dataset, segment).await? != expected
         {
-            return Ok(true);
+            return Ok(false);
         }
     }
-    Ok(false)
+    Ok(true)
 }
 
 /// Combine only the retained zones with zones computed from the merge snapshot.
@@ -222,14 +232,20 @@ pub(super) async fn open_and_merge_segments(
         .into_iter()
         .zip(&plan.retained_fragments)
         .collect();
+    let training = SummaryTraining {
+        criteria: &opened[0].update_criteria().data_criteria,
+        json: opened[0].as_any().downcast_ref(),
+    };
     if plan.training_fragments.is_empty() {
-        return merge_zonemap_indices_with_filters(&sources, store).await;
+        return training.wrap(merge_zonemap_indices_with_filters(&sources, store).await?);
     }
     let builder = collect_zonemap_sources_with_remapping(&sources, store).await?;
     let reference = segments[0];
+    // Column seeds describe the raw JSON document, not the indexed path.
     let harvester = reference
         .index_details
         .as_deref()
+        .filter(|_| training.json.is_none())
         .filter(|details| {
             SCALAR_INDEX_PLUGIN_REGISTRY
                 .get_plugin_by_details(details)
@@ -243,7 +259,7 @@ pub(super) async fn open_and_merge_segments(
         builder,
         &plan.training_fragments,
         harvester,
-        &sources[0].0.update_criteria().data_criteria,
+        training,
         store,
         progress,
     )
@@ -462,7 +478,7 @@ fn plan_fragment<'a>(
 fn scan_batch<'a>(
     dataset: &'a Dataset,
     column: &'a str,
-    criteria: &'a TrainingCriteria,
+    training: SummaryTraining<'a>,
     data_type: &'a DataType,
     rows_per_zone: u64,
     keep_positions: bool,
@@ -501,21 +517,21 @@ fn scan_batch<'a>(
         // fragments are read as such, which V1 storage also accepts. The
         // batch's own row count is the progress total: nothing counts the
         // dataset per batch.
-        let scan = scan_training_data(
-            dataset,
-            column,
-            criteria,
-            Some(if masked {
-                TrainingRows::RowAddrs(mask)
-            } else {
-                TrainingRows::Fragments(fragments.into_iter().cloned().collect())
-            }),
-            TrainingScanOptions {
-                expected_rows: Some(batch_rows),
-                ..Default::default()
-            },
-        )
-        .await?;
+        let scan = training
+            .scan(
+                dataset,
+                column,
+                if masked {
+                    TrainingRows::RowAddrs(mask)
+                } else {
+                    TrainingRows::Fragments(fragments.into_iter().cloned().collect())
+                },
+                TrainingScanOptions {
+                    expected_rows: Some(batch_rows),
+                    ..Default::default()
+                },
+            )
+            .await?;
         let scanned = train_zonemap_scan(
             data_type,
             rows_per_zone,
@@ -547,7 +563,7 @@ async fn assemble_segment(
     builder: ZoneMapIndexBuilder,
     fragments: &[Fragment],
     harvester: Option<SeedHarvester<'_>>,
-    criteria: &TrainingCriteria,
+    training: SummaryTraining<'_>,
     store: &dyn IndexStore,
     progress: &dyn IndexBuildProgress,
 ) -> Result<CreatedIndex> {
@@ -582,7 +598,7 @@ async fn assemble_segment(
                 scan_batch(
                     dataset,
                     column,
-                    criteria,
+                    training,
                     data_type,
                     rows_per_zone,
                     keep_positions,
@@ -653,7 +669,7 @@ async fn assemble_segment(
         .await?;
     let created = builder.write_with_new_zones(reused, scanned, store).await?;
     progress.stage_complete("write_zonemap_index").await?;
-    Ok(created)
+    training.wrap(created)
 }
 
 /// Train a new ZoneMap segment over `fragment_ids` (all fragments when
@@ -687,7 +703,10 @@ pub(in crate::index) async fn build_segment_with_seeds(
         ZoneMapSegmentBase::New(params).into_builder(data_type, &[])?,
         &fragments,
         harvester,
-        criteria,
+        SummaryTraining {
+            criteria,
+            json: None,
+        },
         store,
         progress,
     )
@@ -762,7 +781,10 @@ pub(in crate::index) async fn update_segment(
         builder,
         unindexed,
         harvester,
-        criteria,
+        SummaryTraining {
+            criteria,
+            json: None,
+        },
         store,
         &NoopIndexBuildProgress,
     )

@@ -233,15 +233,51 @@ impl JsonIndex {
         if !self.needs_type_inference() {
             return Ok(false);
         }
-        let target_type = self.resolve_target_data_type()?.map(DataType::from);
-        let mut values = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
+        Ok(self
+            .infer_target_type(new_data)
+            .await?
+            .is_some_and(|inferred| inferred as i32 != self.target_data_type_to_record()))
+    }
+
+    /// Determine the first non-null value's type before partitioning a build.
+    /// Null-only input leaves the type undecided.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # async fn plan(index: &JsonIndex, rows: SendableRecordBatchStream) -> lance_core::Result<()> {
+    /// let inferred = index.infer_target_type(rows).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn infer_target_type(
+        &self,
+        rows: SendableRecordBatchStream,
+    ) -> Result<Option<JsonTargetDataType>> {
+        let mut values = JsonIndexPlugin::extract_json(rows, self.path.clone())?;
         while let Some(batch) = values.try_next().await? {
-            if let Some(inferred_type) = JsonIndexPlugin::infer_type_from_batch(&batch, &self.path)?
-            {
-                return Ok(Some(inferred_type) != target_type);
+            if let Some(data_type) = JsonIndexPlugin::infer_type_from_batch(&batch, &self.path)? {
+                return Ok(Some(JsonIndexTargetType::try_from(&data_type)?.to_pb()));
             }
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    /// The recorded or recovered physical key type. An unknown future type
+    /// cannot safely participate in a build.
+    ///
+    /// ```
+    /// # use lance_index::{pb::JsonTargetDataType, scalar::json::JsonIndex};
+    /// fn keys(index: &JsonIndex) -> lance_core::Result<JsonTargetDataType> {
+    ///     index.target_type()
+    /// }
+    /// ```
+    pub fn target_type(&self) -> Result<JsonTargetDataType> {
+        JsonTargetDataType::try_from(self.target_data_type_to_record()).map_err(|_| {
+            Error::not_supported(format!(
+                "JSON path '{}' has unknown target data type {}",
+                self.path, self.recorded_target_data_type
+            ))
+        })
     }
 
     /// The raw `JsonTargetDataType` to write into details this index produces.
@@ -395,6 +431,25 @@ impl JsonIndex {
     /// ```
     pub fn target_index(&self) -> &Arc<dyn ScalarIndex> {
         &self.target_index
+    }
+
+    /// Build a segment with the logical index's planned type, even if this
+    /// segment has only nulls or its physical keys still use the fallback.
+    ///
+    /// ```
+    /// # use lance_index::{pb::JsonTargetDataType, scalar::{json::JsonIndex, ScalarIndexParams}};
+    /// fn update_params(index: &JsonIndex) -> lance_core::Result<ScalarIndexParams> {
+    ///     index.derive_update_params(JsonTargetDataType::Int64)
+    /// }
+    /// ```
+    pub fn derive_update_params(&self, data_type: JsonTargetDataType) -> Result<ScalarIndexParams> {
+        let target_type = JsonIndexTargetType::from_pb(data_type as i32)
+            .ok_or_else(|| Error::invalid_input("JSON update requires a resolved value type"))?;
+        Ok(JsonIndexParameters {
+            target_data_type: Some(target_type),
+            ..JsonIndexParameters::new(self.path.clone(), self.target_index.derive_index_params()?)
+        }
+        .into())
     }
 
     /// Extract and order new path values using the persisted target type.
@@ -1192,6 +1247,38 @@ impl std::fmt::Debug for JsonIndexPlugin {
 }
 
 impl JsonIndexPlugin {
+    /// Resolve the trainer for new path values. A readable target may no longer
+    /// be writable. An unspecified type still needs inference or recovery.
+    ///
+    /// ```
+    /// # use lance_index::{pb::JsonTargetDataType, scalar::{json::JsonIndexPlugin, registry::ScalarIndexPlugin}};
+    /// # fn check(plugin: &dyn ScalarIndexPlugin) -> lance_core::Result<()> {
+    /// JsonIndexPlugin::target_trainer(plugin, "x", JsonTargetDataType::Int64)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn target_trainer<'a>(
+        target: &'a dyn ScalarIndexPlugin,
+        path: &str,
+        data_type: JsonTargetDataType,
+    ) -> Result<&'a dyn BasicTrainer> {
+        if data_type == JsonTargetDataType::LargeBinary {
+            return Err(Error::invalid_input(format!(
+                "Cannot create a JSON index for JSON path '{path}' with target data type LargeBinary (arrays or objects); only scalar values are supported"
+            )));
+        }
+        if target.name().eq_ignore_ascii_case("inverted") {
+            return Err(Error::not_supported(
+                "JSON-path indexes do not support target index type 'inverted'; create an INVERTED index directly on the JSON column instead",
+            ));
+        }
+        target.basic_trainer().ok_or_else(|| {
+            Error::not_supported(format!(
+                "JSON target '{}' does not support basic training",
+                target.name()
+            ))
+        })
+    }
+
     fn registry(&self) -> Result<Arc<IndexPluginRegistry>> {
         Ok(self.registry.lock().unwrap().as_ref().expect_ok()?.clone())
     }
@@ -1723,12 +1810,6 @@ impl BasicTrainer for JsonIndexPlugin {
         }
 
         let params = serde_json::from_str::<JsonIndexParameters>(params)?;
-        if params.target_data_type == Some(JsonIndexTargetType::LargeBinary) {
-            return Err(Error::invalid_input(format!(
-                "Cannot create a JSON index for JSON path '{}' with target data type LargeBinary (arrays or objects); only scalar values are supported",
-                params.path
-            )));
-        }
         // Initial builds infer the type from the data. Derived rebuild parameters
         // carry the learned type so every new segment uses the same target schema.
         let target_type = params
@@ -1737,17 +1818,14 @@ impl BasicTrainer for JsonIndexPlugin {
             .unwrap_or(DataType::Utf8);
         let registry = self.registry()?;
         let target_plugin = registry.get_plugin_by_name(&params.target_index_type)?;
-        if target_plugin.name().eq_ignore_ascii_case("inverted") {
-            return Err(Error::not_supported(format!(
-                "JSON-path indexes do not support target index type '{}'; create an INVERTED index directly on the JSON column instead",
-                params.target_index_type
-            )));
-        }
-        let target_trainer = target_plugin.basic_trainer().ok_or_else(|| {
-            Error::invalid_input_source(
-                format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.target_index_type).into(),
-            )
-        })?;
+        let target_trainer = Self::target_trainer(
+            target_plugin,
+            &params.path,
+            params
+                .target_data_type
+                .map(JsonIndexTargetType::to_pb)
+                .unwrap_or_default(),
+        )?;
         let target_request = target_trainer.new_training_request(
             params.target_index_parameters.as_deref().unwrap_or("{}"),
             &Field::new("", target_type, true),
@@ -1797,7 +1875,7 @@ impl BasicTrainer for JsonIndexPlugin {
         // Captured before `target_type` is consumed below. Recorded even when it
         // was inferred from the data, so a later rebuild reproduces this type
         // instead of inferring its own.
-        let recorded_target_data_type = JsonIndexTargetType::try_from(&target_type)?.to_pb() as i32;
+        let recorded_target_data_type = JsonIndexTargetType::try_from(&target_type)?.to_pb();
 
         // Initial builds use the inferred type; rebuilds use the learned target
         // type carried in the derived parameters.
@@ -1822,11 +1900,7 @@ impl BasicTrainer for JsonIndexPlugin {
         let registry = self.registry()?;
         let target_plugin = registry.get_plugin_by_name(&request.parameters.target_index_type)?;
 
-        let target_trainer = target_plugin.basic_trainer().ok_or_else(|| {
-            Error::invalid_input_source(
-                format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", request.parameters.target_index_type).into(),
-            )
-        })?;
+        let target_trainer = Self::target_trainer(target_plugin, &path, recorded_target_data_type)?;
         let target_request = target_trainer.new_training_request(
             request
                 .parameters
@@ -1860,7 +1934,7 @@ impl BasicTrainer for JsonIndexPlugin {
         let index_details = crate::pb::JsonIndexDetails {
             path,
             target_details: Some(target_index.index_details),
-            target_data_type: recorded_target_data_type,
+            target_data_type: recorded_target_data_type as i32,
             target_index_version: Some(target_index.index_version),
         };
         Ok(CreatedIndex {
@@ -1895,6 +1969,13 @@ fn canonical_query_target(
         wrapper.target_index_version = Some(wrapper.effective_target_version(inner));
         wrapper.target_details = Some(canonical_query_target(inner, registry)?);
         wrapper.encode_to_vec()
+    } else if IndexDetailsType::from_url(&target.type_url) == Some(IndexDetailsType::ZoneMap) {
+        // Each segment reads its own zone boundaries. Only the precision
+        // of null answers affects the shared query parser.
+        let mut zones = crate::pbold::ZoneMapIndexDetails::decode(target.value.as_slice()).ok()?;
+        zones.rows_per_zone = None;
+        zones.use_seeds = None;
+        zones.encode_to_vec()
     } else {
         target.value.clone()
     };
@@ -4026,6 +4107,22 @@ mod tests {
         let index = load_json_index(store, &created.index_details).await;
         let json = index.as_any().downcast_ref::<JsonIndex>().unwrap();
         assert_eq!(json.needs_type_inference(), is_fallback);
+        let target_type = |params: ScalarIndexParams| {
+            serde_json::from_str::<JsonIndexParameters>(params.params.as_deref().unwrap())
+                .unwrap()
+                .target_data_type
+        };
+        let update_type = target_type(
+            json.derive_update_params(JsonTargetDataType::Int64)
+                .unwrap(),
+        );
+        let rebuild_type = target_type(json.derive_index_params().unwrap());
+        if is_fallback {
+            assert_eq!(update_type, Some(JsonIndexTargetType::Int64));
+            assert_eq!(rebuild_type, None);
+        } else {
+            assert_eq!(rebuild_type, json.resolve_target_data_type().unwrap());
+        }
 
         let cases: [(&[Option<&str>], bool); 7] = [
             (&[Some(r#"{"x":5}"#)], true),

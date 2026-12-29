@@ -2,15 +2,16 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use lance_index::frag_reuse::CompactFragReuseIndex;
+use lance_index::scalar::CreatedIndex;
 use lance_index::scalar::bloomfilter::{
     BloomFilterIndex, merge_bloomfilter_indices, merge_bloomfilter_indices_with_new_data,
     read_bloomfilter_file_info, read_bloomfilter_zone_fragments,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, ScalarIndex};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 
+use super::merge::SummaryTraining;
 use super::segment_merge::{downcast_sources, open_dyn_sources};
 use crate::index::frag_reuse::StagedRemappingPlans;
 use crate::{Dataset, Result, dataset::index::LanceIndexStoreExt};
@@ -36,6 +37,10 @@ pub(in crate::index) async fn open_and_merge_segments(
         selected_filters.push(effective);
     }
     let opened = open_dyn_sources(dataset, field_path, &selected_segments, staged).await?;
+    let training_values = SummaryTraining {
+        criteria: &opened[0].update_criteria().data_criteria,
+        json: opened[0].as_any().downcast_ref(),
+    };
     let opened = downcast_sources::<BloomFilterIndex>(&opened, &selected_segments, "BloomFilter")?;
     let source_indices = opened
         .iter()
@@ -43,18 +48,20 @@ pub(in crate::index) async fn open_and_merge_segments(
         .map(|(source, effective)| (*source, *effective))
         .collect::<Vec<_>>();
 
-    if training.is_empty() {
-        return merge_bloomfilter_indices(&source_indices, new_store).await;
-    }
-    let data = super::scan_training_data(
-        dataset,
-        field_path,
-        &opened[0].update_criteria().data_criteria,
-        Some(super::TrainingRows::Fragments(training)),
-        super::TrainingScanOptions::default(),
-    )
-    .await?;
-    merge_bloomfilter_indices_with_new_data(&source_indices, data, new_store).await
+    let created = if training.is_empty() {
+        merge_bloomfilter_indices(&source_indices, new_store).await?
+    } else {
+        let data = training_values
+            .scan(
+                dataset,
+                field_path,
+                super::TrainingRows::Fragments(training),
+                super::TrainingScanOptions::default(),
+            )
+            .await?;
+        merge_bloomfilter_indices_with_new_data(&source_indices, data, new_store).await?
+    };
+    training_values.wrap(created)
 }
 
 /// Whether the zones of `segments` merge with zones built with the parameters
@@ -69,10 +76,14 @@ pub(in crate::index) async fn segments_merge_by_zones(
         let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
         read_bloomfilter_file_info(&store).await
     };
-    let params = file_info(reference).await?.params;
+    let reference_info = file_info(reference).await?;
     for segment in segments {
-        let info = file_info(segment).await?;
-        if !info.has_null_rows || info.params != params {
+        let info = if segment.uuid == reference.uuid {
+            &reference_info
+        } else {
+            &file_info(segment).await?
+        };
+        if !info.has_null_rows || info.params != reference_info.params {
             return Ok(false);
         }
     }

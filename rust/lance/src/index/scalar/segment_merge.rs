@@ -17,6 +17,7 @@ use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 #[cfg(feature = "geo")]
 use lance_geo::rtree::RTreeIndex;
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::CreatedIndex;
@@ -431,7 +432,12 @@ impl RowMergeKind {
             .index_details
             .as_deref()
             .and_then(super::json::merge_target_type)
-            .is_some()
+            .is_some_and(|target| {
+                matches!(
+                    target,
+                    IndexType::BTree | IndexType::Bitmap | IndexType::NGram
+                )
+            })
         {
             Some(Self::Json)
         } else if segment_has_rtree_details(segment) {
@@ -528,14 +534,8 @@ impl RowMergePlan {
                 }
             }
             RowMergeKind::Json => {
-                let mut created = super::json::open_and_merge_segments(
-                    dataset, column, segments, self, store, staged,
-                )
-                .await?;
-                if !dataset.manifest.uses_stable_row_ids() {
-                    lance_index::scalar::json::relabel_as_row_id_domain(&mut created)?;
-                }
-                created
+                super::json::open_and_merge_segments(dataset, column, segments, self, store, staged)
+                    .await?
             }
             RowMergeKind::NGram => {
                 // NGram merges its spill files directly, without opening an index.

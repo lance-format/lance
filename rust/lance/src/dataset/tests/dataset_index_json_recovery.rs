@@ -436,12 +436,14 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
 }
 
 #[rstest]
-#[case::first_value("{}")]
-#[case::already_typed(r#"{"x":1}"#)]
+#[case::overlay(false, None)]
+#[case::bounded_overlay(false, Some(1))]
+#[case::append(true, None)]
 #[tokio::test]
 async fn test_json_optimize_reads_overlay_for_type_inference(
-    #[case] initial: &str,
-    #[values(false, true)] append: bool,
+    #[case] append: bool,
+    #[case] segment_limit: Option<u64>,
+    #[values("{}", r#"{"x":1}"#)] initial: &str,
 ) {
     let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
     let mut dataset = commit_overlay(
@@ -466,20 +468,23 @@ async fn test_json_optimize_reads_overlay_for_type_inference(
             .await
             .unwrap();
     }
-    let bounded = OptimizeOptions::default().max_rows_per_segment(Some(1));
-    if !append {
-        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+    let options = OptimizeOptions::default().max_rows_per_segment(segment_limit);
+    if segment_limit.is_some() {
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
             .unwrap();
-        // Learning a different query type requires replacing the entire index.
-        assert!(plan.tasks.is_empty());
-        assert_eq!(plan.merges.len(), usize::from(initial != "{}"));
+        // A new type replaces the entire index in one task. An already typed
+        // overlay can refresh in the merge stage without a build task.
+        assert_eq!(plan.merges.len(), 1);
+        if initial == "{}" {
+            assert_eq!(plan.tasks.len(), 1);
+            assert!(plan.tasks[0].rebuild);
+        } else {
+            assert!(plan.tasks.is_empty());
+        }
     }
     let version = dataset.manifest.version;
-    dataset
-        .optimize_indices(&OptimizeOptions::default())
-        .await
-        .unwrap();
+    dataset.optimize_indices(&options).await.unwrap();
 
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1);
@@ -1069,6 +1074,17 @@ async fn test_json_multi_segment_same_type_different_path_is_not_routed(
         })
         .collect::<Vec<_>>();
     assert_eq!(paths, vec!["a", "b"]);
+    let version = dataset.version_id();
+    let err = dataset
+        .optimize_indices(&OptimizeOptions::merge(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("path and target index type"),
+        "{err}"
+    );
+    assert_eq!(dataset.version_id(), version);
     assert_json_scan_coverage(&dataset, "json_mixed_path_idx", Some(2), false).await;
 
     // Rows 1 and 3 are the ones a name-wide search gets wrong: `a = 1` matches
@@ -1173,6 +1189,17 @@ async fn test_json_multi_segment_requires_one_target_kind_and_config(
         .collect::<Vec<_>>();
     assert_eq!(target_types.len(), 2);
     assert_ne!(target_types[0], target_types[1]);
+    let version = dataset.version_id();
+    let err = dataset
+        .optimize_indices(&OptimizeOptions::merge(2))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("path and target index type"),
+        "{err}"
+    );
+    assert_eq!(dataset.version_id(), version);
     assert_json_scan_coverage(&dataset, "json_v_idx", Some(2), false).await;
     for (filter, expected_ids) in [
         ("json_get_string(json, 'v') = 'needle'", vec![0, 2]),

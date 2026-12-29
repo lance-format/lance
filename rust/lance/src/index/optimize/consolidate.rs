@@ -244,6 +244,11 @@ async fn plan_upgrades(
         return Ok(());
     };
     let (field_path, _) = index_field_path(dataset, first).await?;
+    let first_task = plan.tasks.len();
+    let first_merge = plan.merges.len();
+    let json = segments.iter().copied().any(scalar::json::is_json);
+    let mut admitted = HashSet::new();
+    let mut coverage = RoaringBitmap::new();
     for unit in &units {
         let segment = unit.segments[0];
         let allowance = budget;
@@ -272,6 +277,10 @@ async fn plan_upgrades(
                 );
             }
             Ok(rows) => {
+                if json {
+                    admitted.extend(unit.segments.iter().map(|s| s.uuid));
+                    coverage |= &unit.coverage;
+                }
                 budget = budget.saturating_sub(rows);
             }
             Err(error @ Error::NotSupported { .. }) if !named => {
@@ -282,6 +291,32 @@ async fn plan_upgrades(
                 );
             }
             Err(error) => return Err(error),
+        }
+    }
+    // A worker may see only nulls. Resolve the type across the logical
+    // index once, and only if the budget admitted work for this index.
+    let tasks = &mut plan.tasks[first_task..];
+    if json && !tasks.is_empty() {
+        let types = plan_json_type(
+            dataset,
+            segments,
+            scalar::json::TypeInputs::Upgrade(&coverage),
+            named,
+        )
+        .await?;
+        let Some(type_plan) = types.filter(|plan| plan.must_replace.is_subset(&admitted)) else {
+            // The budget and eligibility rules are hard limits. Never
+            // publish only part of a logical key type migration.
+            log::warn!(
+                "Deferring upgrade of index '{}': resolving or migrating its JSON keys requires rows outside the admitted units",
+                first.name
+            );
+            plan.tasks.truncate(first_task);
+            plan.merges.truncate(first_merge);
+            return Ok(());
+        };
+        for task in tasks {
+            type_plan.bind(&mut task.reference)?;
         }
     }
     Ok(())
@@ -369,29 +404,11 @@ async fn plan_scalar_upgrade(
     let task_limit = options
         .max_rows_per_task
         .filter(|_| segment_has_merge_primitive(reference));
-    let group = plan.merges.len() as u32;
-    for fragments in pack_next_fit(inputs, task_limit) {
-        plan.tasks.push(OptimizeIndexTask {
-            plan_id: plan.plan_id,
-            read_version: plan.read_version,
-            group,
-            fragments,
-            reference: reference.clone(),
-            old_segments: Vec::new(),
-            num_indices_to_merge: Some(0),
-            segment_size_ratio: None,
-            enable_partition_rebalancing: false,
-            retrain: false,
-            rebuild: true,
-        });
-    }
-    plan.merges.push(OptimizeIndexMerge {
-        plan_id: plan.plan_id,
-        read_version: plan.read_version,
-        group,
-        old_segments: Vec::new(),
-        replaces: segments.iter().map(|segment| segment.uuid).collect(),
-    });
+    let replaces = segments.iter().map(|segment| segment.uuid).collect();
+    plan_split_group(
+        plan,
+        SplitGroup::rebuild(reference, inputs, replaces, task_limit),
+    );
     Ok(rows)
 }
 
