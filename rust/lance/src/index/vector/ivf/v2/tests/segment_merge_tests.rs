@@ -1353,6 +1353,7 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
         test_dir.as_str(),
         Some(WriteParams {
             max_rows_per_file: ROWS_PER_FRAG,
+            enable_stable_row_ids: true,
             session: Some(session.clone()),
             ..Default::default()
         }),
