@@ -45,6 +45,7 @@ mod data_source;
 pub mod exec;
 mod fts_search;
 mod generation_read;
+mod newer_keys;
 mod planner;
 mod point_lookup;
 mod projection;

@@ -14,7 +14,13 @@
 //! Single-column primary keys do **not** use this — they key the typed
 //! `BTreeMemIndex` on the column value directly.
 
-use arrow_array::{BinaryArray, RecordBatch};
+use arrow_array::cast::AsArray;
+use arrow_array::types::{
+    Date32Type, Date64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
+use arrow_array::{Array, ArrayRef, BinaryArray, RecordBatch};
+use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use lance_core::{Error, Result};
 
@@ -112,6 +118,79 @@ pub fn encode_pk_batch(batch: &RecordBatch, pk_indices: &[usize]) -> Result<Bina
     Ok(BinaryArray::from_iter_values(keys.iter()))
 }
 
+/// Encodes rows of PK columns straight from their arrays, byte for byte what
+/// [`encode_pk_tuple`] gives for the same values, without a `ScalarValue` per
+/// row.
+pub struct PkTupleEncoder<'a> {
+    columns: Vec<&'a ArrayRef>,
+}
+
+impl<'a> PkTupleEncoder<'a> {
+    /// `None` unless every column is a type [`is_encodable`] accepts.
+    pub fn try_new(columns: Vec<&'a ArrayRef>) -> Option<Self> {
+        columns
+            .iter()
+            .all(|column| is_encodable(column.data_type()))
+            .then_some(Self { columns })
+    }
+
+    /// Replace `out` with the encoded tuple of row `row`.
+    pub fn encode_row(&self, row: usize, out: &mut Vec<u8>) {
+        out.clear();
+        for column in &self.columns {
+            if column.is_null(row) {
+                out.push(0x00);
+                continue;
+            }
+            out.push(0x01);
+            let signed = |v: i64| encode_signed(v).to_be_bytes();
+            match column.data_type() {
+                DataType::Int8 => {
+                    out.extend(signed(column.as_primitive::<Int8Type>().value(row) as i64))
+                }
+                DataType::Int16 => {
+                    out.extend(signed(column.as_primitive::<Int16Type>().value(row) as i64))
+                }
+                DataType::Int32 => {
+                    out.extend(signed(column.as_primitive::<Int32Type>().value(row) as i64))
+                }
+                DataType::Int64 => {
+                    out.extend(signed(column.as_primitive::<Int64Type>().value(row)))
+                }
+                DataType::Date32 => {
+                    out.extend(signed(column.as_primitive::<Date32Type>().value(row) as i64))
+                }
+                DataType::Date64 => {
+                    out.extend(signed(column.as_primitive::<Date64Type>().value(row)))
+                }
+                DataType::UInt8 => {
+                    out.extend((column.as_primitive::<UInt8Type>().value(row) as u64).to_be_bytes())
+                }
+                DataType::UInt16 => out
+                    .extend((column.as_primitive::<UInt16Type>().value(row) as u64).to_be_bytes()),
+                DataType::UInt32 => out
+                    .extend((column.as_primitive::<UInt32Type>().value(row) as u64).to_be_bytes()),
+                DataType::UInt64 => {
+                    out.extend(column.as_primitive::<UInt64Type>().value(row).to_be_bytes())
+                }
+                DataType::Boolean => out.push(column.as_boolean().value(row) as u8),
+                DataType::Utf8 => {
+                    encode_bytes(out, column.as_string::<i32>().value(row).as_bytes())
+                }
+                DataType::LargeUtf8 => {
+                    encode_bytes(out, column.as_string::<i64>().value(row).as_bytes())
+                }
+                DataType::Binary => encode_bytes(out, column.as_binary::<i32>().value(row)),
+                DataType::LargeBinary => encode_bytes(out, column.as_binary::<i64>().value(row)),
+                DataType::FixedSizeBinary(_) => {
+                    encode_bytes(out, column.as_fixed_size_binary().value(row))
+                }
+                other => unreachable!("try_new admits only encodable types, got {other:?}"),
+            }
+        }
+    }
+}
+
 /// Whether [`encode_pk_tuple`] can encode a value of this type.
 pub fn is_encodable(data_type: &arrow_schema::DataType) -> bool {
     use arrow_schema::DataType;
@@ -139,7 +218,10 @@ pub fn is_encodable(data_type: &arrow_schema::DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, StringArray};
+    use arrow_array::{
+        BooleanArray, Date32Array, DictionaryArray, FixedSizeBinaryArray, Int8Array, Int32Array,
+        Int64Array, LargeBinaryArray, LargeStringArray, StringArray, UInt16Array, UInt64Array,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -200,6 +282,48 @@ mod tests {
         let with_zero = vec![ScalarValue::Binary(Some(vec![0x00]))];
         let empty = vec![ScalarValue::Binary(Some(vec![]))];
         assert!(encode_pk_tuple(&empty).unwrap() < encode_pk_tuple(&with_zero).unwrap());
+    }
+
+    #[test]
+    fn array_encoder_matches_per_tuple_encoding() {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int8Array::from(vec![Some(-3), None, Some(127)])),
+            Arc::new(Int64Array::from(vec![Some(i64::MIN), Some(0), None])),
+            Arc::new(Date32Array::from(vec![Some(-1), Some(19000), None])),
+            Arc::new(UInt16Array::from(vec![Some(7), None, Some(u16::MAX)])),
+            Arc::new(UInt64Array::from(vec![None, Some(u64::MAX), Some(1)])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(StringArray::from(vec![Some("a\0b"), None, Some("")])),
+            Arc::new(LargeStringArray::from(vec![Some("x"), Some("y"), None])),
+            Arc::new(LargeBinaryArray::from(vec![
+                Some(&[0u8, 0][..]),
+                None,
+                Some(&[255u8][..]),
+            ])),
+            Arc::new(
+                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                    vec![Some([1u8, 0]), None, Some([0, 0])].into_iter(),
+                    2,
+                )
+                .unwrap(),
+            ),
+        ];
+        let encoder = PkTupleEncoder::try_new(columns.iter().collect()).unwrap();
+        let mut out = Vec::new();
+        for row in 0..3 {
+            let values: Vec<ScalarValue> = columns
+                .iter()
+                .map(|column| ScalarValue::try_from_array(column, row).unwrap())
+                .collect();
+            encoder.encode_row(row, &mut out);
+            assert_eq!(out, encode_pk_tuple(&values).unwrap(), "row {row}");
+        }
+        let dictionary: ArrayRef = Arc::new(
+            vec!["a", "b"]
+                .into_iter()
+                .collect::<DictionaryArray<Int32Type>>(),
+        );
+        assert!(PkTupleEncoder::try_new(vec![&dictionary]).is_none());
     }
 
     #[test]

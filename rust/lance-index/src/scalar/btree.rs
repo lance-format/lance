@@ -1747,6 +1747,35 @@ impl BTreeIndex {
         Ok(result)
     }
 
+    /// The type of the indexed values.
+    pub fn value_type(&self) -> &DataType {
+        &self.data_type
+    }
+
+    /// An upper bound on the number of values this index holds: every page
+    /// is at most `batch_size` rows.
+    pub fn max_values(&self) -> Result<u64> {
+        Ok(self.page_lookup.all_page_ids()?.len() as u64 * self.batch_size)
+    }
+
+    /// The values of every page, nulls included, read through the page cache
+    /// like [`Self::contains_keys`], for a caller that tests many keys against
+    /// the whole index at once.
+    pub async fn page_values(&self, metrics: &dyn MetricsCollector) -> Result<Vec<ArrayRef>> {
+        let index_reader = self.page_reader();
+        stream::iter(self.page_lookup.all_page_ids()?)
+            .map(|page_number| {
+                let index_reader = index_reader.clone();
+                async move {
+                    let page = self.lookup_page(page_number, index_reader, metrics).await?;
+                    Result::Ok(page.values().clone())
+                }
+            })
+            .buffer_unordered(get_num_compute_intensive_cpus())
+            .try_collect()
+            .await
+    }
+
     /// Look up a page, reading and caching it on its own if it is not already
     /// cached. The page keeps its read charge while the cache does not keep
     /// it in RAM.

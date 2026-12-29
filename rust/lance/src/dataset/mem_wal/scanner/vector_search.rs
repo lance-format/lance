@@ -543,7 +543,8 @@ impl LsmVectorSearchPlanner {
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
         ))
-        .await?;
+        .await?
+        .by_source;
 
         let canonical_schema = canonical_output_schema(
             projection,

@@ -34,8 +34,8 @@ pub use pk::{
     ROW_ADDRESS_COLUMN, compute_pk_hash, is_supported_pk_type, resolve_pk_indices,
     validate_pk_types,
 };
-pub use pk_block_filter::PkBlockFilterExec;
 pub(super) use pk_block_filter::filter_batch as filter_blocked_keys;
+pub use pk_block_filter::{PkBlockFilterExec, ScanArm};
 pub(crate) use reconcile::ReconcileExec;
 pub use schema_relabel::SchemaRelabelExec;
 pub(super) use sstable_lookup::SsTablePointLookupExec;

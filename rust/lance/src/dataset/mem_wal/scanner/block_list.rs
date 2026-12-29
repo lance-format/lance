@@ -80,6 +80,18 @@ impl GenMembership {
         }
     }
 
+    /// [`Self::contains`] for an in-memory generation, which needs no I/O;
+    /// `None` for an SSTable.
+    pub fn contains_in_memory(&self, key: &ScalarValue) -> Option<bool> {
+        match self {
+            Self::InMemory {
+                index_store,
+                max_visible_row,
+            } => Some(max_visible_row.is_some_and(|max| index_store.pk_contains_key(key, max))),
+            Self::OnDisk(_) => None,
+        }
+    }
+
     /// Batched [`Self::contains`]: for each key in `keys`, whether this
     /// generation visibly contains it, returned as a mask aligned to `keys`.
     ///
@@ -147,6 +159,22 @@ pub fn on_disk_pk_key(values: &[ScalarValue]) -> Result<ScalarValue> {
 /// is the memberships of the generations newer than that source.
 pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMembership>>;
 
+/// An SSTable's flushed PK B-tree, with the shard and generation it belongs to.
+#[derive(Clone, Debug)]
+pub struct OnDiskGeneration {
+    pub shard_id: Uuid,
+    pub generation: LsmGeneration,
+    pub index: Arc<dyn ScalarIndex>,
+}
+
+/// [`compute_source_block_lists`]' result: every source's newer memberships,
+/// and every SSTable's B-tree once.
+#[derive(Debug, Default)]
+pub struct BlockLists {
+    pub by_source: SourceBlockLists,
+    pub on_disk: Vec<OnDiskGeneration>,
+}
+
 /// A shard's generations paired with their membership, before sorting.
 type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 
@@ -160,7 +188,7 @@ pub async fn compute_source_block_lists(
     session: Option<&Arc<Session>>,
     store_params: Option<&ObjectStoreParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
-) -> Result<SourceBlockLists> {
+) -> Result<BlockLists> {
     // Membership per non-base source, grouped by shard (generations are
     // per-shard, so supersession is within-shard only).
     let mut by_shard: ShardGenSets = HashMap::new();
@@ -197,7 +225,15 @@ pub async fn compute_source_block_lists(
             }),
         }
     }
+    let mut on_disk = Vec::with_capacity(sstable_loads.len());
     for (shard_id, generation, membership) in futures::future::try_join_all(sstable_loads).await? {
+        if let GenMembership::OnDisk(index) = &membership {
+            on_disk.push(OnDiskGeneration {
+                shard_id,
+                generation,
+                index: index.clone(),
+            });
+        }
         by_shard
             .entry(shard_id)
             .or_default()
@@ -224,7 +260,10 @@ pub async fn compute_source_block_lists(
     if has_base && !base_blocked.is_empty() {
         blocked.insert((None, LsmGeneration::BASE_TABLE), base_blocked);
     }
-    Ok(blocked)
+    Ok(BlockLists {
+        by_source: blocked,
+        on_disk,
+    })
 }
 
 /// The fresh-tier block-list: one [`GenMembership`] per generation that shadows
@@ -550,7 +589,8 @@ mod tests {
 
         let blocked = Box::pin(compute_source_block_lists(&sources, None, None, None))
             .await
-            .unwrap();
+            .unwrap()
+            .by_source;
 
         let g1 = LsmGeneration::memtable(1);
         let g2 = LsmGeneration::memtable(2);
@@ -586,7 +626,8 @@ mod tests {
 
         let blocked = Box::pin(compute_source_block_lists(&sources, None, None, None))
             .await
-            .unwrap();
+            .unwrap()
+            .by_source;
 
         // Base is blocked by every newer gen: pk=1 (re-written in gen 1) is
         // blocked, pk=3 (base-only) is not.
@@ -614,7 +655,8 @@ mod tests {
 
         let blocked = Box::pin(compute_source_block_lists(&sources, None, None, None))
             .await
-            .unwrap();
+            .unwrap()
+            .by_source;
 
         let g1 = LsmGeneration::memtable(1);
         let g2 = LsmGeneration::memtable(2);
@@ -666,7 +708,8 @@ mod tests {
 
         let blocked = Box::pin(compute_source_block_lists(&[g1, g2], None, None, None))
             .await
-            .unwrap();
+            .unwrap()
+            .by_source;
 
         let g1_block = &blocked[&(Some(shard), LsmGeneration::memtable(1))];
         // pk=99 is visible in gen 2 → it blocks gen 1's pk=99.

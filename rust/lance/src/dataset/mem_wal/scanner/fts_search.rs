@@ -1013,7 +1013,8 @@ impl LsmFtsSearchPlanner {
             self.store_params.as_ref(),
             self.sstable_cache.as_ref(),
         ))
-        .await?;
+        .await?
+        .by_source;
 
         // Source scans share one visibility snapshot. A refill reuses that
         // source's scanner and memberships even if more writes arrive.
