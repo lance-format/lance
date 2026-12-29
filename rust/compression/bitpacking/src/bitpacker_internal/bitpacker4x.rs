@@ -18,13 +18,23 @@ mod sse3 {
     use std::arch::x86_64::_mm_lddqu_si128 as load_unaligned;
     use std::arch::x86_64::_mm_or_si128 as op_or;
     use std::arch::x86_64::_mm_set1_epi32 as set1;
-    use std::arch::x86_64::_mm_slli_epi32 as left_shift_32;
-    use std::arch::x86_64::_mm_srli_epi32 as right_shift_32;
     use std::arch::x86_64::_mm_storeu_si128 as store_unaligned;
     use std::arch::x86_64::{
-        _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_slli_si128, _mm_srli_si128,
-        _mm_sub_epi32,
+        _mm_add_epi32, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_sll_epi32,
+        _mm_slli_si128, _mm_srl_epi32, _mm_srli_si128, _mm_sub_epi32,
     };
+
+    #[target_feature(enable = "sse3")]
+    #[inline]
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
+        _mm_sll_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
+
+    #[target_feature(enable = "sse3")]
+    #[inline]
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
+        _mm_srl_epi32(el, _mm_cvtsi64_si128(count as i64))
+    }
 
     #[allow(non_snake_case)]
     #[inline]
@@ -96,14 +106,9 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn right_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
+    unsafe fn right_shift_32(el: DataType, count: usize) -> DataType {
         // We unroll here because vshrq_n_u32 only accepts constants from 1 to 32.
-        match N {
+        match count {
             0 => el,
             1 => vshrq_n_u32::<1>(el),
             2 => vshrq_n_u32::<2>(el),
@@ -142,14 +147,9 @@ mod neon {
     }
 
     #[inline]
-    unsafe fn left_shift_32<const N: i32>(el: DataType) -> DataType {
-        const {
-            assert!(N >= 0);
-            assert!(N <= 32);
-        }
-
+    unsafe fn left_shift_32(el: DataType, count: usize) -> DataType {
         // We unroll here because vshlq_n_u32 only accepts constants from 0 to 31.
-        match N {
+        match count {
             0 => el,
             1 => vshlq_n_u32::<1>(el),
             2 => vshlq_n_u32::<2>(el),
@@ -263,12 +263,22 @@ mod scalar {
         [el as u32; 4]
     }
 
-    pub(crate) fn right_shift_32<const N: i32>(el: DataType) -> DataType {
-        [el[0] >> N, el[1] >> N, el[2] >> N, el[3] >> N]
+    pub(crate) fn right_shift_32(el: DataType, count: usize) -> DataType {
+        [
+            el[0] >> count,
+            el[1] >> count,
+            el[2] >> count,
+            el[3] >> count,
+        ]
     }
 
-    pub(crate) fn left_shift_32<const N: i32>(el: DataType) -> DataType {
-        [el[0] << N, el[1] << N, el[2] << N, el[3] << N]
+    pub(crate) fn left_shift_32(el: DataType, count: usize) -> DataType {
+        [
+            el[0] << count,
+            el[1] << count,
+            el[2] << count,
+            el[3] << count,
+        ]
     }
 
     pub(crate) fn op_or(left: DataType, right: DataType) -> DataType {
