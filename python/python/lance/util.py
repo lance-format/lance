@@ -295,7 +295,12 @@ def validate_vector_index(
     pass_threshold: float = 1.0,
 ):
     """Run in-sample queries and make sure that the recall
-    for k=1 is very high (should be near 100%)
+    for k=1 is very high (should be near 100%).
+
+    For a cosine multivector index, each sampled document supplies one query
+    containing its finite, nonzero token vectors. Documents without such a
+    token are skipped. Self-distance is checked per query token because the
+    multivector distance sums the best match for each token.
 
     Parameters
     ----------
@@ -319,9 +324,17 @@ def validate_vector_index(
         if sample_size is None
         else dataset.sample(sample_size, columns=[column])
     )
-    vecs = _extract_column(data, column).to_numpy(zero_copy_only=False)
+    vectors = _extract_column(data, column)
+    multivector = pa.types.is_list(vectors.type) and pa.types.is_fixed_size_list(
+        vectors.type.value_type
+    )
+    vecs = (
+        (_multivector_query(row) for row in vectors)
+        if multivector
+        else vectors.to_numpy(zero_copy_only=False)
+    )
     passes = 0
-    total = len(vecs)
+    total = len(vectors)
     metric = _index_metric(dataset, column)
 
     for vec in vecs:
@@ -356,7 +369,8 @@ def validate_vector_index(
             tolerance = 1e-5 * max(1.0, abs(self_distance))
             passes += 1 if distance <= self_distance + tolerance else 0
         else:
-            passes += 1 if abs(distance) < 1e-6 else 0
+            tolerance = 1e-6 * len(vec) if multivector else 1e-6
+            passes += 1 if abs(distance) < tolerance else 0
 
     if total == 0:
         return
@@ -364,6 +378,19 @@ def validate_vector_index(
         raise ValueError(
             f"Vector index failed sanity check, only {passes}/{total} passed"
         )
+
+
+def _multivector_query(row: pa.ListScalar):
+    if not row.is_valid:
+        return None
+    tokens = row.values
+    # Flatten skips null token lists and respects the document's slice.
+    values = tokens.flatten().to_numpy(zero_copy_only=False)
+    vectors = values.reshape(-1, tokens.type.list_size)
+    usable = np.isfinite(vectors).all(axis=1) & vectors.any(axis=1)
+    if not usable.any():
+        return None
+    return vectors if usable.all() else vectors[usable]
 
 
 def _extract_column(data: pa.Table, column: str):
