@@ -15,6 +15,7 @@ use crate::{
         frag_reuse::OpenPurpose,
         frag_reuse_with_stable_row_ids::{
             ensure_index_allowed_with_frag_reuse, ensure_vector_build_allowed_with_frag_reuse,
+            ensure_vector_build_allowed_with_frag_reuse_for_dataset,
         },
         lifecycle::build_index_metadata_from_segments,
         loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name},
@@ -330,8 +331,8 @@ fn resolve_segment_target(
 /// an immutable [`Dataset`].
 ///
 /// Unlike [`CreateIndexBuilder`], this does not require `&mut Dataset`, does not
-/// load manifest index metadata or check logical index name collisions, and does
-/// not open the fragment reuse index for scalar builds.
+/// check logical index name collisions, and does not load manifest index
+/// metadata or open the fragment reuse index for scalar builds.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
     options: IndexBuildRequest<'a>,
@@ -425,12 +426,26 @@ impl<'a> IndexSegmentBuilder<'a> {
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
+            let target = self.options.resolve_target(self.dataset.schema())?;
+            if let Some(params) = self
+                .options
+                .params
+                .as_any()
+                .downcast_ref::<VectorIndexParams>()
+            {
+                ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+                    self.dataset,
+                    params,
+                    target.column.as_str(),
+                )
+                .await?;
+            }
             let (segment, observed) = execute_segment(
                 &mut self.options,
                 self.dataset,
                 self.name_hint.as_deref(),
                 &mut artifacts,
-                None,
+                Some(target),
             )
             .await?;
             if can_record_build {

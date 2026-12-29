@@ -360,10 +360,28 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         grouped_expansions,
         candidates,
     } = partition;
+    rescore_candidates_slice_with_memory(
+        &idf_by_position,
+        &grouped_expansions,
+        candidates,
+        scorer,
+        memory,
+        candidate_memory.as_ref(),
+    )
+}
+
+pub(super) fn rescore_candidates_slice_with_memory<C>(
+    idf_by_position: &[f32],
+    grouped_expansions: &[GroupedExpansionTerms],
+    candidates: Vec<DocCandidate<C>>,
+    scorer: &MemBM25Scorer,
+    memory: Option<&FtsSearchMemory>,
+    candidate_memory: Option<&MemoryReservation>,
+) -> Result<FtsSearchResults<(C, f32)>> {
     let mut position_scores = smallvec::SmallVec::<[f32; 16]>::new();
     let scratch = memory.map(FtsSearchMemory::reservation);
     if idf_by_position.len() > position_scores.inline_size() {
-        reserve_bytes(scratch.as_ref(), idf_by_position.len() * size_of::<f32>())?;
+        reserve_bytes(scratch.as_ref(), std::mem::size_of_val(idf_by_position))?;
     }
     position_scores.resize(idf_by_position.len(), 0.0);
     if grouped_expansions.is_empty() {
@@ -381,7 +399,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                     position_scores[term_index as usize] +=
                         idf_by_position[term_index as usize] * scorer.doc_weight(freq, doc_length);
                 }
-                if let Some(reservation) = &candidate_memory {
+                if let Some(reservation) = candidate_memory {
                     reservation.shrink(frequency_bytes);
                 }
                 let score = position_scores
@@ -402,7 +420,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         .map(|group| group.query_weights.len())
         .sum();
     let mut members = FtsSearchResults::with_capacity(num_members, memory)?;
-    for group in &grouped_expansions {
+    for group in grouped_expansions {
         debug_assert_eq!(
             group.first_term_index as usize,
             first_member as usize + members.len(),
@@ -438,7 +456,7 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                 position_scores[position as usize] +=
                     query_weight * scorer.doc_weight(freq, doc_length);
             }
-            if let Some(reservation) = &candidate_memory {
+            if let Some(reservation) = candidate_memory {
                 reservation.shrink(frequency_bytes);
             }
             // Fold in term-index order, the same left-to-right order WAND

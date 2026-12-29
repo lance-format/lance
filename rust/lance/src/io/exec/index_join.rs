@@ -42,6 +42,7 @@ use lance_index::metrics::MetricsCollector;
 use lance_io::scheduler::ScanStats;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::Fragment;
+use lance_table_runtime::rowids::resolve::resolve_row_ids;
 use lance_table_runtime::{TakeOptions, TakeSelection};
 use roaring::RoaringBitmap;
 use rustc_hash::FxBuildHasher;
@@ -54,7 +55,6 @@ use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::datafusion::lookup_index::LookupIndex;
 use crate::dataset::fragment::FileFragment;
-use crate::dataset::rowids::resolve_row_ids;
 use crate::dataset::scanner::Scanner;
 use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::index::prefilter::DatasetPreFilter;
@@ -1242,7 +1242,7 @@ impl BatchJoiner {
                 let key = &self.spec.key;
                 let addrs = {
                     let _timer = resolution_time.timer();
-                    resolve_row_ids(key.dataset(), &rows, true).await?
+                    resolve_row_ids(key.dataset().table_view(), &rows, true).await?
                 }
                 .ok_or_else(|| {
                     lance_core::Error::internal("index join: missing stable row ID resolver")
