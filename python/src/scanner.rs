@@ -847,6 +847,7 @@ pub(crate) type VectorQueryParams = (
     ApproxMode,
     f64,
     RqGraphScoring,
+    Option<String>,
 );
 
 fn extract_query_parallelism(value: &Bound<'_, PyAny>) -> PyResult<i32> {
@@ -1033,6 +1034,10 @@ pub(crate) fn vector_query_params_from_dict(
     let query_parallelism = vector_query_query_parallelism_from_dict(dict)?;
     let approx_mode = vector_query_approx_mode_from_dict(dict)?;
     let rq_graph_scoring = vector_query_rq_graph_scoring_from_dict(dict)?;
+    let index_name: Option<String> = match dict.get_item("index_name")? {
+        Some(name) if !name.is_none() => Some(name.extract()?),
+        _ => None,
+    };
 
     Ok((
         column,
@@ -1049,6 +1054,7 @@ pub(crate) fn vector_query_params_from_dict(
         approx_mode,
         search_effort,
         rq_graph_scoring,
+        index_name,
     ))
 }
 
@@ -1073,8 +1079,11 @@ impl PySearchFilter {
 
     /// Create a query filter from a vector search query dict.
     #[staticmethod]
-    #[pyo3(signature = (query))]
-    fn from_vector_search_query(query: &Bound<'_, PyDict>) -> PyResult<Self> {
+    #[pyo3(signature = (query, index_name=None))]
+    fn from_vector_search_query(
+        query: &Bound<'_, PyDict>,
+        index_name: Option<String>,
+    ) -> PyResult<Self> {
         let default_k = 10;
         let (
             column,
@@ -1091,6 +1100,7 @@ impl PySearchFilter {
             approx_mode,
             search_effort,
             rq_graph_scoring,
+            dict_index_name,
         ) = vector_query_params_from_dict(query, default_k)?;
 
         if quantized_refine_factor.is_some() {
@@ -1098,6 +1108,16 @@ impl PySearchFilter {
                 "quantized_refine_factor is only supported on dataset scanners",
             ));
         }
+
+        let resolved_index_name = match (dict_index_name, index_name) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "index_name must be supplied only once",
+                ));
+            }
+            (Some(name), None) | (None, Some(name)) => Some(name),
+            (None, None) => None,
+        };
 
         // Leave an unset metric to the core, which takes it from the index the
         // search picks, as the `nearest` path does.
@@ -1128,7 +1148,7 @@ impl PySearchFilter {
 
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
-            index_name: None,
+            index_name: resolved_index_name,
         })
     }
 }

@@ -7066,3 +7066,289 @@ def test_create_int8_index_from_trained_centroids(tmp_path, index_type):
     nearest = {"column": "vector", "q": vectors[42], "k": 1}
     nearest.update(nprobes=4, refine_factor=256)
     assert ds.to_table(columns=["id"], nearest=nearest)["id"].to_pylist() == [42]
+
+
+def _make_named_vector_indices_dataset(tmp_path: Path):
+    # Query [2, 0, 0, 0]: id=0 ([1.9, 0.2, 0, 0]) is closest by L2;
+    # id=1 ([10, 0, 0, 0]) is closest by Cosine (distance 0).
+    vectors = [
+        [1.9, 0.2, 0.0, 0.0],
+        [10.0, 0.0, 0.0, 0.0],
+        *[[0.5, float(i + 1), 0.0, 0.0] for i in range(14)],
+    ]
+    texts = ["hello" if i % 2 == 0 else "hello world" for i in range(16)]
+    table = pa.table(
+        {
+            "id": pa.array(range(16), type=pa.int32()),
+            "vector": pa.array(vectors, type=pa.list_(pa.float32(), 4)),
+            "vector2": pa.array(vectors, type=pa.list_(pa.float32(), 4)),
+            "text": pa.array(texts, type=pa.string()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path / "named_vec", max_rows_per_file=8)
+    ds.create_index(
+        "vector",
+        index_type="IVF_FLAT",
+        metric="l2",
+        num_partitions=1,
+        name="idx_l2_flat",
+        replace=False,
+    )
+    ds.create_index(
+        "vector",
+        index_type="IVF_SQ",
+        metric="l2",
+        num_partitions=1,
+        name="idx_l2_sq",
+        replace=False,
+    )
+    ds.create_index(
+        "vector",
+        index_type="IVF_FLAT",
+        metric="cosine",
+        num_partitions=1,
+        name="idx_cos_flat",
+        replace=False,
+    )
+    ds.create_scalar_index("id", "BTREE", name="id_btree", replace=False)
+    ds.create_scalar_index("text", "INVERTED", name="text_simple", replace=False)
+    return ds
+
+
+@pytest.mark.parametrize(
+    "index_name,expected_top_id,expected_metric",
+    [
+        ("idx_l2_flat", 0, "L2"),
+        ("idx_l2_sq", 0, "L2"),
+        ("idx_cos_flat", 1, "Cosine"),
+    ],
+)
+def test_vector_index_name_selection(
+    tmp_path: Path, index_name: str, expected_top_id: int, expected_metric: str
+):
+    ds = _make_named_vector_indices_dataset(tmp_path)
+    q = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    scanner = ds.scanner(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": q,
+            "k": 3,
+            "nprobes": 1,
+            "index_name": index_name,
+        },
+    )
+    plan = scanner.explain_plan(verbose=False)
+    assert f"name={index_name}" in plan
+    assert f"metric={expected_metric}" in plan
+    assert scanner.to_table()["id"].to_pylist()[0] == expected_top_id
+
+    builder_scanner = (
+        ScannerBuilder(ds)
+        .columns(["id"])
+        .nearest("vector", q, k=3, nprobes=1, index_name=index_name)
+        .to_scanner()
+    )
+    assert f"name={index_name}" in builder_scanner.explain_plan(verbose=False)
+    assert builder_scanner.to_table()["id"].to_pylist()[0] == expected_top_id
+
+
+def test_vector_index_name_coverage_and_fast_search(tmp_path: Path):
+    ds = _make_named_vector_indices_dataset(tmp_path)
+    ds.create_index(
+        "vector",
+        index_type="IVF_FLAT",
+        metric="cosine",
+        num_partitions=1,
+        name="idx_cos_untrained",
+        replace=False,
+        train=False,
+    )
+    tail = pa.table(
+        {
+            "id": pa.array([100, 101], type=pa.int32()),
+            "vector": pa.array(
+                [[20.0, 0.0, 0.0, 0.0], [1.95, 0.05, 0.0, 0.0]],
+                type=pa.list_(pa.float32(), 4),
+            ),
+            "vector2": pa.array(
+                [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+                type=pa.list_(pa.float32(), 4),
+            ),
+            "text": pa.array(["hello", "hello world"], type=pa.string()),
+        }
+    )
+    ds = lance.write_dataset(tail, ds.uri, mode="append")
+    tail_frag = ds.get_fragments()[-1]
+    q = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # Partial coverage merges unindexed tail unless fast_search=True.
+    assert ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": q,
+            "k": 1,
+            "nprobes": 1,
+            "index_name": "idx_l2_flat",
+        },
+    )["id"].to_pylist() == [101]
+    assert ds.to_table(
+        columns=["id"],
+        nearest={
+            "column": "vector",
+            "q": q,
+            "k": 1,
+            "nprobes": 1,
+            "index_name": "idx_l2_flat",
+        },
+        fast_search=True,
+    )["id"].to_pylist() == [0]
+
+    # Disjoint fragment scope inherits the selected index's metric on flat KNN.
+    assert ds.scanner(
+        columns=["id"],
+        fragments=[tail_frag],
+        nearest={"column": "vector", "q": q, "k": 1, "index_name": "idx_cos_flat"},
+    ).to_table()["id"].to_pylist() == [100]
+    assert (
+        ds.scanner(
+            columns=["id"],
+            fragments=[tail_frag],
+            nearest={"column": "vector", "q": q, "k": 1, "index_name": "idx_cos_flat"},
+            fast_search=True,
+        )
+        .to_table()
+        .num_rows
+        == 0
+    )
+
+    # Untrained index uses Cosine on flat KNN and returns empty under fast_search.
+    untrained_ids = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": q, "k": 2, "index_name": "idx_cos_untrained"},
+    )["id"].to_pylist()
+    assert set(untrained_ids) == {1, 100}
+    assert (
+        ds.to_table(
+            columns=["id"],
+            nearest={
+                "column": "vector",
+                "q": q,
+                "k": 2,
+                "index_name": "idx_cos_untrained",
+            },
+            fast_search=True,
+        ).num_rows
+        == 0
+    )
+
+
+@pytest.mark.parametrize(
+    "nearest_extra,expected_match",
+    [
+        ({"index_name": ""}, "empty"),
+        ({"index_name": "missing_idx"}, "missing_idx"),
+        ({"index_name": "id_btree"}, "not a vector index"),
+        ({"index_name": "text_simple"}, "not a vector index"),
+        ({"column": "vector2", "index_name": "idx_cos_flat"}, "idx_cos_flat"),
+        ({"metric": "l2", "index_name": "idx_cos_flat"}, "Cosine"),
+        ({"use_index": False, "index_name": "idx_cos_flat"}, "use_index=false"),
+    ],
+)
+def test_vector_index_name_errors(
+    tmp_path: Path, nearest_extra: dict, expected_match: str
+):
+    ds = _make_named_vector_indices_dataset(tmp_path)
+    q = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    nearest = {"column": "vector", "q": q, "k": 2, **nearest_extra}
+    with pytest.raises(ValueError, match=expected_match):
+        ds.to_table(nearest=nearest, limit=0)
+
+
+def test_vector_index_name_with_index_segments(tmp_path: Path):
+    ds = _make_named_vector_indices_dataset(tmp_path)
+    by_name = {idx.name: idx.segments[0].uuid for idx in ds.describe_indices()}
+    q = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    ok_scanner = ds.scanner(
+        columns=["id"],
+        index_segments=[by_name["idx_l2_sq"]],
+        nearest={"column": "vector", "q": q, "k": 2, "index_name": "idx_l2_sq"},
+    )
+    assert "name=idx_l2_sq" in ok_scanner.explain_plan(verbose=False)
+    assert ok_scanner.to_table().num_rows == 2
+
+    with pytest.raises(ValueError, match="idx_l2_flat"):
+        ds.scanner(
+            index_segments=[by_name["idx_l2_flat"]],
+            nearest={"column": "vector", "q": q, "k": 2, "index_name": "idx_l2_sq"},
+        ).to_table()
+
+
+@pytest.mark.parametrize("prefilter", [True, False])
+def test_vector_index_name_vector_filter(tmp_path: Path, prefilter: bool):
+    ds = _make_named_vector_indices_dataset(tmp_path)
+    q = np.array([2.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    # Via VectorSearchQuery(..., index_name=...)
+    res = ds.to_table(
+        columns=["id"],
+        full_text_query={
+            "query": MatchQuery("hello", "text"),
+            "index_name": "text_simple",
+        },
+        filter=VectorSearchQuery(
+            "vector", q, k=2, nprobes=1, index_name="idx_cos_flat"
+        ),
+        prefilter=prefilter,
+    )
+    assert 1 in res["id"].to_pylist()
+
+    # Via dict filter with search_filter + index_name
+    res_dict = ds.to_table(
+        columns=["id"],
+        full_text_query=MatchQuery("hello", "text"),
+        filter={
+            "search_filter": VectorSearchQuery("vector", q, k=2, nprobes=1),
+            "index_name": "idx_cos_flat",
+        },
+        prefilter=prefilter,
+    )
+    assert 1 in res_dict["id"].to_pylist()
+
+    # Explicit None in dict must not drop the outer index_name argument.
+    res_kw = (
+        ScannerBuilder(ds)
+        .columns(["id"])
+        .full_text_search(MatchQuery("hello", "text"))
+        .filter(
+            {
+                "search_filter": VectorSearchQuery("vector", q, k=2, nprobes=1),
+                "index_name": None,
+            },
+            index_name="idx_cos_flat",
+        )
+        .prefilter(prefilter)
+        .to_scanner()
+        .to_table()
+    )
+    assert 1 in res_kw["id"].to_pylist()
+
+    # Supplying index_name twice is rejected, including when dict carries None.
+    with pytest.raises(ValueError, match="only once"):
+        ScannerBuilder(ds).filter(
+            VectorSearchQuery("vector", q, k=2, index_name="idx_cos_flat"),
+            index_name="idx_l2_flat",
+        )
+    with pytest.raises(ValueError, match="only once"):
+        ScannerBuilder(ds).filter(
+            {
+                "search_filter": VectorSearchQuery(
+                    "vector", q, k=2, index_name="idx_cos_flat"
+                ),
+                "index_name": None,
+            },
+            index_name="idx_l2_flat",
+        )

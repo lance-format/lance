@@ -590,6 +590,98 @@ result = dataset.scanner(
 
 Build the required inverted index on the text column and vector index on the embedding column. See [Full-Text Search](full_text_search.md) for text-index configuration and query types.
 
+## Select a Logical Index by Name
+
+A single vector column can carry multiple vector indices with distinct names—for example, different distance metrics (`l2` and `cosine`) or different index structures with the same metric (such as `IVF_PQ` and `IVF_HNSW_SQ`). Without an explicit name, Lance selects the first metric-compatible vector index in the dataset snapshot's metadata order. Pass an explicit index name to target a specific logical index:
+
+=== "Python"
+
+    ```python
+    # Dictionary form via to_table() / scanner()
+    result = dataset.to_table(
+        nearest={
+            "column": "vector",
+            "q": query_vector,
+            "k": 10,
+            "index_name": "vector_hnsw",
+        }
+    )
+
+    # ScannerBuilder form
+    from lance.dataset import ScannerBuilder
+
+    result = (
+        ScannerBuilder(dataset)
+        .nearest("vector", query_vector, k=10, index_name="vector_hnsw")
+        .to_scanner()
+        .to_table()
+    )
+
+    # Vector query filter on full-text search
+    from lance.dataset import VectorSearchQuery
+    from lance.query import MatchQuery
+
+    result = dataset.to_table(
+        full_text_query=MatchQuery("machine learning", "text"),
+        filter=VectorSearchQuery("vector", query_vector, k=20, index_name="vector_hnsw"),
+        prefilter=True,
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    let mut scanner = dataset.scan();
+    scanner.nearest("vector", &query_vector, 10)?;
+    scanner.with_vector_index_name("vector_hnsw")?;
+    let batch = scanner.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.LanceScanner;
+    import org.lance.ipc.Query;
+    import org.lance.ipc.ScanOptions;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .nearest(
+                new Query.Builder()
+                    .setColumn("vector")
+                    .setKey(queryVector)
+                    .setK(10)
+                    .setIndexName("vector_hnsw")
+                    .build())
+            .build();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        // process reader.getVectorSchemaRoot()
+      }
+    }
+    ```
+
+=== "SQL"
+
+    Pass `index_name` inside the `vector_json` argument of `vector_search()` or `hybrid()`:
+
+    ```sql
+    SELECT id, _distance
+    FROM vector_search(
+        'docs',
+        '{"column": "vector", "q": [0.1, 0.2], "index_name": "vector_hnsw"}',
+        '{"limit": 10}'
+    )
+    ORDER BY _distance;
+    ```
+
+    In `hybrid()`, `vector_json.index_name` selects the vector index independently from `options_json.index_name` (which selects the full-text index).
+
+When `metric` / `distance_metric` is omitted, the search uses the selected index's metric—including for flat fallback over unindexed fragments or rows. Empty names are rejected when configuring the search, and unknown indices, non-vector indices, column mismatches, metric mismatches, `use_index=False`, and explicit `index_segments` UUIDs from another index fail during planning rather than falling back to another index or brute-force search.
+
+An index with empty or partial fragment coverage remains valid: uncovered fragments are scanned with flat KNN using the selected index's metric unless `fast_search` is enabled. Named selection applies to ordinary `Dataset` queries; MemWAL queries do not support this option.
+
 ## Index Maintenance
 
 Appending rows does not automatically add them to existing vector indexes. By default, Lance combines index results with exact search over unindexed data, so new rows remain visible while unindexed search cost grows.

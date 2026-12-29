@@ -1623,7 +1623,9 @@ class PySearchFilter:
         query: PyFullTextQuery, index_name: Optional[str] = None
     ) -> PySearchFilter: ...
     @staticmethod
-    def from_vector_search_query(query: Dict[str, Any]) -> PySearchFilter: ...
+    def from_vector_search_query(
+        query: Dict[str, Any], index_name: Optional[str] = None
+    ) -> PySearchFilter: ...
 
 class ScanStatistics:
     """Statistics about a scan operation."""

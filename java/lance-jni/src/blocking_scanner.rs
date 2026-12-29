@@ -645,6 +645,10 @@ pub(crate) fn build_scanner_with_options<'a>(
 
         let approx_mode_str = env.get_string_from_method(&java_obj, "getApproxModeString")?;
         scanner.approx_mode(parse_approx_mode(&approx_mode_str)?);
+
+        if let Some(index_name) = env.get_optional_string_from_method(&java_obj, "getIndexName")? {
+            scanner.with_vector_index_name(index_name)?;
+        }
         Ok(())
     })?;
 

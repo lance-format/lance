@@ -1214,6 +1214,7 @@ def _build_vector_search_query(
     refine_metric: Optional[str] = None,
     warp_imputation_rank: Optional[int] = None,
     rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
+    index_name: Optional[str] = None,
 ) -> dict:
     """Configure nearest neighbor search.
 
@@ -1345,6 +1346,11 @@ def _build_vector_search_query(
         the full multi-bit RQ codes. ``one_bit_rerank`` walks the graph with
         the 1-bit sign codes and rescores only the ``ef`` finalists with the
         full codes, which is faster but can lower recall at a given ``ef``.
+    index_name: str, optional
+        Select one logical vector index by name when a column has multiple vector
+        indices. Missing indices, non-vector indices, column or metric mismatches,
+        ``use_index=False``, and mismatched ``index_segments`` raise ``ValueError``.
+        Omitting this uses the first metric-compatible index in snapshot metadata order.
 
     Returns
     -------
@@ -1458,6 +1464,7 @@ def _build_vector_search_query(
         "refine_column": refine_column,
         "refine_q": refine_q,
         "refine_metric": refine_metric,
+        "index_name": index_name,
     }
 
 
@@ -1687,22 +1694,30 @@ class ScannerBuilder:
 
         :param filter: The filter to apply.  This can be a string, a pyarrow compute
             expression, a FullTextQuery, a VectorSearchQuery, or a dictionary.
-        :param index_name: Logical FTS index to use for a FullTextQuery filter.
-            A dictionary can supply this alongside ``search_filter``. The named
-            index must match every query field and its document granularity.
-            Omitting the name uses the default FTS index.
+        :param index_name: Logical index to use for a FullTextQuery or VectorSearchQuery
+            filter. A dictionary can supply this alongside ``search_filter``. For an FTS
+            filter, the named index must match every query field and its document
+            granularity. For a vector filter, the named index must be a vector index on
+            the query column with a compatible metric and ``use_index=True``. Omitting
+            the name uses the default index.
 
         :return: The scanner builder.
         """
-        if index_name is not None and not isinstance(filter, (FullTextQuery, dict)):
-            raise ValueError("index_name is only supported for a full-text filter")
+        if index_name is not None and not isinstance(
+            filter, (FullTextQuery, VectorSearchQuery, dict)
+        ):
+            raise ValueError(
+                "index_name is only supported for a vector or full-text filter"
+            )
         if isinstance(filter, FullTextQuery):
             self._search_filter = PySearchFilter.from_full_text_query(
                 filter.inner, index_name=index_name
             )
         elif isinstance(filter, VectorSearchQuery):
+            if index_name is not None and filter._params.get("index_name") is not None:
+                raise ValueError("index_name must be supplied only once")
             self._search_filter = PySearchFilter.from_vector_search_query(
-                filter._inner_for_dataset(self.ds)
+                filter._inner_for_dataset(self.ds), index_name=index_name
             )
         elif isinstance(filter, str):
             self._filter = filter
@@ -1711,10 +1726,15 @@ class ScannerBuilder:
         else:
             if index_name is not None and filter.get("index_name") is not None:
                 raise ValueError("index_name must be supplied only once")
-            index_name = filter.get("index_name", index_name)
+            if filter.get("index_name") is not None:
+                index_name = filter["index_name"]
             search_filter = filter.get("search_filter")
-            if index_name is not None and not isinstance(search_filter, FullTextQuery):
-                raise ValueError("index_name is only supported for a full-text filter")
+            if index_name is not None and not isinstance(
+                search_filter, (FullTextQuery, VectorSearchQuery)
+            ):
+                raise ValueError(
+                    "index_name is only supported for a vector or full-text filter"
+                )
             expr_filter = filter.get("expr_filter")
             if expr_filter is not None:
                 self.filter(expr_filter)
@@ -1958,6 +1978,7 @@ class ScannerBuilder:
         refine_metric: Optional[str] = None,
         warp_imputation_rank: Optional[int] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
+        index_name: Optional[str] = None,
     ) -> ScannerBuilder:
         """Configure nearest neighbor search.
 
@@ -2061,6 +2082,14 @@ class ScannerBuilder:
             the full multi-bit RQ codes. ``one_bit_rerank`` walks the graph with
             the 1-bit sign codes and rescores only the ``ef`` finalists with the
             full codes, which is faster but can lower recall at a given ``ef``.
+        index_name: str, optional
+            Select one logical vector index by name when a column has multiple vector
+            indices. Missing indices, non-vector indices, column or metric mismatches,
+            ``use_index=False``, and mismatched ``index_segments`` raise ``ValueError``.
+            Empty or partial coverage remains valid: uncovered fragments fall back to
+            flat KNN using the selected index's metric unless ``fast_search`` is
+            enabled. Omitting this uses the first metric-compatible index in snapshot
+            metadata order.
 
         Examples
         --------
@@ -2098,6 +2127,7 @@ class ScannerBuilder:
             refine_q=refine_q,
             refine_metric=refine_metric,
             rq_graph_scoring=rq_graph_scoring,
+            index_name=index_name,
         )
         return self
 
@@ -3092,6 +3122,7 @@ class VectorSearchQuery:
         approx_mode: Literal["fast", "normal", "accurate"] = "normal",
         search_effort: Optional[float] = None,
         rq_graph_scoring: Literal["multi_bit", "one_bit_rerank"] = "multi_bit",
+        index_name: Optional[str] = None,
     ):
         if isinstance(q, Iterator):
             # The coordinates are read more than once below.
@@ -3115,6 +3146,7 @@ class VectorSearchQuery:
             approx_mode=approx_mode,
             search_effort=search_effort,
             rq_graph_scoring=rq_graph_scoring,
+            index_name=index_name,
         )
         self._inner = _build_vector_search_query(**{**self._params, "q": q})
 
