@@ -2480,12 +2480,14 @@ class LanceScanner(pa.dataset.Scanner):
     def to_page(
         self, page_size: int, *, page_token: str | None = None
     ) -> tuple[pa.Table, str | None]:
-        """Read one page from a deterministic scan of a Lance dataset.
+        """Read one page of a deterministic scan or search of a Lance dataset.
 
         Reuse this scanner or reopen the same dataset version and pass the
         same scan options. A continuation token never changes the snapshot
         the scanner reads. Rows follow the scanner's ordering, with physical
-        row address breaking ties in explicit ordering.
+        row address breaking ties in explicit ordering. Full-text search rows
+        are ordered by descending ``_score``. Vector search rows start with the
+        closest ones, see the notes.
 
         Parameters
         ----------
@@ -2504,7 +2506,21 @@ class LanceScanner(pa.dataset.Scanner):
 
         Notes
         -----
-        Cursor pagination cannot be combined with limit, offset, or search.
+        Cursor pagination cannot be combined with limit or offset. A filter on
+        a full-text or vector search needs ``prefilter=True``.
+
+        Pages of a vector search end after ``k`` rows in total. Without ``k``
+        they continue until the search has no more rows.
+
+        Without an index, vector search rows are ordered by ``_distance``. A
+        vector index is read in steps. The first page reads the closest
+        partitions and later pages add more, up to ``nprobes`` or
+        ``maximum_nprobes`` if one is set. With ``refine_factor``, rows are
+        rescored in groups. A row from an index can therefore be closer than a
+        row returned before it. No row is returned twice.
+
+        Hybrid and batch searches, HNSW indices and searches with ``order_by``
+        raise ``NotImplementedError``.
 
         Examples
         --------
@@ -2518,20 +2534,30 @@ class LanceScanner(pa.dataset.Scanner):
         >>> last, token = scan.to_page(2, page_token=token)
         >>> last["id"].to_pylist(), token
         ([2], None)
+
+        Read the results of a vector search in pages:
+
+        >>> vectors = pa.array([[0.0], [2.0], [1.0]], pa.list_(pa.float32(), 1))
+        >>> ds = lance.write_dataset(pa.table({"vector": vectors}), "memory://")
+        >>> scan = ds.scanner(nearest={"column": "vector", "q": [0.0]})
+        >>> first, token = scan.to_page(2)
+        >>> first["_distance"].to_pylist()
+        [0.0, 1.0]
+        >>> last, token = scan.to_page(2, page_token=token)
+        >>> last["_distance"].to_pylist(), token
+        ([4.0], None)
         """
         if isinstance(page_size, bool):
             raise TypeError("page_size must be an integer, not bool")
         page_size = operator.index(page_size)
         if page_size <= 0:
             raise ValueError("page_size must be positive")
-        options = self._snapshot or {}
-        if any(
-            options.get(key) is not None for key in ("_nearest", "_full_text_query")
-        ):
-            raise NotImplementedError(
-                "to_page does not support vector or full-text search"
-            )
-        reader, next_token = self._scanner._read_page(page_size, page_token)
+        # The native scanner ignores k when it reads pages, so pass it as the cap.
+        nearest = (self._snapshot or {}).get("_nearest")
+        max_results = None if nearest is None else nearest["k"]
+        reader, next_token = self._scanner._read_page(
+            page_size, page_token, max_results
+        )
         return reader.read_all(), next_token
 
     def to_batches(self) -> Iterator[RecordBatch]:
