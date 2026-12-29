@@ -2358,6 +2358,7 @@ impl Dataset {
             }
         };
 
+        let mut opened_file_type: Option<lance_index::IndexType> = None;
         let result: Result<(Arc<dyn VectorIndex>, Option<IvfStateEntryBox>)> =
             match dispatch_outcome? {
                 OpenedFileReader::V1 {
@@ -2476,6 +2477,9 @@ impl Dataset {
                             .get(INDEX_METADATA_SCHEMA_KEY)
                             .ok_or(Error::index("Index Metadata not found".to_owned()))?,
                     )?;
+                    opened_file_type = Some(
+                        vector::ivf::compatibility::index_type_from_file_metadata(&index_metadata)?,
+                    );
 
                     // Resolve the column name and field
                     let (field_path, field) =
@@ -2685,6 +2689,10 @@ impl Dataset {
         let (index, ivf_entry) = result?;
         if inspection_only {
             return Ok(index);
+        }
+        if admit_to_cache && !compatibility_mode {
+            self.cache_vector_file_type(&storage, &index_file, opened_file_type)
+                .await;
         }
         metrics.record_index_load();
         // Attribute the one-time index-open I/O (file footers, IVF centroids,

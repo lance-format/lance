@@ -64,7 +64,7 @@ use crate::{
             CompatibilityFriSession, OpenPurpose, SegmentRemappingPlan,
             open_row_id_remapping_with_session,
         },
-        loading::resolve_index_column,
+        loading::{IvfIndexStateCacheKey, resolve_index_column},
         vector::{
             check_vector_identity_domain,
             utils::{get_vector_type, infer_vector_dim},
@@ -1178,6 +1178,27 @@ pub async fn validate_committed_vector_segments(
     Ok(())
 }
 
+pub(crate) fn index_type_from_file_metadata(metadata: &IndexMetadata) -> Result<IndexType> {
+    Ok(VectorQueryContract::from_file_metadata(metadata)?.index_type)
+}
+
+fn index_type_from_ivf_state(sub: SubIndexType, quant: QuantizationType) -> IndexType {
+    match (sub, quant) {
+        (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
+            IndexType::IvfFlat
+        }
+        (SubIndexType::Flat, QuantizationType::Product) => IndexType::IvfPq,
+        (SubIndexType::Flat, QuantizationType::Scalar) => IndexType::IvfSq,
+        (SubIndexType::Flat, QuantizationType::Rabit) => IndexType::IvfRq,
+        (SubIndexType::Hnsw, QuantizationType::Flat | QuantizationType::FlatBin) => {
+            IndexType::IvfHnswFlat
+        }
+        (SubIndexType::Hnsw, QuantizationType::Product) => IndexType::IvfHnswPq,
+        (SubIndexType::Hnsw, QuantizationType::Scalar) => IndexType::IvfHnswSq,
+        (SubIndexType::Hnsw, QuantizationType::Rabit) => IndexType::IvfHnswRq,
+    }
+}
+
 // The enclosing cache namespace identifies the physical index file. A legacy
 // marker routes the lookup through the active session's extension registry and
 // snapshot-specific remapping plan.
@@ -1279,6 +1300,20 @@ impl Dataset {
             .await
     }
 
+    pub(crate) async fn cache_vector_file_type(
+        &self,
+        store: &Storage,
+        index_file: &Path,
+        index_type: Option<IndexType>,
+    ) {
+        self.table_state
+            .metadata_cache
+            .file_metadata_cache(index_file)
+            .with_key_prefix(&store.store_prefix)
+            .insert_with_key(&VectorFileTypeKey, Arc::new(index_type))
+            .await;
+    }
+
     async fn query_vector_segment_capabilities(
         &self,
         column: &str,
@@ -1294,37 +1329,56 @@ impl Dataset {
             .metadata_cache
             .file_metadata_cache(&path)
             .with_key_prefix(&store.store_prefix);
-        let file_type = cache
-            .get_or_insert_with_key(VectorFileTypeKey, || async {
-                let scheduler =
-                    ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
-                let size = segment
-                    .files
-                    .iter()
-                    .flatten()
-                    .find(|file| file.path == INDEX_FILE_NAME)
-                    .map(|file| CachedFileSize::new(file.size_bytes))
-                    .unwrap_or_else(CachedFileSize::unknown);
-                let file = scheduler.open_file(&path, &size).await?;
-                let schema = match lance_file::reader::FileReader::read_schema(&file).await {
-                    Ok(schema) => schema,
-                    Err(Error::VersionConflict {
-                        major_version: 0,
-                        minor_version: 0..=2,
-                        ..
-                    }) => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-                let raw = schema
-                    .metadata
-                    .get(INDEX_METADATA_SCHEMA_KEY)
-                    .ok_or_else(|| Error::index("Index Metadata not found".to_owned()))?;
-                let metadata = serde_json::from_str(raw)?;
-                Ok(Some(
-                    VectorQueryContract::from_file_metadata(&metadata)?.index_type,
-                ))
-            })
-            .await?;
+        let file_type = if let Some(cached) = cache.get_with_key(&VectorFileTypeKey).await {
+            cached
+        } else {
+            let state_key =
+                IvfIndexStateCacheKey::new(&segment.uuid, &store.store_prefix, path.as_ref());
+            if let Some(state_entry) = self.index_cache.get_resident_with_key(&state_key).await {
+                let index_type = index_type_from_ivf_state(
+                    state_entry.state.sub_index_type(),
+                    state_entry.state.quantization_type(),
+                );
+                let value = Arc::new(Some(index_type));
+                cache
+                    .insert_with_key(&VectorFileTypeKey, value.clone())
+                    .await;
+                value
+            } else {
+                cache
+                    .get_or_insert_with_key(VectorFileTypeKey, || async {
+                        let scheduler = ScanScheduler::new(
+                            store.clone(),
+                            SchedulerConfig::max_bandwidth(&store),
+                        );
+                        let size = segment
+                            .files
+                            .iter()
+                            .flatten()
+                            .find(|file| file.path == INDEX_FILE_NAME)
+                            .map(|file| CachedFileSize::new(file.size_bytes))
+                            .unwrap_or_else(CachedFileSize::unknown);
+                        let file = scheduler.open_file(&path, &size).await?;
+                        let schema = match lance_file::reader::FileReader::read_schema(&file).await
+                        {
+                            Ok(schema) => schema,
+                            Err(Error::VersionConflict {
+                                major_version: 0,
+                                minor_version: 0..=2,
+                                ..
+                            }) => return Ok(None),
+                            Err(err) => return Err(err),
+                        };
+                        let raw = schema
+                            .metadata
+                            .get(INDEX_METADATA_SCHEMA_KEY)
+                            .ok_or_else(|| Error::index("Index Metadata not found".to_owned()))?;
+                        let metadata = serde_json::from_str(raw)?;
+                        Ok(Some(index_type_from_file_metadata(&metadata)?))
+                    })
+                    .await?
+            }
+        };
         match *file_type {
             Some(index_type) => Ok((
                 index_type,

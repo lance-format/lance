@@ -4782,6 +4782,143 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     ));
 }
 
+#[tokio::test]
+async fn test_cosine_warm_open_and_state_cache_avoid_lazy_index_idx_get() {
+    let mut dataset = write_small_vector_dataset("memory://").await;
+    let rq = VectorIndexParams::ivf_rq(2, 5, DistanceType::Cosine);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &rq,
+            true,
+        )
+        .await
+        .unwrap();
+    let segment = dataset
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let uuid = segment.uuid;
+    let index_path_suffix = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
+
+    // 1. Opening the index populates both `IvfIndexStateCacheKey` and `VectorFileTypeKey`.
+    let _opened = dataset
+        .open_vector_index_for_query("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = dataset.table_state.storage.io_stats_incremental();
+
+    // Calling `vector_index_types` AND planning/executing a Cosine nearest scan must issue
+    // ZERO lazy `index.idx` GETs.
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let query = Float32Array::from(vec![0.1f32; 16]);
+    let mut scan = dataset.scan();
+    scan.nearest("vector", &query, 4).unwrap();
+    let _batches = scan.try_into_batch().await.unwrap();
+    let warm_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        warm_io
+            .requests
+            .iter()
+            .all(|r| !r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected 0 lazy index.idx GETs after warm open, saw {:?}",
+        warm_io.requests
+    );
+
+    // 2. Evicting `metadata_cache` while `IvfIndexStateCacheKey` remains RAM-resident must
+    //    still satisfy `vector_index_types` with ZERO `index.idx` GETs and repopulate
+    //    `VectorFileTypeKey`.
+    dataset.table_state.metadata_cache.clear().await;
+    let _ = dataset.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let state_hit_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        state_hit_io
+            .requests
+            .iter()
+            .all(|r| !r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected 0 index.idx GETs when IvfIndexStateCacheKey is resident, saw {:?}",
+        state_hit_io.requests
+    );
+
+    // 3. Clearing both caches forces a physical `index.idx` read (never trusting stale/unverified
+    //    metadata), and opening with `index_cache_size == 0` (`!admit_to_cache`) does not admit
+    //    into `metadata_cache`.
+    dataset.table_state.metadata_cache.clear().await;
+    dataset.index_cache.clear().await;
+    let _ = dataset.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        dataset.vector_index_types("vector", &[uuid]).await.unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let cold_io = dataset.table_state.storage.io_stats_incremental();
+    assert!(
+        cold_io
+            .requests
+            .iter()
+            .any(|r| r.path.as_ref().ends_with(&index_path_suffix)),
+        "expected physical index.idx read when both caches are empty"
+    );
+
+    // 4. Opening via `open_vector_index_without_cache_admission` (`!admit_to_cache`) must NOT
+    //    populate `VectorFileTypeKey` or `IvfIndexStateCacheKey`.
+    let no_admit_dir = lance_core::utils::tempfile::TempStrDir::default();
+    let mut disk_ds = write_small_vector_dataset(no_admit_dir.as_str()).await;
+    disk_ds
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &rq,
+            true,
+        )
+        .await
+        .unwrap();
+    let disk_segment = disk_ds
+        .load_indices_by_name("vec_idx")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let disk_uuid = disk_segment.uuid;
+    let disk_suffix = format!("/{disk_uuid}/{}", lance_index::INDEX_FILE_NAME);
+    let no_admit_ds = crate::DatasetBuilder::from_uri(no_admit_dir.as_str())
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let _ = no_admit_ds
+        .open_vector_index_without_cache_admission("vector", &disk_segment, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = no_admit_ds.table_state.storage.io_stats_incremental();
+    assert_eq!(
+        no_admit_ds
+            .vector_index_types("vector", &[disk_uuid])
+            .await
+            .unwrap(),
+        vec![IndexType::IvfRq]
+    );
+    let no_admit_io = no_admit_ds.table_state.storage.io_stats_incremental();
+    assert!(
+        no_admit_io
+            .requests
+            .iter()
+            .any(|r| r.path.as_ref().ends_with(&disk_suffix)),
+        "opening with !admit_to_cache must not populate VectorFileTypeKey"
+    );
+}
+
 #[rstest]
 #[case::rq_declared_flat(IndexType::IvfRq, true)]
 #[case::flat_declared_rq(IndexType::IvfRq, false)]

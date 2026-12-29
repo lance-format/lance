@@ -1049,8 +1049,8 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     use RabitCacheLayout::{Partition, Planes};
     use ResidentColumnsSetting::{Auto, Off, On};
     for (layout, origin, setting, resident) in [
-        (None, High, Auto, true),
-        (Some(Partition), High, Auto, true),
+        (None, High, Auto, false),
+        (Some(Partition), High, Auto, false),
         (Some(Planes), Low, Auto, true),
         (Some(Planes), High, On, true),
         (Some(Planes), High, Auto, false),

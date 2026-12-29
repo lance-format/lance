@@ -21,6 +21,22 @@ use super::{
     RabitCacheLayout, RabitScan, ResidentColumnsSetting,
 };
 
+/// Mirrors `lance_file::reader::single_get::single_get_range_enabled`:
+/// enabled by default; set `LANCE_FILE_SINGLE_GET_RANGE=0` (or false/no/off) to disable.
+fn single_get_range_enabled() -> bool {
+    single_get_range_enabled_value(std::env::var("LANCE_FILE_SINGLE_GET_RANGE").ok().as_deref())
+}
+
+fn single_get_range_enabled_value(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => !matches!(
+            value.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        None => true,
+    }
+}
+
 pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization>(
     admission: ResidentColumnsSetting,
     storage: &IvfQuantizationStorage<Q>,
@@ -35,9 +51,8 @@ pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization>(
         ResidentColumnsSetting::Auto => {
             S::name() != FlatIndex::name()
                 || origin != OriginLatencyClass::High
-                || !scan.is_some_and(|s| s.cache_layout() == RabitCacheLayout::Planes)
-                || std::env::var_os("LANCE_FILE_SINGLE_GET_RANGE").is_some()
-                || !prefer_partition_reads(storage, partitions, block_size)
+                || !single_get_range_enabled()
+                || !prefer_partition_reads(storage, partitions, scan, block_size)
         }
     }
 }
@@ -47,6 +62,7 @@ pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization>(
 fn prefer_partition_reads<Q: Quantization>(
     storage: &IvfQuantizationStorage<Q>,
     partitions: usize,
+    scan: Option<&dyn RabitScan>,
     block_size: usize,
 ) -> bool {
     let file = storage.reader().metadata();
@@ -98,6 +114,7 @@ fn prefer_partition_reads<Q: Quantization>(
             _ => return false,
         }
     }
+    let check_planes = scan.is_some_and(|s| s.cache_layout() == RabitCacheLayout::Planes);
     fragmented(
         ivf,
         &file.column_infos,
@@ -105,6 +122,7 @@ fn prefer_partition_reads<Q: Quantization>(
         file.num_rows,
         file.file_size(),
         block_size as u64,
+        check_planes,
     )
 }
 
@@ -121,10 +139,10 @@ const MAX_PARTITIONS: usize = 65_536;
 const MAX_BUFFERS_PER_PARTITION: usize = 64;
 const MAX_BUFFERS: usize = 1 << 20;
 
-// Conservative bounds for the standard reader. Check the sign and ex
-// projections independently: a narrow sign read must not span ex codes.
+// Conservative bounds matching `SingleGetIndex::plan_span`. Check plane 0
+// unconditionally (for `Fast` sign-only reads) and plane 1 when `Planes`
+// caching is active so a narrow plane read never spans the other plane's codes.
 const MAX_WASTE: u64 = 64 * 1024;
-const CLOUD_GAP: u64 = 256 * 1024;
 
 #[derive(Default)]
 struct Span {
@@ -153,6 +171,7 @@ fn fragmented(
     rows: u64,
     size: u64,
     gap: u64,
+    check_planes: bool,
 ) -> bool {
     if ivf.offsets.len() != ivf.lengths.len()
         || ivf.lengths.len() > MAX_PARTITIONS
@@ -174,8 +193,9 @@ fn fragmented(
     let mut next = 0usize;
     let mut file_end = 0;
     let mut small_end = None;
-    let mut runs = 0;
-    let mut nonempty = 0;
+    let mut runs = 0usize;
+    let mut nonempty = 0usize;
+    let mut coalesceable = 0usize;
     for (&offset, &length) in ivf.offsets.iter().zip(&ivf.lengths) {
         let Some(end) = offset.checked_add(length as usize) else {
             return false;
@@ -189,15 +209,16 @@ fn fragmented(
         }
         nonempty += 1;
         buffers.clear();
+        let mut plane_has_exact_page = [false; 2];
         for (id, info) in infos.iter().enumerate() {
             let mut left = u64::from(length);
+            let mut col_pages = 0usize;
             while left != 0 {
                 let Some(page) = info.page_infos.get(cursors[id]) else {
                     return false;
                 };
                 if page.num_rows == 0
                     || page.num_rows > left
-                    || (!columns[id].code && page.num_rows != u64::from(length))
                     || !matches!(&page.encoding, PageEncoding::Structural(enc) if matches!(enc.layout, Some(Layout::FullZipLayout(_) | Layout::MiniBlockLayout(_))))
                     || page.buffer_offsets_and_sizes.is_empty()
                     || page.buffer_offsets_and_sizes.len()
@@ -207,6 +228,7 @@ fn fragmented(
                     return false;
                 }
                 left -= page.num_rows;
+                col_pages += 1;
                 cursors[id] += 1;
                 remaining -= page.buffer_offsets_and_sizes.len();
                 let before = buffers.len();
@@ -226,30 +248,45 @@ fn fragmented(
                     return false;
                 }
             }
+            if col_pages == 1 {
+                plane_has_exact_page[columns[id].plane as usize] = true;
+            }
         }
         buffers.sort_unstable_by_key(|b| b.0);
         let mut whole = Span::default();
         let mut planes = [Span::default(), Span::default()];
+        let mut whole_ok = plane_has_exact_page[0] || plane_has_exact_page[1];
+        let mut plane_ok = plane_has_exact_page;
         for &(start, end, col) in &buffers {
-            if start < file_end
-                || !whole.add(start, end, limit)
-                || !planes[col.plane as usize].add(start, end, limit)
-            {
+            if start < file_end {
                 return false;
             }
             file_end = end;
+            if whole_ok {
+                whole_ok = whole.add(start, end, limit);
+            }
+            let p = col.plane as usize;
+            if plane_ok[p] {
+                plane_ok[p] = planes[p].add(start, end, limit);
+            }
             if !col.code {
-                // Even a cloud burst may merge small gaps between requests.
-                if small_end.is_none_or(|last| start - last > gap.max(CLOUD_GAP)) {
+                // `ResidentColumnStore::load` uses `read_stream_projected`
+                // without cloud burst coalescing, so gaps wider than `gap`
+                // (`block_size`) split into separate requests.
+                if small_end.is_none_or(|last| start - last > gap) {
                     runs += 1;
                 }
                 small_end = Some(end);
             }
         }
+        if whole_ok && plane_ok[0] && (!check_planes || plane_ok[1]) {
+            coalesceable += 1;
+        }
     }
     next as u64 == rows
         && nonempty > 1
-        && runs >= nonempty
+        && coalesceable.saturating_mul(10) >= nonempty.saturating_mul(9)
+        && runs >= nonempty.div_ceil(2).max(2)
         && infos
             .iter()
             .zip(cursors)
@@ -321,7 +358,7 @@ mod tests {
                 .collect()
         };
         let eligible = |ivf: &IvfModel, infos: &[Arc<ColumnInfo>], gap| {
-            fragmented(ivf, infos, &columns, 8192, 32 * unit, gap)
+            fragmented(ivf, infos, &columns, 8192, 32 * unit, gap, true)
         };
         let mut infos = layout(11, [0, 1, 2, 10]);
         assert!(eligible(&ivf, &infos, 4096));
@@ -360,5 +397,258 @@ mod tests {
         assert!(!eligible(&ivf, &infos, 4096));
         ivf.offsets.pop();
         assert!(!eligible(&ivf, &infos, 4096));
+    }
+
+    #[test]
+    fn fragmented_handles_low_dim_gaps_multipage_coverage_and_skew() {
+        let columns = [
+            Column {
+                plane: 0,
+                code: true,
+            },
+            Column {
+                plane: 0,
+                code: false,
+            },
+            Column {
+                plane: 1,
+                code: true,
+            },
+            Column {
+                plane: 1,
+                code: false,
+            },
+        ];
+
+        // 1) Low-dim (DEEP-like 96d, 4095 rows/part): ex_code = 262,080 B (< 256 KiB
+        // legacy CLOUD_GAP), yet wider than S3 block_size (64 KiB). Must defer.
+        let mut ivf_deep = IvfModel::empty();
+        for _ in 0..4 {
+            ivf_deep.add_partition(4095);
+        }
+        let (sign_b, small0_b, ex_b, small1_b) = (49_140u64, 81_900u64, 262_080u64, 32_760u64);
+        let stride = sign_b + small0_b + ex_b + small1_b;
+        let deep_infos: Vec<_> = [
+            (0u64, sign_b),
+            (sign_b, small0_b),
+            (sign_b + small0_b, ex_b),
+            (sign_b + small0_b + ex_b, small1_b),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (rel, sz))| {
+            let pages: Vec<_> = (0..4u64).map(|p| (4095, p * stride + rel, sz)).collect();
+            column(i as u32, &pages)
+        })
+        .collect();
+        assert!(fragmented(
+            &ivf_deep,
+            &deep_infos,
+            &columns,
+            4 * 4095,
+            4 * stride,
+            64 * 1024,
+            false
+        ));
+        assert!(fragmented(
+            &ivf_deep,
+            &deep_infos,
+            &columns,
+            4 * 4095,
+            4 * stride,
+            64 * 1024,
+            true
+        ));
+
+        // 2) Exact single-page coverage (`SingleGetIndex::plan_span` parity):
+        //    (a) All-multipage partition (every column split into 2 aligned pages) -> rejected.
+        //    (b) Mixed single/multipage (small column split into 2 pages, code single-page) -> accepted.
+        //    (c) Plane 1 lacking an exact single page (both Plane 1 cols split into 2 pages) ->
+        //        rejected when check_planes=true, accepted when check_planes=false.
+        let unit = 1u64 << 16;
+        let mut ivf2 = IvfModel::empty();
+        ivf2.add_partition(4096);
+        ivf2.add_partition(4096);
+
+        // (a) All columns split in partition 0:
+        let all_multi = [
+            column(
+                0,
+                &[
+                    (2048, 0, unit),
+                    (2048, unit, unit),
+                    (4096, 12 * unit, 2 * unit),
+                ],
+            ),
+            column(
+                1,
+                &[
+                    (2048, 2 * unit, unit),
+                    (2048, 3 * unit, unit),
+                    (4096, 14 * unit, 2 * unit),
+                ],
+            ),
+            column(
+                2,
+                &[
+                    (2048, 4 * unit, 3 * unit),
+                    (2048, 7 * unit, 3 * unit),
+                    (4096, 16 * unit, 6 * unit),
+                ],
+            ),
+            column(
+                3,
+                &[
+                    (2048, 10 * unit, unit),
+                    (2048, 11 * unit, unit),
+                    (4096, 22 * unit, 2 * unit),
+                ],
+            ),
+        ];
+        assert!(!fragmented(
+            &ivf2,
+            &all_multi,
+            &columns,
+            8192,
+            32 * unit,
+            4096,
+            false
+        ));
+
+        // (b) Small column split in partition 0 while code columns have 1 exact page:
+        let mixed_small_split = [
+            column(0, &[(4096, 0, 2 * unit), (4096, 12 * unit, 2 * unit)]),
+            column(
+                1,
+                &[
+                    (2048, 2 * unit, unit),
+                    (2048, 3 * unit, unit),
+                    (4096, 14 * unit, 2 * unit),
+                ],
+            ),
+            column(
+                2,
+                &[(4096, 4 * unit, 6 * unit), (4096, 16 * unit, 6 * unit)],
+            ),
+            column(
+                3,
+                &[
+                    (2048, 10 * unit, unit),
+                    (2048, 11 * unit, unit),
+                    (4096, 22 * unit, 2 * unit),
+                ],
+            ),
+        ];
+        assert!(fragmented(
+            &ivf2,
+            &mixed_small_split,
+            &columns,
+            8192,
+            32 * unit,
+            4096,
+            true
+        ));
+
+        // (c) Plane 1 has NO exact single page in partition 0, while Plane 0 does:
+        let plane1_no_exact = [
+            column(0, &[(4096, 0, 2 * unit), (4096, 12 * unit, 2 * unit)]),
+            column(
+                1,
+                &[(4096, 2 * unit, 2 * unit), (4096, 14 * unit, 2 * unit)],
+            ),
+            column(
+                2,
+                &[
+                    (2048, 4 * unit, 3 * unit),
+                    (2048, 7 * unit, 3 * unit),
+                    (4096, 16 * unit, 6 * unit),
+                ],
+            ),
+            column(
+                3,
+                &[
+                    (2048, 10 * unit, unit),
+                    (2048, 11 * unit, unit),
+                    (4096, 22 * unit, 2 * unit),
+                ],
+            ),
+        ];
+        assert!(!fragmented(
+            &ivf2,
+            &plane1_no_exact,
+            &columns,
+            8192,
+            32 * unit,
+            4096,
+            true
+        ));
+        assert!(fragmented(
+            &ivf2,
+            &plane1_no_exact,
+            &columns,
+            8192,
+            32 * unit,
+            4096,
+            false
+        ));
+
+        // 3) Skewed outlier tolerance (>= 90% coalesceable): 10 partitions, 1 oversized (>8 MiB)
+        //    still defers (9/10 = 90%), whereas 2 oversized (8/10 = 80%) rejects.
+        let build_skewed = |oversized: usize| {
+            let mut ivf = IvfModel::empty();
+            let mut col_pages: [Vec<(u64, u64, u64)>; 4] = Default::default();
+            let mut off = 0u64;
+            for p in 0..10 {
+                ivf.add_partition(4096);
+                let ex_sz = if p < oversized { 10 << 20 } else { 4 * unit };
+                let sizes = [unit, unit, ex_sz, unit];
+                for (c, &sz) in sizes.iter().enumerate() {
+                    col_pages[c].push((4096, off, sz));
+                    off += sz;
+                }
+            }
+            let infos: Vec<_> = col_pages
+                .into_iter()
+                .enumerate()
+                .map(|(i, pages)| column(i as u32, &pages))
+                .collect();
+            (ivf, infos, off)
+        };
+        let (ivf_ok, infos_ok, sz_ok) = build_skewed(1);
+        assert!(fragmented(
+            &ivf_ok,
+            &infos_ok,
+            &columns,
+            40_960,
+            sz_ok,
+            64 * 1024,
+            false
+        ));
+        let (ivf_bad, infos_bad, sz_bad) = build_skewed(2);
+        assert!(!fragmented(
+            &ivf_bad,
+            &infos_bad,
+            &columns,
+            40_960,
+            sz_bad,
+            64 * 1024,
+            false
+        ));
+    }
+
+    #[test]
+    fn single_get_range_env_parsing_matches_file_reader() {
+        for enabled in [None, Some("1"), Some("true"), Some("yes"), Some("on")] {
+            assert!(
+                single_get_range_enabled_value(enabled),
+                "expected enabled for {enabled:?}"
+            );
+        }
+        for disabled in ["0", "false", "FALSE", "no", "NO", "off", "OFF", " 0 "] {
+            assert!(
+                !single_get_range_enabled_value(Some(disabled)),
+                "expected disabled for {disabled:?}"
+            );
+        }
     }
 }
