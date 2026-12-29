@@ -24,7 +24,7 @@ use lance_core::{Error, Result};
 use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::vector::distributed::index_merger::{
-    SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
+    SegmentContentDigest, SegmentQuantizerModels, ensure_ivf_centroids_compatible,
     read_segment_content_digest, read_segment_content_digest_with_filter,
     read_segment_ivf_centroids,
 };
@@ -649,6 +649,18 @@ async fn validate_merge_output_files(
                 result.output.uuid, result.task_id, err
             ))
         })?;
+    // The output's models are the reference for every source; decode them once
+    // instead of reopening the auxiliary file per source (RQ rotation matrices
+    // can be megabytes).
+    let output_models = SegmentQuantizerModels::read(storage.as_ref(), &dir)
+        .await
+        .map_err(|err| {
+            Error::invalid_input(format!(
+                "index merge output {} of task {} has unreadable quantizer models ({}); \
+                 re-run the task",
+                result.output.uuid, result.task_id, err
+            ))
+        })?;
     let source_dirs = resolve_vector_source_dirs(dataset, source_segments).await?;
     let source_filters = vector_merge_row_filters(dataset, source_segments).await?;
     let mut expected_content = SegmentContentDigest::default();
@@ -691,8 +703,17 @@ async fn validate_merge_output_files(
                 segment.uuid, result.task_id, err
             ))
         })?;
-        ensure_segment_quantizer_models_match(storage.as_ref(), &dir, source_dir)
+        let source_models = SegmentQuantizerModels::read(storage.as_ref(), source_dir)
             .await
+            .map_err(|err| {
+                Error::invalid_input(format!(
+                    "source segment {} of task {} has unreadable quantizer models ({}); \
+                     re-plan the merge",
+                    segment.uuid, result.task_id, err
+                ))
+            })?;
+        output_models
+            .ensure_compatible_with(&source_models)
             .map_err(|err| {
                 Error::invalid_input(format!(
                     "index merge output {} of task {} carries a quantizer model its source \
