@@ -1041,20 +1041,49 @@ pub async fn read_segment_content_digest_with_filter(
 
     let mut digest = SegmentContentDigest::default();
     for (partition, start, end) in partition_ranges {
-        {
-            let params = match end {
-                Some(end) => lance_io::ReadBatchParams::Range(start..end),
-                None => lance_io::ReadBatchParams::RangeFull,
-            };
-            let mut stream = reader
-                .read_stream_projected(
-                    params,
-                    CONTENT_READ_BATCH_SIZE,
-                    4,
-                    projection.clone(),
-                    lance_encoding::decoder::FilterExpression::no_filter(),
-                )
-                .await?;
+        let params = match end {
+            Some(end) => lance_io::ReadBatchParams::Range(start..end),
+            None => lance_io::ReadBatchParams::RangeFull,
+        };
+        let mut stream = reader
+            .read_stream_projected(
+                params,
+                CONTENT_READ_BATCH_SIZE,
+                4,
+                projection.clone(),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+        // Filtering is per row identity, so it does not need the whole
+        // partition. Only the layout restore does: packed RQ and transposed PQ
+        // codes are addressed by physical row, so a shortened batch would
+        // decode against the wrong codes.
+        let mut digest_batch = |batch: &RecordBatch| -> Result<()> {
+            let row_ids = batch
+                .column(row_id_index)
+                .as_primitive_opt::<UInt64Type>()
+                .ok_or_else(|| {
+                    Error::index(format!(
+                        "segment {segment_dir} stores a non u64 {identity_column} column ({})",
+                        batch.column(row_id_index).data_type()
+                    ))
+                })?;
+            let payload = batch.project(&payload_indices)?;
+            let rows = converter
+                .convert_columns(payload.columns())
+                .map_err(|err| Error::index(format!("cannot serialize payload rows: {err}")))?;
+            let keep = row_filter.map(|filter| filter.filter_row_ids(row_ids));
+            for (index, row_id) in row_ids.values().iter().enumerate() {
+                if let Some(keep) = &keep
+                    && !keep.value(index)
+                {
+                    continue;
+                }
+                digest.insert(partition, *row_id, rows.row(index).as_ref());
+            }
+            Ok(())
+        };
+        if unpack_rq || untranspose_pq {
             // The layout is per partition, so collect this partition's stream
             // batches before inverting it. Memory stays bounded by one
             // partition, never by the whole segment.
@@ -1063,46 +1092,27 @@ pub async fn read_segment_content_digest_with_filter(
                 partition_batches.push(batch?);
             }
             let mut per_partition = [partition_batches];
-            if unpack_rq || untranspose_pq {
-                crate::vector::distributed::layout::restore_partition_layout(
-                    &mut per_partition,
-                    |batch| {
-                        let batch = if unpack_rq {
-                            crate::vector::distributed::layout::unpack_rq_partition(batch)?
-                        } else {
-                            batch
-                        };
-                        if untranspose_pq {
-                            crate::vector::distributed::layout::untranspose_pq_partition(batch)
-                        } else {
-                            Ok(batch)
-                        }
-                    },
-                )?;
-            }
-            for batch in per_partition.into_iter().flatten() {
-                let row_ids = batch
-                    .column(row_id_index)
-                    .as_primitive_opt::<UInt64Type>()
-                    .ok_or_else(|| {
-                        Error::index(format!(
-                            "segment {segment_dir} stores a non u64 {identity_column} column ({})",
-                            batch.column(row_id_index).data_type()
-                        ))
-                    })?;
-                let payload = batch.project(&payload_indices)?;
-                let rows = converter
-                    .convert_columns(payload.columns())
-                    .map_err(|err| Error::index(format!("cannot serialize payload rows: {err}")))?;
-                let keep = row_filter.map(|filter| filter.filter_row_ids(row_ids));
-                for (index, row_id) in row_ids.values().iter().enumerate() {
-                    if let Some(keep) = &keep
-                        && !keep.value(index)
-                    {
-                        continue;
+            crate::vector::distributed::layout::restore_partition_layout(
+                &mut per_partition,
+                |batch| {
+                    let batch = if unpack_rq {
+                        crate::vector::distributed::layout::unpack_rq_partition(batch)?
+                    } else {
+                        batch
+                    };
+                    if untranspose_pq {
+                        crate::vector::distributed::layout::untranspose_pq_partition(batch)
+                    } else {
+                        Ok(batch)
                     }
-                    digest.insert(partition, *row_id, rows.row(index).as_ref());
-                }
+                },
+            )?;
+            for batch in per_partition.into_iter().flatten() {
+                digest_batch(&batch)?;
+            }
+        } else {
+            while let Some(batch) = stream.next().await {
+                digest_batch(&batch?)?;
             }
         }
     }
@@ -3422,6 +3432,61 @@ mod tests {
         assert_eq!(
             actual, expected,
             "merge must preserve each retained row's logical payload"
+        );
+    }
+
+    /// A row-major partition larger than one read batch must apply the row
+    /// filter and partition identity across batch boundaries on the streaming
+    /// digest path (the buffered path is covered by the packed RQ cases above).
+    #[tokio::test]
+    async fn test_flat_content_digest_streams_multiple_batches_with_filter() {
+        let store = Storage::memory();
+        let source_dir = Path::from("stream/source");
+        let source_aux = source_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let total_rows = CONTENT_READ_BATCH_SIZE + 4096;
+        write_flat_partial_aux(
+            &store,
+            &source_aux,
+            4,
+            &[total_rows],
+            0,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_2,
+        )
+        .await
+        .unwrap();
+
+        let keep = (0u64..total_rows as u64).filter(|id| id % 3 != 0);
+        let expected_kept = keep.clone().count() as u64;
+        let filters = vec![OldIndexDataFilter::RowIds(
+            lance_select::RowAddrTreeMap::from_iter(keep),
+        )];
+
+        let expected =
+            read_segment_content_digest_with_filter(&store, &source_dir, Some(&filters[0]))
+                .await
+                .unwrap();
+        assert_eq!(expected.num_rows, expected_kept);
+
+        let output_dir = Path::from("stream/output");
+        merge_partial_vector_auxiliary_files_with_config(
+            &store,
+            &[source_aux],
+            &output_dir,
+            Some(filters.as_slice()),
+            crate::progress::noop_progress(),
+            false,
+            MergeMemoryConfig::for_memory_limit(None, 512, Some(1)),
+        )
+        .await
+        .unwrap();
+        let actual = read_segment_content_digest(&store, &output_dir)
+            .await
+            .unwrap();
+        assert_eq!(actual.num_rows, expected_kept);
+        assert_eq!(
+            actual, expected,
+            "streaming digest must match the physically filtered partition"
         );
     }
 
