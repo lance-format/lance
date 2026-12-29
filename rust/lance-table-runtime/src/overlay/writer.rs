@@ -47,10 +47,11 @@ use lance_core::datatypes::{
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR};
 use lance_file::version::ConcreteFileVersion;
+use lance_file::writer::FileWriterOptions;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 
 use crate::fragment::{discard_staged_file, duplicate_field_path, relax_nullability};
-use crate::write::{GenericWriter, open_update_writer, writes_blob_v2};
+use crate::write::{GenericWriter, open_update_writer_with_options, writes_blob_v2};
 use crate::{FileFragment, Table};
 use lance_table::transaction::DataOverlayGroup;
 
@@ -243,12 +244,17 @@ pub struct OverlayWriter {
 }
 
 impl OverlayWriter {
-    async fn open(fragment: &FileFragment, schema: &Schema) -> Result<Self> {
+    async fn open(
+        fragment: &FileFragment,
+        schema: &Schema,
+        file_version: ConcreteFileVersion,
+        file_writer_options: FileWriterOptions,
+    ) -> Result<Self> {
         let fragment_id = fragment.id() as u64;
         let dataset = fragment.table();
 
-        let file_version = dataset.manifest.data_storage_format.lance_file_format();
-        if file_version == ConcreteFileVersion::V1 {
+        let dataset_version = dataset.manifest.data_storage_format.lance_file_format();
+        if dataset_version == ConcreteFileVersion::V1 || file_version == ConcreteFileVersion::V1 {
             return Err(WriteOverlayError::LegacyFileFormat { fragment_id });
         }
 
@@ -272,7 +278,14 @@ impl OverlayWriter {
         }
         let physical_rows = fragment.physical_rows().await? as u64;
         // Blob v2 is rejected above, so no external base resolution is needed.
-        let writer = open_update_writer(file_version, dataset, &schema, false).await?;
+        let writer = open_update_writer_with_options(
+            file_version,
+            dataset,
+            &schema,
+            false,
+            file_writer_options,
+        )
+        .await?;
         let staged_path = {
             let (file_name, _) = writer.data_file_path();
             dataset.data_dir().join(file_name)
@@ -603,6 +616,21 @@ impl FileFragment {
     /// Feed it batches keyed by physical row address and commit the completed
     /// group against the snapshot this fragment belongs to.
     pub async fn write_overlay(&self, schema: &Schema) -> Result<OverlayWriter> {
-        OverlayWriter::open(self, schema).await
+        let file_version = self
+            .table()
+            .manifest
+            .data_storage_format
+            .lance_file_format();
+        OverlayWriter::open(self, schema, file_version, FileWriterOptions::default()).await
+    }
+
+    #[doc(hidden)]
+    pub async fn write_overlay_with_version_and_options(
+        &self,
+        schema: &Schema,
+        write_version: ConcreteFileVersion,
+        file_writer_options: FileWriterOptions,
+    ) -> Result<OverlayWriter> {
+        OverlayWriter::open(self, schema, write_version, file_writer_options).await
     }
 }

@@ -825,7 +825,11 @@ fn partial_source(ids: Vec<i64>) -> RecordBatch {
 async fn test_indexed_partial_update_if_reads_omitted_column(
     #[values("target.a > 25", "a > 25", "target.a > 25 AND source.b <> 'x'", "expr")]
     condition: &str,
-    #[values(MergeInsertWriteMode::Auto, MergeInsertWriteMode::RewriteColumns)]
+    #[values(
+        MergeInsertWriteMode::Auto,
+        MergeInsertWriteMode::RewriteColumns,
+        MergeInsertWriteMode::DataOverlay
+    )]
     write_mode: MergeInsertWriteMode,
     #[values((false, false), (true, true))] stable_row_ids_and_deletions: (bool, bool),
 ) {
@@ -846,19 +850,14 @@ async fn test_indexed_partial_update_if_reads_omitted_column(
 async fn test_unindexed_partial_update_if_reads_omitted_column(
     #[values("target.a > 25", "a > 25", "target.a > 25 AND source.b <> 'x'", "expr")]
     condition: &str,
+    #[values(MergeInsertWriteMode::Auto, MergeInsertWriteMode::DataOverlay)]
+    write_mode: MergeInsertWriteMode,
 ) {
     let ds = indexed_condition_dataset(false, false, false).await;
     let source = partial_source(vec![1, 2, 3, 4, 9]);
-    let (ds, stats) = merge_on_id(
-        &ds,
-        source,
-        condition,
-        false,
-        MergeInsertWriteMode::Auto,
-        false,
-    )
-    .await
-    .unwrap();
+    let (ds, stats) = merge_on_id(&ds, source, condition, false, write_mode, false)
+        .await
+        .unwrap();
     assert_eq!(stats.num_updated_rows, 2);
     assert_eq!(id_a_b_rows(&ds).await, expected_rows(0, 5, &[3, 4]));
 }
@@ -870,7 +869,11 @@ async fn test_unindexed_partial_update_if_reads_omitted_column(
 #[tokio::test]
 async fn test_indexed_partial_update_if_reads_omitted_column_in_unindexed_fragment(
     #[values("target.a > 25", "expr")] condition: &str,
-    #[values(MergeInsertWriteMode::Auto, MergeInsertWriteMode::RewriteColumns)]
+    #[values(
+        MergeInsertWriteMode::Auto,
+        MergeInsertWriteMode::RewriteColumns,
+        MergeInsertWriteMode::DataOverlay
+    )]
     write_mode: MergeInsertWriteMode,
 ) {
     let mut ds = indexed_condition_dataset(false, false, false).await;

@@ -14,8 +14,11 @@ use datafusion::execution::{memory_pool::MemoryLimit, runtime_env::RuntimeEnv};
 use itertools::Itertools;
 use lance_core::{Error, Result};
 use lance_datafusion::exec::{new_session_context, new_session_context_with_runtime};
-use lance_file::version::LanceFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_index::mem_wal::CompactedSsTable;
+use lance_table::feature_flags::{
+    ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV, FLAG_UNSTABLE_DATA_OVERLAY_FILES, can_write_dataset,
+};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 impl MergeInsertBuilder {
@@ -232,20 +235,26 @@ impl MergeInsertBuilder {
 
     /// Selects how the merged rows are written to disk.
     ///
-    /// For a partial-schema update the two modes have different cost shapes:
-    /// [`MergeInsertWriteMode::RewriteColumns`] never reads or writes the columns
+    /// For a partial-schema update the two rewrite modes have different cost shapes.
+    /// [`MergeInsertWriteMode::RewriteColumns`] need not read or write the columns
     /// the source omits, but its replacement column file covers every row of each
     /// fragment it touches, so the bytes written barely fall as fewer rows match.
     /// [`MergeInsertWriteMode::RewriteRows`] instead scales with the matched rows.
     /// Patching columns wins once the fraction of rows matched exceeds roughly the
-    /// fraction of each row's bytes the source columns occupy: for a KB-scale
-    /// update of a MB-per-row table that is nearly always, and for a table whose
-    /// columns are all narrow it may never be.
+    /// fraction of each row's bytes the updated columns occupy. For a KB-scale
+    /// update of an MB-per-row table that is nearly always the case, and for a
+    /// table whose columns are all narrow it may never be.
     ///
     /// The per-fragment matched row count that decides this is only known once
-    /// the join has run, so the caller picks rather than the planner guessing.
+    /// the join has run. For eligible partial-schema updates, the default
+    /// [`MergeInsertWriteMode::Auto`] uses these counts and stored column sizes
+    /// to choose the rewrite mode estimated to write fewer bytes in total.
     ///
-    /// Default is [`MergeInsertWriteMode::Auto`], which rewrites whole rows.
+    /// For update-only merges where few rows match per fragment, consider the
+    /// experimental [`MergeInsertWriteMode::DataOverlay`]. With a full or partial
+    /// source schema, it writes only the supplied non-key columns of matched rows.
+    /// Reads of those columns may need to merge overlays with the base data.
+    /// `Auto` never selects this mode.
     pub fn write_mode(&mut self, mode: MergeInsertWriteMode) -> &mut Self {
         self.params.write_mode = mode;
         self
@@ -330,6 +339,11 @@ impl MergeInsertBuilder {
     /// `allow_external_blob_outside_bases`, an external Blob URI the source
     /// supplies outside the dataset's registered bases is stored as an absolute
     /// reference instead of being refused.
+    ///
+    /// [`MergeInsertWriteMode::DataOverlay`] writes at most one overlay file per
+    /// touched fragment and applies only `file_writer_options` (file size
+    /// splitting, `overlap_data_manifest_write`, progress callbacks, and Blob
+    /// options do not apply to data overlays).
     ///
     /// The file version and the bases new files go to are set on this builder
     /// ([`Self::data_storage_version`], [`Self::target_bases`] and its
@@ -483,6 +497,26 @@ impl MergeInsertBuilder {
             ));
         }
         validate_merge_insert_write_params(&self.write_params)?;
+        if self.params.write_mode == MergeInsertWriteMode::DataOverlay {
+            if !can_write_dataset(FLAG_UNSTABLE_DATA_OVERLAY_FILES) {
+                return Err(Error::not_supported(format!(
+                    "DataOverlay requires experimental overlay support. Set {ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV} to enable it"
+                )));
+            }
+            if write_version == ConcreteFileVersion::V1 {
+                return Err(Error::not_supported("DataOverlay requires V2+ storage"));
+            }
+            if self.params.mem_wal_dir_id.is_some() || !self.params.compacted_sstables.is_empty() {
+                return Err(Error::invalid_input(
+                    "DataOverlay cannot record MemWAL compaction progress",
+                ));
+            }
+            if self.params.routes_to_target_bases() {
+                return Err(Error::invalid_input(
+                    "DataOverlay cannot write to target_bases",
+                ));
+            }
+        }
         let mut params = self.params.clone();
         params.data_storage_version = Some(PlanFileVersion(write_version));
         let mut spill_execution_options = merge_insert_execution_options();

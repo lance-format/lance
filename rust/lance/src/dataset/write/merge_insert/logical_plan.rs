@@ -200,8 +200,10 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             "MergeInsertWrite: on=[{}], when_matched={}, when_not_matched={}, when_not_matched_by_source={}",
             on_keys, when_matched, when_not_matched, when_not_matched_by_source
         )?;
-        if self.write == MergeInsertWriteStrategy::RewriteColumns {
-            write!(f, ", mode=RewriteColumns")?;
+        match self.write {
+            MergeInsertWriteStrategy::RewriteColumns => write!(f, ", mode=RewriteColumns")?,
+            MergeInsertWriteStrategy::DataOverlay => write!(f, ", mode=DataOverlay")?,
+            MergeInsertWriteStrategy::RewriteRows | MergeInsertWriteStrategy::DeleteOnly => {}
         }
         Ok(())
     }
@@ -371,21 +373,15 @@ impl ExtensionPlanner for MergeInsertPlanner {
                         }
                         Arc::new(exec)
                     }
-                    MergeInsertWriteStrategy::RewriteColumns => {
+                    MergeInsertWriteStrategy::RewriteColumns
+                    | MergeInsertWriteStrategy::DataOverlay => {
                         let exec = InPlaceMergeInsertExec::try_new(
                             input,
-                            write_node.dataset.clone(),
-                            write_node.params.clone(),
-                            write_node.source_skipped_duplicates.clone(),
-                            write_node.spill_session_context.clone(),
-                            write_node.spill_execution_options.clone(),
+                            write_node,
                             self.write_params.clone(),
                         )?
                         .with_pending_data_uploads(self.pending_data_uploads.clone());
-                        match update_if_deferred {
-                            true => Arc::new(exec.with_update_if_deferred()),
-                            false => Arc::new(exec),
-                        }
+                        Arc::new(exec)
                     }
                     MergeInsertWriteStrategy::RewriteRows => {
                         let mut exec = FullSchemaMergeInsertExec::try_new(

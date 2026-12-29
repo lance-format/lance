@@ -1,8 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::basic::overlay_builder;
 use super::*;
+use crate::dataset::UpdateBuilder;
 use lance_datagen::ArrayGeneratorExt;
+
+#[tokio::test]
+async fn test_data_overlay_retries_moved_row() {
+    let ds = create_test_dataset("memory://", LanceFileVersion::V2_1, false).await;
+    let job = || overlay_builder(ds.clone(), &["key"]).try_build().unwrap();
+    let patch = record_batch!(("key", UInt32, [2]), ("value", UInt32, [99])).unwrap();
+    let staged = job()
+        .execute_uncommitted_batches(vec![patch.clone()])
+        .await
+        .unwrap();
+    assert!(
+        matches!(&staged.transaction.operation, Operation::DataOverlay { groups } if groups.len() == 1)
+    );
+    assert_eq!(staged.stats.num_attempts, 1);
+    assert!(staged.affected_rows.is_none());
+
+    let moved = UpdateBuilder::new(ds.clone())
+        .update_where("key = 2")
+        .unwrap()
+        .set("filterme", "'moved'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+    let err = CommitBuilder::new(moved)
+        .with_max_retries(0)
+        .execute(staged.transaction)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "{err}"
+    );
+
+    // A retry must re-run the join against the new address.
+    let (updated, stats) = job().execute_batches(vec![patch]).await.unwrap();
+    assert!(stats.num_attempts >= 2);
+    assert_eq!(
+        updated
+            .count_rows(Some("key = 2 AND value = 99 AND filterme = 'moved'".into()))
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_data_overlay_commits_snapshot_matches() {
+    let initial = record_batch!(
+        ("id", Int32, [1, 2]),
+        ("key", Int32, [10, 20]),
+        ("enabled", Boolean, [true, true]),
+        ("value", Int32, [0, 0])
+    )
+    .unwrap();
+    let ds = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![initial])
+            .await
+            .unwrap(),
+    );
+    let source = record_batch!(("key", Int32, [10, 20]), ("value", Int32, [7, 8])).unwrap();
+    let staged = overlay_builder(ds.clone(), &["key"])
+        .when_matched(WhenMatched::UpdateIf("target.enabled".into()))
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![source])
+        .await
+        .unwrap();
+
+    // Change the join key of one row and the predicate of the other in place.
+    let change = record_batch!(
+        ("id", Int32, [1, 2]),
+        ("key", Int32, [11, 20]),
+        ("enabled", Boolean, [true, false])
+    )
+    .unwrap();
+    let (latest, _) = overlay_builder(ds, &["id"])
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![change])
+        .await
+        .unwrap();
+    let committed = CommitBuilder::new(latest)
+        .execute(staged.transaction)
+        .await
+        .unwrap();
+    for filter in ["key = 11 AND value = 7", "NOT enabled AND value = 8"] {
+        assert_eq!(committed.count_rows(Some(filter.into())).await.unwrap(), 1);
+    }
+}
 
 #[rstest::rstest]
 #[case::more_output_rows(WhenMatched::UpdateAll, true, false)]
@@ -1795,8 +1891,6 @@ async fn test_staged_merge_row_conflicts_delete_missing_key(
 /// the Update operation conflicted with our inserted rows.
 #[tokio::test]
 async fn test_merge_insert_conflict_with_update_without_filter() {
-    use crate::dataset::UpdateBuilder;
-
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([

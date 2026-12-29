@@ -8,8 +8,8 @@ use super::assign_action::{
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::update_fragments::PartialStruct;
 use super::{
-    InsertedKeyTracker, MergeInsertParams, MergeStats, SourceDedupeBehavior, WhenMatched,
-    WhenNotMatchedBySource, create_duplicate_row_error, create_matched_row_error,
+    InsertedKeyTracker, MergeInsertParams, MergeInsertWriteMode, MergeStats, SourceDedupeBehavior,
+    WhenMatched, WhenNotMatchedBySource, create_duplicate_row_error, create_matched_row_error,
 };
 use crate::dataset::utils::CapturedRowIds;
 use crate::io::exec::Planner;
@@ -229,7 +229,7 @@ impl Merger {
         let num_source_columns = schema.fields.len();
         // The joined batches hold the source columns, then the target columns
         // (the source's, then those the condition reads), then the target's
-        // row id and, for a partial-schema source, its row address.
+        // row id and, for in-place writes or stable IDs, its row address.
         let column_index = |name: &str| {
             target_column_index(joined_schema, name, num_source_columns).ok_or_else(|| {
                 Error::internal(format!(
@@ -520,23 +520,26 @@ impl Merger {
                     // Only process and write if there are remaining rows after filtering duplicates
                     if matched.num_rows() > 0 {
                         Self::check_target_structs(&self.target_struct_checks, &matched)?;
-                        // Record physical addresses for deletion and stable IDs for carried lineage.
-                        let row_addrs =
-                            matched.column(deleted_row_col).as_primitive::<UInt64Type>();
-                        deleted_row_addrs.extend(row_addrs.values());
-                        if self.enable_stable_row_ids {
-                            let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
-                            let preserved: Vec<u64> = match self.preserve_row_lineage_below {
-                                Some(limit) => row_ids
-                                    .values()
-                                    .iter()
-                                    .copied()
-                                    .filter(|&id| id < limit)
-                                    .collect(),
-                                None => row_ids.values().to_vec(),
-                            };
-                            if !preserved.is_empty() {
-                                self.updating_row_ids.lock().unwrap().capture(&preserved)?;
+                        if self.params.write_mode != MergeInsertWriteMode::DataOverlay {
+                            // Record physical addresses for deletion and stable IDs for carried lineage.
+                            let row_addrs =
+                                matched.column(deleted_row_col).as_primitive::<UInt64Type>();
+                            deleted_row_addrs.extend(row_addrs.values());
+                            if self.enable_stable_row_ids {
+                                let row_ids =
+                                    matched.column(row_id_col).as_primitive::<UInt64Type>();
+                                let preserved: Vec<u64> = match self.preserve_row_lineage_below {
+                                    Some(limit) => row_ids
+                                        .values()
+                                        .iter()
+                                        .copied()
+                                        .filter(|&id| id < limit)
+                                        .collect(),
+                                    None => row_ids.values().to_vec(),
+                                };
+                                if !preserved.is_empty() {
+                                    self.updating_row_ids.lock().unwrap().capture(&preserved)?;
+                                }
                             }
                         }
 

@@ -45,6 +45,10 @@ To recover, upgrade the writers, then rebuild the index with its original option
   `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
   the legacy index probe available.
 
+* Rust `MergeInsertWriteMode` and `MergeInsertWriteStrategy` added a `DataOverlay`
+  variant. Rust callers with exhaustive `match` expressions over either enum must
+  add a `DataOverlay` arm (or wildcard `_`) when upgrading.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
