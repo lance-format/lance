@@ -228,7 +228,7 @@ pub fn ensure_vector_build_allowed_with_frag_reuse(
 /// Refuses, before training, a vector build that would store stable row IDs,
 /// loading the dataset's index metadata only when the dataset uses stable row
 /// IDs and the build would store row IDs.
-pub(crate) async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+pub async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
     dataset: &Dataset,
     params: &VectorIndexParams,
     column: &str,
