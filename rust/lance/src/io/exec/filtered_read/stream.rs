@@ -352,11 +352,14 @@ impl FilteredReadStream {
         };
         #[cfg(test)]
         let decode_probe = options.decode_probe.clone();
+        let explicit_fragment_readahead =
+            options.fragment_readahead.is_some() || DEFAULT_FRAGMENT_READAHEAD.is_some();
         let (task_stream, budgeted_tasks) = match scan_budget {
             Some(scan_budget) => Self::budgeted_streams(
                 opener,
                 scoped_fragments,
                 fragment_readahead,
+                explicit_fragment_readahead,
                 threading_mode,
                 scan_budget,
                 plan_metrics,
