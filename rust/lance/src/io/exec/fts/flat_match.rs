@@ -1390,12 +1390,14 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::LargeStringArray;
     use arrow_array::cast::AsArray;
+    use arrow_array::types::Float32Type;
     use arrow_schema::DataType;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::scalar::FullTextSearchQuery;
     use lance_index::scalar::InvertedIndexParams;
+    use lance_index::scalar::inverted::query::FtsQuery;
     use lance_index::scalar::inverted::{InvertedIndex, Language};
     use lance_index::{IndexCriteria, IndexType};
 
@@ -1691,6 +1693,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[rstest::rstest]
+    #[case::fuzzy(MatchQuery::new("cat".to_string()).with_fuzziness(Some(1)))]
+    #[case::prefix(MatchQuery::new("cat".to_string()).with_last_as_prefix(true))]
+    #[tokio::test]
+    async fn test_flat_expanded_match_scores_are_stable(#[case] query: MatchQuery) {
+        // Every term matches the query. Their different frequencies make the
+        // floating-point sum depend on the order in which they are added.
+        let text = "cat cats cats catt catt catt cata cata cata cata cate cate cate cate cate";
+        let dataset = lance_datagen::gen_batch()
+            .col("text", lance_datagen::array::cycle_utf8_literals(&[text]))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(2))
+            .await
+            .unwrap();
+        let query = FtsQuery::Match(query.with_column(Some("text".to_string())));
+
+        let mut scores = Vec::new();
+        for _ in 0..50 {
+            let mut scan = dataset.scan();
+            scan.full_text_search(FullTextSearchQuery::new_query(query.clone()))
+                .unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), 4);
+            scores.extend_from_slice(batch["_score"].as_primitive::<Float32Type>().values());
+        }
+        scores.sort_unstable_by(f32::total_cmp);
+        scores.dedup();
+        assert_eq!(scores.len(), 1, "identical documents scored {scores:?}");
     }
 
     #[tokio::test]

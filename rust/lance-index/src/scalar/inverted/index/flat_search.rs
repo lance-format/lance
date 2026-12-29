@@ -1685,6 +1685,9 @@ pub async fn flat_bm25_search_stream_with_fuzzy_and_scorer(
                                         *accum.term_df.entry(term.clone()).or_insert(0) += 1;
                                         term_freqs.push((term, freq));
                                     }
+                                    // The score is a float sum over these terms, so it
+                                    // must not depend on the map's random order.
+                                    term_freqs.sort_unstable();
                                     let doc_indices = input_doc_indices
                                         .iter()
                                         .map(|col| col.value(row_index))
