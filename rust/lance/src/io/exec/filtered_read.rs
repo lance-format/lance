@@ -1006,10 +1006,12 @@ impl FilteredReadExec {
     }
 
     fn propagate_precomputed_plan(&self, target: &mut Self) {
-        if let Some(plan) = self.plan.get() {
+        if self.has_precomputed_plan
+            && let Some(plan) = self.plan.get()
+        {
             let _ = target.plan.set(plan.clone());
+            target.has_precomputed_plan = true;
         }
-        target.has_precomputed_plan = self.has_precomputed_plan;
     }
 
     /// Build an internal read plan, optionally restricting fragment planning and
@@ -1226,6 +1228,7 @@ impl FilteredReadExec {
                             conjunction,
                             options.use_scalar_index,
                             options.ignored_scalar_index_names.clone(),
+                            options.fragments.as_deref().map(Vec::as_slice),
                         );
                         let pruner = Arc::new(pruner);
                         if let Some(candidates) = pruner
@@ -1241,14 +1244,13 @@ impl FilteredReadExec {
                     }
 
                     if options.has_pushed_static_filter
-                        && index_input.is_none()
                         && let Some(full_filter) = &options.full_filter
                         && !initial_candidates
                             .as_ref()
                             .is_some_and(RoaringBitmap::is_empty)
                     {
                         let mut static_cache = None;
-                        let static_candidates = dataset
+                        let mut static_candidates = dataset
                             .candidate_fragment_ids_for_expr_cached(
                                 full_filter,
                                 options.use_scalar_index,
@@ -1257,6 +1259,10 @@ impl FilteredReadExec {
                             )
                             .await
                             .map_err(|e| DataFusionError::External(e.into()))?;
+                        static_candidates |= dynamic_filter::non_manifest_fragment_bitmap(
+                            dataset.as_ref(),
+                            options.fragments.as_deref().map(Vec::as_slice),
+                        );
                         initial_candidates = Some(match initial_candidates {
                             Some(existing) => existing & static_candidates,
                             None => static_candidates,
@@ -1264,18 +1270,18 @@ impl FilteredReadExec {
                     }
                 }
 
-                // Build the internal plan. Dynamic filter pruning NEVER mutates shared
-                // `plan_cell` (`self.plan`), and eliminates pruned fragments before
-                // opening deletion vectors or fragment data files across all paths.
-                let plan = if let Some(candidates) = &initial_candidates
+                // Build the internal plan. An explicit precomputed plan (`plan_cell`)
+                // remains strictly authoritative (never bypassed by `build_internal_plan`).
+                // Dynamic/static filter pruning NEVER mutates shared `plan_cell` (`self.plan`),
+                // and eliminates pruned fragments before opening deletion vectors or data files.
+                let plan = if let Some(existing_plan) = plan_cell.get() {
+                    existing_plan.clone()
+                } else if let Some(candidates) = &initial_candidates
                     && candidates.is_empty()
                 {
                     options.fragments = Some(Arc::new(Vec::new()));
                     FilteredReadInternalPlan::empty(options.scan_range_after_filter.clone())
-                } else if plan_cell.get().is_none()
-                    && index_input.is_none()
-                    && options.reads_all_live_rows()
-                {
+                } else if index_input.is_none() && options.reads_all_live_rows() {
                     if let Some(candidates) = &initial_candidates {
                         let narrowed: Vec<Fragment> = options
                             .fragments
@@ -2809,7 +2815,11 @@ impl ExecutionPlan for FilteredReadExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let options = &self.options;
-        if self.row_stream_input().is_some() || !options.pushed_dynamic_filters.is_empty() {
+        if self.row_stream_input().is_some()
+            || !options.pushed_dynamic_filters.is_empty()
+            || self.has_precomputed_plan
+            || self.plan.get().is_some()
+        {
             return None;
         }
         // TODO: Support multiple partitions in the future by coordinating limits across partitions

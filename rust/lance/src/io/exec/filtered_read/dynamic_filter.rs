@@ -10,6 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::Column as LogicalColumn;
 use datafusion::common::ScalarValue;
+use datafusion::common::format::DEFAULT_CAST_OPTIONS;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_expr::{Cast, Expr, Like, Operator, TryCast, expr::InList};
 use datafusion_physical_expr::PhysicalExpr;
@@ -19,6 +20,7 @@ use datafusion_physical_expr::expressions::{
     TryCastExpr, lit,
 };
 use lance_core::{Error, ROW_ADDR, Result, is_system_column};
+use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -120,6 +122,20 @@ fn is_wire_safe_cast_target_type(dt: &DataType) -> bool {
     !matches!(dt, DataType::Date64) && is_wire_safe_column_type(dt)
 }
 
+fn is_floating_data_type(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::Dictionary(_, value) => is_floating_data_type(value),
+        _ => false,
+    }
+}
+
+fn has_floating_type(expr: &Arc<dyn PhysicalExpr>, schema: &ArrowSchema) -> bool {
+    expr.data_type(schema)
+        .map(|dt| is_floating_data_type(&dt))
+        .unwrap_or(true)
+}
+
 /// Conservative lossless conversion from a static [`PhysicalExpr`] (bound to `output_schema`)
 /// to a wire-safe logical [`Expr`]. Returns `None` for dynamic filters, opaque UDFs, or
 /// any expression containing types outside the wire-safe allowlist.
@@ -157,6 +173,16 @@ pub(super) fn physical_expr_to_logical_expr(
         else {
             return None;
         };
+        // Lance's `signed_zero` planner rewrite alters NaN sign-bit ordering relative to
+        // DataFusion's physical float comparison (e.g. rewriting `x < c` to `x >= -inf AND x < c`).
+        // Decline static pushdown for floating-point comparisons so DataFusion's FilterExec
+        // preserves exact physical comparison semantics.
+        if !matches!(op, Operator::And | Operator::Or)
+            && (has_floating_type(binary.left(), output_schema)
+                || has_floating_type(binary.right(), output_schema))
+        {
+            return None;
+        }
         let left = physical_expr_to_logical_expr(binary.left(), output_schema)?;
         let right = physical_expr_to_logical_expr(binary.right(), output_schema)?;
         return Some(Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
@@ -178,6 +204,9 @@ pub(super) fn physical_expr_to_logical_expr(
         return Some(Expr::IsNotNull(Box::new(inner)));
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
+        if has_floating_type(in_list.expr(), output_schema) {
+            return None;
+        }
         let target = physical_expr_to_logical_expr(in_list.expr(), output_schema)?;
         let mut items = Vec::with_capacity(in_list.list().len());
         for item in in_list.list() {
@@ -205,7 +234,12 @@ pub(super) fn physical_expr_to_logical_expr(
         )));
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
-        if !is_wire_safe_cast_target_type(cast.cast_type()) {
+        // Logical `Expr::Cast` reconstructs DataFusion's `DEFAULT_CAST_OPTIONS` (`safe: false`).
+        // Decline static pushdown when physical cast options differ (e.g. `safe: true` or custom
+        // format options) so malformed inputs never turn from NULL into an execution error.
+        if cast.cast_options() != &DEFAULT_CAST_OPTIONS
+            || !is_wire_safe_cast_target_type(cast.cast_type())
+        {
             return None;
         }
         let inner = physical_expr_to_logical_expr(cast.expr(), output_schema)?;
@@ -264,7 +298,7 @@ fn is_pure_disjunctive_strict_range(expr: &Arc<dyn PhysicalExpr>) -> bool {
         Operator::Lt | Operator::Gt => {
             let left_is_lit = binary.left().downcast_ref::<Literal>().is_some();
             let right_is_lit = binary.right().downcast_ref::<Literal>().is_some();
-            left_is_lit ^ right_is_lit
+            left_is_lit || right_is_lit
         }
         _ => false,
     }
@@ -364,10 +398,21 @@ pub(super) enum SnapshotPruning {
 }
 
 enum ExtractedPredicate {
-    AlwaysTrue,
-    AlwaysFalse,
+    AlwaysTrue { exact: bool },
+    AlwaysFalse { exact: bool },
     Opaque,
-    Expr(Expr),
+    Expr { expr: Expr, exact: bool },
+}
+
+impl ExtractedPredicate {
+    fn into_inexact(self) -> Self {
+        match self {
+            Self::AlwaysTrue { .. } => Self::AlwaysTrue { exact: false },
+            Self::AlwaysFalse { .. } => Self::AlwaysFalse { exact: false },
+            Self::Opaque => Self::Opaque,
+            Self::Expr { expr, .. } => Self::Expr { expr, exact: false },
+        }
+    }
 }
 
 fn extract_prunable_value(
@@ -391,6 +436,9 @@ fn extract_prunable_value(
         return Some(Expr::Literal(literal.value().clone(), None));
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        if cast.cast_options() != &DEFAULT_CAST_OPTIONS {
+            return None;
+        }
         let inner = extract_prunable_value(cast.expr(), output_schema, dataset_schema)?;
         return Some(Expr::Cast(Cast::new(
             Box::new(inner),
@@ -414,10 +462,11 @@ fn extract_predicate(
 ) -> ExtractedPredicate {
     if let Some(literal) = expr.downcast_ref::<Literal>() {
         return match literal.value() {
-            ScalarValue::Boolean(Some(true)) => ExtractedPredicate::AlwaysTrue,
-            ScalarValue::Boolean(Some(false)) | ScalarValue::Boolean(None) => {
-                ExtractedPredicate::AlwaysFalse
-            }
+            ScalarValue::Boolean(Some(true)) => ExtractedPredicate::AlwaysTrue { exact: true },
+            ScalarValue::Boolean(Some(false)) => ExtractedPredicate::AlwaysFalse { exact: true },
+            // In SQL 3-valued logic, NULL is falsy in filter context, but NOT(NULL) is still
+            // NULL (falsy), not true — mark inexact so NotExpr never inverts it to AlwaysTrue.
+            ScalarValue::Boolean(None) => ExtractedPredicate::AlwaysFalse { exact: false },
             _ => ExtractedPredicate::Opaque,
         };
     }
@@ -428,29 +477,78 @@ fn extract_predicate(
                 let left = extract_predicate(binary.left(), output_schema, dataset_schema);
                 let right = extract_predicate(binary.right(), output_schema, dataset_schema);
                 return match (left, right) {
-                    (ExtractedPredicate::AlwaysFalse, _) | (_, ExtractedPredicate::AlwaysFalse) => {
-                        ExtractedPredicate::AlwaysFalse
+                    (ExtractedPredicate::AlwaysFalse { exact: true }, _)
+                    | (_, ExtractedPredicate::AlwaysFalse { exact: true }) => {
+                        ExtractedPredicate::AlwaysFalse { exact: true }
                     }
-                    (ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque, other)
-                    | (other, ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque) => other,
-                    (ExtractedPredicate::Expr(le), ExtractedPredicate::Expr(re)) => {
-                        ExtractedPredicate::Expr(le.and(re))
+                    (ExtractedPredicate::AlwaysFalse { exact: false }, _)
+                    | (_, ExtractedPredicate::AlwaysFalse { exact: false }) => {
+                        ExtractedPredicate::AlwaysFalse { exact: false }
                     }
+                    (ExtractedPredicate::AlwaysTrue { exact: true }, other)
+                    | (other, ExtractedPredicate::AlwaysTrue { exact: true }) => other,
+                    (
+                        ExtractedPredicate::AlwaysTrue { exact: false }
+                        | ExtractedPredicate::Opaque,
+                        other,
+                    )
+                    | (
+                        other,
+                        ExtractedPredicate::AlwaysTrue { exact: false }
+                        | ExtractedPredicate::Opaque,
+                    ) => other.into_inexact(),
+                    (
+                        ExtractedPredicate::Expr {
+                            expr: le,
+                            exact: el,
+                        },
+                        ExtractedPredicate::Expr {
+                            expr: re,
+                            exact: er,
+                        },
+                    ) => ExtractedPredicate::Expr {
+                        expr: le.and(re),
+                        exact: el && er,
+                    },
                 };
             }
             Operator::Or => {
                 let left = extract_predicate(binary.left(), output_schema, dataset_schema);
                 let right = extract_predicate(binary.right(), output_schema, dataset_schema);
                 return match (left, right) {
-                    (ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque, _)
-                    | (_, ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque) => {
-                        ExtractedPredicate::AlwaysTrue
+                    (ExtractedPredicate::AlwaysTrue { exact: true }, _)
+                    | (_, ExtractedPredicate::AlwaysTrue { exact: true }) => {
+                        ExtractedPredicate::AlwaysTrue { exact: true }
                     }
-                    (ExtractedPredicate::AlwaysFalse, other)
-                    | (other, ExtractedPredicate::AlwaysFalse) => other,
-                    (ExtractedPredicate::Expr(le), ExtractedPredicate::Expr(re)) => {
-                        ExtractedPredicate::Expr(le.or(re))
+                    (
+                        ExtractedPredicate::AlwaysTrue { exact: false }
+                        | ExtractedPredicate::Opaque,
+                        _,
+                    )
+                    | (
+                        _,
+                        ExtractedPredicate::AlwaysTrue { exact: false }
+                        | ExtractedPredicate::Opaque,
+                    ) => ExtractedPredicate::AlwaysTrue { exact: false },
+                    (ExtractedPredicate::AlwaysFalse { exact: true }, other)
+                    | (other, ExtractedPredicate::AlwaysFalse { exact: true }) => other,
+                    (ExtractedPredicate::AlwaysFalse { exact: false }, other)
+                    | (other, ExtractedPredicate::AlwaysFalse { exact: false }) => {
+                        other.into_inexact()
                     }
+                    (
+                        ExtractedPredicate::Expr {
+                            expr: le,
+                            exact: el,
+                        },
+                        ExtractedPredicate::Expr {
+                            expr: re,
+                            exact: er,
+                        },
+                    ) => ExtractedPredicate::Expr {
+                        expr: le.or(re),
+                        exact: el && er,
+                    },
                 };
             }
             op @ (Operator::Eq
@@ -459,6 +557,14 @@ fn extract_predicate(
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq) => {
+                // Decline float comparison pruning: Lance's `signed_zero` rewrite adds `x >= -inf`
+                // to upper bounds, which can exclude fragments containing negative NaNs even though
+                // DataFusion's physical float comparison accepts them.
+                if has_floating_type(binary.left(), output_schema)
+                    || has_floating_type(binary.right(), output_schema)
+                {
+                    return ExtractedPredicate::Opaque;
+                }
                 let Some(left) =
                     extract_prunable_value(binary.left(), output_schema, dataset_schema)
                 else {
@@ -469,9 +575,14 @@ fn extract_predicate(
                 else {
                     return ExtractedPredicate::Opaque;
                 };
-                return ExtractedPredicate::Expr(Expr::BinaryExpr(
-                    datafusion_expr::BinaryExpr::new(Box::new(left), op, Box::new(right)),
-                ));
+                return ExtractedPredicate::Expr {
+                    expr: Expr::BinaryExpr(datafusion_expr::BinaryExpr::new(
+                        Box::new(left),
+                        op,
+                        Box::new(right),
+                    )),
+                    exact: true,
+                };
             }
             _ => return ExtractedPredicate::Opaque,
         }
@@ -480,7 +591,9 @@ fn extract_predicate(
     if let Some(case_expr) = expr.downcast_ref::<CaseExpr>() {
         // Conservative OR-union over every `THEN` branch and `ELSE` expression
         // (e.g. Partitioned `HashJoinExec` publishing per-partition bounds via CASE).
-        let mut combined = ExtractedPredicate::AlwaysFalse;
+        // Because WHEN conditions are dropped, the result is strictly an over-approximation
+        // (`exact: false`) and must never be inverted by an enclosing `NotExpr`.
+        let mut combined = ExtractedPredicate::AlwaysFalse { exact: false };
         let branches = case_expr
             .when_then_expr()
             .iter()
@@ -488,16 +601,22 @@ fn extract_predicate(
             .chain(case_expr.else_expr());
         for branch in branches {
             match extract_predicate(branch, output_schema, dataset_schema) {
-                ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque => {
-                    return ExtractedPredicate::AlwaysTrue;
+                ExtractedPredicate::AlwaysTrue { .. } | ExtractedPredicate::Opaque => {
+                    return ExtractedPredicate::AlwaysTrue { exact: false };
                 }
-                ExtractedPredicate::AlwaysFalse => {}
-                ExtractedPredicate::Expr(branch_expr) => {
+                ExtractedPredicate::AlwaysFalse { .. } => {}
+                ExtractedPredicate::Expr {
+                    expr: branch_expr, ..
+                } => {
                     combined = match combined {
-                        ExtractedPredicate::AlwaysFalse => ExtractedPredicate::Expr(branch_expr),
-                        ExtractedPredicate::Expr(prev) => {
-                            ExtractedPredicate::Expr(prev.or(branch_expr))
-                        }
+                        ExtractedPredicate::AlwaysFalse { .. } => ExtractedPredicate::Expr {
+                            expr: branch_expr,
+                            exact: false,
+                        },
+                        ExtractedPredicate::Expr { expr: prev, .. } => ExtractedPredicate::Expr {
+                            expr: prev.or(branch_expr),
+                            exact: false,
+                        },
                         _ => unreachable!(),
                     };
                 }
@@ -507,11 +626,11 @@ fn extract_predicate(
     }
 
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
-        if in_list.negated() {
+        if in_list.negated() || has_floating_type(in_list.expr(), output_schema) {
             return ExtractedPredicate::Opaque;
         }
         if in_list.is_empty() {
-            return ExtractedPredicate::AlwaysFalse;
+            return ExtractedPredicate::AlwaysFalse { exact: true };
         }
         let Some(target) = extract_prunable_value(in_list.expr(), output_schema, dataset_schema)
         else {
@@ -524,23 +643,28 @@ fn extract_predicate(
             };
             literals.push(Expr::Literal(literal.value().clone(), None));
         }
-        return ExtractedPredicate::Expr(Expr::InList(InList::new(
-            Box::new(target),
-            literals,
-            false,
-        )));
+        return ExtractedPredicate::Expr {
+            expr: Expr::InList(InList::new(Box::new(target), literals, false)),
+            exact: true,
+        };
     }
 
     if let Some(is_null) = expr.downcast_ref::<IsNullExpr>() {
         return match extract_prunable_value(is_null.arg(), output_schema, dataset_schema) {
-            Some(inner) => ExtractedPredicate::Expr(Expr::IsNull(Box::new(inner))),
+            Some(inner) => ExtractedPredicate::Expr {
+                expr: Expr::IsNull(Box::new(inner)),
+                exact: true,
+            },
             None => ExtractedPredicate::Opaque,
         };
     }
 
     if let Some(is_not_null) = expr.downcast_ref::<IsNotNullExpr>() {
         return match extract_prunable_value(is_not_null.arg(), output_schema, dataset_schema) {
-            Some(inner) => ExtractedPredicate::Expr(Expr::IsNotNull(Box::new(inner))),
+            Some(inner) => ExtractedPredicate::Expr {
+                expr: Expr::IsNotNull(Box::new(inner)),
+                exact: true,
+            },
             None => ExtractedPredicate::Opaque,
         };
     }
@@ -554,21 +678,37 @@ fn extract_predicate(
         else {
             return ExtractedPredicate::Opaque;
         };
-        return ExtractedPredicate::Expr(Expr::Like(Like::new(
-            like.negated(),
-            Box::new(target),
-            Box::new(pattern),
-            None,
-            like.case_insensitive(),
-        )));
+        return ExtractedPredicate::Expr {
+            expr: Expr::Like(Like::new(
+                like.negated(),
+                Box::new(target),
+                Box::new(pattern),
+                None,
+                like.case_insensitive(),
+            )),
+            exact: true,
+        };
     }
 
     if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        // Only negate when inner extraction is exact (`original <=> extracted`). Negating an
+        // over-approximation (e.g. `NOT(opaque OR k = 1)` -> `NOT(AlwaysTrue)` -> `AlwaysFalse`)
+        // would invert the implication and silently drop matching fragments.
         return match extract_predicate(not.arg(), output_schema, dataset_schema) {
-            ExtractedPredicate::AlwaysTrue => ExtractedPredicate::AlwaysFalse,
-            ExtractedPredicate::AlwaysFalse => ExtractedPredicate::AlwaysTrue,
-            ExtractedPredicate::Opaque => ExtractedPredicate::Opaque,
-            ExtractedPredicate::Expr(inner) => ExtractedPredicate::Expr(Expr::Not(Box::new(inner))),
+            ExtractedPredicate::AlwaysTrue { exact: true } => {
+                ExtractedPredicate::AlwaysFalse { exact: true }
+            }
+            ExtractedPredicate::AlwaysFalse { exact: true } => {
+                ExtractedPredicate::AlwaysTrue { exact: true }
+            }
+            ExtractedPredicate::Expr {
+                expr: inner,
+                exact: true,
+            } => ExtractedPredicate::Expr {
+                expr: Expr::Not(Box::new(inner)),
+                exact: true,
+            },
+            _ => ExtractedPredicate::Opaque,
         };
     }
 
@@ -582,9 +722,11 @@ pub(super) fn extract_prunable_expr(
     dataset_schema: &ArrowSchema,
 ) -> SnapshotPruning {
     match extract_predicate(safe_snapshot, output_schema, dataset_schema) {
-        ExtractedPredicate::AlwaysTrue | ExtractedPredicate::Opaque => SnapshotPruning::AlwaysTrue,
-        ExtractedPredicate::AlwaysFalse => SnapshotPruning::AlwaysFalse,
-        ExtractedPredicate::Expr(expr) => SnapshotPruning::Expr(expr),
+        ExtractedPredicate::AlwaysTrue { .. } | ExtractedPredicate::Opaque => {
+            SnapshotPruning::AlwaysTrue
+        }
+        ExtractedPredicate::AlwaysFalse { .. } => SnapshotPruning::AlwaysFalse,
+        ExtractedPredicate::Expr { expr, .. } => SnapshotPruning::Expr(expr),
     }
 }
 
@@ -599,6 +741,24 @@ struct PrunerRefreshState {
 /// [`Self::fragment_may_match`] polls [`DynamicFilterTracker::changed`] under a short-lived
 /// synchronous lock (always dropped before any `.await`) and lazily reuses cached
 /// `PruningIndices` metadata across generation updates.
+pub(super) fn non_manifest_fragment_bitmap(
+    dataset: &Dataset,
+    explicit_fragments: Option<&[Fragment]>,
+) -> RoaringBitmap {
+    let mut unverified = RoaringBitmap::new();
+    let Some(fragments) = explicit_fragments else {
+        return unverified;
+    };
+    let manifest_fragments = dataset.table_view().current_fragment_bitmap();
+    for fragment in fragments {
+        let id = fragment.id as u32;
+        if !manifest_fragments.contains(id) {
+            unverified.insert(id);
+        }
+    }
+    unverified
+}
+
 pub(super) struct DynamicFragmentPruner {
     dataset: Arc<Dataset>,
     output_schema: SchemaRef,
@@ -606,6 +766,7 @@ pub(super) struct DynamicFragmentPruner {
     conjunction: Arc<dyn PhysicalExpr>,
     use_scalar_index: bool,
     ignored_scalar_index_names: Arc<HashSet<String>>,
+    non_manifest_fragments: RoaringBitmap,
     tracker: StdMutex<Option<DynamicFilterTracker>>,
     cached_candidates: StdRwLock<Option<Arc<RoaringBitmap>>>,
     refresh_state: AsyncMutex<PrunerRefreshState>,
@@ -620,8 +781,11 @@ impl DynamicFragmentPruner {
         conjunction: Arc<dyn PhysicalExpr>,
         use_scalar_index: bool,
         ignored_scalar_index_names: Arc<HashSet<String>>,
+        explicit_fragments: Option<&[Fragment]>,
     ) -> (Self, bool) {
         let dataset_schema = Arc::new(ArrowSchema::from(dataset.schema()));
+        let non_manifest_fragments =
+            non_manifest_fragment_bitmap(dataset.as_ref(), explicit_fragments);
         let tracking = DynamicFilterTracking::classify(&conjunction);
         let tracker = match tracking {
             DynamicFilterTracking::Watching(tracker) => Some(tracker),
@@ -635,6 +799,7 @@ impl DynamicFragmentPruner {
             conjunction,
             use_scalar_index,
             ignored_scalar_index_names,
+            non_manifest_fragments,
             tracker: StdMutex::new(tracker),
             cached_candidates: StdRwLock::new(None),
             refresh_state: AsyncMutex::new(PrunerRefreshState {
@@ -653,7 +818,7 @@ impl DynamicFragmentPruner {
             SnapshotPruning::AlwaysTrue => Ok(None),
             SnapshotPruning::AlwaysFalse => Ok(Some(Arc::new(RoaringBitmap::new()))),
             SnapshotPruning::Expr(logical_expr) => {
-                let candidates = self
+                let mut candidates = self
                     .dataset
                     .candidate_fragment_ids_for_expr_cached(
                         &logical_expr,
@@ -662,6 +827,9 @@ impl DynamicFragmentPruner {
                         &mut state.pruning_cache,
                     )
                     .await?;
+                // Conservatively retain explicit fragment descriptors not present in the
+                // current manifest (which `candidate_fragment_ids_for_expr_cached` never sees).
+                candidates |= &self.non_manifest_fragments;
                 Ok(Some(Arc::new(candidates)))
             }
         }

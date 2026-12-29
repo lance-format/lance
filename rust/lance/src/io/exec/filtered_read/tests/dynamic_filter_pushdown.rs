@@ -1068,6 +1068,12 @@ async fn test_static_filter_pushdown_wire_safe_gate_and_merge() {
             v1_decoded.options().refine_filter.is_some(),
             merged_idx_read.options().refine_filter.is_some()
         );
+        let v1_batches = collect(Arc::new(v1_decoded), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            sorted_i32_col(&v1_batches, 0),
+            idx_expected,
+            "V1 Substrait round-tripped FilteredReadExec must produce identical rows"
+        );
 
         let v2_proto = filtered_read_exec_to_proto_v2(&merged_idx_read, &state)
             .await
@@ -1084,7 +1090,41 @@ async fn test_static_filter_pushdown_wire_safe_gate_and_merge() {
             v2_decoded.options().full_filter.is_some(),
             merged_idx_read.options().full_filter.is_some()
         );
+        let v2_batches = collect(Arc::new(v2_decoded), ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            sorted_i32_col(&v2_batches, 0),
+            idx_expected,
+            "V2 Substrait round-tripped FilteredReadExec must produce identical rows"
+        );
     }
+
+    // (a3) Real DataFusion `FilterPushdown::new()` (Pre phase) pushing static FilterExec
+    // into FilteredReadExec cleanly removes the parent FilterExec and prunes fragments.
+    let pre_read: Arc<dyn ExecutionPlan> = Arc::new(
+        FilteredReadExec::try_new(
+            dataset.clone(),
+            FilteredReadOptions::new(dataset.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let pre_filter: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(static_pred.clone(), pre_read)
+            .unwrap(),
+    );
+    let pre_opt = FilterPushdown::new()
+        .optimize(pre_filter, &ConfigOptions::default())
+        .unwrap();
+    assert!(
+        find_filtered_read(&pre_opt).is_some() && pre_opt.name() == "FilteredReadExec",
+        "Pre-phase FilterPushdown must push wire-safe static filter directly into FilteredReadExec: {}",
+        datafusion::physical_plan::displayable(pre_opt.as_ref()).indent(true)
+    );
+    let pre_batches = collect(pre_opt, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&pre_batches, 0),
+        (100..150).collect::<Vec<_>>()
+    );
 
     // (b) Negative cases: every non-wire-safe static predicate MUST return PushedDown::No
     // and stay on the parent FilterExec.
@@ -1937,6 +1977,78 @@ async fn test_topk_and_aggregate_soundness_regressions() {
     );
     assert_eq!(agg_out.column(0).as_primitive::<Int64Type>().value(0), 1);
     assert_eq!(agg_out.column(1).as_primitive::<Int32Type>().value(0), 100);
+
+    // Bug 5 (Step 2A #3): Literal projection remapping (`1 AS y` -> `1 < 1` literal vs literal):
+    // AggregateExec(Partial, MIN(y), MAX(b)) -> ProjectionExec(1 AS y, b) -> FilteredReadExec
+    let lit_base_read = Arc::new(
+        FilteredReadExec::try_new(
+            agg_ds.clone(),
+            FilteredReadOptions::new(agg_ds.full_projection())
+                .with_fragment_readahead(1)
+                .with_threading_mode(FilteredReadThreadingMode::OnePartitionMultipleThreads(1)),
+            None,
+        )
+        .unwrap(),
+    );
+    let lit_proj_exec: Arc<dyn ExecutionPlan> = Arc::new(
+        ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(lit(ScalarValue::Int64(Some(1))), "y"),
+                ProjectionExpr::new(Arc::new(Column::new("b", 1)), "b"),
+            ],
+            lit_base_read,
+        )
+        .unwrap(),
+    );
+    let lit_proj_schema = lit_proj_exec.schema();
+    let lit_min_y = AggregateExprBuilder::new(
+        datafusion::functions_aggregate::min_max::min_udaf(),
+        vec![Arc::new(Column::new("y", 0))],
+    )
+    .schema(lit_proj_schema.clone())
+    .alias("min_y")
+    .build()
+    .unwrap();
+    let lit_max_b = AggregateExprBuilder::new(
+        datafusion::functions_aggregate::min_max::max_udaf(),
+        vec![Arc::new(Column::new("b", 1))],
+    )
+    .schema(lit_proj_schema.clone())
+    .alias("max_b")
+    .build()
+    .unwrap();
+    let lit_agg_exec: Arc<dyn ExecutionPlan> = Arc::new(
+        AggregateExec::try_new(
+            AggregateMode::Partial,
+            PhysicalGroupBy::new_single(vec![]),
+            vec![Arc::new(lit_min_y), Arc::new(lit_max_b)],
+            vec![None, None],
+            lit_proj_exec,
+            lit_proj_schema,
+        )
+        .unwrap(),
+    );
+    let lit_agg_pushed = FilterPushdown::new_post_optimization()
+        .optimize(lit_agg_exec, &ConfigOptions::default())
+        .unwrap();
+    let lit_agg_read = find_filtered_read(&lit_agg_pushed).unwrap();
+    let lit_agg_dfs = collect_dynamic_filter_exprs(&(lit_agg_read as Arc<dyn ExecutionPlan>));
+    assert_eq!(lit_agg_dfs.len(), 1);
+    let lit_agg_batches = collect(lit_agg_pushed, agg_ctx.task_ctx()).await.unwrap();
+    let lit_agg_out = concat_batches(&lit_agg_batches[0].schema(), &lit_agg_batches).unwrap();
+    assert!(
+        lit_agg_dfs[0].snapshot_generation() > 0,
+        "Literal-projected AggregateExec must publish `1 < 1` dynamic filter update onto consumer"
+    );
+    assert_eq!(
+        lit_agg_out.column(0).as_primitive::<Int64Type>().value(0),
+        1
+    );
+    assert_eq!(
+        lit_agg_out.column(1).as_primitive::<Int32Type>().value(0),
+        100,
+        "Soundness guard must block literal-vs-literal `1 < 1` AggregateExec snapshot"
+    );
 }
 
 /// Test 8: Column-reordering ProjectionExec, unprojected full_filter, fragment_id_column,
@@ -2230,7 +2342,8 @@ async fn test_projection_reordering_precomputed_plan_and_reset_state() {
         "with_plan -> with_projection -> reset_plan_states must preserve explicit precomputed subset"
     );
 
-    // (d) Executing a dynamic join plan twice across reset_plan_states returns exact results.
+    // (d) Executing a dynamic join plan with disjoint build keys across `reset_plan_states`
+    // and re-pushdown clears prior dynamic filter state cleanly without cross-run leakage.
     let build_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "bk",
         DataType::Int32,
@@ -2241,9 +2354,14 @@ async fn test_projection_reordering_precomputed_plan_and_reset_state() {
         vec![Arc::new(Int32Array::from(vec![10]))],
     )
     .unwrap();
-    let join: Arc<dyn ExecutionPlan> = Arc::new(
+    let b2 = RecordBatch::try_new(
+        build_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![1]))],
+    )
+    .unwrap();
+    let join1: Arc<dyn ExecutionPlan> = Arc::new(
         HashJoinExec::try_new(
-            MemorySourceConfig::try_new_exec(&[vec![b1]], build_schema, None).unwrap(),
+            MemorySourceConfig::try_new_exec(&[vec![b1]], build_schema.clone(), None).unwrap(),
             Arc::new(
                 FilteredReadExec::try_new(
                     ds.clone(),
@@ -2265,14 +2383,42 @@ async fn test_projection_reordering_precomputed_plan_and_reset_state() {
         )
         .unwrap(),
     );
-    let join_pushed = FilterPushdown::new_post_optimization()
-        .optimize(join, &ConfigOptions::default())
+    let join1_pushed = FilterPushdown::new_post_optimization()
+        .optimize(join1, &ConfigOptions::default())
         .unwrap();
-    let r1 = collect(join_pushed.clone(), ctx.task_ctx()).await.unwrap();
+    let r1 = collect(join1_pushed.clone(), ctx.task_ctx()).await.unwrap();
     assert_eq!(sorted_i32_col(&r1, 1), vec![10]);
-    let reset_join = reset_plan_states(join_pushed).unwrap();
-    let r2 = collect(reset_join, ctx.task_ctx()).await.unwrap();
-    assert_eq!(sorted_i32_col(&r2, 1), vec![10]);
+
+    // Reset state (clears pushed dynamic filter on probe FilteredReadExec), swap build side to
+    // disjoint key `1` (fragment 1), re-run pushdown, and verify exact disjoint result `[1]`.
+    let reset_join = reset_plan_states(join1_pushed).unwrap();
+    let reset_probe = find_filtered_read(&reset_join).unwrap();
+    assert!(
+        collect_dynamic_filter_exprs(&(reset_probe.clone() as Arc<dyn ExecutionPlan>)).is_empty(),
+        "reset_state must clear pushed dynamic filters on FilteredReadExec"
+    );
+    let join2: Arc<dyn ExecutionPlan> = Arc::new(
+        HashJoinExec::try_new(
+            MemorySourceConfig::try_new_exec(&[vec![b2]], build_schema, None).unwrap(),
+            reset_probe,
+            vec![(
+                Arc::new(Column::new("bk", 0)) as Arc<dyn PhysicalExpr>,
+                Arc::new(Column::new("key", 0)) as Arc<dyn PhysicalExpr>,
+            )],
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            datafusion::common::NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap(),
+    );
+    let join2_pushed = FilterPushdown::new_post_optimization()
+        .optimize(join2, &ConfigOptions::default())
+        .unwrap();
+    let r2 = collect(join2_pushed, ctx.task_ctx()).await.unwrap();
+    assert_eq!(sorted_i32_col(&r2, 1), vec![1]);
 }
 
 /// Test 9: Budgeted scan (`ScanBudget` read memory limit) with dynamic pruning on both
@@ -2484,4 +2630,601 @@ async fn test_scanner_index_policy_and_ignored_scalar_index_names() {
         0,
         "ignored_scalar_index_names must prevent opening the ignored index during dynamic pruning"
     );
+}
+
+/// Test 11 (Step 2A #1 & #2):
+/// (a) Explicit `with_plan(subset)` remains authoritative even when built from `options` that
+///     already carry a pushed dynamic filter (`lit(true)` must NOT widen past `subset`).
+/// (b) `with_fetch` declines explicit precomputed plans (`None`).
+/// (c) Replacing an index child via `with_new_children` after lazy plan materialization does
+///     NOT reuse the old index child's cached row mask.
+#[tokio::test]
+async fn test_precomputed_plan_and_with_new_children_isolation() {
+    use lance_core::utils::address::RowAddress;
+
+    let dir = TempStrDir::default();
+    let mut ds = write_multi_fragment_fact(dir.as_str(), 4, 20, false).await;
+    ds.create_index(
+        &["k"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let ctx = make_session(1);
+
+    // (a) Push a dynamic filter (`lit(true)`), rebuild from the resulting options, and attach
+    // an explicit precomputed plan selecting only row 3 of fragment 0 (`k == 3`).
+    let base_read = Arc::new(
+        FilteredReadExec::try_new(
+            ds.clone(),
+            FilteredReadOptions::new(ds.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let dyn_true = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
+        lit(true),
+    ));
+    dyn_true.mark_complete();
+    let pushed_plan = base_read
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: dyn_true,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let pushed_read = find_filtered_read(&pushed_plan).unwrap();
+
+    let mut subset_rows = RowAddrTreeMap::new();
+    subset_rows.insert(RowAddress::new_from_parts(0, 3).into());
+    let planned_with_dyn =
+        FilteredReadExec::try_new(ds.clone(), pushed_read.options().clone(), None)
+            .unwrap()
+            .with_plan(FilteredReadPlan {
+                rows: subset_rows.clone(),
+                filters: HashMap::new(),
+                scan_range_after_filter: None,
+            })
+            .await
+            .unwrap();
+    let out = collect(Arc::new(planned_with_dyn), ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_i32_col(&out, 0),
+        vec![3],
+        "with_plan(subset) must stay strictly authoritative even with pushed_dynamic_filters"
+    );
+
+    // (b) with_fetch must return None on an explicit precomputed plan (never silently drop it).
+    let planned_no_dyn = FilteredReadExec::try_new(
+        ds.clone(),
+        FilteredReadOptions::new(ds.full_projection()),
+        None,
+    )
+    .unwrap()
+    .with_plan(FilteredReadPlan {
+        rows: subset_rows,
+        filters: HashMap::new(),
+        scan_range_after_filter: None,
+    })
+    .await
+    .unwrap();
+    assert!(
+        planned_no_dyn.with_fetch(Some(5)).is_none(),
+        "with_fetch must decline explicit precomputed plans"
+    );
+
+    // (c) Materialize lazy plan with real ScalarIndexExec child A (`k < 5`, fragment 0), then
+    // replace child via `with_new_children` with disjoint ScalarIndexExec child B (`k >= 40 AND k < 45`, fragment 2).
+    let index_info = ds.scalar_index_info().await.unwrap();
+    let planner = Planner::new(Arc::new(ds.schema().into()));
+    let expr_a = planner.parse_filter("k < 5").unwrap();
+    let plan_a =
+        create_filter_plan(planner.optimize_expr(expr_a).unwrap(), &index_info, true).unwrap();
+    let expr_b = planner.parse_filter("k >= 40 AND k < 45").unwrap();
+    let plan_b =
+        create_filter_plan(planner.optimize_expr(expr_b).unwrap(), &index_info, true).unwrap();
+    let child_a: Arc<dyn ExecutionPlan> = Arc::new(ScalarIndexExec::new(
+        ds.clone(),
+        plan_a.index_query.clone().unwrap(),
+        IndexExprResultWireFormat::default(),
+    ));
+    let child_b: Arc<dyn ExecutionPlan> = Arc::new(ScalarIndexExec::new(
+        ds.clone(),
+        plan_b.index_query.clone().unwrap(),
+        IndexExprResultWireFormat::default(),
+    ));
+    let read_a = Arc::new(
+        FilteredReadExec::try_new(
+            ds.clone(),
+            FilteredReadOptions::new(ds.full_projection()),
+            Some(child_a),
+        )
+        .unwrap(),
+    );
+    let out_a = collect(read_a.clone(), ctx.task_ctx()).await.unwrap();
+    assert_eq!(sorted_i32_col(&out_a, 0), vec![0, 1, 2, 3, 4]);
+
+    #[allow(deprecated)]
+    let read_b = read_a.with_new_children(vec![child_b]).unwrap();
+    let out_b = collect(read_b, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_b, 0),
+        vec![40, 41, 42, 43, 44],
+        "with_new_children must not retain lazily cached row mask from previous index child"
+    );
+}
+
+/// Test 12 (Step 2A #4, #6, #7):
+/// (a) `NOT(opaque_udf(k) OR k = 1)` dynamic snapshot must NOT collapse to `AlwaysFalse`.
+/// (b) `CastExpr` with `CastOptions { safe: true, .. }` is declined for static pushdown so
+///     malformed strings stay NULL rather than throwing an execution error.
+/// (c) Float32 `-NaN` comparison (`f < 1.0`) is preserved under both dynamic and static pushdown
+///     with a ZoneMap index (never pruned by `signed_zero` `f >= -inf` rewrite).
+#[tokio::test]
+async fn test_not_approx_safe_cast_and_float_nan_soundness() {
+    let dir = TempStrDir::default();
+    let ds = Arc::new(write_multi_fragment_fact(dir.as_str(), 3, 10, true).await);
+    let ctx = make_session(1);
+
+    // (a) NOT(opaque_udf(k) OR k = 1) dynamic snapshot
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct IsEvenUdf {
+        signature: Signature,
+    }
+    impl ScalarUDFImpl for IsEvenUdf {
+        fn name(&self) -> &str {
+            "is_even_step2a"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> {
+            Ok(DataType::Boolean)
+        }
+        fn invoke_with_args(
+            &self,
+            args: ScalarFunctionArgs,
+        ) -> datafusion::error::Result<ColumnarValue> {
+            let arr = args.args[0].clone().into_array(args.number_rows)?;
+            let ints = arr.as_primitive::<Int32Type>();
+            let out: BooleanArray = ints.iter().map(|v| v.map(|x| x % 2 == 0)).collect();
+            Ok(ColumnarValue::Array(Arc::new(out)))
+        }
+    }
+    let udf = ScalarUDF::from(IsEvenUdf {
+        signature: Signature::exact(vec![DataType::Int32], Volatility::Immutable),
+    });
+    let read_exec = Arc::new(
+        FilteredReadExec::try_new(
+            ds.clone(),
+            FilteredReadOptions::new(ds.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let schema = read_exec.schema();
+    let df_schema: datafusion::common::DFSchema = schema.as_ref().clone().try_into().unwrap();
+    let opaque_even = ctx
+        .create_physical_expr(udf.call(vec![logical_col("k")]), &df_schema)
+        .unwrap();
+    let k_eq_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("k", 0)),
+        Operator::Eq,
+        lit(ScalarValue::Int32(Some(1))),
+    ));
+    let not_or: Arc<dyn PhysicalExpr> =
+        Arc::new(datafusion_physical_expr::expressions::NotExpr::new(
+            Arc::new(BinaryExpr::new(opaque_even, Operator::Or, k_eq_1)),
+        ));
+    let dyn_not = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
+        not_or,
+    ));
+    dyn_not.mark_complete();
+    let pushed_not = read_exec
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: dyn_not,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let not_batches = collect(pushed_not, ctx.task_ctx()).await.unwrap();
+    let expected_odd_gt_1: Vec<i32> = (0..30).filter(|x| x % 2 != 0 && *x != 1).collect();
+    assert_eq!(
+        sorted_i32_col(&not_batches, 0),
+        expected_odd_gt_1,
+        "NOT(opaque OR k = 1) must not short-circuit to AlwaysFalse"
+    );
+
+    // (b) CastExpr with `CastOptions { safe: true, .. }` over malformed string must be declined
+    let dir_cast = TempStrDir::default();
+    let cast_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("s", DataType::Utf8, false),
+    ]));
+    let cast_batch = RecordBatch::try_new(
+        cast_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["not_a_number", "42"])),
+        ],
+    )
+    .unwrap();
+    let cast_ds = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(cast_batch)].into_iter(), cast_schema),
+            dir_cast.as_str(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let cast_read = Arc::new(
+        FilteredReadExec::try_new(
+            cast_ds.clone(),
+            FilteredReadOptions::new(cast_ds.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let safe_cast_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(CastExpr::new(
+            Arc::new(Column::new("s", 1)),
+            DataType::Int32,
+            Some(arrow_cast::CastOptions {
+                safe: true,
+                ..Default::default()
+            }),
+        )),
+        Operator::Eq,
+        lit(ScalarValue::Int32(Some(42))),
+    ));
+    let safe_cast_prop = cast_read
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: safe_cast_expr.clone(),
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        matches!(safe_cast_prop.filters.as_slice(), [PushedDown::No]),
+        "CastExpr with safe: true must return PushedDown::No"
+    );
+    let filter_over_cast: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(safe_cast_expr, cast_read).unwrap(),
+    );
+    let opt_cast = FilterPushdown::new()
+        .optimize(filter_over_cast, &ConfigOptions::default())
+        .unwrap();
+    let cast_batches = collect(opt_cast, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&cast_batches, 0),
+        vec![2],
+        "Safe cast over malformed string must stay on parent FilterExec and succeed"
+    );
+
+    // (c) Float32 `-NaN` with ZoneMap index: both dynamic and static `f < 1.0` preserve `-NaN`
+    let dir_nan = TempStrDir::default();
+    let nan_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("f", DataType::Float32, false),
+    ]));
+    let neg_nan = f32::from_bits(0xFFC0_0000);
+    assert!(neg_nan.is_nan() && neg_nan.is_sign_negative());
+    let f0 = RecordBatch::try_new(
+        nan_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Float32Array::from(vec![neg_nan])),
+        ],
+    )
+    .unwrap();
+    let f1 = RecordBatch::try_new(
+        nan_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![2])),
+            Arc::new(Float32Array::from(vec![10.0_f32])),
+        ],
+    )
+    .unwrap();
+    let mut nan_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(f0)].into_iter(), nan_schema.clone()),
+        dir_nan.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    nan_ds
+        .append(
+            RecordBatchIterator::new(vec![Ok(f1)].into_iter(), nan_schema),
+            None,
+        )
+        .await
+        .unwrap();
+    nan_ds
+        .create_index(
+            &["f"],
+            IndexType::ZoneMap,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+            false,
+        )
+        .await
+        .unwrap();
+    let nan_ds = Arc::new(nan_ds);
+    // Use `f <= 1.0` (non-strict bound, as emitted by HashJoinExec, so it bypasses the
+    // AggregateExec pure-strict `<`/`>` soundness guard and directly exercises float pruning).
+    // Lance's `signed_zero` rewrite transforms `f <= 1.0` into `f <= 1.0 AND f >= -inf`.
+    let f_le_1: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("f", 1)),
+        Operator::LtEq,
+        lit(ScalarValue::Float32(Some(1.0))),
+    ));
+
+    // Dynamic `f <= 1.0`
+    let nan_read_dyn = Arc::new(
+        FilteredReadExec::try_new(
+            nan_ds.clone(),
+            FilteredReadOptions::new(nan_ds.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let dyn_nan = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("f", 1)) as Arc<dyn PhysicalExpr>],
+        f_le_1.clone(),
+    ));
+    dyn_nan.mark_complete();
+    let pushed_nan = nan_read_dyn
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: dyn_nan,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let dyn_nan_out = collect(pushed_nan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&dyn_nan_out, 0),
+        vec![1],
+        "Dynamic float comparison must not drop -NaN fragment via signed_zero ZoneMap rewrite"
+    );
+
+    // Static `f <= 1.0` via FilterExec + FilterPushdown
+    let nan_read_static: Arc<dyn ExecutionPlan> = Arc::new(
+        FilteredReadExec::try_new(
+            nan_ds.clone(),
+            FilteredReadOptions::new(nan_ds.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+    let nan_filter: Arc<dyn ExecutionPlan> = Arc::new(
+        datafusion::physical_plan::filter::FilterExec::try_new(f_le_1, nan_read_static).unwrap(),
+    );
+    let opt_nan_static = FilterPushdown::new()
+        .optimize(nan_filter, &ConfigOptions::default())
+        .unwrap();
+    let static_nan_out = collect(opt_nan_static, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&static_nan_out, 0),
+        vec![1],
+        "Static float comparison must preserve DataFusion -NaN physical comparison semantics"
+    );
+}
+
+/// Test 13 (Step 2A #5 & Excellence):
+/// (a) Explicit `with_fragments` containing a non-manifest fragment descriptor is conservatively
+///     retained under both dynamic and static pruning (no silent row loss).
+/// (b) Broad index child + newly pushed selective static ZoneMap filter prunes out-of-range
+///     fragments before opening their data/DV files.
+#[tokio::test]
+async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_child() {
+    let dir = TempStrDir::default();
+    let _ds = write_multi_fragment_fact(dir.as_str(), 4, 50, true).await;
+    let ctx = make_session(1);
+
+    // (a) Retain fragment 0 from v1, then delete all rows of fragment 0 so fragment 0 is removed
+    // from the manifest while its data file remains on disk; pass that non-manifest descriptor
+    // via `with_fragments`.
+    let old_ds = Dataset::open(dir.as_str()).await.unwrap();
+    let old_frag0 = old_ds.fragments()[0].clone();
+    let mut latest_ds = Dataset::open(dir.as_str()).await.unwrap();
+    latest_ds.delete("k < 50").await.unwrap();
+    let latest_ds = Arc::new(latest_ds);
+    assert!(
+        !latest_ds
+            .table_view()
+            .current_fragment_bitmap()
+            .contains(old_frag0.id as u32),
+        "fragment 0 must be removed from current manifest after deleting all its rows"
+    );
+
+    // Dynamic pruning with scalar index disabled on explicit non-manifest fragment 0 + manifest fragment 1
+    let explicit_frags = vec![old_frag0.clone(), latest_ds.fragments()[0].clone()];
+    let mut opts_dyn = FilteredReadOptions::new(latest_ds.full_projection())
+        .with_fragments(Arc::new(explicit_frags.clone()));
+    opts_dyn.use_scalar_index = false;
+    let read_dyn = Arc::new(FilteredReadExec::try_new(latest_ds.clone(), opts_dyn, None).unwrap());
+    let pred_k_5: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("k", 0)),
+        Operator::Eq,
+        lit(ScalarValue::Int32(Some(5))),
+    ));
+    let dyn_k_5 = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![Arc::new(Column::new("k", 0)) as Arc<dyn PhysicalExpr>],
+        pred_k_5.clone(),
+    ));
+    dyn_k_5.mark_complete();
+    let pushed_dyn = read_dyn
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: dyn_k_5,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let out_dyn = collect(pushed_dyn, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_dyn, 0),
+        vec![5],
+        "non-manifest explicit fragment must be conservatively retained under dynamic pruning"
+    );
+
+    // Static pruning on the same non-manifest explicit fragment
+    let mut opts_static = FilteredReadOptions::new(latest_ds.full_projection())
+        .with_fragments(Arc::new(explicit_frags));
+    opts_static.use_scalar_index = false;
+    let read_static =
+        Arc::new(FilteredReadExec::try_new(latest_ds.clone(), opts_static, None).unwrap());
+    let pushed_static = read_static
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: pred_k_5,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let out_static = collect(pushed_static, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_static, 0),
+        vec![5],
+        "non-manifest explicit fragment must be conservatively retained under static pruning"
+    );
+
+    // (b) Broad index child covering fragments 0..4 (`v >= 0` on BTree index) + selective pushed
+    // static ZoneMap filter targeting fragment 3 (`k >= 150 AND k < 200`) must prune fragments
+    // 0, 1, 2 with 0 data GETs and 0 DV GETs.
+    let dir_idx = TempStrDir::default();
+    let mut ds_idx = write_multi_fragment_fact(dir_idx.as_str(), 4, 50, true).await;
+    ds_idx
+        .create_index(
+            &["category"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    let (idx_ds, io_probe) = open_with_io_probe(dir_idx.as_str(), None).await;
+    let idx_info = idx_ds.scalar_index_info().await.unwrap();
+    let idx_planner = Planner::new(Arc::new(idx_ds.schema().into()));
+    let broad_expr = idx_planner.parse_filter("category >= 0").unwrap();
+    let broad_plan = create_filter_plan(
+        idx_planner.optimize_expr(broad_expr).unwrap(),
+        &idx_info,
+        true,
+    )
+    .unwrap();
+    let broad_idx_child: Arc<dyn ExecutionPlan> = Arc::new(ScalarIndexExec::new(
+        idx_ds.clone(),
+        broad_plan.index_query.clone().unwrap(),
+        IndexExprResultWireFormat::default(),
+    ));
+    let broad_read = Arc::new(
+        FilteredReadExec::try_new(
+            idx_ds.clone(),
+            FilteredReadOptions::new(idx_ds.full_projection()).with_filter_plan(broad_plan),
+            Some(broad_idx_child),
+        )
+        .unwrap(),
+    );
+    let selective_static: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::GtEq,
+            lit(ScalarValue::Int32(Some(150))),
+        )),
+        Operator::And,
+        Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("k", 0)),
+            Operator::Lt,
+            lit(ScalarValue::Int32(Some(200))),
+        )),
+    ));
+    let pushed_idx_static = broad_read
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: selective_static,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    io_probe.lock().unwrap().clear();
+    let out_idx_static = collect(pushed_idx_static, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&out_idx_static, 0),
+        (150..200).collect::<Vec<_>>()
+    );
+    let probe = io_probe.lock().unwrap();
+    for frag_id in 0..3usize {
+        assert_eq!(
+            probe.data_file_gets_for_fragment(&idx_ds.fragments()[frag_id]),
+            0,
+            "fragment {frag_id} must have 0 data GETs when pruned by selective static filter alongside broad index child"
+        );
+        assert_eq!(
+            probe.dv_gets_for_fragment(&idx_ds.fragments()[frag_id]),
+            0,
+            "fragment {frag_id} must have 0 DV GETs when pruned by selective static filter alongside broad index child"
+        );
+    }
 }
