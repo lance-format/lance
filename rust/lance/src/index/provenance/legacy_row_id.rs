@@ -34,11 +34,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{
     Fragment, IndexMetadata, RowDatasetVersionMeta, RowDatasetVersionSequence,
 };
 use lance_table::system_index::is_system_index;
+use lance_table::transaction::action::Action;
 use roaring::RoaringBitmap;
 use tokio::sync::{Mutex, OnceCell};
 use uuid::Uuid;
@@ -532,16 +534,50 @@ async fn is_step4_history_commit_clean(
     }
 }
 
+fn overlays_affect_index<'a>(
+    overlays: impl IntoIterator<Item = &'a DataOverlayFile>,
+    segment: &IndexMetadata,
+    dataset_schema: &lance_core::datatypes::Schema,
+    prev_schema: Option<&lance_core::datatypes::Schema>,
+) -> bool {
+    if segment.fields.is_empty() {
+        return true;
+    }
+    overlays.into_iter().any(|overlay| {
+        overlay.data_file.fields.iter().any(|&fid| {
+            fid >= 0
+                && (field_affects_index(fid, &segment.fields, dataset_schema)
+                    || prev_schema
+                        .is_some_and(|schema| field_affects_index(fid, &segment.fields, schema)))
+        })
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step5VersionClass {
     /// Proven unrelated-column `Update` / `Merge` that cannot alter `segment`'s
     /// indexed values on existing rows (`c_ver <= watermark`). Safe to keep
-    /// walking AND safe to exonerate rows stamped with `last_updated_at == v`.
+    /// walking AND safe to exonerate rows stamped with `last_updated_at == v`,
+    /// provided no earlier indexed-field `DataOverlay` could have been
+    /// materialized into a rewritten fragment.
     SafeUnrelatedUpdate,
-    /// Non-updating commit (`Append`, `Delete`, `Rewrite`, `CreateIndex`, etc.)
-    /// that cannot alter `segment`'s indexed values on existing rows. Safe to
-    /// keep walking, but not added to `safe_update_versions`.
+    /// `DataOverlay` commit whose overlaid fields do not affect `segment`.
+    /// Appends overlay files without moving rows or altering indexed columns.
+    SafeUnrelatedOverlay,
+    /// `DataOverlay` commit touching at least one field affecting `segment`.
+    /// Does not modify base files or move rows; rows stamped at `v` are
+    /// natively masked by Lance's overlay staleness / FTS stats subtraction so
+    /// long as the live fragment still carries a live (non-tombstoned) overlay
+    /// with `committed_version == v` covering those physical offsets.
+    LiveDataOverlay,
+    /// Non-updating commit (`Append`, `Delete`, `CreateIndex`, etc.) that
+    /// cannot alter `segment`'s indexed values or strip `fragment.overlays`.
     SafeNonUpdating,
+    /// `Operation::Rewrite` (compaction): does not alter `segment`'s indexed
+    /// values on its own, so safe to walk past before any indexed
+    /// `DataOverlay`, but materializes/strips `fragment.overlays` so stops the
+    /// walk once an indexed `DataOverlay` has been seen.
+    Rewrite,
     /// Commit that could have altered `segment`'s indexed values (or missing
     /// transaction). Stops the prefix walk immediately so a later unrelated
     /// column `Update` cannot mask an earlier indexed-column corruption by
@@ -563,7 +599,6 @@ async fn classify_step5_version(
         Operation::Append { .. }
         | Operation::Delete { .. }
         | Operation::CreateIndex { .. }
-        | Operation::Rewrite { .. }
         | Operation::UpdateConfig { .. }
         | Operation::ReserveFragments { .. }
         | Operation::Clone { .. }
@@ -572,6 +607,59 @@ async fn classify_step5_version(
         | Operation::DataReplacement {
             data_change: false, ..
         } => Ok(Step5VersionClass::SafeNonUpdating),
+        Operation::Rewrite { .. } => Ok(Step5VersionClass::Rewrite),
+        Operation::DataOverlay { groups } => {
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            let affects = overlays_affect_index(
+                groups.iter().flat_map(|group| group.overlays.iter()),
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            );
+            Ok(if affects {
+                Step5VersionClass::LiveDataOverlay
+            } else {
+                Step5VersionClass::SafeUnrelatedOverlay
+            })
+        }
+        Operation::CompositeOperation(composite) => {
+            let mut add_overlays = Vec::new();
+            for action in composite.iter_actions() {
+                let Action::AddOverlays(add) = action else {
+                    return Ok(Step5VersionClass::Unsafe);
+                };
+                add_overlays.push(add);
+            }
+            if add_overlays.is_empty() {
+                return Ok(Step5VersionClass::SafeNonUpdating);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            let affects = overlays_affect_index(
+                add_overlays.iter().flat_map(|add| add.overlays().iter()),
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            );
+            Ok(if affects {
+                Step5VersionClass::LiveDataOverlay
+            } else {
+                Step5VersionClass::SafeUnrelatedOverlay
+            })
+        }
         Operation::DataReplacement {
             replacements,
             data_change: true,
@@ -820,11 +908,55 @@ async fn recover_min_merge_watermark(
     })
 }
 
+/// For each version `v` in `live_overlay_versions`, compute the physical row
+/// offsets in `fragment` covered by at least one live (non-tombstoned) overlay
+/// field committed at `v` and not covered by any tombstoned overlay field
+/// committed at `v`.
+fn live_overlay_offsets_by_version(
+    fragment: &Fragment,
+    live_overlay_versions: &HashSet<u64>,
+) -> HashMap<u64, RoaringBitmap> {
+    let mut covered_by_version: HashMap<u64, RoaringBitmap> = HashMap::new();
+    if live_overlay_versions.is_empty() || fragment.overlays.is_empty() {
+        return covered_by_version;
+    }
+    let mut tombstoned_by_version: HashMap<u64, RoaringBitmap> = HashMap::new();
+    let mut invalid_versions: HashSet<u64> = HashSet::new();
+    for overlay in &fragment.overlays {
+        let v = overlay.committed_version;
+        if !live_overlay_versions.contains(&v) || invalid_versions.contains(&v) {
+            continue;
+        }
+        for (pos, &fid) in overlay.data_file.fields.iter().enumerate() {
+            let Ok(bitmap) = overlay.coverage_for_field(pos) else {
+                invalid_versions.insert(v);
+                covered_by_version.remove(&v);
+                break;
+            };
+            if fid < 0 {
+                *tombstoned_by_version.entry(v).or_default() |= bitmap.as_ref();
+            } else {
+                *covered_by_version.entry(v).or_default() |= bitmap.as_ref();
+            }
+        }
+    }
+    for (v, tombstoned) in tombstoned_by_version {
+        if let Some(covered) = covered_by_version.get_mut(&v) {
+            *covered -= &tombstoned;
+            if covered.is_empty() {
+                covered_by_version.remove(&v);
+            }
+        }
+    }
+    covered_by_version
+}
+
 fn collect_stale_offsets(
     created: &RowDatasetVersionSequence,
     updated: &RowDatasetVersionSequence,
     watermark: u64,
     safe_update_versions: &HashSet<u64>,
+    live_overlay_offsets: &HashMap<u64, RoaringBitmap>,
 ) -> RoaringBitmap {
     let mut stale = RoaringBitmap::new();
     let mut ci = 0usize;
@@ -851,11 +983,18 @@ fn collect_stale_offsets(
         let step = c_rem.min(u_rem);
         let c_ver = created.runs[ci].version();
         let u_ver = updated.runs[ui].version();
-        let is_clean =
-            c_ver <= watermark && (u_ver <= watermark || safe_update_versions.contains(&u_ver));
         let end = pos.saturating_add(step as u32);
-        if !is_clean {
+        if c_ver > watermark {
             stale.insert_range(pos..end);
+        } else if u_ver > watermark && !safe_update_versions.contains(&u_ver) {
+            if let Some(overlay_offsets) = live_overlay_offsets.get(&u_ver) {
+                let mut run_offsets = RoaringBitmap::new();
+                run_offsets.insert_range(pos..end);
+                run_offsets -= overlay_offsets;
+                stale |= run_offsets;
+            } else {
+                stale.insert_range(pos..end);
+            }
         }
         pos = end;
         c_rem -= step;
@@ -948,7 +1087,7 @@ async fn compute_legacy_row_id_staleness(
                     .iter()
                     .all(|run| run.version() <= build_version);
             if !clean {
-                suspect_complete_frags.push((id, physical_rows, created, updated));
+                suspect_complete_frags.push((id, fragment, physical_rows, created, updated));
             }
         }
 
@@ -977,14 +1116,15 @@ async fn compute_legacy_row_id_staleness(
             }
         };
 
-        // Step 5: Prefix-monotonic unrelated-column update proof per distinct
-        // watermark `wm`. Because `last_updated_at` stores only the *latest*
-        // update version for a row, a later unrelated-column `Update` at `v2`
-        // would overwrite an earlier indexed-column corruption at `v1`
-        // (`wm < v1 < v2`). Walking ascending from `wm + 1` and breaking at the
-        // first unsafe commit guarantees no earlier corruption is masked.
+        // Step 5: Prefix-monotonic unrelated-column update and live overlay
+        // proof per distinct watermark `wm`. Because `last_updated_at` stores
+        // only the *latest* update version for a row, a later unrelated-column
+        // `Update` at `v2` would overwrite an earlier indexed-column corruption
+        // at `v1` (`wm < v1 < v2`). Walking ascending from `wm + 1` and
+        // breaking at the first unsafe commit guarantees no earlier corruption
+        // is masked.
         let mut max_u_ver_by_wm: HashMap<u64, u64> = HashMap::new();
-        for (frag_id, _, _, updated) in &suspect_complete_frags {
+        for (frag_id, _, _, _, updated) in &suspect_complete_frags {
             let wm = frag_watermark(*frag_id);
             for run in &updated.runs {
                 let v = run.version();
@@ -996,20 +1136,41 @@ async fn compute_legacy_row_id_staleness(
                 }
             }
         }
-        let mut safe_update_versions_by_wm: HashMap<u64, HashSet<u64>> = HashMap::new();
+        let mut step5_by_wm: HashMap<u64, (HashSet<u64>, HashSet<u64>)> = HashMap::new();
         for (wm, max_u_ver) in max_u_ver_by_wm {
             let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
-            let mut safe = HashSet::new();
+            let mut safe_updates = HashSet::new();
+            let mut live_overlays = HashSet::new();
+            let mut seen_indexed_overlay = false;
             for v in (wm + 1)..=end_v {
                 match classify_step5_version(dataset, segment, v, &mut cache).await? {
                     Step5VersionClass::SafeUnrelatedUpdate => {
-                        safe.insert(v);
+                        if seen_indexed_overlay {
+                            break;
+                        }
+                        safe_updates.insert(v);
+                    }
+                    Step5VersionClass::SafeUnrelatedOverlay => {
+                        if seen_indexed_overlay {
+                            live_overlays.insert(v);
+                        } else {
+                            safe_updates.insert(v);
+                        }
+                    }
+                    Step5VersionClass::LiveDataOverlay => {
+                        seen_indexed_overlay = true;
+                        live_overlays.insert(v);
                     }
                     Step5VersionClass::SafeNonUpdating => {}
+                    Step5VersionClass::Rewrite => {
+                        if seen_indexed_overlay {
+                            break;
+                        }
+                    }
                     Step5VersionClass::Unsafe => break,
                 }
             }
-            safe_update_versions_by_wm.insert(wm, safe);
+            step5_by_wm.insert(wm, (safe_updates, live_overlays));
         }
 
         // Step 6: Exact per-row physical offset extraction & classification.
@@ -1017,12 +1178,16 @@ async fn compute_legacy_row_id_staleness(
         for id in incomplete_frags {
             seg_staleness.withdrawn_fragments.insert(id);
         }
-        let empty_safe = HashSet::new();
+        let empty_pair = (HashSet::new(), HashSet::new());
         let is_legacy_fts = segment_has_inverted_details(segment);
-        for (frag_id, physical_rows, created, updated) in suspect_complete_frags {
+        for (frag_id, fragment, physical_rows, created, updated) in suspect_complete_frags {
             let wm = frag_watermark(frag_id);
-            let safe_versions = safe_update_versions_by_wm.get(&wm).unwrap_or(&empty_safe);
-            let stale_offsets = collect_stale_offsets(&created, &updated, wm, safe_versions);
+            let (safe_versions, live_overlay_versions) =
+                step5_by_wm.get(&wm).unwrap_or(&empty_pair);
+            let live_overlay_offsets =
+                live_overlay_offsets_by_version(fragment, live_overlay_versions);
+            let stale_offsets =
+                collect_stale_offsets(&created, &updated, wm, safe_versions, &live_overlay_offsets);
             if stale_offsets.is_empty() {
                 continue;
             }
@@ -1067,17 +1232,20 @@ mod tests {
 
     #[test]
     fn test_collect_stale_offsets_aligned_rle() {
-        // 10 rows:
+        // 12 rows:
         // [0..3): created=1, updated=1 (clean at w=2)
         // [3..5): created=1, updated=4 (safe unrelated update v=4 -> clean)
         // [5..7): created=1, updated=5 (unsafe update v=5 -> stale)
-        // [7..10): created=4, updated=4 (inserted at v=4 > w=2 -> stale even if 4 is in safe_updates!)
-        let created = seq_from_runs(&[(7, 1), (3, 4)]);
-        let updated = seq_from_runs(&[(3, 1), (2, 4), (2, 5), (3, 4)]);
+        // [7..9): created=1, updated=6 (live overlay v=6 covers offset 7 only -> 7 clean, 8 stale)
+        // [9..12): created=4, updated=6 (inserted at v=4 > w=2 -> stale even if 6 has live overlay!)
+        let created = seq_from_runs(&[(9, 1), (3, 4)]);
+        let updated = seq_from_runs(&[(3, 1), (2, 4), (2, 5), (5, 6)]);
         let safe: HashSet<u64> = [4].into_iter().collect();
+        let mut live_overlays = HashMap::new();
+        live_overlays.insert(6u64, RoaringBitmap::from_iter([7u32, 9u32, 10u32]));
 
-        let stale = collect_stale_offsets(&created, &updated, 2, &safe);
-        let expected: RoaringBitmap = (5u32..10u32).collect();
+        let stale = collect_stale_offsets(&created, &updated, 2, &safe, &live_overlays);
+        let expected: RoaringBitmap = [5u32, 6, 8, 9, 10, 11].into_iter().collect();
         assert_eq!(stale, expected);
     }
 }

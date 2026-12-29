@@ -996,6 +996,15 @@ async fn test_optimize_indices_plan_and_execute_with_unindexed_and_healthy_contr
         vec![Arc::new(Int32Array::from(vec![777])) as ArrayRef],
     )
     .await;
+    assert!(
+        overlay_ds
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "healthy covered v0 index with a live DataOverlay must NOT be falsely classified as legacy-corrupted"
+    );
+    assert_filter_parity(&overlay_ds, &["k = 777", "k = 0", "k != 777", "k != 0"]).await;
     let overlay_plan = plan_optimize_indices(&overlay_ds, &OptimizeOptions::default())
         .await
         .unwrap();
@@ -1538,4 +1547,122 @@ async fn test_legacy_inverted_v0_staleness_and_optimize_repair() {
         .unwrap();
     assert_eq!(after_opt.num_rows(), 2);
     assert_filter_parity(&dataset, &["contains_tokens(text, 'needle_token')"]).await;
+}
+
+/// Verifies that a live `DataOverlay` on an indexed column of a healthy legacy
+/// row-ID-domain BTree or Inverted segment is NOT falsely withdrawn as legacy
+/// Spark corruption, whereas a `DataOverlay` applied *after* an unsafe indexed
+/// `UPDATE` still fails closed because Step 5 stops at the earlier unsafe commit.
+#[tokio::test]
+async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
+    let dir = TempStrDir::default();
+    let n = 10i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = vec![1; n as usize];
+    let texts: Vec<&str> = vec!["alpha beta"; n as usize];
+    let batch = make_kv_batch(&ids, &ks, &gs, &texts);
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.as_str(),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+    downgrade_index_to_legacy_version(&mut dataset, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+        .await;
+
+    // 1. Healthy legacy v0 + live DataOverlay on `k`: NOT legacy-corrupted,
+    //    natively masked by IndexVisibility, 100% exact results.
+    let k_field_id = dataset.schema().field("k").unwrap().id;
+    let overlaid = commit_overlay(
+        dataset,
+        "live_ov_k",
+        0,
+        &[k_field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        vec![Arc::new(Int32Array::from(vec![555])) as ArrayRef],
+    )
+    .await;
+    assert!(
+        overlaid
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "healthy legacy v0 index with live DataOverlay must have empty legacy staleness"
+    );
+    assert_filter_parity(&overlaid, &["k = 555", "k = 0", "k != 555", "k != 0"]).await;
+
+    // 2. Prior Spark corruption on `k` FOLLOWED BY a live DataOverlay on `g`:
+    //    Step 5 stops at the earlier unsafe commit so corrupted rows are STILL caught.
+    let dir2 = TempStrDir::default();
+    let mut ds2 = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir2.as_str(),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+    ds2.create_index(
+        &["k"],
+        IndexType::BTree,
+        Some("k_idx".into()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        false,
+    )
+    .await
+    .unwrap();
+    let (_uuid2, build_version2) =
+        downgrade_index_to_legacy_version(&mut ds2, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+            .await;
+    let mut corrupted = UpdateBuilder::new(Arc::new(ds2))
+        .update_where("id = 0")
+        .unwrap()
+        .set("k", "888")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let moved_frag = corrupted.fragments().last().unwrap().id as u32;
+    falsely_claim_fragments(&mut corrupted, "k_idx", &[moved_frag], build_version2).await;
+    let g_field_id = corrupted.schema().field("g").unwrap().id;
+    let corrupted_then_overlaid = commit_overlay(
+        corrupted,
+        "ov_after_corrupt",
+        moved_frag as u64,
+        &[g_field_id],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        vec![Arc::new(Int32Array::from(vec![99])) as ArrayRef],
+    )
+    .await;
+    assert!(
+        !corrupted_then_overlaid
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap()
+            .is_empty(),
+        "DataOverlay after an unsafe indexed Update must NOT mask the earlier corruption"
+    );
+    assert_filter_parity(
+        &corrupted_then_overlaid,
+        &["k = 888", "k = 0", "k != 888", "k != 0"],
+    )
+    .await;
 }
