@@ -788,8 +788,11 @@ impl DisplayAs for FullSchemaMergeInsertExec {
             datafusion::physical_plan::DisplayFormatType::Default
             | datafusion::physical_plan::DisplayFormatType::Verbose => {
                 let on_keys = self.params.on.join(", ");
-                let when_matched =
-                    super::when_matched_label(&self.params.when_matched, self.update_if_deferred);
+                let when_matched = if self.params.matched_delete_if.is_some() {
+                    "DeleteIf(MergeCondition)".to_string()
+                } else {
+                    super::when_matched_label(&self.params.when_matched, self.update_if_deferred)
+                };
                 let when_not_matched = if self.params.insert_not_matched {
                     "InsertAll"
                 } else {

@@ -135,7 +135,7 @@ pub(super) struct Merger {
     delete_expr: Option<Arc<dyn PhysicalExpr>>,
     // User statistics for merging
     pub(super) merge_stats: Arc<Mutex<MergeStats>>,
-    // Only set if params.when_matched is UpdateIf
+    // Evaluated only on matched rows for conditional updates and deletes.
     match_filter: Option<MatchFilter>,
     // The parameters controlling the merge
     params: MergeInsertParams,
@@ -208,20 +208,26 @@ impl Merger {
                 ..
             }) => {
                 let target_schema = target_schema_for(&schema, &target_columns, joined_schema)?;
+                let num_target_columns = target_schema.fields.len();
                 let combined_schema = Arc::new(combined_schema(&schema, &target_schema));
                 let planner = Planner::new(combined_schema.clone());
                 let expr = planner.optimize_expr(expr)?;
                 let match_expr = planner.create_physical_expr(&expr)?;
                 let data_type = match_expr.data_type(combined_schema.as_ref())?;
                 if data_type != DataType::Boolean {
+                    let clause = if params.matched_delete_if.is_some() {
+                        "when matched delete if"
+                    } else {
+                        "when matched update if"
+                    };
                     return Err(Error::invalid_input(format!(
-                        "Merge insert conditions must be expressions that return a boolean value, received a 'when matched update if' expression ({}) which has data type {}",
-                        expr, data_type
+                        "Merge insert conditions must be expressions that return a boolean value, received a '{clause}' expression ({expr}) which has data type {data_type}"
                     )));
                 }
                 Some(MatchFilter {
                     schema: combined_schema,
                     expr: match_expr,
+                    num_target_columns,
                 })
             }
             None => None,
@@ -256,7 +262,9 @@ impl Merger {
         let min_target_columns = if target_needs_only_join_keys {
             params.on.len() + target_struct_checks.len()
         } else {
-            num_source_columns
+            match_filter
+                .as_ref()
+                .map_or(num_source_columns, |filter| filter.num_target_columns)
         };
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
@@ -425,12 +433,29 @@ impl Merger {
                 // skipped and counted once (`FirstSeen`) — the commit deletes
                 // the row a single time regardless.
                 let matched = arrow::compute::filter_record_batch(&batch, &in_both)?;
+                let verdict = match_filter
+                    .map(|filter| {
+                        let input = unzip_batch(&matched, &filter.schema)?;
+                        filter
+                            .expr
+                            .evaluate(&input)?
+                            .into_array(matched.num_rows())
+                            .map_err(Error::from)
+                    })
+                    .transpose()?;
                 let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
                 let row_addrs = matched.column(deleted_row_col).as_primitive::<UInt64Type>();
 
                 let mut processed_row_ids = self.processed_row_ids.lock().unwrap();
                 for (row_idx, &row_id) in row_ids.values().iter().enumerate() {
                     if processed_row_ids.insert(row_id) {
+                        // A false or NULL predicate keeps the target but still
+                        // consumes the match under the source duplicate policy.
+                        if verdict.as_ref().is_some_and(|mask| {
+                            mask.is_null(row_idx) || !mask.as_boolean().value(row_idx)
+                        }) {
+                            continue;
+                        }
                         merge_statistics.num_deleted_rows += 1;
                         deleted_row_addrs.push(row_addrs.value(row_idx));
                     } else {
@@ -674,20 +699,16 @@ fn target_schema_for(
     joined: &Schema,
 ) -> Result<Schema> {
     let width = source.fields.len();
+    // Source-only condition metadata stays in the source struct and has no
+    // corresponding target column in the joined batch.
     let mut fields = source
         .fields
         .iter()
-        .map(|f| {
+        .filter_map(|f| {
             target_column_index(joined, f.name(), width)
                 .map(|i| joined.field(i).as_ref().clone().with_name(f.name()))
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "merge insert join is missing column 'target_{}'",
-                        f.name()
-                    ))
-                })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     for name in condition_columns {
         if source.column_with_name(name).is_none()
             && let Some(i) = target_column_index(joined, name, width)
@@ -748,8 +769,10 @@ impl MergerCondition {
         dataset_schema: &lance_core::datatypes::Schema,
         source: &Schema,
     ) -> Result<Option<Self>> {
-        let expr = match &params.when_matched {
-            WhenMatched::UpdateIf(condition) => {
+        use super::MatchedDeleteCondition;
+        let expr = match (&params.when_matched, params.matched_delete_if.as_deref()) {
+            (WhenMatched::UpdateIf(condition), _)
+            | (_, Some(MatchedDeleteCondition::Sql(condition))) => {
                 let parse_schema = condition_parse_schema(source, &Schema::from(dataset_schema));
                 // The outer join makes every field nullable, which a primary key
                 // does not allow, so primary keys are not validated here.
@@ -764,7 +787,8 @@ impl MergerCondition {
                 // resolved again so that `target.x` written out and `x` coerce the same.
                 coerce_filter_type_to_boolean(resolve_expr(&expr, &parse_schema_lance)?)
             }
-            WhenMatched::UpdateIfExpr(condition) => {
+            (WhenMatched::UpdateIfExpr(condition), _)
+            | (_, Some(MatchedDeleteCondition::Expr(condition))) => {
                 bind_struct_columns(condition.clone(), dataset_schema, source)?
             }
             _ => return Ok(None),
@@ -803,4 +827,5 @@ impl MergerCondition {
 struct MatchFilter {
     schema: Arc<Schema>,
     expr: Arc<dyn PhysicalExpr>,
+    num_target_columns: usize,
 }

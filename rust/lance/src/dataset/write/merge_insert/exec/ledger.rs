@@ -268,6 +268,8 @@ pub(super) struct MergeLedger {
     /// Target rows updated or deleted so far, by address or row id per
     /// `policy`. Only duplicate source keys reach the same target row twice.
     affected_targets: RoaringTreemap,
+    /// Rejected matched deletes count towards deduplication, never towards removal.
+    kept_targets: RoaringTreemap,
     captured_row_ids: CapturedRowIds,
     inserted_keys: InsertedKeyTracker,
     inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
@@ -291,6 +293,7 @@ impl MergeLedger {
             stable_row_ids,
             preserve_row_lineage_below: None,
             affected_targets: RoaringTreemap::new(),
+            kept_targets: RoaringTreemap::new(),
             captured_row_ids: CapturedRowIds::new(stable_row_ids),
             inserted_keys: InsertedKeyTracker::default(),
             inserted_rows_filter: None,
@@ -396,9 +399,21 @@ impl MergeLedger {
         batch: &RecordBatch,
         row_idx: usize,
     ) -> DFResult<bool> {
-        if self.affected_targets.insert(target) {
+        if !self.kept_targets.contains(target) && self.affected_targets.insert(target) {
             return Ok(true);
         }
+        self.duplicate_target(batch, row_idx)
+    }
+
+    fn keep_target(&mut self, columns: &ControlColumns<'_>, row_idx: usize) -> DFResult<()> {
+        let addr = columns.row_addr.value(row_idx);
+        if self.affected_targets.contains(addr) || !self.kept_targets.insert(addr) {
+            self.duplicate_target(columns.batch, row_idx)?;
+        }
+        Ok(())
+    }
+
+    fn duplicate_target(&self, batch: &RecordBatch, row_idx: usize) -> DFResult<bool> {
         match self.dedupe {
             SourceDedupeBehavior::Fail => Err(create_duplicate_row_error(batch, row_idx, &self.on)),
             SourceDedupeBehavior::FirstSeen => {
@@ -489,6 +504,7 @@ impl MergeLedger {
                     selection.inserts.push(row_idx as u32);
                 }
                 Action::Nothing => {}
+                Action::KeepMatched => self.keep_target(columns, row_idx)?,
                 Action::Fail => return Err(create_matched_row_error(batch, row_idx, &self.on)),
             }
         }
@@ -521,7 +537,7 @@ impl MergeLedger {
                 Action::Fail => return Err(create_matched_row_error(batch, row_idx, &self.on)),
                 // Eligibility keeps inserts and deletes off this path, so
                 // reaching here means the routing and this node disagree.
-                Action::Insert | Action::Delete => {
+                Action::Insert | Action::Delete | Action::KeepMatched => {
                     return Err(DataFusionError::Internal(format!(
                         "In-place merge insert cannot handle action {action:?}"
                     )));
@@ -539,7 +555,10 @@ impl MergeLedger {
         for row_idx in 0..batch.num_rows() {
             // Delete-only never carries `delete_not_matched_by_source` here, so
             // every delete is a source match.
-            if columns.action(row_idx)? == Action::Delete
+            let action = columns.action(row_idx)?;
+            if action == Action::KeepMatched {
+                self.keep_target(columns, row_idx)?;
+            } else if action == Action::Delete
                 && columns.row_addr.is_valid(row_idx)
                 && self.record_target(columns.row_addr.value(row_idx), batch, row_idx)?
             {
@@ -562,6 +581,7 @@ mod tests {
     const UPDATE: u8 = Action::UpdateAll as u8;
     const INSERT: u8 = Action::Insert as u8;
     const DELETE: u8 = Action::Delete as u8;
+    const KEEP: u8 = Action::KeepMatched as u8;
     const FAIL: u8 = Action::Fail as u8;
 
     fn on() -> Vec<String> {
@@ -785,6 +805,54 @@ mod tests {
             counts,
             MergeCounts {
                 updated_rows: 1,
+                skipped_duplicates: 1,
+                ..Default::default()
+            }
+        );
+        assert!(outcome.removed_row_addrs.is_empty());
+    }
+
+    #[rstest]
+    #[case::rewrite_fail(
+        MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics()),
+        true
+    )]
+    #[case::rewrite_first_seen(
+        MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::FirstSeen, false, metrics()),
+        false
+    )]
+    #[case::delete_only_fail(
+        MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail, metrics()),
+        true
+    )]
+    #[case::delete_only_first_seen(
+        MergeLedger::delete_only(on(), SourceDedupeBehavior::FirstSeen, metrics()),
+        false
+    )]
+    fn rejected_matched_delete_still_deduplicates(
+        #[case] mut ledger: MergeLedger,
+        #[case] should_fail: bool,
+    ) {
+        let batch = record_batch!(
+            ("key", Int32, [1, 1]),
+            (ROW_ADDR, UInt64, [Some(10), Some(10)]),
+            (ROW_ID, UInt64, [Some(10), Some(10)]),
+            (MERGE_ACTION_COLUMN, UInt8, [KEEP, DELETE])
+        )
+        .unwrap();
+
+        let result = apply(&mut ledger, &batch);
+        if should_fail {
+            assert_duplicate_error(result.unwrap_err(), "key = 1");
+            return;
+        }
+
+        assert_eq!(result.unwrap(), RowSelection::default());
+        let counts = counts(&ledger);
+        let outcome = ledger.finish();
+        assert_eq!(
+            counts,
+            MergeCounts {
                 skipped_duplicates: 1,
                 ..Default::default()
             }

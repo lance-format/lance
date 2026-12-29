@@ -299,6 +299,40 @@ public class MergeInsertTest {
   }
 
   @Test
+  public void testWhenMatchedDeleteIf() throws Exception {
+    try (VectorSchemaRoot source = buildSource(testDataset.getSchema(), allocator);
+        ArrowArrayStream sourceStream = convertToStream(source, allocator)) {
+      MergeInsertResult result =
+          dataset.mergeInsert(
+              new MergeInsertParams(Collections.singletonList("id"))
+                  .withMatchedDeleteIf("source.name = 'Source 1'")
+                  .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing),
+              sourceStream);
+
+      Assertions.assertEquals(1, result.stats().numDeletedRows());
+      Assertions.assertEquals(
+          "{0=Person 0, 2=Person 2, 3=Person 3, 4=Person 4}", readAll(result.dataset()).toString());
+    }
+  }
+
+  @Test
+  public void testUnconditionalMatchedDeleteReplacesCondition() throws Exception {
+    try (VectorSchemaRoot source = buildSource(testDataset.getSchema(), allocator);
+        ArrowArrayStream sourceStream = convertToStream(source, allocator)) {
+      MergeInsertResult result =
+          dataset.mergeInsert(
+              new MergeInsertParams(Collections.singletonList("id"))
+                  .withMatchedDeleteIf("source.name = 'Source 1'")
+                  .withMatchedDelete()
+                  .withNotMatched(MergeInsertParams.WhenNotMatched.DoNothing),
+              sourceStream);
+
+      Assertions.assertEquals(3, result.stats().numDeletedRows());
+      Assertions.assertEquals("{3=Person 3, 4=Person 4}", readAll(result.dataset()).toString());
+    }
+  }
+
+  @Test
   public void testUncommittedMergeInsertPublishesOnCommit() throws Exception {
     String path = dataset.uri();
     long originalVersion = dataset.version();

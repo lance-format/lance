@@ -3,7 +3,7 @@
 
 use super::assign_action::{
     condition_reads_target, condition_target_columns, merge_insert_action, parse_delete_condition,
-    parse_update_condition,
+    parse_matched_condition,
 };
 use super::inserted_rows::KeyExistenceFilterBuilder;
 
@@ -516,10 +516,11 @@ impl MergeInsertJob {
             .await?;
 
         // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
-        //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
+        //     the v1 reader cannot serve a FilteredReadExec). A matched-row
         //     condition may read target columns the source omits, and fields
-        //     of a struct the source supplies in part. A nested path the
-        //     dataset does not have is left for planning to reject.
+        //     of a struct the source supplies in part. Source-only condition
+        //     columns stay on the source side instead of becoming target reads.
+        //     A nested path the dataset does not have is left for planning to reject.
         let (condition_columns, condition_nested_fields) = update_condition
             .map(|condition| {
                 (
@@ -557,7 +558,7 @@ impl MergeInsertJob {
         let projection = self
             .dataset
             .empty_projection()
-            .union_arrow_schema(target_schema, OnMissing::Error)?
+            .union_arrow_schema(target_schema, OnMissing::Ignore)?
             .union_columns(
                 condition_columns
                     .iter()
@@ -1249,9 +1250,9 @@ impl MergeInsertJob {
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
         let dataset_schema: Schema = self.dataset.schema().into();
         // Parse conditions before probing a reader that can only be consumed once.
-        let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
+        let matched_condition = parse_matched_condition(&self.params, &dataset_schema)?;
         let delete_condition = parse_delete_condition(&self.params)?;
-        let mut condition_target_cols = update_condition
+        let mut condition_target_cols = matched_condition
             .as_ref()
             .map(|cond| condition_target_columns(cond, self.dataset.schema()))
             .unwrap_or_default();
@@ -1339,7 +1340,7 @@ impl MergeInsertJob {
             source_skipped_duplicates,
             target: target_provider,
             route,
-            update_condition,
+            matched_condition,
             delete_condition,
         };
 
@@ -1492,7 +1493,14 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, mut deferred_update_if) = split(inputs.update_condition.clone());
+        // Keep rejected matched deletes visible to duplicate detection, including
+        // when the predicate only reads the source.
+        let (update_condition, mut deferred_matched_if) = if self.params.matched_delete_if.is_some()
+        {
+            (None, inputs.matched_condition.clone())
+        } else {
+            split(inputs.matched_condition.clone())
+        };
         let (delete_condition, mut deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = join_type == JoinType::RightAnti;
         let mut df = if budget.build_side == BuildSide::Source {
@@ -1543,7 +1551,7 @@ impl MergeInsertJob {
                 };
             let action = merge_insert_action(
                 &self.params,
-                prepare(update_condition, &mut deferred_update_if)?,
+                prepare(update_condition, &mut deferred_matched_if)?,
                 prepare(delete_condition, &mut deferred_delete_if)?,
             )?;
             DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
@@ -1560,7 +1568,7 @@ impl MergeInsertJob {
         // Only an update writes back a row that already exists, so only it
         // needs the stored values. Every other row written is an insert, whose
         // target side the join leaves NULL, so without an update the columns are
-        // filled with NULL and not scanned. A deferred `DeleteIf` reads its
+        // filled with NULL and not scanned. Deferred deletes read their
         // columns through the fill (`MergeConditionExec`), so those are still
         // filled from the target.
         if write != MergeInsertWriteStrategy::RewriteColumns && !delete_unmatched {
@@ -1573,6 +1581,7 @@ impl MergeInsertJob {
             };
             let delete_if_columns = deferred_delete_if
                 .iter()
+                .chain(deferred_matched_if.iter())
                 .flat_map(|condition| condition.column_refs())
                 .map(|column| column.name.as_str())
                 .collect::<HashSet<_>>();
@@ -1593,7 +1602,7 @@ impl MergeInsertJob {
             self.spill_execution_options.clone(),
             source_blob_columns,
             logical_plan::DeferredConditions {
-                update_if: deferred_update_if,
+                matched_if: deferred_matched_if,
                 delete_if: deferred_delete_if,
             },
         );
@@ -2011,11 +2020,17 @@ impl MergeInsertJob {
             .as_ref()
             .map(|condition| condition.target_only_columns.clone())
             .unwrap_or_default();
-        let source_comparison = route::classify_legacy_source(
-            source_schema.as_ref(),
-            full_schema,
-            self.params.write_version(&self.dataset),
-        )?;
+        let source_comparison = if *source_shape == SourceShape::KeysUsable {
+            // Delete-only merges never write source-only condition fields. The
+            // source schema is still checked against the target for real writes.
+            SchemaComparison::Subschema
+        } else {
+            route::classify_legacy_source(
+                source_schema.as_ref(),
+                full_schema,
+                self.params.write_version(&self.dataset),
+            )?
+        };
         route.check_supported()?;
         // Datafusion doesn't allow duplicate column names, so both joins prefix
         // the target's columns with `target_`.
@@ -2588,11 +2603,7 @@ impl MergeInsertJob {
         let indexed = matches!(route.engine, EngineRoute::Legacy(_));
         if let EngineRoute::Legacy(legacy_route) = route.engine {
             // Report an invalid source as such, not as an unsupported configuration.
-            route::classify_legacy_source(
-                provider.schema().as_ref(),
-                job.dataset.schema(),
-                job.params.write_version(&job.dataset),
-            )?;
+            job.validate_source(provider.schema().as_ref())?;
             if job.dataset.manifest.data_storage_format.lance_file_format()
                 == ConcreteFileVersion::V1
                 || legacy_route.join != LegacyJoin::IndexProbe
@@ -3167,7 +3178,7 @@ struct MergePlanInputs {
     source_skipped_duplicates: Arc<AtomicU64>,
     target: Arc<dyn TableProvider>,
     route: PlanRoute,
-    update_condition: Option<Expr>,
+    matched_condition: Option<Expr>,
     delete_condition: Option<Expr>,
 }
 

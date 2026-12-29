@@ -220,8 +220,14 @@ async fn test_plan_join_build_side_follows_source_statistics() {
     assert_eq!(polls.load(Ordering::Relaxed), 0);
 }
 
+#[rstest::rstest]
+#[case::update(false, "Failed to parse UpdateIf condition")]
+#[case::delete(true, "Failed to parse DeleteIf condition")]
 #[tokio::test]
-async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
+async fn test_source_stats_invalid_matched_condition_leaves_reader_unpolled(
+    #[case] delete: bool,
+    #[case] expected_message: &str,
+) {
     let rows = MIN_TARGET_ROWS_FOR_SOURCE_STATS;
     let target = record_batch!(
         ("key", UInt32, UInt32Array::from_iter_values(0..rows as u32)),
@@ -230,9 +236,13 @@ async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
     .unwrap();
     let reader = RecordBatchIterator::new([Ok(target.clone())], target.schema());
     let dataset = Arc::new(Dataset::write(reader, "memory://", None).await.unwrap());
-    let job = MergeInsertBuilder::try_new(dataset, vec!["key".into()])
-        .unwrap()
-        .when_matched(WhenMatched::UpdateIf("source.value >".into()))
+    let mut builder = MergeInsertBuilder::try_new(dataset, vec!["key".into()]).unwrap();
+    if delete {
+        builder.when_matched_delete_if("source.value >");
+    } else {
+        builder.when_matched(WhenMatched::UpdateIf("source.value >".into()));
+    }
+    let job = builder
         .when_not_matched(WhenNotMatched::DoNothing)
         .spill_for_retry(false)
         .try_build()
@@ -250,12 +260,8 @@ async fn test_source_stats_invalid_update_condition_leaves_reader_unpolled() {
         schema,
     );
     let error = job.execute_reader(reader).await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("Failed to parse UpdateIf condition"),
-        "{error}"
-    );
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains(expected_message), "{error}");
     assert_eq!(polls.load(Ordering::Relaxed), 0);
 }
 

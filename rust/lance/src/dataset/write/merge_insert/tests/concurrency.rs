@@ -119,6 +119,84 @@ async fn test_staged_merge_row_conflicts_unfiltered_write_set(
 }
 
 #[tokio::test]
+async fn test_conditional_delete_conflict_retry_reevaluates_condition() {
+    let initial = record_batch!(("id", Int32, [1, 2]), ("version", Int32, [10, 20])).unwrap();
+    let read = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![initial])
+            .await
+            .unwrap(),
+    );
+    let source = record_batch!(("id", Int32, [1]), ("version", Int32, [11])).unwrap();
+
+    // Initially 11 > 10 is true, so the prepared transaction deletes key 1.
+    let staged = MergeInsertBuilder::try_new(read.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched_delete_if("source.version > target.version")
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert_eq!(staged.stats.num_deleted_rows, 1);
+
+    let concurrent = MergeInsertBuilder::try_new(read.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![
+            record_batch!(("id", Int32, [1]), ("version", Int32, [20])).unwrap(),
+        ])
+        .await
+        .unwrap();
+    let latest = Arc::new(
+        CommitBuilder::new(read.clone())
+            .execute(concurrent.transaction)
+            .await
+            .unwrap(),
+    );
+
+    let result = CommitBuilder::new(read)
+        .with_affected_rows(staged.affected_rows.unwrap())
+        .with_inserted_row_count(staged.stats.num_inserted_rows)
+        .execute(staged.transaction)
+        .await;
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{result:?}"
+    );
+
+    // A retry evaluates 11 > 20 against the new target and retains key 1.
+    let retry = MergeInsertBuilder::try_new(latest.clone(), vec!["id".into()])
+        .unwrap()
+        .when_matched_delete_if("source.version > target.version")
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(retry.stats.num_deleted_rows, 0);
+    let committed = CommitBuilder::new(latest)
+        .with_affected_rows(retry.affected_rows.unwrap())
+        .with_inserted_row_count(retry.stats.num_inserted_rows)
+        .execute(retry.transaction)
+        .await
+        .unwrap();
+    let output = committed.scan().try_into_batch().await.unwrap();
+    let ids = output["id"].as_primitive::<Int32Type>();
+    let versions = output["version"].as_primitive::<Int32Type>();
+    let mut actual: Vec<_> = ids
+        .values()
+        .iter()
+        .copied()
+        .zip(versions.values().iter().copied())
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, [(1, 20), (2, 20)]);
+}
+
+#[tokio::test]
 async fn test_staged_merge_row_conflicts_standalone_json_key() {
     use crate::io::commit::conflict_resolver::TransactionRebase;
     use lance_arrow::ARROW_EXT_NAME_KEY;

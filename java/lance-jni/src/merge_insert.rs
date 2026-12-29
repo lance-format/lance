@@ -169,7 +169,7 @@ fn create_merge_insert_job(
     jparam: &JObject,
 ) -> Result<(MergeInsertJob, ArrowSchema)> {
     let on = extract_on(env, jparam)?;
-    let when_matched = extract_when_matched(env, jparam)?;
+    let (when_matched, when_matched_delete_expr) = extract_when_matched(env, jparam)?;
     let when_not_matched = extract_when_not_matached(env, jparam)?;
     let when_not_matched_by_source_str = extract_when_not_matched_by_source_str(env, jparam)?;
     let when_not_matched_by_source_delete_expr =
@@ -207,6 +207,9 @@ fn create_merge_insert_job(
         .use_index(use_index)
         .write_mode(write_mode)
         .source_dedupe_behavior(source_dedupe_behavior);
+    if let Some(expr) = when_matched_delete_expr {
+        builder.when_matched_delete_if(expr);
+    }
     if let Some(dir_id) = mem_wal_dir_id {
         builder.mark_sstables_as_compacted(dir_id, compacted_sstables);
     }
@@ -220,7 +223,10 @@ fn extract_on<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> Result<Vec<
     env.get_strings(&on)
 }
 
-fn extract_when_matched<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> Result<WhenMatched> {
+fn extract_when_matched<'local>(
+    env: &mut JNIEnv<'local>,
+    jparam: &JObject,
+) -> Result<(WhenMatched, Option<String>)> {
     let when_matched: JString = env
         .call_method(jparam, "whenMatchedValue", "()Ljava/lang/String;", &[])?
         .l()?
@@ -236,20 +242,25 @@ fn extract_when_matched<'local>(env: &mut JNIEnv<'local>, jparam: &JObject) -> R
         )?
         .l()?;
     let when_matched_update_expr = env.get_string_opt(&when_matched_update_expr)?;
+    let when_matched_delete_expr =
+        env.get_optional_string_from_method(jparam, "whenMatchedDeleteExpr")?;
 
-    match when_matched.as_str() {
-        "UpdateAll" => Ok(WhenMatched::UpdateAll),
-        "DoNothing" => Ok(WhenMatched::DoNothing),
+    let when_matched = match when_matched.as_str() {
+        "UpdateAll" => WhenMatched::UpdateAll,
+        "DoNothing" => WhenMatched::DoNothing,
         "UpdateIf" => match when_matched_update_expr {
-            Some(expr) => Ok(WhenMatched::UpdateIf(expr)),
-            None => Err(Error::input_error("No matched updated expr".to_string())),
+            Some(expr) => WhenMatched::UpdateIf(expr),
+            None => return Err(Error::input_error("No matched updated expr".to_string())),
         },
-        "Fail" => Ok(WhenMatched::Fail),
-        "Delete" => Ok(WhenMatched::Delete),
-        _ => Err(Error::input_error(format!(
-            "Illegal when_matched: {when_matched}",
-        ))),
-    }
+        "Fail" => WhenMatched::Fail,
+        "Delete" => WhenMatched::Delete,
+        _ => {
+            return Err(Error::input_error(format!(
+                "Illegal when_matched: {when_matched}",
+            )));
+        }
+    };
+    Ok((when_matched, when_matched_delete_expr))
 }
 
 fn extract_when_not_matached<'local>(

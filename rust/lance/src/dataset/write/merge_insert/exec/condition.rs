@@ -40,10 +40,9 @@ use crate::dataset::write::merge_insert::{
 /// Evaluates the merge conditions that are not part of the join plan
 /// (`DeferredConditions`) on the rows they gate.
 ///
-/// The join marks every matched row `Action::UpdateAll` and every target-only
-/// row `Action::Delete`; this node takes the conditions' target columns by row
-/// address for those rows alone and demotes the rejected ones to
-/// `Action::Nothing`, so the target scan never reads them.
+/// Take target columns by row address only for candidate actions. The source
+/// sentinel distinguishes a matched delete from a target-only delete. Rejected
+/// matched deletes retain their identity for duplicate detection.
 #[derive(Debug)]
 pub struct MergeConditionExec {
     input: Arc<dyn ExecutionPlan>,
@@ -55,8 +54,8 @@ pub struct MergeConditionExec {
 #[derive(Debug)]
 struct Evaluator {
     dataset: Arc<Dataset>,
-    /// Gates `UpdateAll` on the matched rows.
-    update_if: Option<Arc<dyn PhysicalExpr>>,
+    matched_action: Action,
+    matched_if: Option<Arc<dyn PhysicalExpr>>,
     /// Gates `Delete` on the target-only rows.
     delete_if: Option<Arc<dyn PhysicalExpr>>,
     /// The input columns the conditions read, followed by the taken ones.
@@ -75,7 +74,8 @@ impl MergeConditionExec {
         input: Arc<dyn ExecutionPlan>,
         input_schema: &DFSchema,
         dataset: Arc<Dataset>,
-        update_if: Option<Expr>,
+        matched_if: Option<Expr>,
+        matched_action: Action,
         delete_if: Option<Expr>,
         session: &dyn Session,
     ) -> DFResult<Self> {
@@ -103,7 +103,7 @@ impl MergeConditionExec {
         let sentinel_idx = index_of(MERGE_SOURCE_SENTINEL)?;
 
         let mut to_take = HashSet::new();
-        let update_if = update_if
+        let matched_if = matched_if
             .map(|condition| {
                 resolve_target_columns(condition, input_schema, &dataset, &mut to_take)
             })
@@ -137,7 +137,7 @@ impl MergeConditionExec {
             }
         };
         // Only the input columns the conditions read are copied for evaluation.
-        let mut eval_inputs = [&update_if, &delete_if]
+        let mut eval_inputs = [&matched_if, &delete_if]
             .into_iter()
             .flatten()
             .flat_map(|condition| condition.column_refs())
@@ -183,8 +183,17 @@ impl MergeConditionExec {
             }
             Ok(condition)
         };
-        let update_if = update_if
-            .map(|condition| physical(condition, "when matched update if"))
+        let matched_if = matched_if
+            .map(|condition| {
+                physical(
+                    condition,
+                    if matched_action == Action::Delete {
+                        "when matched delete if"
+                    } else {
+                        "when matched update if"
+                    },
+                )
+            })
             .transpose()?;
         let delete_if = delete_if
             .map(|condition| physical(condition, "when not matched by source delete if"))
@@ -194,7 +203,8 @@ impl MergeConditionExec {
             properties: input.properties().clone(),
             evaluator: Arc::new(Evaluator {
                 dataset,
-                update_if,
+                matched_if,
+                matched_action,
                 delete_if,
                 eval_schema,
                 eval_inputs,
@@ -276,23 +286,20 @@ impl Evaluator {
         let rows_with = |action: Action, target_only: bool| -> Vec<u32> {
             (0..batch.num_rows())
                 .filter(|&row| {
-                    actions.value(row) == action as u8 && (!target_only || sentinel.is_null(row))
+                    actions.value(row) == action as u8 && sentinel.is_null(row) == target_only
                 })
                 .map(|row| row as u32)
                 .collect()
         };
-        // `WhenMatched::Delete` marks matched rows `Delete` unconditionally;
-        // `DeleteIf` gates only the target-only rows, which the join left
-        // without a source sentinel.
-        let update_rows = match self.update_if {
-            Some(_) => rows_with(Action::UpdateAll, false),
+        let matched_rows = match self.matched_if {
+            Some(_) => rows_with(self.matched_action, false),
             None => Vec::new(),
         };
         let delete_rows = match self.delete_if {
             Some(_) => rows_with(Action::Delete, true),
             None => Vec::new(),
         };
-        let candidates = [update_rows.as_slice(), delete_rows.as_slice()].concat();
+        let candidates = [matched_rows.as_slice(), delete_rows.as_slice()].concat();
         if candidates.is_empty() {
             return Ok(batch);
         }
@@ -346,26 +353,34 @@ impl Evaluator {
         )?;
 
         let mut new_actions = actions.values().to_vec();
-        let mut reject_failing =
-            |condition: &Arc<dyn PhysicalExpr>, offset: usize, rows: &[u32]| -> DFResult<()> {
-                let eval_batch = eval_batch.slice(offset, rows.len());
-                let verdict = condition
-                    .evaluate(&eval_batch)?
-                    .into_array(eval_batch.num_rows())?;
-                let verdict = verdict.as_boolean();
-                for (verdict_row, &row) in rows.iter().enumerate() {
-                    // A null verdict rejects the row, as a WHERE clause would.
-                    if !verdict.is_valid(verdict_row) || !verdict.value(verdict_row) {
-                        new_actions[row as usize] = Action::Nothing as u8;
-                    }
+        let mut reject_failing = |condition: &Arc<dyn PhysicalExpr>,
+                                  offset: usize,
+                                  rows: &[u32],
+                                  rejected: Action|
+         -> DFResult<()> {
+            let eval_batch = eval_batch.slice(offset, rows.len());
+            let verdict = condition
+                .evaluate(&eval_batch)?
+                .into_array(eval_batch.num_rows())?;
+            let verdict = verdict.as_boolean();
+            for (verdict_row, &row) in rows.iter().enumerate() {
+                // A null verdict rejects the row, as a WHERE clause would.
+                if !verdict.is_valid(verdict_row) || !verdict.value(verdict_row) {
+                    new_actions[row as usize] = rejected as u8;
                 }
-                Ok(())
+            }
+            Ok(())
+        };
+        if let Some(condition) = &self.matched_if {
+            let rejected = if self.matched_action == Action::Delete {
+                Action::KeepMatched
+            } else {
+                Action::Nothing
             };
-        if let Some(condition) = &self.update_if {
-            reject_failing(condition, 0, &update_rows)?;
+            reject_failing(condition, 0, &matched_rows, rejected)?;
         }
         if let Some(condition) = &self.delete_if {
-            reject_failing(condition, update_rows.len(), &delete_rows)?;
+            reject_failing(condition, matched_rows.len(), &delete_rows, Action::Nothing)?;
         }
         let mut columns = batch.columns().to_vec();
         columns[self.action_idx] = Arc::new(UInt8Array::from(new_actions));
@@ -376,8 +391,13 @@ impl Evaluator {
 impl DisplayAs for MergeConditionExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "MergeCondition:")?;
-        if let Some(condition) = &self.evaluator.update_if {
-            write!(f, " update_if={condition},")?;
+        if let Some(condition) = &self.evaluator.matched_if {
+            let label = if self.evaluator.matched_action == Action::Delete {
+                "matched_delete_if"
+            } else {
+                "update_if"
+            };
+            write!(f, " {label}={condition},")?;
         }
         if let Some(condition) = &self.evaluator.delete_if {
             write!(f, " delete_if={condition},")?;
@@ -424,7 +444,7 @@ impl ExecutionPlan for MergeConditionExec {
     ) -> DFResult<TreeNodeRecursion> {
         apply_expression_roots(
             self.evaluator
-                .update_if
+                .matched_if
                 .iter()
                 .chain(self.evaluator.delete_if.iter()),
             f,
@@ -554,6 +574,7 @@ mod tests {
             &input_schema,
             ds,
             Some(col("target.payload").is_not_null()),
+            Action::UpdateAll,
             None,
             &session.state(),
         )
@@ -691,6 +712,7 @@ mod tests {
             &input_schema,
             Arc::new(ds),
             None,
+            Action::UpdateAll,
             Some(col("target.payload").is_null()),
             &session.state(),
         )
