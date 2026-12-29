@@ -21,7 +21,6 @@ use arrow_schema::DataType;
 use lance_core::ROW_ID;
 use lance_core::cache::{
     CacheKey, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder, LanceCache,
-    UnsizedCacheKey,
 };
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_index::scalar::inverted::InvertedIndexParams;
@@ -31,6 +30,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 pub use lance_table_runtime::caches::{IndexMetadataKey, RowIdIndexKey};
+use lance_table_runtime::rowids::cache::PreparedRowIdFragmentKey;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -445,39 +445,6 @@ impl CacheKey for RowIdFragmentSpanKey {
     }
 }
 
-/// A distinct fragment mapping, keyed by the deletions actually applied to it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PreparedRowIdFragmentKey {
-    pub source: InternalCacheKey,
-    pub deletion: Option<InternalCacheKey>,
-}
-
-impl CacheKey for PreparedRowIdFragmentKey {
-    type ValueType = lance_table::rowids::prepared::PreparedFragment;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment")
-    }
-
-    fn type_name() -> &'static str {
-        "PreparedRowIdFragment"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.prepared-row-id-fragment", 3)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.source.as_bytes());
-        if let Some(deletion) = self.deletion {
-            builder.write_some();
-            builder.write_fixed_bytes(deletion.as_bytes());
-        } else {
-            builder.write_none();
-        }
-    }
-}
-
 /// Weak latest-source or validated-snapshot view of a charged fragment mapping.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RowIdFragmentAliasKey(pub PreparedRowIdFragmentKey);
@@ -499,32 +466,6 @@ impl CacheKey for RowIdFragmentAliasKey {
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         self.0.write_key(builder);
-    }
-}
-
-/// Snapshot deletion visibility, charged separately from shared row-ID lookups.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RowIdFragmentDeletionKey {
-    pub deletion: InternalCacheKey,
-}
-
-impl UnsizedCacheKey for RowIdFragmentDeletionKey {
-    type ValueType = lance_core::utils::deletion::DeletionVector;
-
-    fn key(&self) -> Cow<'_, str> {
-        Cow::Borrowed("row_id_fragment_deletion")
-    }
-
-    fn type_name() -> &'static str {
-        "RowIdFragmentDeletion"
-    }
-
-    fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.row-id-fragment-deletion", 1)
-    }
-
-    fn write_key(&self, builder: &mut KeyBuilder) {
-        builder.write_fixed_bytes(self.deletion.as_bytes());
     }
 }
 

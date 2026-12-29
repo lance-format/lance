@@ -3,6 +3,8 @@
 
 //! Read and validate stable row IDs and per-row dataset versions.
 
+#[doc(hidden)]
+pub mod cache;
 mod capture;
 mod spill;
 mod take;
