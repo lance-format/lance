@@ -338,18 +338,29 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut num_windows = 0u64;
         let mut prev_first_essential = 0usize;
 
+        let max_doc_inclusive = match self.max_doc_id_exclusive {
+            Some(0) => return Ok(vec![]),
+            Some(max) => Some(max - 1),
+            None => None,
+        };
         let mut window_min = clauses
             .iter()
             .filter_map(|clause| clause.posting.current_doc_id())
             .min()
             .unwrap_or(TERMINATED_DOC_ID);
 
-        while window_min < TERMINATED_DOC_ID {
+        'outer: while window_min < TERMINATED_DOC_ID {
+            if max_doc_inclusive.is_some_and(|max| window_min > max) {
+                break;
+            }
             clauses.retain(|clause| clause.posting.current_doc_id().is_some());
             if clauses.is_empty() {
                 break;
             }
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
 
             // Window boundary from the previous window's essential clauses
             // only: dense non-essential clauses must not fragment the window.
@@ -374,6 +385,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     min_window_size = 1;
                 }
                 window_max = window_max.max(window_min.saturating_add(min_window_size - 1));
+            }
+            if let Some(max_doc) = max_doc_inclusive {
+                window_max = window_max.min(max_doc);
             }
 
             for clause in &mut clauses {
@@ -447,10 +461,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // skip runs, and walking from it re-scans the same
                         // blocks on every dead window.
                         let first_docs = list.block_first_docs();
+                        let block_limit = match max_doc_inclusive {
+                            Some(max_doc) => first_docs
+                                .partition_point(|&first| u64::from(first) <= max_doc)
+                                .min(bounds.len()),
+                            None => bounds.len(),
+                        };
                         let mut block_idx = first_docs
                             .partition_point(|&first| u64::from(first) <= window_min)
                             .saturating_sub(1);
-                        while block_idx < bounds.len()
+                        while block_idx < block_limit
                             && self.floor_mode.rejects_upper_bound(
                                 f64::from(query_weight * bounds[block_idx]),
                                 self.threshold,
@@ -458,7 +478,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         {
                             block_idx += 1;
                         }
-                        window_min = if block_idx < bounds.len() {
+                        window_min = if block_idx < block_limit {
                             window_min.max(u64::from(list.block_least_doc_id(block_idx)))
                         } else {
                             TERMINATED_DOC_ID
@@ -497,7 +517,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             .posting
                             .next_doc_id(window_min, true);
                     }
-                    self.score_single_essential_upto(
+                    if self.score_single_essential_upto(
                         &mut clauses,
                         first_essential,
                         first_essential,
@@ -514,7 +534,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &mut candidates,
                         &mut num_comparisons,
                         params.wand_factor,
-                    )?;
+                    )? {
+                        break 'outer;
+                    }
                     window_min = match window_max {
                         TERMINATED_DOC_ID => TERMINATED_DOC_ID,
                         max => max + 1,
@@ -645,9 +667,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                                     })
                                                 }),
                                             ),
-                                        )? && let Some(kth) = candidates.kth_score_if_full()
+                                        )? && self
+                                            .on_candidate_inserted(&candidates, params.wand_factor)
                                         {
-                                            self.update_threshold(kth, params.wand_factor);
+                                            break 'outer;
                                         }
                                     }
                                 }
@@ -793,7 +816,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         self.maxscore_single_essential_windows += 1;
                         self.maxscore_top2_gap_windows += 1;
                     }
-                    self.score_single_essential_upto(
+                    if self.score_single_essential_upto(
                         &mut clauses,
                         first_essential,
                         ess_idx,
@@ -810,7 +833,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &mut candidates,
                         &mut num_comparisons,
                         params.wand_factor,
-                    )?;
+                    )? {
+                        break 'outer;
+                    }
                     inner_min = match upto {
                         TERMINATED_DOC_ID => TERMINATED_DOC_ID,
                         max => max + 1,
@@ -976,9 +1001,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 doc_length,
                                 doc,
                                 non_essential_freqs.chain(essential_freqs),
-                            )? && let Some(kth) = candidates.kth_score_if_full()
+                            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
                             {
-                                self.update_threshold(kth, params.wand_factor);
+                                acc.clear_slot(slot);
+                                break 'outer;
                             }
                         }
                         acc.clear_slot(slot);
@@ -1363,7 +1389,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Deleted rows are still named by the posting list and are only
         // rejected when the hit is inserted, so on a partition with deletions
         // this path would merge and score the optionals for documents it is
@@ -1447,7 +1473,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             }
             let (non_essential, _) = clauses.split_at_mut(first_essential);
-            self.complete_maxscore_single_essential(
+            if self.complete_maxscore_single_essential(
                 essential_chunk,
                 non_essential,
                 essential_query_rank,
@@ -1461,9 +1487,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 candidates,
                 num_comparisons,
                 wand_factor,
-            )?;
+            )? {
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1482,7 +1510,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         debug_assert!(non_essential.len() <= 2);
         scratch.docs.clear();
         scratch.ess_scores.clear();
@@ -1517,7 +1545,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             scratch.ess_freqs.push(hit.1);
         }
         if scratch.docs.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mut opt_term = 0u32;
@@ -1642,7 +1670,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     scratch.opt_f[0].truncate(w);
                     scratch.opt_f[1].truncate(w);
                     if scratch.docs.is_empty() {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 let n = scratch.docs.len();
@@ -1689,7 +1717,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 scratch.opt_f[0].truncate(w);
                 scratch.opt_f[1].truncate(w);
                 if scratch.docs.is_empty() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             for i in 0..scratch.docs.len() {
@@ -1727,12 +1755,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     doc_length,
                     scratch.docs[i],
                     freqs.into_iter(),
-                )? && let Some(kth) = candidates.kth_score_if_full()
+                )? && self.on_candidate_inserted(candidates, wand_factor)
                 {
-                    self.update_threshold(kth, wand_factor);
+                    return Ok(true);
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         for i in 0..scratch.docs.len() {
@@ -1774,12 +1802,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 doc_length,
                 scratch.docs[i],
                 freqs.into_iter(),
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(candidates, wand_factor)
             {
-                self.update_threshold(kth, wand_factor);
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

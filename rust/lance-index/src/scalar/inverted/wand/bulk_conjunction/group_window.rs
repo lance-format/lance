@@ -522,19 +522,31 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return Ok(vec![]);
         };
         'window: loop {
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                break;
+            }
             #[cfg(test)]
             {
                 self.and_window_stats.windows_sliced += 1;
             }
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             if self.threshold > 0.0 {
                 target = self.and_advance_target(target);
+            }
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                break;
             }
             // Past the last document: `TERMINATED_DOC_ID`, or a window end at 2^32.
             let Ok(base) = u32::try_from(target) else {
                 break;
             };
-            let end = (target + WINDOW_DOCS as u64).min(u64::from(u32::MAX) + 1);
+            let mut end = (target + WINDOW_DOCS as u64).min(u64::from(u32::MAX) + 1);
+            if let Some(max) = self.max_doc_id_exclusive {
+                end = end.min(max);
+            }
             // A window that does not split reads every member, so skipping the
             // test changes no result; a skipped window follows one that did not
             // split, whose test left every group's non-essential set empty.
@@ -745,9 +757,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         norm.1,
                         u64::from(doc),
                         pairs.iter().copied(),
-                    )? && let Some(kth) = candidates.kth_score_if_full()
+                    )? && self.on_candidate_inserted(&candidates, params.wand_factor)
                     {
-                        self.update_threshold(kth, params.wand_factor);
+                        for group in &mut groups {
+                            group.clear();
+                        }
+                        break 'window;
                     }
                 }
             }
