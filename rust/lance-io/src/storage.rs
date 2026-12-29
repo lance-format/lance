@@ -84,6 +84,8 @@ pub mod metrics;
     feature = "goosefs",
 ))]
 pub(crate) mod opendal_store;
+pub(crate) mod physical_id;
+pub use physical_id::PhysicalStoreId;
 pub mod providers;
 pub(crate) mod read_dir;
 pub mod storage_options;
@@ -102,7 +104,7 @@ pub mod storage_options;
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
-use crate::object_reader::SmallReader;
+use crate::object_reader::{ConditionalGetSupport, SmallReader, read_exact_range_stream};
 use crate::object_writer::{LocalWriter, WriteResult};
 use crate::scheduler::{SCHEDULER_ERROR_MODE_STORAGE_OPTION, SchedulerErrorMode};
 use crate::traits::{Writer, copy_reader_with_progress};
@@ -178,6 +180,49 @@ impl ListOptions {
     }
 }
 
+/// Metadata and capabilities from the source HEAD. Keep its stream payload
+/// out of the copy future: the payload is Send, but borrowing it is not.
+struct AdmittedCopySource {
+    meta: ObjectMeta,
+    conditions: Option<ConditionalGetSupport>,
+    route: BulkCopyRoute,
+}
+
+enum BulkCopyRoute {
+    Native,
+    SingleRangeStream,
+    BufferedRanges,
+}
+
+enum StreamCopyReader<'a> {
+    Buffered(Box<dyn Reader>),
+    SingleRange(&'a AdmittedCopySource),
+}
+
+impl AdmittedCopySource {
+    fn read_options(&self) -> GetOptions {
+        let mut options = GetOptions {
+            range: Some(0..self.meta.size),
+            ..Default::default()
+        };
+        // Keep body retries at the reader boundary even when the backend
+        // cannot supply a usable condition.
+        options.extensions.insert(SnapshotGet);
+        options.if_match =
+            self.meta.e_tag.clone().filter(|etag| {
+                strong_etag(etag) && self.conditions.is_none_or(|cap| cap.has_if_match)
+            });
+        if options.if_match.is_none() {
+            options.version = self.meta.version.clone().filter(|version| {
+                !version.is_empty()
+                    && version != "null"
+                    && self.conditions.is_none_or(|cap| cap.has_version)
+            });
+        }
+        options
+    }
+}
+
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,9 +281,7 @@ const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
 pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_MAX_IOP_SIZE")
-        .map(|val| val.parse().unwrap())
-        .unwrap_or(16 * 1024 * 1024)
+    lance_core::utils::parse::parse_env_int_or("LANCE_MAX_IOP_SIZE", 16 * 1024 * 1024, 0)
 });
 
 pub const DEFAULT_DOWNLOAD_RETRY_COUNT: usize = 3;
@@ -295,8 +338,8 @@ fn stream_copy_error(
 }
 
 pub use providers::{
-    BackendConfig, CommitHandlerType, LocalIo, StorageProvider, StorageRegistry,
-    StorageRegistryStats,
+    BackendConfig, CommitHandlerType, LocalIo, RangeReaderFactory, ReaderOpenContext,
+    StorageProvider, StorageRegistry, StorageRegistryStats,
 };
 pub use read_dir::ReadDirOptions;
 pub use storage_options::{
@@ -414,7 +457,7 @@ fn storage_error(error: LanceError) -> Error {
     }
 }
 
-fn local_storage_error(error: LanceError) -> Error {
+pub(crate) fn local_storage_error(error: LanceError) -> Error {
     match storage_error(error) {
         Error::External { source } => local_error(source),
         other => other,
@@ -497,12 +540,15 @@ pub struct Storage {
     commit_handler_type: Option<CommitHandlerType>,
     native_s3_lister_backend: bool,
     builtin_physical_store: Option<providers::BuiltinPhysicalStoreKind>,
+    physical_store_id: Option<PhysicalStoreId>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
     // A delete-only view of marker keys, passed through the same wrappers as file operations.
     directory_backend: Option<Arc<dyn StorageBackend>>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
+    // Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
+    local_writer_thread: bool,
     direct_local_io: bool,
     local_io: LocalIo,
     is_local: bool,
@@ -513,6 +559,9 @@ pub struct Storage {
     block_size: usize,
     has_explicit_block_size: bool,
     max_iop_size: u64,
+    range_reader_factory: Option<Arc<dyn RangeReaderFactory>>,
+    whole_page_reads: bool,
+    has_backend_wrapper: bool,
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
     pub use_constant_size_upload_parts: bool,
@@ -553,8 +602,15 @@ impl std::fmt::Debug for Storage {
             .field("inner", &self.inner)
             .field("scheme", &self.scheme)
             .field("local_fsync", &self.local_fsync)
+            .field("local_writer_thread", &self.local_writer_thread)
             .field("block_size", &self.block_size)
             .field("max_iop_size", &self.max_iop_size)
+            .field(
+                "has_range_reader_factory",
+                &self.range_reader_factory.is_some(),
+            )
+            .field("whole_page_reads", &self.whole_page_reads)
+            .field("has_backend_wrapper", &self.has_backend_wrapper)
             .field(
                 "use_constant_size_upload_parts",
                 &self.use_constant_size_upload_parts,
@@ -664,6 +720,16 @@ impl Default for StorageParams {
 }
 
 impl StorageParams {
+    pub(crate) fn has_http_client_wrapper(&self) -> bool {
+        #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+        {
+            self.http_client_wrapper.is_some()
+        }
+        #[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
+        {
+            false
+        }
+    }
     fn resolved_io_parallelism(&self, default: usize) -> LanceResult<Arc<IoParallelism>> {
         if let Some(value) = self.io_parallelism {
             validate_io_parallelism(value)?;
@@ -674,16 +740,8 @@ impl StorageParams {
             }));
         }
         let environment = if let Ok(raw) = std::env::var("LANCE_IO_THREADS") {
-            let value = raw.trim().parse::<usize>().map_err(|error| {
-                LanceError::invalid_input(format!(
-                    "environment variable LANCE_IO_THREADS must be an integer, got {raw:?}: {error}"
-                ))
-            })?;
-            if value == 0 {
-                return Err(LanceError::invalid_input(
-                    "environment variable LANCE_IO_THREADS must be at least 1, got 0",
-                ));
-            }
+            let value = lance_core::utils::parse::parse_env_int("LANCE_IO_THREADS", &raw, 1)
+                .map_err(LanceError::invalid_input)?;
             Some(value)
         } else {
             None
@@ -1428,6 +1486,8 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn with_test_backend(mut self, backend: Arc<dyn StorageBackend>) -> Self {
         self.inner = backend;
+        self.physical_store_id = None;
+        self.builtin_physical_store = None;
         self
     }
 
@@ -1752,6 +1812,11 @@ impl Storage {
         self.local_io == LocalIo::DirectIo
     }
 
+    /// Whether reads from this store may use whole-page, unchunked reads.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.is_direct_io() || self.whole_page_reads
+    }
+
     /// Whether this object store prefers the lite scheduler.
     ///
     /// The lite scheduler is designed for backends like io_uring where
@@ -1798,6 +1863,13 @@ impl Storage {
     pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
         let mut cloned = self.clone();
         cloned.max_iop_size = max_iop_size;
+        cloned
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_whole_page_reads_for_test(&self, whole_page_reads: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.whole_page_reads = whole_page_reads;
         cloned
     }
 
@@ -1966,8 +2038,22 @@ impl Storage {
         self.builtin_physical_store
     }
 
+    /// Opaque identifier for the verified physical storage target, when known.
+    ///
+    /// Returns `None` when physical target identity or stability cannot be
+    /// confirmed (for example, dynamic/custom providers, non-identity-preserving
+    /// [`BackendWrapper`]s, custom HTTP connectors/headers/proxies, or custom
+    /// range-reader factories).
+    pub fn physical_store_id(&self) -> Option<PhysicalStoreId> {
+        self.physical_store_id
+    }
+
     /// Apply a [`BackendWrapper`] to the file, external-blob, and directory-removal views.
     pub fn apply_wrapper(&mut self, wrapper: &dyn BackendWrapper) {
+        self.has_backend_wrapper = true;
+        if !wrapper.preserves_physical_store_identity() {
+            self.physical_store_id = None;
+        }
         let external = self
             .external_blob_inner
             .as_ref()
@@ -2029,6 +2115,26 @@ impl Storage {
         self.open_range_reader(path, None).await
     }
 
+    fn reader_open_context<'a>(
+        &'a self,
+        path: &'a Path,
+        known_size: Option<u64>,
+        expected_etag: Option<&'a str>,
+        io_parallelism: usize,
+    ) -> ReaderOpenContext<'a> {
+        ReaderOpenContext::new(
+            self.scheme(),
+            &self.store_prefix,
+            path,
+            known_size,
+            expected_etag,
+            self.block_size,
+            io_parallelism,
+            self.io_parallelism.override_value(),
+            Arc::new(self.io_tracker.clone()),
+        )
+    }
+
     /// Open a reader that can fetch individual ranges even for small files.
     ///
     /// `known_size` is the file length in bytes. Pass `Some` to use a stored
@@ -2068,6 +2174,15 @@ impl Storage {
         limit_body: bool,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
+        if !limit_body
+            && !self.has_backend_wrapper
+            && let Some(factory) = &self.range_reader_factory
+        {
+            let ctx = self.reader_open_context(path, known_size, None, io_parallelism);
+            if let Some(reader) = factory.open_range_reader(ctx).await? {
+                return Ok(reader);
+            }
+        }
         if self.has_direct_local_paths() {
             match self.local_io {
                 LocalIo::Direct => {
@@ -2200,6 +2315,14 @@ impl Storage {
         etag: &str,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
+        if !self.has_backend_wrapper
+            && let Some(factory) = &self.range_reader_factory
+        {
+            let ctx = self.reader_open_context(path, Some(size), Some(etag), io_parallelism);
+            if let Some(reader) = factory.open_range_reader(ctx).await? {
+                return Ok(reader);
+            }
+        }
         if self.has_direct_local_paths() {
             return LocalObjectReader::open_with_tracker(
                 path,
@@ -2397,11 +2520,12 @@ impl Storage {
             let (std_file, temp_path) = named_temp.into_parts();
             let file = tokio::fs::File::from_std(std_file);
             Ok(Box::new(
-                LocalWriter::new(
+                LocalWriter::new_with_thread(
                     file,
                     path.clone(),
                     temp_path,
                     Arc::new(self.io_tracker.clone()),
+                    self.local_writer_thread,
                 )
                 .with_fsync(local_fsync),
             ))
@@ -2770,6 +2894,182 @@ impl Storage {
             && self.can_server_side_copy_to(destination_store)
     }
 
+    /// Streaming read memory and optional single-write chunk limit for bulk copy.
+    /// Native provider copies have no streaming plan.
+    #[doc(hidden)]
+    pub fn bulk_copy_read_plan(
+        &self,
+        destination_store: Option<&Self>,
+        source_size: u64,
+        enabled: Option<bool>,
+        admitted: bool,
+    ) -> Option<(u64, Option<u64>)> {
+        let enabled =
+            enabled.unwrap_or_else(|| parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false));
+        let chunk = self.max_iop_size().max(1);
+        match self.bulk_copy_route(destination_store, source_size, enabled, admitted) {
+            BulkCopyRoute::Native => None,
+            BulkCopyRoute::SingleRangeStream => Some((source_size, None)),
+            BulkCopyRoute::BufferedRanges => {
+                let peak = if admitted && !self.has_direct_local_paths() {
+                    // While writing the current range, the next read can hold
+                    // its assembly buffer and the incoming body chunk.
+                    source_size
+                        .min(chunk)
+                        .saturating_add(source_size.saturating_sub(chunk).min(chunk))
+                        .saturating_add(source_size.min(chunk))
+                } else {
+                    source_size.min(chunk.saturating_mul(2))
+                };
+                Some((peak, Some(chunk)))
+            }
+        }
+    }
+
+    fn bulk_copy_route(
+        &self,
+        destination_store: Option<&Self>,
+        source_size: u64,
+        enabled: bool,
+        admitted: bool,
+    ) -> BulkCopyRoute {
+        if let Some(destination_store) =
+            destination_store.filter(|dest| enabled && self.can_server_side_copy_to(dest))
+        {
+            if Self::fits_native_copy(source_size, destination_store.max_single_copy_size) {
+                return BulkCopyRoute::Native;
+            }
+            if admitted
+                && source_size >= crate::object_writer::initial_upload_size() as u64
+                && source_size <= self.max_iop_size().max(1)
+            {
+                return BulkCopyRoute::SingleRangeStream;
+            }
+        }
+        BulkCopyRoute::BufferedRanges
+    }
+
+    fn fits_native_copy(source_size: u64, limit: Option<u64>) -> bool {
+        limit.is_none_or(|limit| source_size <= limit)
+    }
+
+    /// Copy an immutable index file using the size used for memory admission.
+    /// The fallback reads bounded ranges instead of consuming a provider stream.
+    #[doc(hidden)]
+    pub async fn copy_admitted_index_file(
+        &self,
+        source_path: &Path,
+        destination_store: &Self,
+        destination_path: &Path,
+        expected_size: Option<u64>,
+    ) -> Result<WriteResult> {
+        self.copy_admitted_index_file_inner(
+            source_path,
+            destination_store,
+            destination_path,
+            expected_size,
+            parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false),
+            None,
+        )
+        .await
+    }
+
+    async fn copy_admitted_index_file_inner(
+        &self,
+        source_path: &Path,
+        destination_store: &Self,
+        destination_path: &Path,
+        expected_size: Option<u64>,
+        native_copy_enabled: bool,
+        observer: Option<&dyn CopyObserver>,
+    ) -> Result<WriteResult> {
+        let diagnostics = CopyDiagnostics(
+            observer
+                .and_then(|observer| observer.operation_observer(source_path, destination_path)),
+        );
+        if self.has_direct_local_paths()
+            && destination_store.has_direct_local_paths()
+            && !destination_store.local_fsync
+        {
+            return self
+                .copy_via_stream_inner(
+                    source_path,
+                    destination_store,
+                    destination_path,
+                    observer,
+                    &diagnostics,
+                    None,
+                )
+                .await;
+        }
+
+        let source = {
+            ::tracing::debug!("requesting admitted copy source metadata");
+            let head = diagnostics
+                .run(
+                    CopyOperation::SourceMetadata,
+                    self.inner.get_opts(
+                        source_path,
+                        GetOptions {
+                            head: true,
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await?;
+            AdmittedCopySource {
+                route: self.bulk_copy_route(
+                    Some(destination_store),
+                    head.meta.size,
+                    native_copy_enabled,
+                    true,
+                ),
+                meta: head.meta,
+                conditions: head.extensions.get::<ConditionalGetSupport>().copied(),
+            }
+        };
+        let meta = &source.meta;
+        if expected_size != Some(meta.size) {
+            return Err(copy_error(format!(
+                "admitted copy source size changed for {source_path}: expected {expected_size:?}, found {}",
+                meta.size
+            )));
+        }
+        if !matches!(source.route, BulkCopyRoute::Native) {
+            return self
+                .copy_via_stream_inner(
+                    source_path,
+                    destination_store,
+                    destination_path,
+                    observer,
+                    &diagnostics,
+                    Some(&source),
+                )
+                .await;
+        }
+
+        let result_size = crate::traits::checked_usize(meta.size)?;
+        if let Some(observer) = observer {
+            observer.observe(destination_path, meta.size, CopyEvent::Transferring(0));
+        }
+        diagnostics
+            .run(
+                CopyOperation::NativeCopy,
+                destination_store.inner.copy(source_path, destination_path),
+            )
+            .await?;
+        destination_store
+            .finish_bulk_native_copy(
+                source_path,
+                destination_path,
+                meta.size,
+                result_size,
+                observer,
+                &diagnostics,
+            )
+            .await
+    }
+
     async fn copy_bulk_with_server_side_copy(
         &self,
         source_path: &Path,
@@ -2790,6 +3090,7 @@ impl Storage {
                     destination_path,
                     observer,
                     &diagnostics,
+                    None,
                 )
                 .await;
         }
@@ -2818,13 +3119,34 @@ impl Storage {
                 &diagnostics,
             )
             .await?;
+        destination_store
+            .finish_bulk_native_copy(
+                source_path,
+                destination_path,
+                source_size,
+                result_size,
+                observer,
+                &diagnostics,
+            )
+            .await
+    }
+
+    async fn finish_bulk_native_copy(
+        &self,
+        source_path: &Path,
+        destination_path: &Path,
+        source_size: u64,
+        result_size: usize,
+        observer: Option<&dyn CopyObserver>,
+        diagnostics: &CopyDiagnostics,
+    ) -> Result<WriteResult> {
         if let Some(observer) = observer {
             observer.observe(destination_path, source_size, CopyEvent::Validating);
         }
         let destination_size = diagnostics
             .run(
                 CopyOperation::DestinationMetadata,
-                destination_store.size(destination_path),
+                self.size(destination_path),
             )
             .await?;
         if destination_size != source_size {
@@ -2888,6 +3210,7 @@ impl Storage {
             destination_path,
             None,
             &CopyDiagnostics::default(),
+            None,
         )
         .await
     }
@@ -2956,6 +3279,7 @@ impl Storage {
         destination_path: &Path,
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
+        admitted_source: Option<&AdmittedCopySource>,
     ) -> Result<WriteResult> {
         let started_at = Instant::now();
         let report = |size: usize, event| {
@@ -3045,17 +3369,52 @@ impl Storage {
             });
         }
 
-        let reader = self.open(source_path).await.map_err(|source| {
-            stream_copy_error("source open", source_path, destination_path, source)
-        })?;
-        let source_size = diagnostics
-            .run(CopyOperation::SourceMetadata, async {
-                crate::traits::checked_usize(reader.size_u64().await?)
-            })
-            .await
-            .map_err(|source| {
-                stream_copy_error("source metadata", source_path, destination_path, source)
+        let (reader, source_size) = if let Some(source) = admitted_source {
+            let meta = &source.meta;
+            let source_size = crate::traits::checked_usize(meta.size)?;
+            if matches!(source.route, BulkCopyRoute::SingleRangeStream) {
+                (StreamCopyReader::SingleRange(source), source_size)
+            } else {
+                let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
+                    self.open_admitted_range_reader(source_path, Some(meta.size))
+                        .await?
+                } else {
+                    let reader = CloudObjectReader::new_with_size_u64(
+                        self.inner.clone(),
+                        source_path.clone(),
+                        self.block_size,
+                        Some(meta.size),
+                        self.download_retry_count,
+                    )?
+                    .with_transport_stats(self.is_cloud())
+                    .with_range_body_limit(true)
+                    .with_io_parallelism(self.io_parallelism());
+                    let options = source.read_options();
+                    let reader = if let Some(etag) = options.if_match.as_deref() {
+                        reader.with_expected_generation(etag, meta.size)
+                    } else if let Some(version) = options.version.as_deref() {
+                        reader.with_expected_version(version, meta.size)
+                    } else {
+                        reader
+                    };
+                    Box::new(reader)
+                };
+                (StreamCopyReader::Buffered(reader), source_size)
+            }
+        } else {
+            let reader = self.open(source_path).await.map_err(|source| {
+                stream_copy_error("source open", source_path, destination_path, source)
             })?;
+            let source_size = diagnostics
+                .run(CopyOperation::SourceMetadata, async {
+                    crate::traits::checked_usize(reader.size_u64().await?)
+                })
+                .await
+                .map_err(|source| {
+                    stream_copy_error("source metadata", source_path, destination_path, source)
+                })?;
+            (StreamCopyReader::Buffered(reader), source_size)
+        };
         Span::current().record("source_size", source_size as u64);
 
         report(source_size, CopyEvent::Transferring(0));
@@ -3076,8 +3435,77 @@ impl Storage {
         Span::current().record("read_chunk_size", read_chunk_size as u64);
         let uses_object_writer = destination_store.local_io != LocalIo::Direct
             || !destination_store.has_direct_local_paths();
+        let write_chunk = async |writer: &mut dyn Writer, offset: usize, bytes: &[u8]| {
+            diagnostics
+                .run(CopyOperation::Write { offset }, async {
+                    writer.write_all(bytes).await?;
+                    // Drive multipart creation while reads proceed. Already
+                    // submitted parts can continue in the background.
+                    if uses_object_writer && offset + bytes.len() < source_size {
+                        writer.flush().await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                })
+                .await
+                .map_err(|source| {
+                    stream_copy_error(
+                        "destination write",
+                        source_path,
+                        destination_path,
+                        if uses_object_writer {
+                            Error::External {
+                                source: Box::new(source),
+                            }
+                        } else {
+                            local_error(source)
+                        },
+                    )
+                })?;
+            report(
+                source_size,
+                CopyEvent::Transferring((offset + bytes.len()) as u64),
+            );
+            Ok::<_, Error>(())
+        };
         let mut bytes_transferred = 0usize;
-        if source_size > 0 {
+        if let StreamCopyReader::SingleRange(source) = reader {
+            ::tracing::debug!(source_size, "streaming one admitted copy range");
+            diagnostics
+                .run(
+                    CopyOperation::ReadRange {
+                        start: 0,
+                        end: source_size,
+                    },
+                    async {
+                        let read_error = |source| {
+                            stream_copy_error("source read", source_path, destination_path, source)
+                        };
+                        let mut body = read_exact_range_stream(
+                            self.inner.clone(),
+                            source_path,
+                            source.read_options(),
+                            source.meta.size,
+                            self.download_retry_count,
+                        )
+                        .await
+                        .map_err(read_error)?;
+                        // Check EOF even after all expected bytes arrived. The stream
+                        // rejects excess chunks, and is dropped before shutdown.
+                        while let Some(bytes) = body.try_next().await.map_err(read_error)? {
+                            write_chunk(writer.as_mut(), bytes_transferred, &bytes).await?;
+                            bytes_transferred += bytes.len();
+                        }
+                        ::tracing::debug!(
+                            body_bytes = bytes_transferred,
+                            "read admitted copy range body"
+                        );
+                        Ok::<_, Error>(())
+                    },
+                )
+                .await?;
+        } else if let StreamCopyReader::Buffered(reader) = reader
+            && source_size > 0
+        {
             let first_range = 0..read_chunk_size.min(source_size);
             let mut current_range = first_range.clone();
             let read_range = |range: Range<usize>| {
@@ -3113,45 +3541,9 @@ impl Storage {
                         ))
                     })?;
 
-                let write_chunk = async {
-                    diagnostics
-                        .run(
-                            CopyOperation::Write {
-                                offset: current_range.start,
-                            },
-                            async {
-                                writer.write_all(&current_bytes).await?;
-                                // Keep polling multipart creation while the next read is in flight.
-                                // ObjectWriter::flush lets already spawned parts continue in parallel.
-                                if bytes_transferred < source_size && uses_object_writer {
-                                    writer.flush().await?;
-                                }
-                                Ok::<_, std::io::Error>(())
-                            },
-                        )
-                        .await
-                        .map_err(|source| {
-                            stream_copy_error(
-                                "destination write",
-                                source_path,
-                                destination_path,
-                                if uses_object_writer {
-                                    Error::External {
-                                        source: Box::new(source),
-                                    }
-                                } else {
-                                    local_error(source)
-                                },
-                            )
-                        })?;
-                    report(
-                        source_size,
-                        CopyEvent::Transferring(bytes_transferred as u64),
-                    );
-                    Ok::<_, Error>(())
-                };
+                let write = write_chunk(writer.as_mut(), current_range.start, &current_bytes);
                 if bytes_transferred == source_size {
-                    write_chunk.await?;
+                    write.await?;
                     break;
                 }
 
@@ -3161,7 +3553,7 @@ impl Storage {
                     .min(source_size);
                 let next_range = bytes_transferred..range_end;
                 let next_read = read_range(next_range.clone());
-                let (write_result, next_bytes) = tokio::join!(write_chunk, next_read);
+                let (write_result, next_bytes) = tokio::join!(write, next_read);
                 write_result?;
                 current_bytes = next_bytes.map_err(|source| {
                     stream_copy_error("source read", source_path, destination_path, source)
@@ -3261,7 +3653,7 @@ impl Storage {
             let size = diagnostics
                 .run(CopyOperation::SourceMetadata, reader.size_u64())
                 .await?;
-            if size > max_single_copy {
+            if !Self::fits_native_copy(size, Some(max_single_copy)) {
                 crate::traits::checked_usize(size)?;
                 let mut writer = self.create_with_diagnostics(to, diagnostics).await?;
                 copy_reader_with_progress(
@@ -5893,13 +6285,33 @@ mod tests {
     struct MultipartObservations {
         pause_first_part: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
         pause_completion: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
+        fail_single_put_during_completion: bool,
         part_count: AtomicUsize,
         abort_count: AtomicUsize,
+        aborted: tokio::sync::Notify,
         native_copy_count: AtomicUsize,
+        pump_body: Option<PumpBody>,
+        pump_gets: AtomicUsize,
         delete_stream_count: AtomicUsize,
         delete_in_flight: AtomicUsize,
         /// High-water mark of concurrent deletions; 1 means serial.
         delete_max_in_flight: AtomicUsize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PumpBody {
+        Valid,
+        Short,
+        Oversized,
+        WrongRange,
+        ChangedSize,
+        Resume,
+        ChangedEtag,
+        ChangedVersion,
+        UnsupportedCondition,
+        UnsupportedInterrupted,
+        UnsupportedOnResume,
+        Pending,
     }
 
     /// Decrements the in-flight count when its stream is dropped.
@@ -5958,7 +6370,9 @@ mod tests {
 
         async fn abort(&mut self) -> StorageResult<()> {
             self.observations.abort_count.fetch_add(1, Ordering::SeqCst);
-            self.inner.abort().await
+            let result = self.inner.abort().await;
+            self.observations.aborted.notify_one();
+            result
         }
     }
 
@@ -5984,6 +6398,14 @@ mod tests {
             bytes: PutPayload,
             opts: PutOptions,
         ) -> StorageResult<PutResult> {
+            if self.observations.fail_single_put_during_completion {
+                let (completing, _) = self.observations.pause_completion.as_ref().unwrap();
+                completing.notified().await;
+                return Err(StorageError::Generic {
+                    store: "ObservedMultipartStore",
+                    source: "injected sibling destination PUT failure".into(),
+                });
+            }
             self.inner.put_opts(location, bytes, opts).await
         }
 
@@ -6003,6 +6425,11 @@ mod tests {
         }
 
         async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+            if let Some(body) = self.observations.pump_body
+                && location.filename() == Some("source.bin")
+            {
+                return self.pump_get(location, options, body).await;
+            }
             let is_head = options.head;
             let mut result = self.inner.get_opts(location, options).await?;
             if is_head && location.filename() == Some("destination.bin") {
@@ -6089,6 +6516,96 @@ mod tests {
             opts: RenameOptions,
         ) -> StorageResult<()> {
             self.inner.rename_opts(from, to, opts).await
+        }
+    }
+
+    impl ObservedMultipartStore {
+        async fn pump_get(
+            &self,
+            location: &Path,
+            mut options: GetOptions,
+            body: PumpBody,
+        ) -> StorageResult<GetResult> {
+            let is_head = options.head;
+            let if_match = options.if_match.take();
+            let version = options.version.take();
+            let range = options.range.clone();
+            let mut result = self.inner.get_opts(location, options).await?;
+            let versioned = body == PumpBody::ChangedVersion;
+            let unsupported = matches!(
+                body,
+                PumpBody::UnsupportedCondition | PumpBody::UnsupportedInterrupted
+            );
+            result.meta.e_tag = (!versioned).then(|| "\"source\"".into());
+            result.meta.version = versioned.then(|| "v1".into());
+            if unsupported {
+                result.extensions.insert(ConditionalGetSupport {
+                    has_if_match: false,
+                    has_version: false,
+                });
+            }
+            if is_head {
+                return Ok(result);
+            }
+            if unsupported {
+                assert!(if_match.is_none() && version.is_none());
+            } else if versioned {
+                assert_eq!(version.as_deref(), Some("v1"));
+            } else {
+                assert_eq!(if_match.as_deref(), Some("\"source\""));
+            }
+
+            let part_size = crate::object_writer::initial_upload_size();
+            if self.observations.pump_gets.fetch_add(1, Ordering::SeqCst) > 0 {
+                assert_eq!(range, Some(part_size as u64..result.meta.size));
+                match body {
+                    PumpBody::ChangedEtag => result.meta.e_tag = Some("\"changed\"".into()),
+                    PumpBody::ChangedVersion => result.meta.version = Some("v2".into()),
+                    PumpBody::UnsupportedOnResume => {
+                        result.extensions.insert(ConditionalGetSupport {
+                            has_if_match: false,
+                            has_version: false,
+                        });
+                    }
+                    _ => {}
+                }
+                return Ok(result);
+            }
+            assert_eq!(range, Some(0..result.meta.size));
+            if body == PumpBody::WrongRange {
+                result.range.start += 1;
+            }
+            if body == PumpBody::ChangedSize {
+                result.meta.size += 1;
+            }
+            let tail = result.meta.size as usize - part_size;
+            let first = futures::stream::iter([Ok(Bytes::from(vec![42; part_size]))]);
+            let rest = match body {
+                PumpBody::Short => futures::stream::empty().boxed(),
+                PumpBody::Oversized => {
+                    // Report excess after the expected bytes have arrived.
+                    futures::stream::iter([
+                        Ok(Bytes::from(vec![42; tail])),
+                        Ok(Bytes::from_static(b"x")),
+                    ])
+                    .boxed()
+                }
+                PumpBody::Resume
+                | PumpBody::ChangedEtag
+                | PumpBody::ChangedVersion
+                | PumpBody::UnsupportedInterrupted
+                | PumpBody::UnsupportedOnResume => {
+                    futures::stream::iter([Err(StorageError::Generic {
+                        store: "ObservedMultipartStore",
+                        source: "injected interrupted response".into(),
+                    })])
+                    .boxed()
+                }
+                PumpBody::Pending => futures::stream::pending().boxed(),
+                _ => futures::stream::iter([Ok(Bytes::from(vec![42; tail]))]).boxed(),
+            };
+            result.payload = crate::storage::GetResultPayload::Stream(first.chain(rest).boxed());
+            Ok(result)
         }
     }
 
@@ -6245,7 +6762,7 @@ mod tests {
         assert_eq!(result.size, contents.len());
         assert_eq!(
             store.read_one_all(&destination).await.unwrap().as_ref(),
-            contents
+            contents.as_slice()
         );
     }
 
@@ -6561,6 +7078,404 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_admitted_index_copy_uses_backend_limit_and_rechecks_size() {
+        let observations = Arc::new(MultipartObservations::default());
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".to_string();
+        store.is_remote = true;
+        store.max_single_copy_size = Some(32 << 20);
+        store.max_iop_size = 4 << 20;
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner: memory_backend(),
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+        let source = Path::from("admitted-source.bin");
+        let destination = Path::from("admitted-destination.bin");
+        let contents = vec![0x5a; (32 << 20) + 1];
+        store
+            .put(&source, &contents[..contents.len() - 1])
+            .await
+            .unwrap();
+        let events = CopyEvents::default();
+        store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some((32 << 20) as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.0.lock().unwrap().last().unwrap().2,
+            CopyEvent::Complete
+        );
+
+        store.put(&source, &contents).await.unwrap();
+        let rejected = Path::from("admitted-size-changed.bin");
+        let events = CopyEvents::default();
+        let err = store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &rejected,
+                Some((32 << 20) as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("source size changed"));
+        assert!(events.0.lock().unwrap().is_empty());
+        assert!(!store.exists(&rejected).await.unwrap());
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+
+        let events = CopyEvents::default();
+        store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(contents.len() as u64),
+                true,
+                Some(&events),
+            )
+            .await
+            .unwrap();
+        assert_eq!(observations.native_copy_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            events.0.lock().unwrap().last().unwrap().2,
+            CopyEvent::Complete
+        );
+        assert_eq!(
+            store.read_one_all(&destination).await.unwrap().as_ref(),
+            contents.as_slice()
+        );
+    }
+
+    #[rstest]
+    #[case::valid(PumpBody::Valid, false, 0, None, 1)]
+    #[case::short(PumpBody::Short, false, 0, Some("ended before"), 1)]
+    #[case::oversized(PumpBody::Oversized, false, 0, Some("exceeds remaining range"), 1)]
+    #[case::range(
+        PumpBody::WrongRange,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        1
+    )]
+    #[case::size(
+        PumpBody::ChangedSize,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        1
+    )]
+    #[case::resume(PumpBody::Resume, false, 0, None, 2)]
+    #[case::etag(
+        PumpBody::ChangedEtag,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::version(
+        PumpBody::ChangedVersion,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::unsupported_condition(PumpBody::UnsupportedCondition, false, 0, None, 1)]
+    #[case::unsupported_interrupted(
+        PumpBody::UnsupportedInterrupted,
+        false,
+        0,
+        Some("injected interrupted response"),
+        1
+    )]
+    #[case::unsupported_resume(
+        PumpBody::UnsupportedOnResume,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::write_failure(PumpBody::Valid, true, 0, Some("injected multipart part failure"), 1)]
+    #[case::destination_size(PumpBody::Valid, false, 1, Some("destination size mismatch"), 1)]
+    #[tokio::test]
+    async fn test_admitted_single_range_copy(
+        #[case] body: PumpBody,
+        #[case] fail_parts: bool,
+        #[case] destination_size_adjustment: u64,
+        #[case] error_message: Option<&str>,
+        #[case] expected_gets: usize,
+    ) {
+        let observations = Arc::new(MultipartObservations {
+            pump_body: Some(body),
+            ..Default::default()
+        });
+        let part = crate::object_writer::initial_upload_size();
+        let size = part + 64;
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        let contents = Bytes::from(vec![42; size]);
+        let inner = memory_backend();
+        inner
+            .put_opts(&source, contents.clone().into(), PutOptions::default())
+            .await
+            .unwrap();
+
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        store.max_single_copy_size = Some(size as u64 - 1);
+        store.max_iop_size = size as u64;
+        store.download_retry_count =
+            usize::from(expected_gets > 1 || body == PumpBody::UnsupportedInterrupted);
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner,
+            observations: observations.clone(),
+            fail_parts,
+            destination_size_adjustment,
+        });
+        let plan = |store: &Storage, size, enabled, admitted| {
+            store.bulk_copy_read_plan(Some(store), size, Some(enabled), admitted)
+        };
+        assert_eq!(plan(&store, size as u64 - 1, true, true), None);
+        assert_eq!(
+            plan(&store, size as u64, true, true),
+            Some((size as u64, None))
+        );
+        assert!(
+            plan(&store, size as u64 + 1, true, true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        assert!(plan(&store, size as u64, false, true).unwrap().1.is_some());
+        assert!(plan(&store, size as u64, true, false).unwrap().1.is_some());
+        let mut small_copy_store = store.clone();
+        small_copy_store.max_single_copy_size = Some(part as u64 - 2);
+        assert_eq!(
+            plan(&small_copy_store, part as u64 - 1, true, true),
+            Some((2 * (part as u64 - 1), Some(size as u64)))
+        );
+        let mut other_client = store.clone();
+        other_client.inner = memory_backend();
+        assert!(
+            store
+                .bulk_copy_read_plan(Some(&other_client), size as u64, Some(true), true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+
+        let events = CopyEvents::default();
+        let result = store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(size as u64),
+                true,
+                Some(&events),
+            )
+            .await;
+        assert_eq!(observations.pump_gets.load(Ordering::SeqCst), expected_gets);
+        if let Some(message) = error_message {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(
+                !events
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.2 == CopyEvent::Complete)
+            );
+            if destination_size_adjustment == 0 {
+                assert!(!store.exists(&destination).await.unwrap());
+                if observations.part_count.load(Ordering::SeqCst) > 0 {
+                    tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+                        .await
+                        .unwrap();
+                    assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+                }
+            }
+            if matches!(body, PumpBody::WrongRange | PumpBody::ChangedSize) {
+                assert_eq!(observations.part_count.load(Ordering::SeqCst), 0);
+                assert_eq!(observations.abort_count.load(Ordering::SeqCst), 0);
+            }
+        } else {
+            assert_eq!(result.unwrap().size, size);
+            assert_eq!(
+                events.0.lock().unwrap().last().unwrap().2,
+                CopyEvent::Complete
+            );
+            assert_eq!(
+                store.read_one_all(&destination).await.unwrap().as_ref(),
+                contents.as_ref()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admitted_single_range_cancellation_aborts_in_progress_upload() {
+        let observations = Arc::new(MultipartObservations {
+            pump_body: Some(PumpBody::Pending),
+            pause_first_part: Some(Default::default()),
+            ..Default::default()
+        });
+        let size = crate::object_writer::initial_upload_size() + 64;
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        let inner = memory_backend();
+        inner
+            .put_opts(&source, vec![42; size].into(), PutOptions::default())
+            .await
+            .unwrap();
+
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        store.max_single_copy_size = Some(size as u64 - 1);
+        store.max_iop_size = size as u64;
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner,
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+        let (diagnostics, _) = CopyDiagnostics::recording();
+        let events = CopyEvents(Default::default(), diagnostics.0);
+        {
+            let copy = store.copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(size as u64),
+                true,
+                Some(&events),
+            );
+            tokio::pin!(copy);
+            let (part_started, _) = observations.pause_first_part.as_ref().unwrap();
+            tokio::select! {
+                result = &mut copy => panic!("copy finished before cancellation: {result:?}"),
+                started = tokio::time::timeout(Duration::from_secs(5), part_started.notified()) => started.unwrap(),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+            .await
+            .unwrap();
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+        assert!(!store.exists(&destination).await.unwrap());
+        assert!(
+            !events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.2 == CopyEvent::Complete)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_admitted_parallel_copy_aborts_sibling_pending_multipart_completion() {
+        let observations = Arc::new(MultipartObservations {
+            pause_completion: Some(Default::default()),
+            fail_single_put_during_completion: true,
+            ..Default::default()
+        });
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        let size = crate::object_writer::initial_upload_size() + 64;
+        store.max_single_copy_size = Some(0);
+        store.max_iop_size = size as u64;
+
+        let large_source = Path::from("large-source.bin");
+        let small_source = Path::from("small-source.bin");
+        let large_destination = Path::from("large-destination.bin");
+        let small_destination = Path::from("small-destination.bin");
+        let inner = memory_backend();
+        inner
+            .put_opts(&large_source, vec![42; size].into(), PutOptions::default())
+            .await
+            .unwrap();
+        inner
+            .put_opts(
+                &small_source,
+                Bytes::from_static(b"small").into(),
+                PutOptions::default(),
+            )
+            .await
+            .unwrap();
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner,
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+
+        let events = CopyEvents::default();
+        let copy_budget = tokio::sync::Semaphore::new(3);
+        let copy = async {
+            let _admitted = copy_budget.acquire_many(3).await.unwrap();
+            tokio::try_join!(
+                store.copy_admitted_index_file_inner(
+                    &large_source,
+                    &store,
+                    &large_destination,
+                    Some(size as u64),
+                    true,
+                    Some(&events),
+                ),
+                store.copy_admitted_index_file_inner(
+                    &small_source,
+                    &store,
+                    &small_destination,
+                    Some(5),
+                    true,
+                    Some(&events),
+                ),
+            )
+        };
+        let error = tokio::time::timeout(Duration::from_secs(5), copy)
+            .await
+            .expect("the small PUT fails after the large upload enters completion")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected sibling destination PUT failure"),
+            "{error}"
+        );
+        assert_eq!(copy_budget.available_permits(), 3);
+        tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+            .await
+            .expect("dropping the sibling completing upload must abort it");
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+        assert!(observations.part_count.load(Ordering::SeqCst) > 0);
+        assert!(!store.exists(&large_destination).await.unwrap());
+        assert!(!store.exists(&small_destination).await.unwrap());
+        assert_eq!(store.size(&large_source).await.unwrap(), size as u64);
+        assert_eq!(store.size(&small_source).await.unwrap(), 5);
+        let events = events.0.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.0 == large_destination && event.2 == CopyEvent::Completing)
+        );
+        assert!(!events.iter().any(|event| event.2 == CopyEvent::Complete));
+    }
+
+    #[tokio::test]
     async fn test_bulk_copy_streams_for_distinct_clients_with_same_prefix() {
         let shared_inner = memory_backend();
         let source_observations = Arc::new(MultipartObservations::default());
@@ -6850,6 +7765,7 @@ mod tests {
         assert!(!destination_store.exists(&destination).await.unwrap());
         resume.notify_one();
         let result = copy.await.unwrap();
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 0);
         {
             let ops = operations.lock().unwrap();
             let finished: Vec<_> = ops
@@ -6894,8 +7810,11 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::ordinary(false)]
+    #[case::admitted(true)]
     #[tokio::test]
-    async fn test_copy_via_stream_aborts_failed_upload_and_retains_source() {
+    async fn test_copy_via_stream_aborts_failed_upload_and_retains_source(#[case] admitted: bool) {
         let source_store = Storage::memory();
         let observations = Arc::new(MultipartObservations::default());
         let mut destination_store = Storage::memory();
@@ -6911,10 +7830,21 @@ mod tests {
         let contents = vec![7; crate::object_writer::initial_upload_size() * 2];
         source_store.put(&source, &contents).await.unwrap();
 
-        let error = source_store
-            .copy_via_stream(&source, &destination_store, &destination)
-            .await
-            .unwrap_err();
+        let result = if admitted {
+            source_store
+                .copy_admitted_index_file(
+                    &source,
+                    &destination_store,
+                    &destination,
+                    Some(contents.len() as u64),
+                )
+                .await
+        } else {
+            source_store
+                .copy_via_stream(&source, &destination_store, &destination)
+                .await
+        };
+        let error = result.unwrap_err();
         let error_message = error.to_string();
         assert!(
             (error_message.contains("destination write")
@@ -7128,5 +8058,614 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod pr1_tests {
+    use std::{
+        ops::Range,
+        sync::{Arc, Mutex},
+    };
+
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use lance_core::deepsize::DeepSizeOf;
+    use lance_derive::async_trait;
+
+    use super::*;
+    use crate::storage::Result as StorageResult;
+    use crate::traits::Reader;
+    use crate::utils::tracking_store::IOTracker;
+
+    #[derive(Debug)]
+    struct FakeReader {
+        path: Path,
+        data: Bytes,
+    }
+
+    impl DeepSizeOf for FakeReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for FakeReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            let data = self.data.clone();
+            Box::pin(async move { Ok(data.slice(range)) })
+        }
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FactoryReply {
+        Reader,
+        None,
+        Error,
+    }
+
+    #[derive(Debug)]
+    struct FactoryCall {
+        scheme: String,
+        store_prefix: String,
+        path: Path,
+        known_size: Option<u64>,
+        expected_etag: Option<String>,
+        block_size: usize,
+        io_parallelism: usize,
+        io_parallelism_override: Option<usize>,
+    }
+
+    #[derive(Debug)]
+    struct TestFactory {
+        reply: FactoryReply,
+        calls: Arc<Mutex<Vec<FactoryCall>>>,
+    }
+
+    impl TestFactory {
+        fn new(reply: FactoryReply) -> Self {
+            Self {
+                reply,
+                calls: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RangeReaderFactory for TestFactory {
+        async fn open_range_reader(
+            &self,
+            ctx: ReaderOpenContext<'_>,
+        ) -> StorageResult<Option<Box<dyn Reader>>> {
+            self.calls.lock().unwrap().push(FactoryCall {
+                scheme: ctx.scheme().to_string(),
+                store_prefix: ctx.store_prefix().to_string(),
+                path: ctx.path().clone(),
+                known_size: ctx.known_size(),
+                expected_etag: ctx.expected_etag().map(str::to_string),
+                block_size: ctx.block_size(),
+                io_parallelism: ctx.io_parallelism(),
+                io_parallelism_override: ctx.io_parallelism_override(),
+            });
+            match self.reply {
+                FactoryReply::Reader => Ok(Some(Box::new(FakeReader {
+                    path: ctx.path().clone(),
+                    data: Bytes::from_static(b"factory-reader"),
+                }))),
+                FactoryReply::None => Ok(None),
+                FactoryReply::Error => Err(crate::storage::Error::InvalidInput {
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "factory failed",
+                    )),
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopWrapper;
+
+    impl BackendWrapper for NoopWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            original
+        }
+    }
+
+    #[tokio::test]
+    async fn test_factory_priority_and_fallback() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.whole_page_reads = true;
+        let path = Path::from("dummy");
+        let reader = store.open_range_reader(&path, Some(12)).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        {
+            let calls = factory.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].path, path);
+            assert_eq!(calls[0].known_size, Some(12));
+            assert_eq!(calls[0].expected_etag, None);
+            assert_eq!(calls[0].scheme, store.scheme());
+            assert_eq!(calls[0].store_prefix, store.store_prefix);
+            assert_eq!(calls[0].block_size, store.block_size());
+            assert_eq!(calls[0].io_parallelism, store.io_parallelism());
+            assert_eq!(calls[0].io_parallelism_override, None);
+        }
+
+        // A factory returning Ok(None) falls back to the normal branch.
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.put(&path, b"backend-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend-data");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        // Factory errors propagate.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Error));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let err = store.open_range_reader(&path, None).await.unwrap_err();
+        assert!(err.to_string().contains("factory failed"));
+        let err = store
+            .open_with_expected_generation(&path, 4, "etag")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("factory failed"));
+    }
+
+    #[tokio::test]
+    async fn test_factory_takes_priority_over_direct_local_paths() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::local();
+        store.range_reader_factory = Some(factory.clone());
+        assert!(store.has_direct_local_paths());
+        let path = Path::from("some/local/file");
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::local();
+        store.range_reader_factory = Some(factory.clone());
+        // Fallback reaches LocalObjectReader; no physical file exists, so opening must fail.
+        let err = store.open_range_reader(&path, None).await.unwrap_err();
+        assert!(err.to_string().contains("some/local/file"));
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_size_u64_small_uses_small_reader_and_large_uses_factory() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.block_size = 4;
+        store.range_reader_factory = Some(factory.clone());
+        let small = Path::from("small");
+        store.put(&small, b"tiny").await.unwrap();
+        let reader = store.open_with_size_u64(&small, 4).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"tiny");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        let large = Path::from("large");
+        let reader = store.open_with_size_u64(&large, 8).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_expected_size_small_and_large() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.block_size = 4;
+        store.range_reader_factory = Some(factory.clone());
+        let small = Path::from("expected-small");
+        store.put(&small, b"tiny").await.unwrap();
+        let reader = store.open_with_expected_size(&small, 4).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"tiny");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        let large = Path::from("expected-large");
+        store.put(&large, b"01234567").await.unwrap();
+        let reader = store.open_with_expected_size(&large, 8).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_expected_generation_ctx_and_fallback() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("gen");
+        let reader = store
+            .open_with_expected_generation(&path, 8, "etag-1")
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        {
+            let calls = factory.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].known_size, Some(8));
+            assert_eq!(calls[0].expected_etag.as_deref(), Some("etag-1"));
+        }
+
+        // Ok(None) falls back to the original branch.
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.put(&path, b"backend-gen").await.unwrap();
+        let meta = store.stat(&path).await.unwrap();
+        let etag = meta.e_tag.expect("memory backend etag");
+        let reader = store
+            .open_with_expected_generation(&path, 11, &etag)
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend-gen");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[derive(Debug)]
+    struct FactoryProvider {
+        factory: Arc<dyn RangeReaderFactory>,
+    }
+
+    #[async_trait]
+    impl StorageProvider for FactoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: Url,
+            _params: &StorageParams,
+        ) -> lance_core::Result<BackendConfig> {
+            let mut config = BackendConfig::new(
+                backend::object_store::from_object_store(Arc::new(
+                    object_store::memory::InMemory::new(),
+                )),
+                base_path.scheme(),
+            );
+            config.store_prefix = Some(format!("{}${}", base_path.scheme(), base_path.authority()));
+            config.range_reader_factory = Some(self.factory.clone());
+            Ok(config)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wrapper_gate_and_external_blob_view() {
+        // Registry wrapper path: apply_wrapper must disable the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let provider = Arc::new(FactoryProvider {
+            factory: factory.clone(),
+        });
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert("factorytest", provider);
+        let params = StorageParams {
+            backend_wrappers: vec![Arc::new(NoopWrapper)],
+            ..StorageParams::default()
+        };
+        let (store, path) =
+            Storage::from_uri_and_params(registry.clone(), "factorytest:///", &params)
+                .await
+                .unwrap();
+        store.put(&path, b"wrapped-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"wrapped-data");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        // Without a wrapper the registry store reaches the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert(
+            "factorytest",
+            Arc::new(FactoryProvider {
+                factory: factory.clone(),
+            }),
+        );
+        let (store, path) =
+            Storage::from_uri_and_params(registry, "factorytest:///", &StorageParams::default())
+                .await
+                .unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        // Late apply_wrapper.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("late");
+        store.apply_wrapper(&NoopWrapper);
+        store.put(&path, b"late-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"late-data");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        // No-wrapper external blob view still hits the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let store = Arc::new(store);
+        let external = store.for_external_blobs();
+        let path = Path::from("blob");
+        let reader = external.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_capabilities_and_builders() {
+        let store = Storage::memory();
+        assert!(!store.supports_whole_page_reads());
+
+        let mut store = Storage::memory();
+        store.whole_page_reads = true;
+        assert!(store.supports_whole_page_reads());
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let cfg = providers::BackendConfig::new(
+            backend::object_store::from_object_store(Arc::new(
+                object_store::memory::InMemory::new(),
+            )),
+            "test",
+        )
+        .with_range_reader_factory(factory)
+        .with_is_remote(false)
+        .with_max_iop_size(64 * 1024 * 1024)
+        .with_whole_page_reads(true)
+        .with_prefers_lite_scheduler(true);
+        assert!(!cfg.is_remote);
+        assert!(!cfg.is_local);
+        assert!(cfg.range_reader_factory.is_some());
+        assert_eq!(cfg.max_iop_size, 64 * 1024 * 1024);
+        assert!(cfg.whole_page_reads);
+        assert!(cfg.prefers_lite_scheduler);
+
+        let bad = providers::BackendConfig::new(
+            backend::object_store::from_object_store(Arc::new(
+                object_store::memory::InMemory::new(),
+            )),
+            "test",
+        )
+        .with_max_iop_size(0);
+        let err = providers::StorageRegistry::assemble(
+            bad,
+            &StorageParams::default(),
+            "test",
+            SchedulerErrorMode::default(),
+        )
+        .expect_err("zero max_iop_size must fail");
+        assert!(err.to_string().contains("max_iop_size"));
+    }
+
+    #[tokio::test]
+    async fn test_open_admitted_range_reader_skips_factory() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.whole_page_reads = true;
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("admitted");
+        store.put(&path, b"backend").await.unwrap();
+        let reader = store
+            .open_admitted_range_reader(&path, Some(7))
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend");
+        assert!(factory.calls.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::generation_checked(true)]
+    #[tokio::test]
+    async fn gate_replaced_backend_must_not_keep_factory(#[case] generation_checked: bool) {
+        use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let params = StorageParams::default();
+        let url = Url::parse("factorytest:///").unwrap();
+        let mut config = FactoryProvider {
+            factory: factory.clone(),
+        }
+        .new_backend(url.clone(), &params)
+        .await
+        .unwrap();
+        let path = Path::from("secret");
+        config
+            .backend
+            .put(&path, Bytes::from_static(b"factory-reader").into())
+            .await
+            .unwrap();
+        let meta = config.backend.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let mut policy = ProxyBackendPolicy::new();
+        policy.set_before_policy(
+            "deny reads",
+            Arc::new(|method, _| {
+                if method == "get_opts" {
+                    Err(lance_core::Error::io("provider read denied"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        config.backend = Arc::new(ProxyBackend::new(
+            config.backend.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
+        let store = TestStorageProvider(config).build(url, &params);
+        assert!(
+            store
+                .size(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("provider read denied")
+        );
+        let opened = if generation_checked {
+            store
+                .open_with_expected_generation(&path, meta.size, &etag)
+                .await
+        } else {
+            store.open(&path).await
+        };
+        let result = match opened {
+            Ok(reader) => reader.get_all().await,
+            Err(error) => Err(error),
+        };
+        assert!(
+            result.is_err(),
+            "replaced backend denied reads, but factory returned {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_local_fallback() {
+        let file = lance_core::utils::tempfile::TempStdFile::default();
+        std::fs::write(&file, b"local-bytes").unwrap();
+        let local_path = std::path::PathBuf::from(&*file);
+        assert!(local_path.is_absolute());
+        let logical_path = Path::from("logical/local");
+        let tracker = Arc::new(IOTracker::default());
+        let ctx = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            None,
+            4,
+            3,
+            Some(3),
+            Arc::clone(&tracker),
+        );
+        assert_eq!(ctx.scheme(), "test");
+        assert_eq!(ctx.store_prefix(), "test-prefix");
+        assert_eq!(ctx.path(), &logical_path);
+        assert_eq!(ctx.known_size(), Some(11));
+        assert_eq!(ctx.expected_etag(), None);
+        assert_eq!(ctx.block_size(), 4);
+        assert_eq!(ctx.io_parallelism(), 3);
+        assert_eq!(ctx.io_parallelism_override(), Some(3));
+        assert_eq!(ctx.io_tracker().counter_id(), tracker.counter_id());
+
+        let reader = ctx.open_local_fallback(&local_path).await.unwrap();
+        assert_eq!(reader.path(), &logical_path);
+        assert_eq!(
+            reader.get_range_u64(0..11).await.unwrap().as_ref(),
+            b"local-bytes"
+        );
+        let stats = tracker.incremental_stats();
+        assert!(stats.read_bytes >= 11);
+
+        // Relative paths are rejected before opening.
+        let err = ctx
+            .open_local_fallback(std::path::Path::new("relative/path"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::InvalidInput { .. }));
+
+        // Missing files report the logical path. Use a sibling of the absolute
+        // temporary path so this remains absolute on Windows too.
+        let missing = local_path.with_file_name("pr1-missing-local-file");
+        assert!(!missing.exists());
+        let err = ctx.open_local_fallback(&missing).await.unwrap_err();
+        assert!(err.to_string().contains("logical/local"));
+
+        // Generation checks still apply.
+        let metadata = std::fs::metadata(&local_path).unwrap();
+        let etag = crate::object_writer::get_etag(&metadata);
+        let ctx_gen = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            Some(etag.as_str()),
+            4,
+            3,
+            None,
+            Arc::new(IOTracker::default()),
+        );
+        let reader = ctx_gen.open_local_fallback(&local_path).await.unwrap();
+        assert_eq!(reader.path(), &logical_path);
+        let bad_ctx = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            Some("wrong-etag"),
+            4,
+            3,
+            None,
+            Arc::new(IOTracker::default()),
+        );
+        let err = bad_ctx.open_local_fallback(&local_path).await.unwrap_err();
+        assert!(matches!(err, crate::storage::Error::Precondition { .. }));
+    }
+
+    #[derive(Debug)]
+    struct DummyBudget;
+
+    impl crate::scheduler::PayloadReadBudget for DummyBudget {
+        fn reserve(&self, _bytes: u64) -> lance_core::Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_whole_page_reads_payload_budget_standard_queue_accepted() {
+        let store = Arc::new({
+            let mut s = Storage::memory();
+            s.whole_page_reads = true;
+            s
+        });
+        let path = Path::from("budget");
+        let payload = b"budgeted";
+        store.put(&path, payload).await.unwrap();
+        let scheduler = Arc::new(crate::scheduler::ScanScheduler::new(
+            store,
+            crate::scheduler::SchedulerConfig {
+                // Memory stores prefer the lite queue; use the standard queue to
+                // verify whole-page admission itself is not rejected.
+                use_lite_scheduler: Some(false),
+                ..crate::scheduler::SchedulerConfig::default_for_testing()
+            },
+        ));
+        let file = scheduler
+            .open_file_with_payload_read_budget(
+                &path,
+                0,
+                &crate::utils::CachedFileSize::new(payload.len() as u64),
+                Arc::new(DummyBudget),
+            )
+            .await
+            .unwrap();
+        assert!(file.supports_whole_page_reads());
+        let bytes = file
+            .submit_single(0..payload.len() as u64, 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_slice());
     }
 }

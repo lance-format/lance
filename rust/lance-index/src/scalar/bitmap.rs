@@ -997,15 +997,10 @@ impl BitmapIndex {
         row_offset: usize,
         metrics: &dyn MetricsCollector,
         reserve: bool,
-    ) -> Result<NullableRowAddrSet> {
+    ) -> Result<Held<RowAddrTreeMap>> {
         metrics.record_comparisons(1);
-        let bitmap = self
-            .load_bitmap_at(row_offset, Some(metrics), reserve)
-            .await?;
-        Ok(NullableRowAddrSet::new(
-            (*bitmap).clone(),
-            RowAddrTreeMap::default(),
-        ))
+        self.load_bitmap_at(row_offset, Some(metrics), reserve)
+            .await
     }
 
     /// The concurrency, windows and conservative memory charge for distinct

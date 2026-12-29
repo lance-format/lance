@@ -43,14 +43,14 @@ use lance_table::format::Fragment;
 pub const MAX_UNCOVERED_MAP_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Bytes per value assumed for a variable-width key whose width no earlier
-/// scan has measured. Deliberately wide: the map cannot spill, so a table of
-/// long keys stays on the legacy path until a scan has measured them.
+/// scan has measured. This estimate can understate the memory needed for
+/// long keys. The uncovered map cannot spill if it outgrows the pool.
 const UNMEASURED_KEY_BYTES: u64 = 256;
 
 /// The rows an index join on `key` matches through its in-memory map.
-struct Uncovered {
+struct Uncovered<'a> {
     /// The live fragments the index does not cover.
-    fragments: Vec<Fragment>,
+    fragments: Vec<&'a Fragment>,
     /// Their rows plus the index's overlay-stale rows.
     rows: u64,
 }
@@ -64,20 +64,22 @@ pub fn serves_key(key: &LookupIndex, max_uncovered_map_bytes: u64) -> bool {
     uncovered_within(key, max_uncovered_map_bytes).is_some()
 }
 
-/// The rows an index join on `key` must hold in memory, or `None` when it
-/// cannot serve the key on this table. Stable row IDs, floating-point and
-/// dictionary keys, and maps over `max_uncovered_map_bytes` are ineligible.
-fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<Uncovered> {
-    let dataset = key.dataset();
-    let key_type = &dataset.schema().field(&key.column)?.data_type();
+/// Reject unsupported keys before opening index segments.
+pub fn supports_key(dataset: &Dataset, key_type: &DataType) -> bool {
     // The index treats -0.0 and 0.0 as one key, but the map of uncovered rows
     // compares encoded bits, so the two would match differently.
     // A valid dictionary index may point to a null. Row encoding also
     // expands each reference, so the dictionary width cannot bound the map.
-    if dataset.manifest.uses_stable_row_ids()
-        || key_type.is_floating()
-        || matches!(key_type, DataType::Dictionary(..))
-    {
+    !dataset.manifest.uses_stable_row_ids()
+        && !key_type.is_floating()
+        && !matches!(key_type, DataType::Dictionary(..))
+}
+
+/// Borrow fragment metadata until the optimizer actually rewrites the join.
+fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<Uncovered<'_>> {
+    let dataset = key.dataset();
+    let key_type = &dataset.schema().field(&key.column_path)?.data_type();
+    if !supports_key(dataset, key_type) {
         return None;
     }
     let fragments = uncovered_fragments(key);
@@ -105,7 +107,7 @@ fn uncovered_within(key: &LookupIndex, max_uncovered_map_bytes: u64) -> Option<U
 
 /// How many rows the index join holds in memory for `key`: the rows of the
 /// fragments its index does not cover and its overlay-stale rows.
-fn uncovered_row_count(uncovered_fragments: &[Fragment], key: &LookupIndex) -> u64 {
+fn uncovered_row_count(uncovered_fragments: &[&Fragment], key: &LookupIndex) -> u64 {
     uncovered_fragments
         .iter()
         .map(|fragment| {
@@ -121,12 +123,11 @@ fn uncovered_row_count(uncovered_fragments: &[Fragment], key: &LookupIndex) -> u
 }
 
 /// The live fragments `key`'s index does not cover.
-fn uncovered_fragments(key: &LookupIndex) -> Vec<Fragment> {
+fn uncovered_fragments(key: &LookupIndex) -> Vec<&Fragment> {
     key.dataset()
         .fragments()
         .iter()
         .filter(|fragment| !key.coverage.contains(fragment.id as u32))
-        .cloned()
         .collect()
 }
 
@@ -215,8 +216,6 @@ impl IndexJoinRule {
         if target_field.data_type() != input_field.data_type() {
             return None;
         }
-        let key = self.key.clone();
-
         let output_columns = target
             .schema()
             .fields()
@@ -229,15 +228,15 @@ impl IndexJoinRule {
             })
             .collect::<Option<Vec<_>>>()?;
 
-        let uncovered = uncovered_within(&key, self.max_uncovered_map_bytes)?;
+        let uncovered = uncovered_within(&self.key, self.max_uncovered_map_bytes)?;
 
         let spec = IndexJoinSpec {
             provider,
             join_type: join.join_type,
             target_side,
-            key,
+            key: self.key.clone(),
             output_columns,
-            uncovered_fragments: uncovered.fragments,
+            uncovered_fragments: uncovered.fragments.into_iter().cloned().collect(),
             uncovered_rows: uncovered.rows,
         };
         Some(IndexJoinNode {
@@ -744,7 +743,10 @@ mod tests {
         match expected_error {
             Some(expected) => {
                 let err = result.unwrap_err();
-                assert!(err.to_string().contains(expected), "{err}");
+                let message = err.to_string();
+                assert!(message.contains(expected), "{message}");
+                assert!(message.contains("optimize_indices"), "{message}");
+                assert!(message.contains("use_index_join(false)"), "{message}");
             }
             None => assert_eq!(
                 result

@@ -140,7 +140,7 @@ pub async fn derive_tagged_trim(
     let is_usable = index_usability(index_hook);
     // The live fragments of the same snapshot `indices` was read from; the
     // commit-time rebase calls this again with the rebased dataset.
-    let context = RetentionContext::new(&indices, dataset.state.fragment_bitmap.as_ref())
+    let context = RetentionContext::new(&indices, dataset.fragment_bitmap().as_ref())
         .with_usability(&is_usable);
     let Some(trimmed) = history.trim(&context)? else {
         return Ok(TaggedTrimOutcome::NothingToTrim);

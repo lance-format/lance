@@ -886,6 +886,67 @@ impl Ord for PostingIterator {
     }
 }
 
+/// Immutable posting metadata parked between Phase A (suffix) and optional
+/// Phase B (prefix) of a cursor-guided search without retaining any
+/// `CompressedState` decode buffers.
+#[derive(Debug, Clone)]
+pub(in crate::scalar::inverted) struct PostingSeed {
+    token: String,
+    token_id: u32,
+    position: u32,
+    query_weight: f32,
+    list: PostingList,
+    approximate_upper_bound: f32,
+    use_scorer_upper_bound: bool,
+}
+
+impl PostingSeed {
+    pub(in crate::scalar::inverted) fn token_capacity(&self) -> usize {
+        self.token.capacity()
+    }
+
+    pub(in crate::scalar::inverted) fn into_iterator(
+        self,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<PostingIterator> {
+        let compressed = match &self.list {
+            PostingList::Compressed(list) => {
+                Some(UnsafeCell::new(CompressedState::new(list.block_size)))
+            }
+            PostingList::Plain(_) => None,
+        };
+        let mut posting = PostingIterator {
+            token: self.token,
+            token_id: self.token_id,
+            position: self.position,
+            query_weight: self.query_weight,
+            list: self.list,
+            index: 0,
+            block_idx: 0,
+            current_doc: None,
+            approximate_upper_bound: self.approximate_upper_bound,
+            use_scorer_upper_bound: self.use_scorer_upper_bound,
+            grouped_terms: None,
+            members: None,
+            member_split: None,
+            has_non_essential_members: false,
+            position_scratch: RefCell::new(Some(Vec::new())),
+            compressed,
+            memory: None,
+        };
+        posting = posting.with_memory(memory)?;
+        posting.refresh_current_doc();
+        Ok(posting)
+    }
+
+    pub(in crate::scalar::inverted) fn to_iterator(
+        &self,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<PostingIterator> {
+        self.clone().into_iterator(memory)
+    }
+}
+
 impl PostingIterator {
     pub(super) fn block_idx_for_doc(
         &self,
@@ -1195,6 +1256,44 @@ impl PostingIterator {
         self.approximate_upper_bound = self.list.max_score().unwrap_or(f32::INFINITY);
         self.grouped_terms = Some(terms);
         self
+    }
+
+    /// Lightweight immutable recipe for reconstructing a fresh [`PostingIterator`]
+    /// starting at document 0 without retaining mutable decode buffers
+    /// (`CompressedState`) while parked.
+    pub(in crate::scalar::inverted) fn to_seed(&self) -> Option<PostingSeed> {
+        if self.has_grouped_terms() {
+            return None;
+        }
+        Some(PostingSeed {
+            token: String::from(self.token.as_str()),
+            token_id: self.token_id,
+            position: self.position,
+            query_weight: self.query_weight,
+            list: self.list.clone(),
+            approximate_upper_bound: self.approximate_upper_bound,
+            use_scorer_upper_bound: self.use_scorer_upper_bound,
+        })
+    }
+
+    /// Lower-bound memory footprint in bytes for parking this iterator as a
+    /// [`PostingSeed`] (struct storage plus owned token buffer).
+    pub(in crate::scalar::inverted) fn seed_memory_bytes(&self) -> usize {
+        std::mem::size_of::<PostingSeed>().saturating_add(self.token.len())
+    }
+
+    /// Seek this iterator to the first document with `doc_id >= min_doc_id`
+    /// before WAND enters its main search loop.
+    pub(in crate::scalar::inverted) fn seek_lower_bound(&mut self, min_doc_id: u64) {
+        if min_doc_id == 0 {
+            return;
+        }
+        if self
+            .current_doc_id()
+            .is_some_and(|doc_id| doc_id < min_doc_id)
+        {
+            self.next_doc_id(min_doc_id, true);
+        }
     }
 
     /// Create an independent cursor over the same immutable posting payload.
@@ -2387,7 +2486,11 @@ impl PostingIterator {
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).copied(),
+            // The one score bound of a plain list covers all of it, so the
+            // whole list is one block. The next entry is no boundary: indexes
+            // from 0.26 and 0.27 repeat a row ID when two elements of a list
+            // hold the same token.
+            PostingList::Plain(_) => None,
         }
     }
 

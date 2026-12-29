@@ -9232,7 +9232,7 @@ mod test {
                 fields: fields.iter().map(|name| field_id(name)).collect(),
                 covering_fields: vec![field_id("carried")],
                 dataset_version: dataset.manifest.version,
-                fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+                fragment_bitmap: Some(dataset.fragment_bitmap().as_ref().clone()),
                 index_details: None,
                 index_version: 0,
                 created_at: None,

@@ -23,6 +23,9 @@
 //! prepare            what a commit attempt settles about the index list first
 //! logical            shared parent header and logical fragment changes
 //! append             pure logical preparation for Operation::Append
+//! delete             pure logical preparation for Operation::Delete
+//! rewrite            pure logical preparation for Operation::Rewrite
+//! update             pure logical preparation for Operation::Update
 //! manifest_build     applying an operation to produce the next manifest
 //! index_maintenance  how that narrows or drops index metadata
 //! row_version        how it assigns row ids and per-row version metadata
@@ -34,6 +37,7 @@ pub mod action;
 mod append;
 mod builder;
 mod conflicts;
+mod delete;
 mod index_maintenance;
 pub(crate) mod logical;
 mod manifest_build;
@@ -41,8 +45,10 @@ mod manifest_seal;
 mod operation;
 mod prepare;
 mod proto;
+mod rewrite;
 mod row_version;
 pub mod staged;
+mod update;
 mod update_map;
 mod validate;
 

@@ -765,7 +765,7 @@ resolving stable row IDs to physical addresses when needed.
 Searches, limits, offsets, pagination, ordering, aggregates, existing
 physical row selections (including fragment slices) and legacy storage are
 not supported. Neither are candidate fragments that share an ID, which
-manifests from Lance 0.16 and earlier can contain. A plan holds at most
+manifests written before 11.0.0 can contain. A plan holds at most
 100,000 splits.
 
 ### Size splits by scalar index coverage

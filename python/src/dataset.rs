@@ -43,7 +43,9 @@ use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
 use lance::dataset::mem_wal::WriterOptions;
-use lance::dataset::refs::{BranchContents, BranchLocation, Ref, TagContents};
+use lance::dataset::refs::{
+    BranchContents, BranchDeletionBlockers, BranchIdentifier, BranchLocation, Ref, TagContents,
+};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
@@ -96,6 +98,7 @@ use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
 
 use crate::error::{PythonErrorExt, io_or_commit_conflict};
+use crate::executor::attach_callback;
 use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
@@ -575,6 +578,13 @@ fn branch_read_error(err: Error) -> PyErr {
     }
 }
 
+fn blockers_to_py(py: Python<'_>, blockers: BranchDeletionBlockers) -> PyResult<Bound<'_, PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("branches", blockers.branches)?;
+    result.set_item("tags", blockers.tags)?;
+    Ok(result)
+}
+
 fn branch_to_py(py: Python<'_>, branch: BranchContents) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("parent_branch", branch.parent_branch)?;
@@ -647,6 +657,15 @@ impl PyTagSnapshot {
             .take()
             .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
         tag_update_result(rt().block_on(None, snapshot.publish(target.as_ref(), metadata))?)
+    }
+
+    /// Consume the observation and delete this generation on supported local filesystems.
+    fn delete(&mut self) -> PyResult<()> {
+        let snapshot = self
+            .0
+            .take()
+            .ok_or_else(|| PyValueError::new_err("Tag observation is closed"))?;
+        tag_update_result(rt().block_on(None, snapshot.delete())?)
     }
 
     /// Release the observation without updating the tag.
@@ -2293,14 +2312,15 @@ impl Dataset {
         // Call into the Python iterable, only holding the GIL as necessary.
         let py_iter = row_slices.call_method0(py, "__iter__")?;
         let slice_iter = std::iter::from_fn(move || {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 match py_iter
                     .call_method0(py, "__next__")
                     .and_then(|range| range.extract::<(u64, u64)>(py))
                 {
                     Ok((start, end)) => Some(Ok(start..end)),
                     Err(err) if err.is_instance_of::<PyStopIteration>(py) => None,
-                    Err(err) => Some(Err(lance::Error::invalid_input_source(Box::new(err)))),
+                    // Text only: the stream's consumer may drop the error without the GIL.
+                    Err(err) => Some(Err(lance::Error::invalid_input(err.to_string()))),
                 }
             })
         });
@@ -2598,13 +2618,11 @@ impl Dataset {
     ) -> PyResult<Option<Self>> {
         let lookup = self.ds.checkout_as_of_matching(move |timestamp| {
             // A comparison can run Python code, including calls back into Lance.
-            tokio::task::block_in_place(|| {
-                Python::attach(|py| {
-                    matches_timestamp
-                        .bind(py)
-                        .call1((timestamp.timestamp_nanos_opt().unwrap_or_default(),))?
-                        .is_truthy()
-                })
+            attach_callback(|py| {
+                matches_timestamp
+                    .bind(py)
+                    .call1((timestamp.timestamp_nanos_opt().unwrap_or_default(),))?
+                    .is_truthy()
             })
         });
         let snapshot = rt().block_on(Some(py), lookup)?.infer_error()??;
@@ -3209,10 +3227,35 @@ impl Dataset {
         let blockers = rt()
             .block_on(None, self.ds.branches().deletion_blockers(branch))?
             .map_err(branch_read_error)?;
-        let result = PyDict::new(py);
-        result.set_item("branches", blockers.branches)?;
-        result.set_item("tags", blockers.tags)?;
+        Ok(blockers_to_py(py, blockers)?.unbind())
+    }
+
+    fn inspect_branch_deletion(&self, py: Python<'_>, branch: &str) -> PyResult<Py<PyDict>> {
+        let (id, blockers) = rt()
+            .block_on(None, self.ds.branches().inspect_deletion(branch))?
+            .map_err(branch_read_error)?;
+        let result = blockers_to_py(py, blockers)?;
+        result.set_item("branch_identifier", id.version_mapping)?;
         Ok(result.unbind())
+    }
+
+    fn delete_branch_if_matches(
+        &self,
+        branch: &str,
+        branch_identifier: Vec<(u64, String)>,
+    ) -> PyResult<()> {
+        let expected = BranchIdentifier {
+            version_mapping: branch_identifier,
+        };
+        match rt().block_on(
+            None,
+            self.ds.branches().delete_if_matches(branch, &expected),
+        )? {
+            Err(err @ (Error::InvalidRef { .. } | Error::RefConflict { .. })) => {
+                Err(PyValueError::new_err(err.to_string()))
+            }
+            result => result.infer_error(),
+        }
     }
 
     /// List branches as a Python dictionary mapping name -> metadata
@@ -4544,7 +4587,7 @@ impl Dataset {
                 }
                 let cb = cb.clone().unbind();
                 Some(Box::new(move |p: TrackedFilesProgress| {
-                    Python::attach(|py| {
+                    attach_callback(|py| {
                         let total: Option<usize> = p.manifests_total;
                         match cb.call1(py, (p.manifests_processed, total)) {
                             Ok(_) => (),
@@ -5741,7 +5784,7 @@ impl Dataset {
         let callback = callback.unbind();
 
         Ok(Arc::new(move |stats| {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 let stats = ScanStatistics::from_lance(stats);
                 match callback.call1(py, (stats,)) {
                     Ok(_) => (),
@@ -5956,11 +5999,19 @@ fn prepare_vector_index_params(
             };
 
             // It's important that the centroids are the same data type
-            // as the vectors that will be indexed.
+            // as the vectors that will be indexed. Int8 vectors are the
+            // exception: their centroids are Float32.
+            let centroid_type = match centroid_type {
+                DataType::FixedSizeList(field, dim) if field.data_type() == &DataType::Int8 => {
+                    let field = field.as_ref().clone().with_data_type(DataType::Float32);
+                    DataType::FixedSizeList(Arc::new(field), *dim)
+                }
+                centroid_type => centroid_type.clone(),
+            };
             let mut centroids: Arc<dyn Array> = batch.column(0).clone();
-            if centroids.data_type() != centroid_type {
+            if centroids.data_type() != &centroid_type {
                 centroids =
-                    cast_with_options(centroids.as_ref(), centroid_type, &Default::default())
+                    cast_with_options(centroids.as_ref(), &centroid_type, &Default::default())
                         .map_err(|e| {
                             PyValueError::new_err(format!(
                                 "Failed to cast centroids to vector type: {}",

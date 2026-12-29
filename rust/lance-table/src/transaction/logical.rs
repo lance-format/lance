@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Shared parent header, logical fragment changes, and pure preparation rules
-//! for fragment-changing transaction operations (`Append`).
+//! for fragment-changing transaction operations (`Append`, `DataOverlay`,
+//! `DataReplacement`, `Delete`, `Rewrite`, `Update`).
 //!
 //! Logical preparation consumes only [`ParentHeader`], [`PreparedIndices`],
 //! and scoped parent-existence lookups for touched fragment IDs. It never
@@ -12,20 +13,28 @@
 //! during manifest assembly (`Transaction::assemble_manifest` and
 //! `finalize_manifest`).
 
+use std::collections::{BTreeMap, HashMap};
+
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
 use crate::format::clustering::{ChangedReferences, validate_clustering_references};
+use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
 use crate::format::{
-    ClusteringDefinition, DataStorageFormat, Fragment, IndexMetadata, Manifest, ManifestBuildConfig,
+    ClusteringDefinition, DataFile, DataStorageFormat, DeletionFile, Fragment, IndexMetadata,
+    ManifestBuildConfig,
+};
+use crate::rowids::version::{
+    DEFAULT_ROW_VERSION, refresh_row_latest_update_meta_for_full_frag_rewrite_cols,
+    refresh_row_latest_update_meta_for_partial_frag_rewrite_cols,
 };
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::transaction::manifest_build::{
     apply_range_segments_to_fragments, check_blob_nesting_schemas,
 };
-use crate::transaction::prepare::PreparedIndices;
-use crate::transaction::{Operation, Transaction};
+use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
+use crate::transaction::{DataReplacementGroup, Operation, Transaction};
 
 /// Header and watermark state of the parent snapshot required for pure logical
 /// operation preparation.
@@ -54,6 +63,10 @@ pub struct ParentHeader<'a> {
     pub field_high_water: i32,
     /// Whether the parent snapshot has stable row IDs enabled.
     pub uses_stable_row_ids: bool,
+    /// Whether the parent snapshot carries `FLAG_FRAGMENT_REUSE_INDEX` on its
+    /// reader feature flags (sticky authority refusing v0 FRI snapshots even
+    /// after a drained tagged entry was trimmed away).
+    pub uses_tagged_frag_reuse: bool,
     /// Parent clustering definitions.
     pub clustering: &'a [ClusteringDefinition],
     /// Parent clustering ID high-water mark.
@@ -62,17 +75,29 @@ pub struct ParentHeader<'a> {
     pub range_segments_enabled: bool,
 }
 
-impl ParentHeader<'_> {
-    /// Whether the parent snapshot currently contains at least one live
-    /// fragment.
-    pub(crate) fn has_fragments(&self) -> bool {
-        self.fragment_count > 0
-    }
+/// Narrow per-fragment deletion metadata replacement produced by
+/// [`Transaction::prepare_delete`].
+///
+/// Carries only the target fragment ID and its replacement `deletion_file` so
+/// manifest assembly updates the current surviving fragment directly without
+/// copying stale fragment state from the transaction's read version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentDeletionUpdate {
+    pub fragment_id: u64,
+    pub deletion_file: Option<DeletionFile>,
 }
 
 /// Logical fragment-set changes resolved by a pure operation preparation.
 #[derive(Debug, Clone, Default)]
 pub struct FragmentChanges {
+    /// Distinct parent fragment IDs retired by this commit.
+    pub removed: Vec<u64>,
+    /// Narrow deletion-file updates applied onto surviving parent fragments.
+    pub deletion_updates: Vec<FragmentDeletionUpdate>,
+    /// Replacement post-images for surviving parent fragments (e.g. `Update`,
+    /// `DataReplacement`, `DataOverlay`), already merged with committed state,
+    /// normalized, carrier-checked, and range-segment re-encoded.
+    pub replaced: Vec<Fragment>,
     /// Newly added fragments after ID assignment, validation, normalization
     /// (sorted by ID, tombstoned files removed, overlays verified
     /// newest-last), row-lineage carrier checks, and range-segment
@@ -81,16 +106,28 @@ pub struct FragmentChanges {
 }
 
 impl FragmentChanges {
-    /// Fragment IDs touched by this commit, derived directly from the resolved
-    /// changes so manifest assembly's `reuse_encoded_fragments` needs no
-    /// hand-maintained duplicate list.
+    /// Fragment IDs removed, updated, replaced, or added by this commit,
+    /// derived directly from the resolved changes so manifest assembly's
+    /// `reuse_encoded_fragments` needs no hand-maintained duplicate list.
     pub fn changed_fragment_ids(&self) -> Vec<u64> {
-        self.added.iter().map(|f| f.id).collect()
+        let mut ids = Vec::with_capacity(
+            self.removed.len()
+                + self.deletion_updates.len()
+                + self.replaced.len()
+                + self.added.len(),
+        );
+        ids.extend(self.removed.iter().copied());
+        ids.extend(self.deletion_updates.iter().map(|u| u.fragment_id));
+        ids.extend(self.replaced.iter().map(|f| f.id));
+        ids.extend(self.added.iter().map(|f| f.id));
+        ids
     }
 }
 
 /// Pure logical commit result shared by fragment-changing operations
-/// ([`Transaction::prepare_append`]).
+/// ([`Transaction::prepare_append`], [`Transaction::prepare_data_overlay`],
+/// [`Transaction::prepare_data_replacement`], [`Transaction::prepare_delete`],
+/// [`Transaction::prepare_rewrite`], and [`Transaction::prepare_update`]).
 ///
 /// Feature-flag derivation and index-policy checks that operate on
 /// `&mut Manifest` remain in manifest assembly (`feature_flags.rs`).
@@ -102,7 +139,7 @@ pub struct PreparedFragmentChanges {
     /// Blob v2 promotion; `None` when the schema is unchanged from the parent
     /// (avoiding a `Schema` clone on ordinary commits).
     pub promoted_schema: Option<Schema>,
-    /// Logical fragment additions.
+    /// Logical fragment additions, removals, and deletion-file updates.
     pub fragments: FragmentChanges,
     /// Final index list for this commit (before manifest assembly's optional
     /// MemWAL read-version coverage derivation and untracked `minor_version`
@@ -196,7 +233,7 @@ fn validate_claimed_fragment_ids(
 pub(super) fn check_build_preconditions(
     operation: &Operation,
     parent_version: Option<u64>,
-    current_manifest: Option<&Manifest>,
+    uses_tagged_frag_reuse: bool,
     prepared: &PreparedIndices,
     config: &ManifestBuildConfig,
 ) -> Result<()> {
@@ -222,9 +259,9 @@ pub(super) fn check_build_preconditions(
     }
     // The tagged-table write gate, run again at this chokepoint (it is pure)
     // so a build cannot skip it whatever prepared the list.
-    crate::system_index::frag_reuse::gate::classify(
+    crate::system_index::frag_reuse::gate::classify_with_tagged_fri_flag(
         operation,
-        current_manifest,
+        uses_tagged_frag_reuse,
         prepared.original(),
         prepared.frag_reuse_update(),
         config.migration_next_row_id(),
@@ -291,6 +328,7 @@ pub(super) fn resolve_row_id_and_migration(
 pub(super) struct ResolvedPreconditions {
     pub(super) original_indices: Vec<IndexMetadata>,
     pub(super) final_indices: Vec<IndexMetadata>,
+    pub(super) frag_reuse: FragReuseUpdate,
     pub(super) next_row_id: Option<u64>,
 }
 
@@ -302,8 +340,14 @@ pub(super) fn resolve_logical_preconditions(
     prepared: PreparedIndices,
     config: &ManifestBuildConfig,
 ) -> Result<ResolvedPreconditions> {
-    check_build_preconditions(operation, Some(parent.version), None, &prepared, config)?;
-    let (original_indices, mut final_indices, _frag_reuse) = prepared.into_parts();
+    check_build_preconditions(
+        operation,
+        Some(parent.version),
+        parent.uses_tagged_frag_reuse,
+        &prepared,
+        config,
+    )?;
+    let (original_indices, mut final_indices, frag_reuse) = prepared.into_parts();
     let next_row_id = resolve_row_id_and_migration(
         Some((parent.uses_stable_row_ids, parent.next_row_id)),
         &original_indices,
@@ -314,6 +358,7 @@ pub(super) fn resolve_logical_preconditions(
     Ok(ResolvedPreconditions {
         original_indices,
         final_indices,
+        frag_reuse,
         next_row_id,
     })
 }
@@ -339,7 +384,13 @@ pub(super) fn finalize_fragment_changes(
     config: &ManifestBuildConfig,
 ) -> Result<PreparedFragmentChanges> {
     let LogicalChangesDraft {
-        fragments: FragmentChanges { mut added },
+        fragments:
+            FragmentChanges {
+                removed,
+                deletion_updates,
+                mut replaced,
+                mut added,
+            },
         was_auto_ids,
         original_indices,
         final_indices,
@@ -357,19 +408,36 @@ pub(super) fn finalize_fragment_changes(
     )?;
     drop(original_indices);
 
+    if !replaced.is_empty() {
+        Transaction::normalize_fragments(&mut replaced)?;
+        Transaction::check_row_lineage_carriers(&replaced).map_err(|(_, error)| error)?;
+    }
     Transaction::normalize_fragments(&mut added)?;
     Transaction::check_row_lineage_carriers(&added).map_err(|(_, error)| error)?;
 
-    let any_row_ids = added.iter().any(|f| f.row_id_meta.is_some());
-    let all_row_ids = added.iter().all(|f| f.row_id_meta.is_some());
+    let any_row_ids = replaced
+        .iter()
+        .chain(added.iter())
+        .any(|f| f.row_id_meta.is_some());
+    let all_row_ids = replaced
+        .iter()
+        .chain(added.iter())
+        .all(|f| f.row_id_meta.is_some());
+    let parent_retains_fragments = parent.fragment_count > removed.len() + replaced.len();
     if config.auto_set_feature_flags()
         && (next_row_id.is_some() || any_row_ids)
-        && ((!parent.uses_stable_row_ids && parent.has_fragments()) || !all_row_ids)
+        && ((!parent.uses_stable_row_ids && parent_retains_fragments) || !all_row_ids)
     {
         return Err(Error::invalid_input("All fragments must have row ids"));
     }
 
-    let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(parent.schema, &added)?;
+    let mut blob_v2_fields = Transaction::legacy_blobs_written_as_v2(parent.schema, &added)?;
+    if !replaced.is_empty() {
+        blob_v2_fields.extend(Transaction::legacy_blobs_written_as_v2(
+            parent.schema,
+            &replaced,
+        )?);
+    }
     let promoted_schema = if blob_v2_fields.is_empty() {
         None
     } else {
@@ -384,6 +452,9 @@ pub(super) fn finalize_fragment_changes(
     };
 
     if parent.range_segments_enabled {
+        if !replaced.is_empty() {
+            apply_range_segments_to_fragments(&mut replaced)?;
+        }
         apply_range_segments_to_fragments(&mut added)?;
     }
 
@@ -411,47 +482,532 @@ pub(super) fn finalize_fragment_changes(
     Ok(PreparedFragmentChanges {
         version: parent.version + 1,
         promoted_schema,
-        fragments: FragmentChanges { added },
+        fragments: FragmentChanges {
+            removed,
+            deletion_updates,
+            replaced,
+            added,
+        },
         final_indices,
         max_fragment_id,
         next_row_id,
     })
 }
 
+impl Transaction {
+    fn prepare_replaced_fragments(
+        &self,
+        parent: &ParentHeader<'_>,
+        prepared: PreparedIndices,
+        config: &ManifestBuildConfig,
+        build_replaced: impl FnOnce(Option<u64>) -> Result<Vec<Fragment>>,
+    ) -> Result<PreparedFragmentChanges> {
+        let ResolvedPreconditions {
+            original_indices,
+            final_indices,
+            next_row_id,
+            ..
+        } = resolve_logical_preconditions(&self.operation, parent, prepared, config)?;
+        let replaced = build_replaced(next_row_id)?;
+        finalize_fragment_changes(
+            parent,
+            LogicalChangesDraft {
+                fragments: FragmentChanges {
+                    replaced,
+                    ..FragmentChanges::default()
+                },
+                was_auto_ids: Vec::new(),
+                original_indices,
+                final_indices,
+                changed_clustering_references: ChangedReferences::default(),
+                next_row_id,
+            },
+            &RoaringBitmap::new(),
+            config,
+        )
+    }
+
+    /// Pure logical preparation for [`Operation::DataReplacement`].
+    pub(crate) fn prepare_data_replacement(
+        &self,
+        parent: &ParentHeader<'_>,
+        prepared: PreparedIndices,
+        touched_parents: &HashMap<u64, &Fragment>,
+        config: &ManifestBuildConfig,
+    ) -> Result<PreparedFragmentChanges> {
+        let Operation::DataReplacement {
+            replacements,
+            data_change,
+        } = &self.operation
+        else {
+            return Err(Error::internal(format!(
+                "prepare_data_replacement called for non-DataReplacement operation {}",
+                self.operation.name()
+            )));
+        };
+        self.prepare_replaced_fragments(parent, prepared, config, |next_row_id| {
+            if let Some(rows) = &config.replacement_rows
+                && rows.len() != replacements.len()
+            {
+                return Err(Error::invalid_input("Missing replacement file row counts"));
+            }
+
+            // Several groups may name the same fragment (one new file each);
+            // they apply to it in order.
+            let mut new_files_by_fragment: BTreeMap<u64, Vec<DataFile>> = BTreeMap::new();
+            for DataReplacementGroup(fragment_id, new_file) in replacements {
+                new_files_by_fragment
+                    .entry(*fragment_id)
+                    .or_default()
+                    .push(new_file.clone());
+            }
+
+            if let Some(rows) = &config.replacement_rows {
+                for (DataReplacementGroup(id, file), actual) in replacements.iter().zip(rows.iter())
+                {
+                    let expected = touched_parents.get(id).and_then(|f| f.physical_rows);
+                    if *actual > u64::from(u32::MAX)
+                        || expected.map(|rows| rows as u64) != Some(*actual)
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "Replacement file {} has {actual} physical_rows, fragment {id} has {expected:?}",
+                            file.path
+                        )));
+                    }
+                }
+            }
+
+            let new_version = parent.version + 1;
+            let mut replaced = Vec::with_capacity(new_files_by_fragment.len());
+            for (frag_id, new_files) in &new_files_by_fragment {
+                let frag = touched_parents.get(frag_id).ok_or_else(|| {
+                    Error::invalid_input("Fragment being replaced not found in existing fragments")
+                })?;
+                let mut new_frag = frag.replace_files(parent.schema, new_files)?;
+
+                // New base values supersede any overlay still shadowing them, so
+                // tombstone the overlaid fields. An overlay committed after this
+                // transaction's snapshot is the newer value though -- the conflict
+                // resolver rebases these two precisely because the overlay wins --
+                // so it stays, and being newer it stays last, preserving the
+                // ordering. Values that only moved supersede nothing.
+                if *data_change {
+                    let replaced_fields: Vec<u32> = new_files
+                        .iter()
+                        .flat_map(|new_file| new_file.covered_field_ids(parent.schema))
+                        .filter(|&id| id >= 0)
+                        .map(|id| id as u32)
+                        .collect();
+                    let (mut superseded, newer): (Vec<_>, Vec<_>) = new_frag
+                        .overlays
+                        .drain(..)
+                        .partition(|overlay| overlay.committed_version <= self.read_version);
+                    crate::format::overlay::tombstone_overlay_fields(
+                        &mut superseded,
+                        &replaced_fields,
+                    );
+                    superseded.extend(newer);
+                    new_frag.overlays = superseded;
+
+                    // A replacement that changes data changes what its rows read
+                    // as, so stamp them updated. Without this, get_updated_rows
+                    // never reports them and an incremental consumer skips them
+                    // for good.
+                    if next_row_id.is_some() {
+                        refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
+                            &mut new_frag,
+                            new_version,
+                        )?;
+                    }
+                }
+
+                replaced.push(new_frag);
+            }
+
+            // When the data changed, the replaced fields' coverage of the
+            // modified fragments was withdrawn by `prepare_indices`.
+            Ok(replaced)
+        })
+    }
+
+    /// Pure logical preparation for [`Operation::DataOverlay`].
+    pub(crate) fn prepare_data_overlay(
+        &self,
+        parent: &ParentHeader<'_>,
+        prepared: PreparedIndices,
+        touched_parents: &HashMap<u64, &Fragment>,
+        config: &ManifestBuildConfig,
+    ) -> Result<PreparedFragmentChanges> {
+        let Operation::DataOverlay { groups } = &self.operation else {
+            return Err(Error::internal(format!(
+                "prepare_data_overlay called for non-DataOverlay operation {}",
+                self.operation.name()
+            )));
+        };
+        self.prepare_replaced_fragments(parent, prepared, config, |next_row_id| {
+            // Multiple groups may target the same fragment; merge them in order
+            // rather than letting a HashMap collapse drop all but the last group.
+            let mut overlays_by_fragment: BTreeMap<u64, Vec<&DataOverlayFile>> = BTreeMap::new();
+            for group in groups {
+                overlays_by_fragment
+                    .entry(group.fragment_id)
+                    .or_default()
+                    .extend(group.overlays.iter());
+            }
+
+            let new_version = parent.version + 1;
+            let mut replaced = Vec::with_capacity(overlays_by_fragment.len());
+            for (fragment_id, new_overlays) in overlays_by_fragment {
+                let mut fragment = (*touched_parents.get(&fragment_id).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "DataOverlay targets fragment {fragment_id}, which does not exist"
+                    ))
+                })?)
+                .clone();
+                if next_row_id.is_some() {
+                    let mut covered_offsets = RoaringBitmap::new();
+                    for overlay in &new_overlays {
+                        match &overlay.coverage {
+                            OverlayCoverage::Shared(bitmap) => covered_offsets |= bitmap.as_ref(),
+                            OverlayCoverage::PerField(bitmaps) => {
+                                for bitmap in bitmaps {
+                                    covered_offsets |= bitmap.as_ref();
+                                }
+                            }
+                        }
+                    }
+                    if !covered_offsets.is_empty() {
+                        let offsets: Vec<usize> =
+                            covered_offsets.iter().map(|o| o as usize).collect();
+                        refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
+                            &mut fragment,
+                            &offsets,
+                            new_version,
+                            DEFAULT_ROW_VERSION,
+                            config.spilled_row_lineage(),
+                        )?;
+                    }
+                }
+                // Appended (not replaced) so concurrently-written overlays survive;
+                // later entries are newer.
+                fragment.overlays.extend(new_overlays.into_iter().map(|o| {
+                    let mut overlay = o.clone();
+                    overlay.committed_version = new_version;
+                    overlay
+                }));
+                replaced.push(fragment);
+            }
+            Ok(replaced)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta};
+    use crate::rowids::{RowIdSequence, write_row_ids};
+    use crate::transaction::DataOverlayGroup;
+    use crate::transaction::test_support::{default_build_config, overlay_with_field};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_file::version::ConcreteFileVersion;
+    use std::num::NonZero;
 
     #[test]
-    fn parent_header_has_fragments_and_fragment_changes_ids() {
-        let arrow = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
-        let schema = Schema::try_from(&arrow).unwrap();
-        let storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_0);
-        let mut header = ParentHeader {
-            version: 1,
-            schema: &schema,
-            data_storage_format: &storage_format,
-            fragment_count: 0,
-            max_fragment_id: None,
-            next_row_id: 0,
-            field_high_water: 0,
-            uses_stable_row_ids: false,
-            clustering: &[],
-            max_clustering_id: 0,
-            range_segments_enabled: false,
-        };
-        assert!(!header.has_fragments());
-        header.fragment_count = 3;
-        assert!(header.has_fragments());
-
+    fn fragment_changes_changed_ids() {
         let empty = FragmentChanges::default();
         assert!(empty.changed_fragment_ids().is_empty());
 
         let append_only = FragmentChanges {
+            removed: Vec::new(),
+            deletion_updates: Vec::new(),
+            replaced: Vec::new(),
             added: vec![Fragment::new(4), Fragment::new(7)],
         };
         assert_eq!(append_only.changed_fragment_ids(), vec![4, 7]);
+
+        let rewrite = FragmentChanges {
+            removed: vec![1, 2],
+            deletion_updates: Vec::new(),
+            replaced: Vec::new(),
+            added: vec![Fragment::new(9)],
+        };
+        assert_eq!(rewrite.changed_fragment_ids(), vec![1, 2, 9]);
+
+        let delete = FragmentChanges {
+            removed: vec![3],
+            deletion_updates: vec![FragmentDeletionUpdate {
+                fragment_id: 5,
+                deletion_file: None,
+            }],
+            replaced: Vec::new(),
+            added: Vec::new(),
+        };
+        assert_eq!(delete.changed_fragment_ids(), vec![3, 5]);
+
+        let update = FragmentChanges {
+            removed: vec![1],
+            deletion_updates: Vec::new(),
+            replaced: vec![Fragment::new(2)],
+            added: vec![Fragment::new(8)],
+        };
+        assert_eq!(update.changed_fragment_ids(), vec![1, 2, 8]);
+    }
+
+    fn test_schema_and_format() -> (Schema, DataStorageFormat) {
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("val", DataType::Int32, true),
+        ]))
+        .unwrap();
+        (schema, DataStorageFormat::new(ConcreteFileVersion::V2_0))
+    }
+
+    fn make_header<'a>(
+        schema: &'a Schema,
+        fmt: &'a DataStorageFormat,
+        uses_stable_row_ids: bool,
+    ) -> ParentHeader<'a> {
+        ParentHeader {
+            version: 3,
+            schema,
+            data_storage_format: fmt,
+            fragment_count: 5,
+            max_fragment_id: Some(4),
+            next_row_id: 50,
+            field_high_water: 1,
+            uses_stable_row_ids,
+            uses_tagged_frag_reuse: false,
+            clustering: &[],
+            max_clustering_id: 0,
+            range_segments_enabled: false,
+        }
+    }
+
+    #[test]
+    fn prepare_data_replacement_pure_rules() {
+        let (schema, fmt) = test_schema_and_format();
+        let parent = make_header(&schema, &fmt, true);
+
+        let mut f2 = Fragment::new(2).with_physical_rows(3);
+        f2.add_file(
+            "old.lance",
+            vec![0, 1],
+            vec![0, 1],
+            ConcreteFileVersion::V2_0,
+            NonZero::new(256),
+        );
+        f2.overlays = vec![overlay_with_field(1, 2), overlay_with_field(1, 3)];
+        f2.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(10u64..13)).into(),
+        ));
+        let v1 = Some(
+            RowDatasetVersionMeta::from_sequence(
+                &RowDatasetVersionSequence::from_uniform_row_count(3, 1),
+            )
+            .unwrap(),
+        );
+        f2.created_at_version_meta = v1.clone();
+        f2.last_updated_at_version_meta = v1;
+
+        let new_file = DataFile::new(
+            "new_val.lance",
+            vec![1],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            NonZero::new(128),
+            None,
+        );
+        let touched = HashMap::from([(2u64, &f2)]);
+        let mut cfg = default_build_config();
+        cfg.replacement_rows = Some(vec![3].into());
+
+        // data_change = true: older overlay (<= read_version 2) tombstoned, newer kept, version bumped.
+        let out = Transaction::new(
+            2,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(2, new_file.clone())],
+                data_change: true,
+            },
+            None,
+        )
+        .prepare_data_replacement(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &touched,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!((out.version, out.changed_fragment_ids()), (4, vec![2]));
+        let r = &out.fragments.replaced[0];
+        assert_eq!((r.overlays.len(), r.overlays[0].committed_version), (1, 3));
+        assert_eq!(
+            r.last_updated_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect::<Vec<_>>(),
+            vec![4, 4, 4]
+        );
+
+        // data_change = false: overlays and version stamps preserved.
+        let out_move = Transaction::new(
+            2,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(2, new_file.clone())],
+                data_change: false,
+            },
+            None,
+        )
+        .prepare_data_replacement(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &touched,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(out_move.fragments.replaced[0].overlays.len(), 2);
+        assert_eq!(
+            out_move.fragments.replaced[0]
+                .last_updated_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect::<Vec<_>>(),
+            vec![1, 1, 1]
+        );
+
+        // Missing fragment & mismatched replacement_rows rejected.
+        let err = Transaction::new(
+            parent.version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(9, new_file.clone())],
+                data_change: true,
+            },
+            None,
+        )
+        .prepare_data_replacement(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &HashMap::new(),
+            &default_build_config(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not found in existing fragments"));
+
+        cfg.replacement_rows = Some(vec![99].into());
+        let err = Transaction::new(
+            parent.version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(2, new_file)],
+                data_change: true,
+            },
+            None,
+        )
+        .prepare_data_replacement(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &touched,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("has 99 physical_rows, fragment 2 has Some(3)")
+        );
+    }
+
+    #[test]
+    fn prepare_data_overlay_pure_rules() {
+        let (schema, fmt) = test_schema_and_format();
+        let parent = make_header(&schema, &fmt, true);
+
+        let mut f2 = Fragment::new(2).with_physical_rows(3);
+        f2.overlays = vec![overlay_with_field(0, 2)];
+        f2.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(10u64..13)).into(),
+        ));
+        let v1 = Some(
+            RowDatasetVersionMeta::from_sequence(
+                &RowDatasetVersionSequence::from_uniform_row_count(3, 1),
+            )
+            .unwrap(),
+        );
+        f2.created_at_version_meta = v1.clone();
+        f2.last_updated_at_version_meta = v1;
+
+        let mut ov_a = overlay_with_field(1, 0);
+        ov_a.coverage = OverlayCoverage::dense(RoaringBitmap::from_iter([0u32]));
+        let mut ov_b = overlay_with_field(1, 0);
+        ov_b.coverage = OverlayCoverage::dense(RoaringBitmap::from_iter([2u32]));
+
+        let out = Transaction::new(
+            parent.version,
+            Operation::DataOverlay {
+                groups: vec![
+                    DataOverlayGroup {
+                        fragment_id: 2,
+                        overlays: vec![ov_a.clone()],
+                    },
+                    DataOverlayGroup {
+                        fragment_id: 2,
+                        overlays: vec![ov_b],
+                    },
+                ],
+            },
+            None,
+        )
+        .prepare_data_overlay(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &HashMap::from([(2u64, &f2)]),
+            &default_build_config(),
+        )
+        .unwrap();
+        assert_eq!((out.version, out.changed_fragment_ids()), (4, vec![2]));
+        let r = &out.fragments.replaced[0];
+        assert_eq!(
+            r.overlays
+                .iter()
+                .map(|o| o.committed_version)
+                .collect::<Vec<_>>(),
+            vec![2, 4, 4]
+        );
+        assert_eq!(
+            r.last_updated_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect::<Vec<_>>(),
+            vec![4, 1, 4]
+        );
+
+        let err = Transaction::new(
+            parent.version,
+            Operation::DataOverlay {
+                groups: vec![DataOverlayGroup {
+                    fragment_id: 9,
+                    overlays: vec![ov_a],
+                }],
+            },
+            None,
+        )
+        .prepare_data_overlay(
+            &parent,
+            PreparedIndices::new(Some(parent.version), vec![], vec![], FragReuseUpdate::None),
+            &HashMap::new(),
+            &default_build_config(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("DataOverlay targets fragment 9, which does not exist")
+        );
     }
 }

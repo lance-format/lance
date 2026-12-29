@@ -168,6 +168,11 @@ impl MergeInsertBuilder {
         Ok(slf)
     }
 
+    pub fn use_index_join(mut slf: PyRefMut<'_, Self>, use_index_join: bool) -> PyRefMut<'_, Self> {
+        slf.builder.use_index_join(use_index_join);
+        slf
+    }
+
     pub fn write_mode<'a>(mut slf: PyRefMut<'a, Self>, mode: &str) -> PyResult<PyRefMut<'a, Self>> {
         let mode = match mode {
             "auto" => MergeInsertWriteMode::Auto,
@@ -653,6 +658,10 @@ impl MergeInsertBuilder {
                 lance::dataset::MergeInsertJoinStrategy::Hash(mode) => {
                     value.set_item("strategy", "hash")?;
                     value.set_item("partition_mode", format!("{mode:?}"))?;
+                }
+                lance::dataset::MergeInsertJoinStrategy::Index => {
+                    value.set_item("strategy", "index")?;
+                    value.set_item("partition_mode", py.None())?;
                 }
                 lance::dataset::MergeInsertJoinStrategy::SortMerge => {
                     value.set_item("strategy", "sort_merge")?;

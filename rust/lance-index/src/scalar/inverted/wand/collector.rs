@@ -58,7 +58,7 @@ fn apply_search_after_boost(raw_score: f32, boost: f32) -> f32 {
 /// WAND's inclusive threshold pruning never drops any candidate whose boosted
 /// score is `>= kth_boosted`.
 #[inline]
-fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
+pub(in crate::scalar::inverted) fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
     if !kth_boosted.is_finite() || kth_boosted <= 0.0 || kth_boosted.is_subnormal() {
         return 0.0;
     }
@@ -414,6 +414,25 @@ impl<'a> TopKCollector<'a> {
         } else {
             None
         }
+    }
+
+    /// When a bounded search-after collector has filled all `limit` slots at
+    /// the exact exclusive cursor score tier (`worst.score == cursor.score()`),
+    /// return the k-th (largest) accepted `_rowaddr` among those ties.
+    ///
+    /// Because `after.accepts` rejects every document with `score > cursor.score()`,
+    /// a full heap whose worst entry sits at `cursor.score()` proves every
+    /// entry in the heap sits at `cursor.score()` with `row_addr <= worst.tie_key`.
+    /// Under strictly increasing local `_rowaddr`, no later document in this
+    /// partition—and no other partition whose `min_row_addr > worst.tie_key` or
+    /// `max_row_addr <= cursor.row_addr`—can displace any entry.
+    pub(super) fn kth_cursor_tie_row_addr(&self) -> Option<u64> {
+        if self.heap.len() != self.limit {
+            return None;
+        }
+        let after = self.search_after?.after?;
+        let worst = self.heap.peek()?;
+        (worst.0.document.score.0.to_bits() == after.score_bits).then_some(worst.0.tie_key)
     }
 
     pub(super) fn into_candidates<C>(

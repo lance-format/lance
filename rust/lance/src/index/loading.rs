@@ -1246,8 +1246,7 @@ impl Dataset {
             // Only include indices with non-empty fragment bitmaps: a search needs a
             // segment that covers a fragment of the dataset.
             let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                !bitmap.is_empty()
-                    && !(bitmap & self.table_state.fragment_bitmap.as_ref()).is_empty()
+                !bitmap.is_empty() && !(bitmap & self.fragment_bitmap().as_ref()).is_empty()
             });
 
             // Dependencies and carried columns do not add query inputs.
@@ -1281,8 +1280,13 @@ impl Dataset {
                 .collect::<Fields>();
             let field_path = keys[0].name().clone();
 
-            let mut index_details =
-                IndexDetails(fetch_index_details(self, &field_path, index).await?);
+            let mut index_details = IndexDetails(match index.index_details.as_ref() {
+                Some(d) if scalar::inverted::has_blank_inverted_details(d) => d.clone(),
+                Some(_) => fetch_index_details(self, &field_path, index).await?,
+                None => {
+                    Box::pin(scalar::infer_scalar_index_details(self, &field_path, index)).await?
+                }
+            });
             if index_details.is_vector() {
                 continue;
             }

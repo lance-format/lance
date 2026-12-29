@@ -753,3 +753,428 @@ fn test_search_after_boosted_collector_peak_bounded_and_exact(#[case] boost: f32
     assert_eq!(collected, oracle);
     Ok(())
 }
+
+#[rstest]
+#[case::or_1term(Operator::Or, 1)]
+#[case::or_2term(Operator::Or, 2)]
+#[case::and_2term(Operator::And, 2)]
+fn test_with_search_after_monotonic_exclusive_prunes_early_while_inclusive_preserves_ties(
+    #[case] operator: Operator,
+    #[case] num_terms: usize,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NUM_DOCS: usize = 2_560;
+    const LIMIT: usize = 10;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let doc_lengths = vec![5u32; NUM_DOCS];
+    let posting = generate_impact_posting_list_with_freqs(doc_ids, freqs, doc_lengths);
+
+    let make_postings = || {
+        (0..num_terms)
+            .map(|t| {
+                PostingIterator::with_query_weight(
+                    format!("term_{t}"),
+                    t as u32,
+                    t as u32,
+                    1.0,
+                    posting.clone(),
+                    NUM_DOCS,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Monotonic partition: `monotonic_local_rank_key = true` enables
+    //    `CompetitiveFloorMode::Exclusive`, proving WAND actually prunes the
+    //    remaining blocks of identical-score ties instead of scoring all 2,560 docs.
+    let mut mono_docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        mono_docs.append(1000 + i as u64, 5);
+    }
+    let mono_calls = AtomicUsize::new(0);
+    let mono_resolver = |key: u64| {
+        mono_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let params = FtsSearchParams::new().with_limit(Some(LIMIT));
+    let mut wand = Wand::new(
+        operator,
+        make_postings().into_iter(),
+        &mono_docs,
+        UnitScorer,
+    )
+    .with_search_after_monotonic(
+        SearchAfterConfig {
+            after: None,
+            resolve_row_addr: &mono_resolver,
+            boost: 1.0,
+        },
+        true,
+    );
+    let hits = wand.search(&params, &NoOpMetricsCollector)?;
+    let mut got: Vec<u64> = hits.iter().map(|h| h.document).collect();
+    got.sort_unstable();
+    assert_eq!(got, (1000u64..1000 + LIMIT as u64).collect::<Vec<_>>());
+    let scored_monotonic = mono_calls.load(Ordering::Relaxed);
+    assert!(
+        scored_monotonic < NUM_DOCS / 4,
+        "expected Exclusive monotonic WAND to prune tied blocks early (scored {scored_monotonic} of {NUM_DOCS})"
+    );
+
+    // 2. Non-monotonic (reversed) partition: `monotonic_local_rank_key = false`
+    //    keeps `CompetitiveFloorMode::Inclusive` so late-arriving lower addresses
+    //    are never pruned prematurely.
+    let mut rev_docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        rev_docs.append((NUM_DOCS - i) as u64, 5);
+    }
+    let rev_calls = AtomicUsize::new(0);
+    let rev_resolver = |key: u64| {
+        rev_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let mut wand_rev = Wand::new(operator, make_postings().into_iter(), &rev_docs, UnitScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: None,
+                resolve_row_addr: &rev_resolver,
+                boost: 1.0,
+            },
+            false,
+        );
+    let rev_hits = wand_rev.search(&params, &NoOpMetricsCollector)?;
+    let mut got_rev: Vec<u64> = rev_hits.iter().map(|h| h.document).collect();
+    got_rev.sort_unstable();
+    assert_eq!(got_rev, (1u64..=LIMIT as u64).collect::<Vec<_>>());
+    assert_eq!(rev_calls.load(Ordering::Relaxed), NUM_DOCS);
+
+    Ok(())
+}
+
+#[rstest]
+#[case::or_maxscore(Operator::Or, 2, Some(true), None, None)]
+#[case::or_classic(Operator::Or, 2, Some(false), None, None)]
+#[case::and_bulk(Operator::And, 2, None, Some(BulkAndMode::On), None)]
+#[case::and_classic(Operator::And, 2, None, Some(BulkAndMode::Off), None)]
+#[case::phrase_bulk(Operator::And, 2, None, Some(BulkAndMode::On), Some(0))]
+#[case::phrase_classic(Operator::And, 2, None, Some(BulkAndMode::Off), Some(0))]
+fn test_search_after_cursor_tie_saturation_and_range_pruning(
+    #[case] operator: Operator,
+    #[case] num_terms: usize,
+    #[case] use_maxscore: Option<bool>,
+    #[case] bulk_and: Option<BulkAndMode>,
+    #[case] phrase_slop: Option<u32>,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const NUM_DOCS: usize = 2_048;
+    const LIMIT: usize = 8;
+    const SPLIT_DOC: u64 = 1_200;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let lists: Vec<PostingList> = if phrase_slop.is_some() {
+        (0..num_terms)
+            .map(|t| {
+                let positions: Vec<Vec<u32>> = (0..NUM_DOCS).map(|_| vec![t as u32]).collect();
+                generate_posting_list_with_positions(doc_ids.clone(), positions, 1.0, true)
+            })
+            .collect()
+    } else {
+        let freqs = vec![1u32; NUM_DOCS];
+        let lens = vec![5u32; NUM_DOCS];
+        let list = generate_impact_posting_list_with_freqs(doc_ids, freqs, lens);
+        vec![list; num_terms]
+    };
+
+    let mut docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        docs.append(10_000 + i as u64, 5);
+    }
+
+    let cursor_addr = 10_000 + SPLIT_DOC - 1;
+    let cursor = FtsSearchAfter::new(num_terms as f32, cursor_addr);
+    let params = FtsSearchParams::new()
+        .with_limit(Some(LIMIT))
+        .with_phrase_slop(phrase_slop);
+
+    // 1. Phase A suffix seek: starts at SPLIT_DOC, fills LIMIT ties at cursor.score(),
+    //    sets local_cursor_tier_saturated + shared atomic, and breaks in O(LIMIT).
+    let shared_kth = Arc::new(AtomicU64::new(u64::MAX));
+    let calls = AtomicUsize::new(0);
+    let resolver = |key: u64| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let mut postings: Vec<PostingIterator> = lists
+        .iter()
+        .enumerate()
+        .map(|(t, list)| {
+            let mut p = PostingIterator::with_query_weight(
+                format!("term_{t}"),
+                t as u32,
+                t as u32,
+                1.0,
+                list.clone(),
+                NUM_DOCS,
+            );
+            p.seek_lower_bound(SPLIT_DOC);
+            p
+        })
+        .collect();
+    // Verify PostingSeed round-trip preserves upper-bound metadata without allocating decode state.
+    let seeds: Vec<PostingSeed> = postings
+        .iter()
+        .map(|p| p.to_seed().expect("ungrouped posting produces seed"))
+        .collect();
+    assert_eq!(seeds.len(), num_terms);
+    for p in &mut postings {
+        assert_eq!(p.current_doc_id(), Some(SPLIT_DOC));
+    }
+
+    let mut wand = Wand::new(operator, postings.into_iter(), &docs, UnitScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(cursor),
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            },
+            true,
+        )
+        .with_doc_id_range(SPLIT_DOC, None)
+        .with_cursor_tie_pruning(shared_kth.clone(), false, Some(10_000 + SPLIT_DOC));
+    if let Some(ms) = use_maxscore {
+        wand = wand.with_use_maxscore(ms);
+    }
+    if let Some(mode) = bulk_and {
+        wand = wand.with_bulk_and_mode(mode);
+    }
+    let hits = wand.search(&params, &NoOpMetricsCollector)?;
+    let mut got: Vec<u64> = hits.iter().map(|h| h.document).collect();
+    got.sort_unstable();
+    let expected: Vec<u64> = (cursor_addr + 1..=cursor_addr + LIMIT as u64).collect();
+    assert_eq!(got, expected);
+    assert!(
+        wand.local_cursor_tier_saturated(),
+        "Phase A must report local_cursor_tier_saturated once LIMIT cursor ties fill the heap"
+    );
+    assert_eq!(
+        shared_kth.load(Ordering::Acquire),
+        cursor_addr + LIMIT as u64
+    );
+    assert!(
+        calls.load(Ordering::Relaxed) <= LIMIT * 2,
+        "expected O(LIMIT) evaluations after cursor-tie saturation, got {}",
+        calls.load(Ordering::Relaxed)
+    );
+
+    // 2. Empty range `[0, 0)` must immediately return empty without panicking.
+    let empty_postings = seeds
+        .iter()
+        .cloned()
+        .map(|seed| seed.into_iterator(None))
+        .collect::<Result<Vec<_>>>()?;
+    let mut empty_wand = Wand::new(operator, empty_postings.into_iter(), &docs, UnitScorer)
+        .with_doc_id_range(0, Some(0));
+    if let Some(ms) = use_maxscore {
+        empty_wand = empty_wand.with_use_maxscore(ms);
+    }
+    if let Some(mode) = bulk_and {
+        empty_wand = empty_wand.with_bulk_and_mode(mode);
+    }
+    assert!(
+        empty_wand
+            .search(&params, &NoOpMetricsCollector)?
+            .is_empty(),
+        "max_doc_id_exclusive=Some(0) must return empty"
+    );
+
+    // 3. Strict-prefix search sees the already-saturated `shared_kth` and exits
+    //    immediately with zero resolver calls.
+    let prefix_calls = AtomicUsize::new(0);
+    let prefix_resolver = |key: u64| {
+        prefix_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let prefix_postings = seeds
+        .iter()
+        .cloned()
+        .map(|seed| seed.into_iterator(None))
+        .collect::<Result<Vec<_>>>()?;
+    let mut prefix_wand = Wand::new(operator, prefix_postings.into_iter(), &docs, UnitScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(cursor),
+                resolve_row_addr: &prefix_resolver,
+                boost: 1.0,
+            },
+            true,
+        )
+        .with_doc_id_range(0, Some(SPLIT_DOC))
+        .with_cursor_tie_pruning(shared_kth, true, Some(10_000));
+    if let Some(ms) = use_maxscore {
+        prefix_wand = prefix_wand.with_use_maxscore(ms);
+    }
+    if let Some(mode) = bulk_and {
+        prefix_wand = prefix_wand.with_bulk_and_mode(mode);
+    }
+    assert!(
+        prefix_wand
+            .search(&params, &NoOpMetricsCollector)?
+            .is_empty(),
+        "strict-prefix search must exit immediately when shared_kth is saturated"
+    );
+    assert_eq!(prefix_calls.load(Ordering::Relaxed), 0);
+
+    // 4. Phase B `[0, SPLIT_DOC)` without saturation must strictly exclude docs >= SPLIT_DOC.
+    let range_calls = AtomicUsize::new(0);
+    let range_resolver = |key: u64| {
+        range_calls.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            key < 10_000 + SPLIT_DOC,
+            "doc with addr {key} leaked past max_doc_id_exclusive"
+        );
+        Ok(Some(key))
+    };
+    let range_postings = seeds
+        .into_iter()
+        .map(|seed| seed.into_iterator(None))
+        .collect::<Result<Vec<_>>>()?;
+    let mut range_wand = Wand::new(operator, range_postings.into_iter(), &docs, UnitScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(FtsSearchAfter::new(num_terms as f32 + 1.0, 0)),
+                resolve_row_addr: &range_resolver,
+                boost: 1.0,
+            },
+            true,
+        )
+        .with_doc_id_range(0, Some(SPLIT_DOC));
+    if let Some(ms) = use_maxscore {
+        range_wand = range_wand.with_use_maxscore(ms);
+    }
+    if let Some(mode) = bulk_and {
+        range_wand = range_wand.with_bulk_and_mode(mode);
+    }
+    let range_hits = range_wand.search(&params, &NoOpMetricsCollector)?;
+    let mut range_addrs: Vec<u64> = range_hits.iter().map(|h| h.document).collect();
+    range_addrs.sort_unstable();
+    assert_eq!(
+        range_addrs,
+        (10_000u64..10_000 + LIMIT as u64).collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_search_after_zero_score_and_boost_saturation_break() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const NUM_DOCS: usize = 1_024;
+    const LIMIT: usize = 6;
+    const SPLIT_DOC: u64 = 500;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs = vec![1u32; NUM_DOCS];
+    let lens = vec![4u32; NUM_DOCS];
+    let list = generate_impact_posting_list_with_freqs(doc_ids, freqs, lens);
+    let mut docs = DocSet::default();
+    for i in 0..NUM_DOCS {
+        docs.append(100 + i as u64, 4);
+    }
+
+    struct ZeroIdfScorer;
+    impl Scorer for ZeroIdfScorer {
+        fn query_weight(&self, _token: &str) -> f32 {
+            0.0
+        }
+        fn doc_weight(&self, _freq: u32, _doc_tokens: u32) -> f32 {
+            1.0
+        }
+        fn doc_weight_upper_bound(&self) -> Option<f32> {
+            Some(1.0)
+        }
+    }
+
+    // Zero-score cursor (`threshold == 0.0`): `on_candidate_inserted` must still
+    // saturate and break immediately after LIMIT docs instead of scanning to EOF.
+    let shared_kth = Arc::new(AtomicU64::new(u64::MAX));
+    let calls = AtomicUsize::new(0);
+    let resolver = |key: u64| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let mut posting =
+        PostingIterator::with_query_weight("common".to_owned(), 0, 0, 0.0, list.clone(), NUM_DOCS);
+    posting.seek_lower_bound(SPLIT_DOC);
+    let cursor = FtsSearchAfter::new(0.0, 100 + SPLIT_DOC - 1);
+    let mut wand = Wand::new(Operator::Or, std::iter::once(posting), &docs, ZeroIdfScorer)
+        .with_search_after_monotonic(
+            SearchAfterConfig {
+                after: Some(cursor),
+                resolve_row_addr: &resolver,
+                boost: 1.0,
+            },
+            true,
+        )
+        .with_doc_id_range(SPLIT_DOC, None)
+        .with_cursor_tie_pruning(shared_kth.clone(), false, Some(100 + SPLIT_DOC));
+    let hits = wand.search(
+        &FtsSearchParams::new().with_limit(Some(LIMIT)),
+        &NoOpMetricsCollector,
+    )?;
+    let mut got: Vec<u64> = hits.iter().map(|h| h.document).collect();
+    got.sort_unstable();
+    assert_eq!(
+        got,
+        (100 + SPLIT_DOC..100 + SPLIT_DOC + LIMIT as u64).collect::<Vec<_>>()
+    );
+    assert!(wand.local_cursor_tier_saturated());
+    assert_eq!(
+        shared_kth.load(Ordering::Acquire),
+        100 + SPLIT_DOC + LIMIT as u64 - 1
+    );
+    assert!(calls.load(Ordering::Relaxed) <= LIMIT * 2);
+
+    // Boosted (`boost = 2.5`) monotonic saturation break.
+    let boost = 2.5_f32;
+    let boosted_score = normalize_fts_score(1.0 * boost);
+    let boost_calls = AtomicUsize::new(0);
+    let boost_resolver = |key: u64| {
+        boost_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(key))
+    };
+    let mut boost_posting =
+        PostingIterator::with_query_weight("common".to_owned(), 0, 0, 1.0, list, NUM_DOCS);
+    boost_posting.seek_lower_bound(SPLIT_DOC);
+    let mut boost_wand = Wand::new(
+        Operator::Or,
+        std::iter::once(boost_posting),
+        &docs,
+        UnitScorer,
+    )
+    .with_search_after_monotonic(
+        SearchAfterConfig {
+            after: Some(FtsSearchAfter::new(boosted_score, 100 + SPLIT_DOC - 1)),
+            resolve_row_addr: &boost_resolver,
+            boost,
+        },
+        true,
+    )
+    .with_doc_id_range(SPLIT_DOC, None);
+    let boost_hits = boost_wand.search(
+        &FtsSearchParams::new().with_limit(Some(LIMIT)),
+        &NoOpMetricsCollector,
+    )?;
+    let mut boost_got: Vec<u64> = boost_hits.iter().map(|h| h.document).collect();
+    boost_got.sort_unstable();
+    assert_eq!(
+        boost_got,
+        (100 + SPLIT_DOC..100 + SPLIT_DOC + LIMIT as u64).collect::<Vec<_>>()
+    );
+    assert!(boost_wand.local_cursor_tier_saturated());
+    assert!(boost_calls.load(Ordering::Relaxed) <= LIMIT * 2);
+    Ok(())
+}

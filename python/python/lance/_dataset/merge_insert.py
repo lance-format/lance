@@ -7,37 +7,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, TypedDict
 
-import pyarrow as pa
-
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
-from .scanner import _check_non_negative
+from .scanner import _check_non_negative, _contains_blob_field
 
 if TYPE_CHECKING:
     from datetime import timedelta
 
+    import pyarrow as pa
+
     from .. import mem_wal
     from ..types import ReaderLike
     from .transaction import Transaction
-
-
-def _type_contains_blob_v2(data_type: pa.DataType) -> bool:
-    if isinstance(data_type, pa.ExtensionType):
-        return data_type.extension_name == "lance.blob.v2"
-    if pa.types.is_struct(data_type):
-        return any(
-            _type_contains_blob_v2(data_type.field(index).type)
-            for index in range(data_type.num_fields)
-        )
-    if (
-        pa.types.is_list(data_type)
-        or pa.types.is_large_list(data_type)
-        or pa.types.is_fixed_size_list(data_type)
-    ):
-        return _type_contains_blob_v2(data_type.value_type)
-    if pa.types.is_map(data_type):
-        return _type_contains_blob_v2(data_type.item_type)
-    return False
 
 
 def _is_native_dataset_source(
@@ -53,7 +34,8 @@ def _is_native_dataset_source(
         schema is None
         and type(data_obj) is LanceDataset
         and not data_obj._default_scan_options
-        and not any(_type_contains_blob_v2(field.type) for field in data_obj._ds.schema)
+        # The native handle would read where each blob is stored, not its value.
+        and not any(_contains_blob_field(field) for field in data_obj._ds.schema)
     )
 
 
@@ -80,7 +62,7 @@ class MergeInsertJoin(TypedDict):
 
     path: List[int]
     subplan_id: int
-    strategy: Literal["hash", "sort_merge"]
+    strategy: Literal["hash", "sort_merge", "index"]
     partition_mode: Optional[str]
     join_type: str
 
@@ -392,6 +374,14 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         """
         return super(MergeInsertBuilder, self).use_index(use_index)
 
+    def use_index_join(self, use_index_join: bool) -> "MergeInsertBuilder":
+        """Allow eligible merges to use the streaming index join (default True).
+
+        Use ``.use_index_join(False)`` to keep the legacy scalar index probe.
+        Setting ``.use_index(False)`` disables both index paths.
+        """
+        return super(MergeInsertBuilder, self).use_index_join(use_index_join)
+
     def write_mode(
         self, mode: Literal["auto", "rewrite_rows", "rewrite_columns"]
     ) -> "MergeInsertBuilder":
@@ -681,7 +671,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         that ran, so an insert-only merge is ``rewrite_rows`` even when the
         source omits a column.
 
-        ``elapsed_ns`` measures execution, excluding cleanup. The scalar-index
+        ``elapsed_ns`` measures execution, excluding cleanup. The legacy scalar-index
         route includes interleaved planning and replay staging. Join and inclusive
         merge-write times overlap. ``subplans`` identifies separately executed
         probes, joins and fragment sorts. Spill traffic is split into operator,
@@ -690,9 +680,14 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         remain zero. Pool peaks measure DataFusion reservations, not process RSS;
         operator peaks must not be summed into a query peak.
 
-        Current scalar-index joins are supported when every join column is indexed
-        and unmatched target rows are kept. Existing text-analysis eligibility is
-        unchanged. Failed snapshots may precede background I/O reclamation;
+        For the streaming join, inspect the IndexJoinExec entry in ``operators``.
+        ``indexed_rows`` counts live covered rows when metadata permits.
+        ``matched_rows`` counts all matching pairs, including ``index_matches``
+        from the index. When a map is built, ``uncovered_rows``,
+        ``uncovered_map_bytes`` and ``uncovered_map_build_time`` report its rows,
+        reserved bytes and build time in nanoseconds.
+
+        Failed snapshots may precede background I/O reclamation and
         cancelling the analysis can interrupt temporary-file cleanup.
 
         Examples

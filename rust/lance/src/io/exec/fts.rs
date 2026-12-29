@@ -2341,8 +2341,7 @@ mod tests {
         );
         assert!(
             addresses.iter().all(|&address| dataset
-                .table_state
-                .fragment_bitmap
+                .fragment_bitmap()
                 .contains(RowAddress::from(address).fragment_id())),
             "FTS must not return retired row addresses"
         );

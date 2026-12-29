@@ -111,15 +111,17 @@ import java.util.stream.Collectors;
  *
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
- * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
- * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. Fragment
- * writes also accept these values when the target schema is supplied through {@link
- * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts the same
- * values when the new column types are declared through {@link #addColumns(ArrowArrayStream,
- * Schema, Optional)}. So do {@link ShardWriter#put(ArrowReader, long)} and data overlays ({@link
- * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}). A value
- * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
- * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
+ * and scale. Appending to an existing dataset, merge insert, fragment column updates, {@link
+ * ShardWriter#put(ArrowReader, long)}, and data overlays ({@link
+ * org.lance.fragment.OverlayWriter#writeBatch(org.apache.arrow.vector.VectorSchemaRoot)}) accept
+ * Decimal128 values for Decimal32 and Decimal64 values of the same scale, at the top level or
+ * inside structs, lists, large lists, fixed-size lists and maps. Struct children are matched by
+ * name. Fragment writes also accept these values when the target schema is supplied through {@link
+ * WriteFragmentBuilder#schema(LanceSchema)}. Adding columns from an Arrow stream accepts Decimal128
+ * values for new top-level Decimal32 and Decimal64 columns declared through {@link
+ * #addColumns(ArrowArrayStream, Schema, Optional)}. A value outside the target precision throws
+ * {@link IllegalArgumentException}. Input data that declares a Decimal32 or Decimal64 field throws
+ * {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
@@ -546,9 +548,11 @@ public class Dataset implements Closeable {
       effectiveSession = options.getSession().get();
     }
     Dataset dataset;
+    boolean usedProvidedSession;
     // Pin the session so a concurrent close() cannot free the handle during the native call.
     try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
-      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      usedProvidedSession = pinnedSession != null;
+      long sessionHandle = usedProvidedSession ? pinnedSession.getNativeHandle() : 0;
       dataset =
           openNative(
               path,
@@ -571,7 +575,7 @@ public class Dataset implements Closeable {
     } else {
       dataset.allocator = allocator;
     }
-    if (effectiveSession != null) {
+    if (usedProvidedSession) {
       dataset.session = effectiveSession;
     } else {
       dataset.initializeSession();
@@ -1137,13 +1141,18 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(outputSchema, "outputSchema cannot be null");
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, outputSchema, null, arrowSchema);
-        nativeAddColumnsByBatchUdf(
-            new BatchUdfBridge(udf, allocator),
-            arrowSchema.memoryAddress(),
-            readColumns,
-            batchSize);
+      try (ArrowSchema arrowSchema = Utils.toFfi(outputSchema, allocator)) {
+        try {
+          nativeAddColumnsByBatchUdf(
+              new BatchUdfBridge(udf, allocator),
+              arrowSchema.memoryAddress(),
+              readColumns,
+              batchSize);
+        } finally {
+          if (arrowSchema.snapshot().release != 0) {
+            arrowSchema.release();
+          }
+        }
       }
     }
   }
@@ -1230,7 +1239,13 @@ public class Dataset implements Closeable {
         }
       }
       try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
-        nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
+        try {
+          nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
+        } finally {
+          if (castSchema.snapshot().release != 0) {
+            castSchema.release();
+          }
+        }
       }
     }
   }
@@ -1283,8 +1298,7 @@ public class Dataset implements Closeable {
    * @return an ArrowReader
    */
   public ArrowReader take(List<Long> indices, List<String> columns) throws IOException {
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeTake(indices, columns);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -1310,10 +1324,9 @@ public class Dataset implements Closeable {
    * @throws IOException if a row ID does not exist or an I/O error occurs
    */
   public ArrowReader takeRows(List<Long> rowIds, List<String> columns) throws IOException {
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
     Preconditions.checkArgument(
         rowIds != null && !rowIds.isEmpty(), "rowIds cannot be null or empty");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeTakeRows(rowIds, columns);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -1534,8 +1547,7 @@ public class Dataset implements Closeable {
     Preconditions.checkArgument(n > 0, "n must be greater than 0");
     Preconditions.checkNotNull(columns, "columns cannot be null");
     Preconditions.checkArgument(!columns.isEmpty(), "columns cannot be empty");
-    Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
       byte[] arrowData = nativeSample(n, columns, fragmentIds);
       ByteArrayInputStream byteArrayInputStream = new ByteArrayInputStream(arrowData);
       ReadableByteChannel readChannel = Channels.newChannel(byteArrayInputStream);
@@ -2310,8 +2322,8 @@ public class Dataset implements Closeable {
    * Returns the session associated with this dataset.
    *
    * <p>The session holds runtime state for the dataset, including index and metadata caches. If a
-   * session was provided when opening the dataset, that session is returned. Otherwise, a new
-   * session was created automatically.
+   * session was open when the dataset was opened with it, that session is returned. Otherwise, a
+   * new session was created automatically.
    *
    * <p>The returned session can be used to open other datasets to share caches.
    *
@@ -3401,9 +3413,20 @@ public class Dataset implements Closeable {
     }
   }
 
+  /**
+   * Returns the fragment with the given ID.
+   *
+   * @param fragmentId the ID of the fragment
+   * @return the fragment
+   * @throws NullPointerException if this version of the dataset has no such fragment
+   * @throws IllegalArgumentException if the dataset is closed
+   */
   public Fragment getFragment(int fragmentId) {
-    FragmentMetadata metadata = getFragmentNative(fragmentId);
-    return new Fragment(this, metadata);
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      FragmentMetadata metadata = getFragmentNative(fragmentId);
+      Preconditions.checkNotNull(metadata, "Fragment %s does not exist", fragmentId);
+      return new Fragment(this, metadata);
+    }
   }
 
   private native FragmentMetadata getFragmentNative(int fragmentId);
@@ -3692,6 +3715,26 @@ public class Dataset implements Closeable {
     }
 
     /**
+     * Delete only the generation returned by {@link #list()}, rechecking tags and descendants.
+     * Commits and metadata changes preserve the generation. Coordinate writers separately. Inspect
+     * the current state before retrying if cleanup fails after ref removal.
+     *
+     * <pre>{@code
+     * dataset.branches().deleteIfMatches(inspectedBranch);
+     * }</pre>
+     *
+     * @throws UnsupportedOperationException if the target has only a synthetic legacy identifier
+     * @throws RuntimeException if the branch is missing, replaced or blocked
+     */
+    public void deleteIfMatches(Branch expected) {
+      Preconditions.checkNotNull(expected, "expected cannot be null");
+      try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+        Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+        nativeDeleteBranchIfMatches(expected.getName(), expected.getBranchIdentifier());
+      }
+    }
+
+    /**
      * List all branches in this dataset.
      *
      * @return a list of Branch objects
@@ -3775,6 +3818,7 @@ public class Dataset implements Closeable {
    */
   public MergeInsertResult mergeInsert(MergeInsertParams mergeInsert, ArrowArrayStream source) {
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
       MergeInsertResult result = nativeMergeInsert(mergeInsert, source.memoryAddress());
 
       result.dataset().initializeDerivedAllocator(this);
@@ -3834,7 +3878,7 @@ public class Dataset implements Closeable {
    */
   public MergeInsertAnalysis analyzeMergeInsert(
       MergeInsertParams mergeInsert, ArrowArrayStream source) {
-    try (LockManager.ReadLock ignored = lockManager.acquireReadLock()) {
+    try (LockManager.ReadLock ignored = acquireReadLock()) {
       return nativeAnalyzeMergeInsert(mergeInsert, source.memoryAddress());
     }
   }
@@ -3951,6 +3995,9 @@ public class Dataset implements Closeable {
       String branch, Ref ref, Optional<Map<String, String>> storageOptions);
 
   private native void nativeDeleteBranch(String branch);
+
+  private native void nativeDeleteBranchIfMatches(
+      String branch, List<Branch.BranchVersionMapping> branchIdentifier);
 
   private native List<Branch> nativeListBranches();
 

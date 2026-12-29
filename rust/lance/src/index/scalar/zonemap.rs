@@ -40,7 +40,9 @@ use crate::index::scalar::{
 };
 use crate::{
     Dataset, Error, Result,
-    dataset::index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
+    dataset::index::{
+        IndexReadSchedulers, LanceIndexStoreExt, dataset_format_version, open_index_store,
+    },
 };
 
 /// Recheck only the live fragments whose older staged metadata cannot prove
@@ -108,10 +110,11 @@ pub(in crate::index) async fn verify_staged_coverage(
             },
         )
         .await?;
-        let expected = Arc::new(LanceIndexStore::new(
+        let expected = Arc::new(LanceIndexStore::with_format_version(
             Arc::new(Storage::memory()),
             Path::from("zonemap"),
             Arc::new(LanceCache::no_cache()),
+            dataset_format_version(dataset),
         ));
         let created = build_zonemap_segment(
             ZoneMapSegmentBase::New(
@@ -797,4 +800,114 @@ pub async fn stored_null_bitmap_policy_with_schedulers(
     let store = open_index_store(dataset, index, Some(shared)).await?;
     let (_, store_null_bitmap) = ZoneMapIndex::load_merge_parameters(&store).await?;
     Ok(store_null_bitmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_staged_coverage;
+    use crate::{Dataset, dataset::WriteParams, index::DatasetIndexExt};
+    use arrow::buffer::NullBuffer;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int32Type, UInt32Type};
+    use arrow_array::{
+        ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, UInt64Array,
+        new_null_array,
+    };
+    use arrow_schema::{DataType, Field};
+    use lance_file::version::LanceFileVersion;
+    use lance_index::IndexType;
+    use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use rstest::rstest;
+    use std::sync::Arc;
+
+    #[rstest]
+    #[case::vector(Field::new(
+        "vector",
+        DataType::new_fixed_size_list(DataType::Float32, 2, true),
+        true
+    ))]
+    #[case::map(Field::new_map(
+        "tags",
+        "entries",
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Int32, true),
+        false,
+        true,
+    ))]
+    #[tokio::test]
+    async fn test_zonemap_on_struct_with_nested_child(
+        #[case] child: Field,
+        #[values(false, true)] store_null_bitmap: bool,
+    ) {
+        let values = new_null_array(child.data_type(), 4);
+        let payload = StructArray::new(
+            vec![child].into(),
+            vec![values],
+            Some(NullBuffer::from(vec![false, true, true, true])),
+        );
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![0, 1, 2, 3]));
+        let batch =
+            RecordBatch::try_from_iter([("id", ids), ("payload", Arc::new(payload))]).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(
+            &serde_json::json!({"rows_per_zone": 2, "store_null_bitmap": store_null_bitmap}),
+        );
+        let segment = dataset
+            .create_index(&["payload"], IndexType::ZoneMap, None, &params, false)
+            .await
+            .unwrap();
+        let zones = dataset
+            .statistics()
+            .zone_statistics(&segment.name)
+            .await
+            .unwrap();
+        assert_eq!(
+            zones["null_count"].as_primitive::<UInt32Type>().values(),
+            &[1, 0]
+        );
+        for bound in ["min", "max"] {
+            assert_eq!(zones[bound].data_type(), batch["payload"].data_type());
+            assert_eq!(zones[bound].null_count(), 2);
+        }
+        let null_rows = dataset
+            .statistics()
+            .zone_null_rows(&segment.name)
+            .await
+            .unwrap();
+        assert_eq!(
+            null_rows,
+            store_null_bitmap.then(|| UInt64Array::from(vec![0]))
+        );
+        for (filter, expected) in [
+            ("payload IS NULL", vec![0]),
+            ("payload IS NOT NULL", vec![1, 2, 3]),
+        ] {
+            let mut scan = dataset.scan();
+            scan.project(&["id"]).unwrap().filter(filter).unwrap();
+            if store_null_bitmap || filter == "payload IS NULL" {
+                let plan = scan.explain_plan(false).await.unwrap();
+                assert!(
+                    plan.contains("ScalarIndexQuery") && plan.contains("ZoneMap"),
+                    "{filter}: {plan}"
+                );
+            }
+            let result = scan.try_into_batch().await.unwrap();
+            assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &expected);
+        }
+        let fragments = dataset.fragment_bitmap();
+        let verified = verify_staged_coverage(&dataset, &segment, fragments)
+            .await
+            .unwrap();
+        assert_eq!(&verified, fragments.as_ref());
+    }
 }

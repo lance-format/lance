@@ -23,9 +23,11 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_derive::async_trait;
 use lance_index::pb::JsonIndexDetails;
-use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
+use lance_index::scalar::bloomfilter::{BLOOMFILTER_FILENAME, read_bloomfilter_zone_fragments};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::zoned::read_zone_file_fragments;
+use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
 use lance_index::{
     FtsPrewarmResult, IndexCriteria, IndexDescription, IndexParams, IndexType, PrewarmOptions,
     frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME},
@@ -48,7 +50,10 @@ use uuid::Uuid;
 use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::transaction::{Operation, ReadVersionState, Transaction, TransactionBuilder};
 use crate::dataset::write::{CommitBuilder, CommitDecision, PreparedCommit};
-use crate::index::api::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
+use crate::index::api::{
+    DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    MergeIndexSegmentsOptions,
+};
 use crate::index::append;
 use crate::index::create::{CreateIndexBuilder, IndexSegmentBuilder};
 use crate::index::frag_reuse;
@@ -57,15 +62,18 @@ use crate::index::frag_reuse_reader;
 use crate::index::frag_reuse_with_stable_row_ids::{
     has_frag_reuse_with_stable_row_ids, is_hidden_by_frag_reuse,
 };
-use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name};
+use crate::index::loading::{
+    DatasetIndexInternalExt, load_all_indices, load_all_indices_by_name, open_v0_fri,
+};
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    StagedCoverageMode, in_local_optimize_scope, normalize_staged_coverage_with_built,
-    normalize_staged_publication, plain_fts_coverage_requires_verification,
-    prune_stale_segment_coverage, record_built_coverage, record_written_coverage,
-    remap_merged_segment_coverage, replay_staged_segments, restore_staged_v0_sources,
-    sources_have_build_proof, validate_srid_merge_sources, with_local_optimize_coverage,
+    CoverageWalks, StagedCoverageMode, in_local_optimize_scope,
+    normalize_staged_coverage_with_built, normalize_staged_publication,
+    plain_fts_coverage_requires_verification, prune_stale_segment_coverage, record_built_coverage,
+    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    restore_staged_v0_sources, sources_have_build_proof, validate_srid_merge_sources,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::merge::ScalarMergePlan;
 use crate::index::scalar::segment_merge::{MergeSources, RowMergeKind};
@@ -87,7 +95,8 @@ use crate::index::vector;
 use crate::index::vector::details::needs_vector_details_inference;
 use crate::io::commit::{ConcurrentVersion, commit_attempt_budget};
 use crate::session::index_caches::{
-    DerivedIndexListingKey, QueryIndexListing, QueryIndexListingKey,
+    CachedZoneStoredFragments, DerivedIndexListingKey, QueryIndexListing, QueryIndexListingKey,
+    ZoneStoredFragmentsKey,
 };
 use crate::{Dataset, Error, Result};
 
@@ -312,7 +321,7 @@ impl Dataset {
         ))
     }
 
-    pub(super) async fn merge_existing_index_segments_with_fts_progress(
+    async fn merge_existing_index_segments_with_progress(
         &self,
         source_segments: Vec<IndexMetadata>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -524,7 +533,7 @@ impl Dataset {
                         coverage |= bitmap;
                     }
                 }
-                coverage &= self.table_state.fragment_bitmap.as_ref();
+                coverage &= self.fragment_bitmap().as_ref();
                 if let Some(merged) = vector::merge::refresh_merge(
                     self,
                     &source_segments,
@@ -690,7 +699,7 @@ impl Dataset {
             && staged_coverage
                 .iter()
                 .flatten()
-                .any(|coverage| !coverage.is_subset(&self.table_state.fragment_bitmap))
+                .any(|coverage| !coverage.is_subset(self.fragment_bitmap()))
         {
             return Err(Error::invalid_input(
                 "NGram merge_segments: source segments cover retired fragments but no applicable \
@@ -843,6 +852,24 @@ impl Dataset {
         Ok(listing)
     }
 
+    /// Cached verified query listing plus any unverifiable logical index names.
+    pub(super) async fn load_verified_index_listing(
+        &self,
+        raw_indices: &Arc<Vec<IndexMetadata>>,
+    ) -> Result<(Arc<Vec<IndexMetadata>>, BTreeSet<String>)> {
+        if let Some((cache, key)) = self.query_listing_cache()
+            && let Some(cached) = cache.get_with_key(&key).await
+            && !cached.retry_derivation
+        {
+            return Ok((cached.indices.clone(), BTreeSet::new()));
+        }
+        let listing = self
+            .derive_index_listing(raw_indices.clone())
+            .boxed()
+            .await?;
+        Ok((listing.indices, listing.unverifiable))
+    }
+
     /// Shared discovery and fragment reuse must not read historical FTS
     /// publications. Verify coverage after selecting the logical index.
     pub(super) async fn derive_index_listing(
@@ -863,24 +890,198 @@ impl Dataset {
         } else {
             indices
         };
-        match indices.iter().find(|idx| idx.name == FRAG_REUSE_INDEX_NAME) {
+        let fri = indices
+            .iter()
+            .find(|idx| idx.name == FRAG_REUSE_INDEX_NAME)
+            .cloned();
+        if let Some(fri) = fri.as_ref()
+            && !matches!(fri.index_version, 0 | 1)
+        {
+            return Err(Error::not_supported(format!(
+                "FRI index_version {} is unsupported. Please upgrade to a newer version",
+                fri.index_version,
+            )));
+        }
+        let (indices, zone_unverifiable, zone_unverifiable_uuids) = self
+            .verify_zone_coverage_in_listing(indices, fri.as_ref(), None)
+            .boxed()
+            .await?;
+        match fri.as_ref() {
             // Legacy FRI coverage was already remapped by load_all_indices.
             None
             | Some(IndexMetadata {
                 index_version: 0, ..
             }) => Ok(DerivedIndexListing {
                 indices: filter_unusable(indices),
-                unverifiable: BTreeSet::new(),
+                unverifiable: zone_unverifiable,
                 empty_segments: HashSet::new(),
             }),
-            Some(fri) if fri.index_version == 1 => {
-                frag_reuse_reader::load_indices(self, fri, &indices).await
+            Some(fri) => {
+                let mut listing = frag_reuse_reader::load_indices(self, fri, &indices).await?;
+                listing.unverifiable.extend(zone_unverifiable);
+                if !zone_unverifiable_uuids.is_empty() {
+                    listing
+                        .empty_segments
+                        .retain(|uuid| !zone_unverifiable_uuids.contains(uuid));
+                }
+                Ok(listing)
             }
-            Some(fri) => Err(Error::not_supported(format!(
-                "FRI index_version {} is unsupported. Please upgrade to a newer version",
-                fri.index_version,
-            ))),
         }
+    }
+
+    async fn cached_zone_stored_fragments(
+        &self,
+        index: &IndexMetadata,
+    ) -> Result<Arc<CachedZoneStoredFragments>> {
+        let (filename, label) = match index
+            .index_details
+            .as_ref()
+            .and_then(|d| IndexDetailsType::from_url(&d.type_url))
+        {
+            Some(IndexDetailsType::ZoneMap) => (ZONEMAP_INDEX_FILENAME, "ZoneMapIndex"),
+            Some(IndexDetailsType::BloomFilter) => (BLOOMFILTER_FILENAME, "BloomFilterIndex"),
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' ({}) is not a ZoneMap or BloomFilter segment",
+                    index.name, index.uuid
+                )));
+            }
+        };
+        let storage = self.storage_for_index(index).await?;
+        let path = self
+            .indice_files_dir(index)?
+            .join(index.uuid.to_string())
+            .join(filename);
+        let key = ZoneStoredFragmentsKey {
+            uuid: &index.uuid,
+            store_prefix: &storage.store_prefix,
+            file_path: path.as_ref(),
+        };
+        self.index_cache
+            .get_or_insert_with_key(key, || async {
+                let store = LanceIndexStore::from_dataset_for_existing(self, index).await?;
+                Ok(CachedZoneStoredFragments(
+                    read_zone_file_fragments(&store, filename, label).await?,
+                ))
+            })
+            .await
+    }
+
+    /// Narrow ZoneMap (v0) and BloomFilter (v0) bitmaps on stable-row-ID tables
+    /// against each index file's stored `fragment_id` column.
+    pub(super) async fn verify_zone_coverage_in_listing(
+        &self,
+        mut indices: Arc<Vec<IndexMetadata>>,
+        fri: Option<&IndexMetadata>,
+        tagged_mapping: Option<&frag_reuse_reader::FragmentReuseIndex>,
+    ) -> Result<(Arc<Vec<IndexMetadata>>, BTreeSet<String>, HashSet<Uuid>)> {
+        let (mut unverifiable, mut unverifiable_uuids) = (BTreeSet::new(), HashSet::new());
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok((indices, unverifiable, unverifiable_uuids));
+        }
+        let is_tagged = fri.is_some_and(|fri| fri.index_version == 1);
+        let live = self.fragment_bitmap().as_ref();
+        let candidates: Vec<usize> = indices
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, idx)| {
+                (index_is_usable(idx)
+                    && idx.zone_coverage_requires_verification()
+                    && (is_tagged
+                        || idx
+                            .fragment_bitmap
+                            .as_ref()
+                            .is_some_and(|bm| !bm.is_disjoint(live))))
+                .then_some(pos)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok((indices, unverifiable, unverifiable_uuids));
+        }
+        let mut empty_frags: RoaringBitmap = self
+            .manifest
+            .fragments
+            .iter()
+            .filter(|f| f.num_rows() == Some(0))
+            .map(|f| f.id as u32)
+            .collect();
+        let mut owned_tagged = None;
+        let v0_history = match fri {
+            Some(f) if f.index_version == 0 => {
+                let history = open_v0_fri(self, f, &NoOpMetricsCollector).await?;
+                empty_frags.extend(
+                    history
+                        .details
+                        .versions
+                        .iter()
+                        .flat_map(|v| &v.groups)
+                        .flat_map(|g| &g.old_frags)
+                        .filter(|old| old.physical_rows <= old.num_deleted_rows)
+                        .map(|old| old.id as u32),
+                );
+                Some(history)
+            }
+            Some(f) if f.index_version == 1 => {
+                let mapping = match tagged_mapping {
+                    Some(mapping) => mapping,
+                    None => &**owned_tagged
+                        .insert(frag_reuse_reader::FragmentReuseIndex::open(self, f).await?),
+                };
+                if mapping.has_unsupported_transitions() {
+                    return Ok((indices, unverifiable, unverifiable_uuids));
+                }
+                empty_frags |= mapping.empty_source_fragments();
+                None
+            }
+            _ => None,
+        };
+        let tagged = tagged_mapping.or(owned_tagged.as_deref());
+        let concurrency = self.table_state.storage.io_parallelism().clamp(1, 8);
+        let outcomes: Vec<_> = futures::stream::iter(candidates.into_iter().map(|pos| {
+            let segment = &indices[pos];
+            async move { (pos, self.cached_zone_stored_fragments(segment).await) }
+        }))
+        .buffered(concurrency)
+        .collect()
+        .await;
+
+        let mutable = Arc::make_mut(&mut indices);
+        for (pos, outcome) in outcomes {
+            let seg = &mut mutable[pos];
+            match outcome {
+                Ok(raw_stored) => {
+                    let mut valid = if seg.local_fragment_aliases.is_empty() {
+                        raw_stored.0.clone()
+                    } else {
+                        raw_stored
+                            .0
+                            .iter()
+                            .map(|id| seg.local_fragment_aliases.get(&id).copied().unwrap_or(id))
+                            .collect()
+                    };
+                    valid |= &empty_frags;
+                    if let Some(history) = v0_history.as_deref() {
+                        history.remap_fragment_bitmap(&mut valid)?;
+                    } else if let Some(mapping) = tagged {
+                        mapping.extend_lifted_legacy_destinations(&mut valid);
+                    }
+                    if let Some(bitmap) = &mut seg.fragment_bitmap {
+                        *bitmap &= &valid;
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Could not verify coverage of index '{}' ({}): {error}",
+                        seg.name,
+                        seg.uuid,
+                    );
+                    seg.fragment_bitmap = Some(RoaringBitmap::new());
+                    unverifiable.insert(seg.name.clone());
+                    unverifiable_uuids.insert(seg.uuid);
+                }
+            }
+        }
+        Ok((indices, unverifiable, unverifiable_uuids))
     }
 
     /// A stable-ID wrapper that may have inherited stale coverage from an
@@ -1530,7 +1731,7 @@ pub(in crate::index) async fn decide_segment_commit(
     column: &str,
     segments: Vec<IndexSegment>,
 ) -> Result<(Transaction, bool)> {
-    decide_segment_commit_with_contracts(dataset, index_name, column, segments, None).await
+    decide_segment_commit_with_contracts(dataset, index_name, column, segments, None, None).await
 }
 
 async fn decide_segment_commit_with_contracts(
@@ -1539,6 +1740,7 @@ async fn decide_segment_commit_with_contracts(
     column: &str,
     segments: Vec<IndexSegment>,
     prevalidated_contracts: Option<&vector::ivf::PrevalidatedVectorContracts>,
+    coverage_walks: Option<&CoverageWalks>,
 ) -> Result<(Transaction, bool)> {
     if let Some(cache) = prevalidated_contracts {
         cache.clear();
@@ -1549,7 +1751,7 @@ async fn decide_segment_commit_with_contracts(
         )));
     };
 
-    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+    let dataset_fragments = dataset.fragment_bitmap().as_ref().clone();
     let ngram_segments: Vec<_> = segments
         .iter()
         .filter(|segment| {
@@ -1607,7 +1809,8 @@ async fn decide_segment_commit_with_contracts(
         .collect();
     let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
-    let mut recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
+    let mut recovered_v0 =
+        normalize_staged_publication(dataset, &mut new_indices, coverage_walks).await?;
     let mut lost_sources = 0;
     if !retired_by_segment.is_empty() {
         let reuse = match &recovered_v0 {
@@ -2334,11 +2537,20 @@ impl DatasetIndexExt for Dataset {
         &self,
         source_segments: Vec<IndexMetadata>,
     ) -> Result<IndexMetadata> {
-        self.merge_existing_index_segments_with_fts_progress(
+        self.merge_existing_index_segments_with_progress(
             source_segments,
             lance_index::progress::noop_progress(),
         )
         .await
+    }
+
+    async fn merge_existing_index_segments_with_options(
+        &self,
+        source_segments: Vec<IndexMetadata>,
+        options: &MergeIndexSegmentsOptions,
+    ) -> Result<IndexMetadata> {
+        self.merge_existing_index_segments_with_progress(source_segments, options.progress.clone())
+            .await
     }
 
     /// A decision that depends on derived coverage is made again on the latest
@@ -2377,11 +2589,14 @@ impl DatasetIndexExt for Dataset {
         let attempts = std::sync::atomic::AtomicU32::new(0);
         let last_read_version = std::sync::atomic::AtomicU64::new(self.manifest.version);
         let prevalidated_contracts = vector::ivf::PrevalidatedVectorContracts::default();
+        // Each decision continues the coverage walks of the commits before it.
+        let coverage_walks = CoverageWalks::default();
         let committed = Box::pin(
             CommitBuilder::new(Arc::new(self.clone()))
                 .with_max_retries(commit_config.num_retries)
                 .with_experimental_composite_operations(true)
                 .with_prevalidated_vector_contracts(prevalidated_contracts.clone())
+                .with_coverage_walks(coverage_walks.clone())
                 .execute_with_decision(|dataset| {
                     attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     last_read_version.store(
@@ -2391,6 +2606,7 @@ impl DatasetIndexExt for Dataset {
                     let segments = segments.clone();
                     let transaction_properties = transaction_properties.clone();
                     let prevalidated_contracts = prevalidated_contracts.clone();
+                    let coverage_walks = coverage_walks.clone();
                     async move {
                         let (mut transaction, requires_unchanged_version) =
                             decide_segment_commit_with_contracts(
@@ -2399,6 +2615,7 @@ impl DatasetIndexExt for Dataset {
                                 column,
                                 segments,
                                 Some(&prevalidated_contracts),
+                                Some(&coverage_walks),
                             )
                             .await?;
                         transaction.transaction_properties = transaction_properties;
@@ -2483,7 +2700,7 @@ impl DatasetIndexExt for Dataset {
                     )?
                 {
                     let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
+                        bitmap.intersection_len(self.fragment_bitmap().as_ref()) > 0
                     });
                     let details = idx.index_details.clone().map(IndexDetails);
                     let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);

@@ -217,6 +217,18 @@ syncs their directory entries, including newly created directories. This increas
 write latency. Pass the option again when reopening a dataset for later writes;
 it is a store setting, not a dataset property. Only `"true"` and `"false"` are accepted.
 
+### Local writer thread
+
+Set `local_writer_thread` to `"true"` to write local files from a dedicated
+thread instead of tokio's per-write blocking tasks. This is much faster for
+large sequential writes. The default is `"false"`. Only `"true"` and `"false"` are accepted.
+
+With the thread enabled, `flush` only means the data is queued, and a write
+error can surface on a later write, flush or shutdown. Files are published only
+after shutdown has waited for the thread, so writers that finish normally are
+unaffected. Each writer also holds up to a few multiples of its write size in
+queued chunks, plus the one being filled and the one being written.
+
 ### Bulk copy strategy
 
 Lance streams bulk index-file movement and dataset deep-clone files through
@@ -518,6 +530,31 @@ Rust applications can provide a
 [`CommitLock`](https://docs.rs/lance-table/latest/lance_table/io/commit/trait.CommitLock.html)
 implementation or a custom
 [`CommitHandler`](https://docs.rs/lance-table/latest/lance_table/io/commit/trait.CommitHandler.html).
+
+!!! note "Custom commit handlers and retention"
+
+    Cleanup and version expiry resolve the snapshots they retain through
+    `resolve_cleanup_location`. If a custom `CommitHandler`'s
+    `resolve_version_location` registers, finalizes, or repairs a missing
+    version, override `resolve_cleanup_location` with a read-only lookup.
+    Otherwise `cleanup(...).explain()` or `explain_expire_versions()`
+    can publish a version simply by inspecting the table. Override
+    `cleanup_manifest` as well when a listed copy needs the same read-only
+    treatment.
+
+    ```rust
+    async fn resolve_cleanup_location(
+        &self,
+        base: &Path,
+        version: Option<u64>,
+        storage: &Storage,
+    ) -> Result<ManifestLocation> {
+        // Read the catalog or storage without registering, finalizing, or
+        // repairing a version. Delegate to the inner handler rather than to
+        // `self.resolve_version_location` when that method can repair.
+        ...
+    }
+    ```
 
 ### S3 Express (Directory Bucket)
 

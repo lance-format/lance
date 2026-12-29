@@ -260,9 +260,8 @@ pub(super) async fn resolve_vector_source_dirs(
 
 /// Per-shard row filters that execution applies before merging a task's sources.
 ///
-/// The same filters must shape the expected content digest at commit time:
-/// stable-row-id datasets drop ids deleted after indexing, so an unfiltered
-/// source digest would count rows the worker correctly excluded.
+/// The expected content digest at commit time uses the same shard ownership
+/// and deletion filters as the worker, in each shard's stored identity domain.
 pub(super) async fn vector_merge_row_filters(
     dataset: &Dataset,
     segments: &[IndexMetadata],
@@ -292,6 +291,17 @@ pub(super) async fn vector_merge_row_filters(
         .await?
         .iter()
         .any(|index| index.name == lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME);
+    let address_domain = super::vector::vector_segments_are_address_domain(segments.iter())?;
+    if has_frag_reuse && address_domain {
+        // The listing names live fragments, but the files can contain older
+        // addresses. Copying without a per-source filter can resurrect rows
+        // whose ownership was withdrawn after a vector update.
+        return Err(Error::not_supported(
+            "distributed merge of row-address vector segments with a v0 fragment-reuse index \
+             requires per-source ownership in the stored address domain"
+                .to_string(),
+        ));
+    }
     // A deferred remap leaves a source's bytes addressed by its pre-remap
     // fragments while the manifest bitmap already names the destinations. The
     // merged segment keeps those pre-remap addresses and relies on the fragment
@@ -304,7 +314,7 @@ pub(super) async fn vector_merge_row_filters(
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
         let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Vector merge: segment {} is missing fragment coverage",
@@ -315,12 +325,17 @@ pub(super) async fn vector_merge_row_filters(
             RoaringBitmap::new()
         } else {
             segment
-                .deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .deleted_fragment_bitmap(dataset.fragment_bitmap())
                 .unwrap_or_default()
         };
         filters.push(
-            crate::index::append::build_old_data_filter(dataset, &effective, &deleted, false)
-                .await?,
+            crate::index::append::build_old_data_filter(
+                dataset,
+                &effective,
+                &deleted,
+                address_domain,
+            )
+            .await?,
         );
     }
     require_filters(filters)
