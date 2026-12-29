@@ -538,13 +538,40 @@ async fn is_step4_history_commit_clean(
             };
             Ok(!merge_affects_index(prev, fragments, schema, segment, true))
         }
+        Operation::Project { schema } => {
+            if version == 0 {
+                return Ok(false);
+            }
+            let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
+                return Ok(false);
+            };
+            Ok(project_preserves_index(prev.schema(), schema, segment))
+        }
         Operation::Overwrite { .. }
         | Operation::Restore { .. }
-        | Operation::Project { .. }
         | Operation::DataOverlay { .. }
         | Operation::CompositeOperation(_)
         | Operation::Unknown { .. } => Ok(false),
     }
+}
+
+fn project_preserves_index(
+    prev_schema: &lance_core::datatypes::Schema,
+    next_schema: &lance_core::datatypes::Schema,
+    segment: &IndexMetadata,
+) -> bool {
+    if segment.fields.is_empty() {
+        return false;
+    }
+    segment.fields.iter().all(|&indexed_fid| {
+        let (Some(prev_field), Some(next_field)) = (
+            prev_schema.field_by_id(indexed_fid),
+            next_schema.field_by_id(indexed_fid),
+        ) else {
+            return false;
+        };
+        prev_field.data_type() == next_field.data_type()
+    })
 }
 
 fn overlays_affect_index<'a>(
@@ -583,23 +610,27 @@ enum Step5VersionClass {
     /// long as the live fragment still carries a live (non-tombstoned) overlay
     /// with `committed_version == v` covering those physical offsets.
     LiveDataOverlay,
-    /// Non-updating commit (`Append`, `Delete`, `CreateIndex`, etc.) that
-    /// cannot alter `segment`'s indexed values or strip `fragment.overlays`.
+    /// Non-updating commit (`Append`, `Delete`, `CreateIndex`, unrelated
+    /// `Project`, etc.) that cannot alter `segment`'s indexed values or strip
+    /// `fragment.overlays`.
     SafeNonUpdating,
     /// `Operation::Rewrite` (compaction): does not alter `segment`'s indexed
     /// values on its own, so safe to walk past before any indexed
     /// `DataOverlay`, but materializes/strips `fragment.overlays` so stops the
     /// walk once an indexed `DataOverlay` has been seen.
     Rewrite,
-    /// Transaction history for `version` is missing/pruned. Stops the prefix
-    /// walk so queries fail closed conservatively, without positively proving
-    /// corruption for automatic repair.
-    MissingHistory,
-    /// Commit whose read transaction could have altered `segment`'s indexed
-    /// values. Stops the prefix walk immediately (preventing a later unrelated
-    /// column `Update` from masking earlier corruption) AND provides positive
-    /// evidence of damage for automatic repair.
-    Unsafe,
+    /// History is missing/pruned or the commit is an operation whose safety
+    /// could not be proven (`Restore`, `Overwrite`, non-overlay
+    /// `CompositeOperation`, `Unknown`, unverified `Project`/`Merge`). Stops
+    /// the prefix walk so reads fail closed conservatively, WITHOUT providing
+    /// positive evidence of indexed-value damage for automatic repair.
+    Unverified,
+    /// Commit whose read transaction positively proves an indexed-value
+    /// mutation or legacy empty-field-list update (`fields_for_preserving_frag_bitmap`
+    /// empty, indexed field modified/replaced, or `Merge` changing indexed data
+    /// files/types). Stops the prefix walk immediately AND sets
+    /// `confirmed_damaged = true` for automatic repair.
+    ConfirmedDamaging,
 }
 
 /// Classify commit `version` for Step 5 prefix-monotonic safe-update proof.
@@ -610,7 +641,7 @@ async fn classify_step5_version(
     cache: &mut HistoryLookupCache,
 ) -> Result<Step5VersionClass> {
     let Some(tx) = cache.read_transaction(dataset, version).await?.cloned() else {
-        return Ok(Step5VersionClass::MissingHistory);
+        return Ok(Step5VersionClass::Unverified);
     };
     match &tx.operation {
         Operation::Append { .. }
@@ -625,6 +656,19 @@ async fn classify_step5_version(
             data_change: false, ..
         } => Ok(Step5VersionClass::SafeNonUpdating),
         Operation::Rewrite { .. } => Ok(Step5VersionClass::Rewrite),
+        Operation::Project { schema } => {
+            if version == 0 {
+                return Ok(Step5VersionClass::Unverified);
+            }
+            let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
+                return Ok(Step5VersionClass::Unverified);
+            };
+            Ok(if project_preserves_index(prev.schema(), schema, segment) {
+                Step5VersionClass::SafeNonUpdating
+            } else {
+                Step5VersionClass::Unverified
+            })
+        }
         Operation::DataOverlay { groups } => {
             let prev_schema = if version > 0 {
                 cache
@@ -650,7 +694,7 @@ async fn classify_step5_version(
             let mut add_overlays = Vec::new();
             for action in composite.iter_actions() {
                 let Action::AddOverlays(add) = action else {
-                    return Ok(Step5VersionClass::Unsafe);
+                    return Ok(Step5VersionClass::Unverified);
                 };
                 add_overlays.push(add);
             }
@@ -682,7 +726,7 @@ async fn classify_step5_version(
             data_change: true,
         } => {
             if segment.fields.is_empty() {
-                return Ok(Step5VersionClass::Unsafe);
+                return Ok(Step5VersionClass::Unverified);
             }
             let prev_schema = if version > 0 {
                 cache
@@ -701,7 +745,7 @@ async fn classify_step5_version(
                 })
             });
             Ok(if touches_index {
-                Step5VersionClass::Unsafe
+                Step5VersionClass::ConfirmedDamaging
             } else {
                 Step5VersionClass::SafeNonUpdating
             })
@@ -713,7 +757,7 @@ async fn classify_step5_version(
             ..
         } => {
             if fields_for_preserving_frag_bitmap.is_empty() {
-                return Ok(Step5VersionClass::Unsafe);
+                return Ok(Step5VersionClass::ConfirmedDamaging);
             }
             let prev_schema = if version > 0 {
                 cache
@@ -737,7 +781,7 @@ async fn classify_step5_version(
             Ok(if safe {
                 Step5VersionClass::SafeUnrelatedUpdate
             } else {
-                Step5VersionClass::Unsafe
+                Step5VersionClass::ConfirmedDamaging
             })
         }
         Operation::Update {
@@ -747,9 +791,6 @@ async fn classify_step5_version(
             fields_modified,
             ..
         } => {
-            if !new_fragments.is_empty() || fields_modified.is_empty() {
-                return Ok(Step5VersionClass::Unsafe);
-            }
             let prev_schema = if version > 0 {
                 cache
                     .checkout_snapshot(dataset, version - 1)
@@ -758,41 +799,43 @@ async fn classify_step5_version(
             } else {
                 None
             };
-            let safe = !field_list_affects_index(
+            let affects = field_list_affects_index(
                 fields_modified,
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
-            ) && !field_list_affects_index(
+            ) || field_list_affects_index(
                 fields_for_preserving_frag_bitmap,
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
             );
-            Ok(if safe {
-                Step5VersionClass::SafeUnrelatedUpdate
-            } else {
-                Step5VersionClass::Unsafe
-            })
+            if affects {
+                return Ok(Step5VersionClass::ConfirmedDamaging);
+            }
+            if !new_fragments.is_empty() || fields_modified.is_empty() {
+                return Ok(Step5VersionClass::Unverified);
+            }
+            Ok(Step5VersionClass::SafeUnrelatedUpdate)
         }
         Operation::Merge {
             fragments, schema, ..
         } => {
             if version == 0 {
-                return Ok(Step5VersionClass::Unsafe);
+                return Ok(Step5VersionClass::Unverified);
             }
             let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
-                return Ok(Step5VersionClass::Unsafe);
+                return Ok(Step5VersionClass::Unverified);
             };
             Ok(
                 if !merge_affects_index(prev, fragments, schema, segment, false) {
                     Step5VersionClass::SafeUnrelatedUpdate
                 } else {
-                    Step5VersionClass::Unsafe
+                    Step5VersionClass::ConfirmedDamaging
                 },
             )
         }
-        _ => Ok(Step5VersionClass::Unsafe),
+        _ => Ok(Step5VersionClass::Unverified),
     }
 }
 
@@ -802,6 +845,13 @@ struct RecoveredWatermark {
     /// `pub_watermark` (`tx.read_version`) even when `(build_version, V_pub)`
     /// could not be proven globally clean.
     freshly_scanned_pub_watermark: Option<(u64, RoaringBitmap)>,
+    /// Upper-bound creation version above which `c_ver > confirmed_damage_watermark`
+    /// is positive evidence of false `fragment_bitmap` coverage for automatic
+    /// repair. Set to `u64::MAX` whenever the publication watermark could not
+    /// be resolved from retained history (e.g. a healthy Core 12 `min()` merge
+    /// whose publication fell outside `MAX_PUBLICATION_SCAN`), so queries still
+    /// fail closed without needlessly rebuilding healthy legacy indexes.
+    confirmed_damage_watermark: u64,
 }
 
 async fn recover_min_merge_watermark(
@@ -811,13 +861,19 @@ async fn recover_min_merge_watermark(
     has_v0_fri: bool,
     cache: &mut HistoryLookupCache,
 ) -> Result<RecoveredWatermark> {
-    let default = RecoveredWatermark {
+    let unresolved = RecoveredWatermark {
         segment_watermark: build_version,
         freshly_scanned_pub_watermark: None,
+        confirmed_damage_watermark: u64::MAX,
+    };
+    let resolved_exact = RecoveredWatermark {
+        segment_watermark: build_version,
+        freshly_scanned_pub_watermark: None,
+        confirmed_damage_watermark: build_version,
     };
     let current_version = dataset.manifest.version;
     if build_version >= current_version {
-        return Ok(default);
+        return Ok(resolved_exact);
     }
 
     // Fast check: if `segment.uuid` was published directly at `build_version + 1`
@@ -827,7 +883,7 @@ async fn recover_min_merge_watermark(
         && let Operation::CreateIndex { new_indices, .. } = &tx.operation
         && new_indices.iter().any(|idx| idx.uuid == segment.uuid)
     {
-        return Ok(default);
+        return Ok(resolved_exact);
     }
 
     // Search backward from `current_version` down to `build_version + 1` for
@@ -845,7 +901,7 @@ async fn recover_min_merge_watermark(
             && let Some(published) = new_indices.iter().find(|idx| idx.uuid == segment.uuid)
         {
             if tx.read_version < build_version || tx.read_version >= v {
-                return Ok(default);
+                return Ok(unresolved);
             }
             let mut n_pub = published.fragment_bitmap.clone().unwrap_or_default();
             for removed in removed_indices
@@ -863,10 +919,10 @@ async fn recover_min_merge_watermark(
     }
 
     let Some((v_pub, pub_watermark, n_pub)) = found else {
-        return Ok(default);
+        return Ok(unresolved);
     };
     if pub_watermark <= build_version {
-        return Ok(default);
+        return Ok(resolved_exact);
     }
 
     // Check whether `(build_version, V_pub)` has complete retained history and
@@ -890,6 +946,7 @@ async fn recover_min_merge_watermark(
         return Ok(RecoveredWatermark {
             segment_watermark: pub_watermark,
             freshly_scanned_pub_watermark: None,
+            confirmed_damage_watermark: pub_watermark,
         });
     }
 
@@ -922,6 +979,7 @@ async fn recover_min_merge_watermark(
         segment_watermark: build_version,
         freshly_scanned_pub_watermark: (!uncompacted_n_pub.is_empty())
             .then_some((pub_watermark, uncompacted_n_pub)),
+        confirmed_damage_watermark: pub_watermark,
     })
 }
 
@@ -993,6 +1051,7 @@ fn collect_stale_offsets(
     created: &RowDatasetVersionSequence,
     updated: &RowDatasetVersionSequence,
     watermark: u64,
+    confirmed_damage_watermark: u64,
     step5: &Step5Outcome,
     live_overlay_offsets: &HashMap<u64, RoaringBitmap>,
 ) -> (RoaringBitmap, bool) {
@@ -1025,7 +1084,9 @@ fn collect_stale_offsets(
         let end = pos.saturating_add(step as u32);
         if c_ver > watermark {
             stale.insert_range(pos..end);
-            confirmed_damaged = true;
+            if c_ver > confirmed_damage_watermark {
+                confirmed_damaged = true;
+            }
         } else if u_ver > watermark && !step5.safe_updates.contains(&u_ver) {
             let mut run_has_stale = false;
             if let Some(overlay_offsets) = live_overlay_offsets.get(&u_ver) {
@@ -1153,6 +1214,7 @@ async fn compute_legacy_row_id_staleness(
             RecoveredWatermark {
                 segment_watermark: build_version,
                 freshly_scanned_pub_watermark: None,
+                confirmed_damage_watermark: u64::MAX,
             }
         };
 
@@ -1219,18 +1281,19 @@ async fn compute_legacy_row_id_staleness(
                             break;
                         }
                     }
-                    Step5VersionClass::MissingHistory => break,
-                    Step5VersionClass::Unsafe => {
+                    Step5VersionClass::Unverified => break,
+                    Step5VersionClass::ConfirmedDamaging => {
                         outcome.first_confirmed_unsafe = Some(v);
                         break;
                     }
                 }
             }
             // If the contiguous prefix walk stopped at the lookup budget
-            // without encountering an unsafe commit, directly probe observed
-            // `u_ver > end_v` commits so a real unsafe update beyond the budget
-            // still sets `confirmed_damaged = true` while a healthy unrelated
-            // update or overlay does not trigger an unnecessary rebuild.
+            // without encountering a positively damaging commit, directly probe
+            // observed `u_ver > end_v` commits so a real unsafe update beyond
+            // the budget still sets `confirmed_damaged = true` while a healthy
+            // unrelated update or overlay does not trigger an unnecessary
+            // rebuild.
             if outcome.first_confirmed_unsafe.is_none() && max_u_ver > end_v {
                 for &u_ver in observed_u_vers
                     .iter()
@@ -1238,7 +1301,7 @@ async fn compute_legacy_row_id_staleness(
                     .take(MAX_DIRECT_UNSAFE_PROBES)
                 {
                     if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
-                        == Step5VersionClass::Unsafe
+                        == Step5VersionClass::ConfirmedDamaging
                     {
                         outcome.direct_confirmed_unsafe.insert(u_ver);
                     }
@@ -1259,8 +1322,14 @@ async fn compute_legacy_row_id_staleness(
             let outcome = step5_by_wm.get(&wm).unwrap_or(&empty_outcome);
             let live_overlay_offsets =
                 live_overlay_offsets_by_version(fragment, &outcome.live_overlays);
-            let (stale_offsets, frag_confirmed_damaged) =
-                collect_stale_offsets(&created, &updated, wm, outcome, &live_overlay_offsets);
+            let (stale_offsets, frag_confirmed_damaged) = collect_stale_offsets(
+                &created,
+                &updated,
+                wm,
+                recovered.confirmed_damage_watermark,
+                outcome,
+                &live_overlay_offsets,
+            );
             if stale_offsets.is_empty() {
                 continue;
             }
@@ -1324,7 +1393,7 @@ mod tests {
         live_overlays.insert(6u64, RoaringBitmap::from_iter([7u32, 9u32, 10u32]));
 
         let (stale, confirmed) =
-            collect_stale_offsets(&created, &updated, 2, &outcome, &live_overlays);
+            collect_stale_offsets(&created, &updated, 2, 2, &outcome, &live_overlays);
         let expected: RoaringBitmap = [5u32, 6, 8, 9, 10, 11].into_iter().collect();
         assert_eq!(stale, expected);
         assert!(confirmed);
@@ -1338,10 +1407,27 @@ mod tests {
             &unverified_created,
             &unverified_updated,
             2,
+            2,
             &unverified_outcome,
             &HashMap::new(),
         );
         assert_eq!(unverified_stale, RoaringBitmap::from_iter([2u32, 3]));
         assert!(!unverified_confirmed);
+
+        // Unresolved publication watermark (`confirmed_damage_watermark == u64::MAX`):
+        // rows with `c_ver > watermark` fail closed on reads without setting
+        // `confirmed_damaged`.
+        let unresolved_created = seq_from_runs(&[(2, 1), (2, 4)]);
+        let unresolved_updated = seq_from_runs(&[(2, 1), (2, 4)]);
+        let (unresolved_stale, unresolved_confirmed) = collect_stale_offsets(
+            &unresolved_created,
+            &unresolved_updated,
+            2,
+            u64::MAX,
+            &unverified_outcome,
+            &HashMap::new(),
+        );
+        assert_eq!(unresolved_stale, RoaringBitmap::from_iter([2u32, 3]));
+        assert!(!unresolved_confirmed);
     }
 }

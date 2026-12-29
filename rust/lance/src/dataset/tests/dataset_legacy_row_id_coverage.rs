@@ -1458,7 +1458,21 @@ async fn test_legacy_inverted_v0_staleness_and_optimize_repair() {
             idx.dataset_version = build_version;
         }
     }
-    persist_fixture(&mut dataset, saved_indices).await;
+    let published_text_idx = saved_indices
+        .iter()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap()
+        .clone();
+    let create_tx = Transaction::new(
+        build_version,
+        Operation::CreateIndex {
+            new_indices: vec![published_text_idx],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    persist_fixture_with_transaction(&mut dataset, saved_indices, Some(to_format_tx(&create_tx)))
+        .await;
 
     // Healthy legacy row-ID-domain Inverted segment works cleanly with zero staleness.
     assert!(
@@ -1818,4 +1832,268 @@ async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair(
         "confirmed damaged index beyond budget must still repair on optimize_indices()"
     );
     assert_filter_parity(&after_unsafe, &["k = 777", "k = 0", "k != 777", "k != 0"]).await;
+}
+
+/// Regression tests for ENT-5368 writer-fence safety on healthy legacy v0 indexes:
+/// 1. Healthy Core 12 `min()` merge whose publication commit falls outside the
+///    64-version backward publication scan: reads stay exact, `plan_optimize_indices`
+///    is empty, and `optimize_indices()` leaves legacy domain and writer feature
+///    flags untouched.
+/// 2. Metadata-only unrelated column drop (`Operation::Project`) followed by an
+///    unrelated-column `UPDATE`: `Project` preserves indexed columns without
+///    stopping the safety proof, reads stay exact, and `optimize_indices()` is a
+///    no-op with unchanged legacy domain and writer feature flags.
+/// 3. Stopped safety proof from an `Unverified` commit (pruned `.txn` history)
+///    followed by an unrelated-column `UPDATE`: reads fail closed with exact
+///    parity while `confirmed_damaged` stays false and `optimize_indices()`
+///    triggers no rebuild or writer fence.
+#[tokio::test]
+async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence() {
+    let n = 20i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = vec![1; n as usize];
+    let texts: Vec<&str> = vec!["row"; n as usize];
+    let batch = make_kv_batch(&ids, &ks, &gs, &texts);
+
+    // 1. Healthy Core 12 `min()` merge + 70 config commits pushing `V_pub` past
+    //    `MAX_PUBLICATION_SCAN = 64`:
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_uuid, build_version) =
+            downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+                .await;
+
+        let extra = make_kv_batch(&[40, 41], &[40, 41], &[40, 41], &["e", "e"]);
+        ds.append(
+            RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        let read_ver = ds.manifest.version;
+        let mut stored = ds
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let old_seg = stored.iter().find(|i| i.name == "k_idx").unwrap().clone();
+        let mut merged_seg = old_seg.clone();
+        merged_seg.uuid = uuid::Uuid::new_v4();
+        merged_seg.dataset_version = build_version;
+        let all_frags: RoaringBitmap = ds.fragments().iter().map(|f| f.id as u32).collect();
+        merged_seg.fragment_bitmap = Some(all_frags);
+        for s in &mut stored {
+            if s.name == "k_idx" {
+                *s = merged_seg.clone();
+            }
+        }
+        let merge_tx = Transaction::new(
+            read_ver,
+            Operation::CreateIndex {
+                new_indices: vec![merged_seg],
+                removed_indices: vec![old_seg],
+            },
+            None,
+        );
+        persist_fixture_with_transaction(&mut ds, stored, Some(to_format_tx(&merge_tx))).await;
+
+        // Push `V_pub` past the 64-version backward publication scan.
+        for step in 0..70 {
+            let value = step.to_string();
+            ds.update_config([("pub_scan_step", value.as_str())])
+                .await
+                .unwrap();
+        }
+
+        assert_filter_parity(&ds, &["k = 40", "k = 0", "k != 40", "k != 0"]).await;
+        let staleness = ds.legacy_row_id_scalar_staleness("k_idx").await.unwrap();
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "unresolved Core 12 min() merge publication watermark must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&ds, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            plan.tasks.is_empty(),
+            "unresolved Core 12 min() merge must NOT schedule automatic rebuild"
+        );
+        let version_before = ds.manifest.version;
+        let flags_before = ds.manifest.writer_feature_flags;
+        let uuid_before = ds.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(ds.manifest.version, version_before);
+        assert_eq!(ds.manifest.writer_feature_flags, flags_before);
+        let after_idx = ds.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 2. Metadata-only unrelated column drop (`Operation::Project`) followed by
+    //    unrelated-column `UPDATE`:
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+            .await;
+
+        ds.drop_columns(&["text"]).await.unwrap();
+        let mut updated = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "42")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+
+        assert_filter_parity(&updated, &["k = 0", "k != 0", "k = 5", "g = 42"]).await;
+        assert!(
+            updated
+                .legacy_row_id_scalar_staleness("k_idx")
+                .await
+                .unwrap()
+                .is_empty(),
+            "unrelated Project drop + unrelated Update must keep healthy v0 k_idx clean"
+        );
+        let plan = plan_optimize_indices(&updated, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(plan.tasks.is_empty());
+        let version_before = updated.manifest.version;
+        let flags_before = updated.manifest.writer_feature_flags;
+        let uuid_before = updated.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        updated
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(updated.manifest.version, version_before);
+        assert_eq!(updated.manifest.writer_feature_flags, flags_before);
+        let after_idx = updated.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 3. Stopped safety proof (`Step5VersionClass::Unverified` via pruned `.txn`
+    //    file) followed by an unrelated-column `UPDATE`: reads fail closed
+    //    conservatively, while `confirmed_damaged` stays false and
+    //    `optimize_indices()` remains a strict no-op.
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+            .await;
+
+        ds.update_config([("step", "1")]).await.unwrap();
+        // Remove the transaction file for the config commit so Step 5 hits
+        // `Step5VersionClass::Unverified` before reaching the unrelated update.
+        let tx_file = ds.manifest.transaction_file.as_ref().unwrap().clone();
+        std::fs::remove_file(
+            std::path::Path::new(dir.as_str())
+                .join("_transactions")
+                .join(tx_file),
+        )
+        .unwrap();
+
+        let mut updated = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("g", "77")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+
+        assert_filter_parity(&updated, &["k = 0", "k != 0", "k = 5", "g = 77"]).await;
+        let staleness = updated
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap();
+        assert!(
+            !staleness.is_empty(),
+            "stopped safety proof must still fail closed on reads"
+        );
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "stopped safety proof from Unverified history must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&updated, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(plan.tasks.is_empty());
+        let version_before = updated.manifest.version;
+        let flags_before = updated.manifest.writer_feature_flags;
+        let uuid_before = updated.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        updated
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(updated.manifest.version, version_before);
+        assert_eq!(updated.manifest.writer_feature_flags, flags_before);
+        let after_idx = updated.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
 }
