@@ -2551,6 +2551,266 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "post-update vector rerank with FTS limit(0) must return 0 rows"
         );
     }
+
+    // 7. Partially indexed table (indexed fragment + unindexed appended
+    // fragment): both pre-update and post-withdrawal rerank must count every
+    // corpus document once so an unrelated `g`-only update cannot flip top-1.
+    {
+        let partial_dir = TempStrDir::default();
+        let indexed_texts = ["beta delta", "alpha alpha"];
+        let indexed_vectors = [0.0f32, 0.0, 1.0, 0.0];
+        let (mut ds, build_version) = build_srid_with_vector_and_legacy_inverted_index(
+            std::path::Path::new(partial_dir.as_str()),
+            &indexed_texts,
+            &indexed_vectors,
+            1000,
+            &params,
+        )
+        .await;
+
+        let extra_vec =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![10.0f32, 0.0]), 2)
+                .unwrap();
+        let extra_schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("k", DataType::Int32, true),
+            ArrowField::new("g", DataType::Int32, false),
+            ArrowField::new("text", DataType::Utf8, true),
+            ArrowField::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let extra_batch = RecordBatch::try_new(
+            extra_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["alpha delta"])),
+                Arc::new(extra_vec),
+            ],
+        )
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(extra_batch)], extra_schema),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+
+        let before_partial_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let before_partial_all = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_partial_all
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "partially indexed corpus counts unindexed doc 2 once, so id=0 ('beta delta') must outrank id=1"
+        );
+        assert_eq!(
+            before_partial_top1
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![0],
+            "pre-update partially indexed top-1 must select id=0"
+        );
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(partial_dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id = 0",
+            "g",
+            "42",
+        )
+        .await;
+
+        let after_partial_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let after_partial_all = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_partial_all, after_partial_all,
+            "unrelated g-only update on partially indexed table must preserve exact rerank order and BM25 scores"
+        );
+        assert_eq!(
+            before_partial_top1, after_partial_top1,
+            "unrelated g-only update on partially indexed table must preserve top-1 id and BM25 score"
+        );
+    }
+
+    // 8. Equal-score BM25 ties must preserve vector-distance ordering (`[1, 0]`)
+    // consistently across both healthy and fallback paths, including bounded
+    // FTS `limit(Some(1))` and scanner `.limit(Some(1), None)`.
+    {
+        let tie_dir = TempStrDir::default();
+        let tie_texts = ["alpha", "alpha", "filler"];
+        // Distances from [0, 0]: id=1 -> 0.0 (closer), id=0 -> 1.0, id=2 -> 100.0.
+        let tie_vectors = [1.0f32, 0.0, 0.0, 0.0, 10.0, 0.0];
+        let (mut ds, build_version) = build_srid_with_vector_and_legacy_inverted_index(
+            std::path::Path::new(tie_dir.as_str()),
+            &tie_texts,
+            &tie_vectors,
+            1000,
+            &params,
+        )
+        .await;
+
+        let before_tie_fts_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let before_tie_scan_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let before_tie_all = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_tie_all.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 0],
+            "pre-update equal-score tie must preserve vector order [1, 0]"
+        );
+        assert_eq!(
+            before_tie_fts_top1
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![1],
+            "pre-update bounded FTS limit(1) on equal-score tie must select vector-closer id=1"
+        );
+        assert_eq!(before_tie_fts_top1, before_tie_scan_top1);
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(tie_dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id = 2",
+            "g",
+            "42",
+        )
+        .await;
+
+        let after_tie_fts_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let after_tie_scan_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let after_tie_all = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_tie_all, after_tie_all,
+            "post-update equal-score tie must preserve vector order [1, 0] and exact scores"
+        );
+        assert_eq!(
+            before_tie_fts_top1, after_tie_fts_top1,
+            "post-update bounded FTS limit(1) on equal-score tie must keep id=1"
+        );
+        assert_eq!(
+            before_tie_scan_top1, after_tie_scan_top1,
+            "post-update scanner limit(1) on equal-score tie must keep id=1"
+        );
+    }
 }
 
 /// Verifies that a live `DataOverlay` on an indexed column of a healthy legacy

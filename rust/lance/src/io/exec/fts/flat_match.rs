@@ -3,11 +3,11 @@
 
 //! Flat Match filtering and query execution nodes.
 
-use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arrow::array::BooleanBuilder;
-use arrow_array::{Array, BooleanArray};
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_schema::SchemaRef;
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -15,12 +15,15 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::ChildStats;
 use datafusion::physical_plan::StatisticsArgs;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning, PhysicalExpr};
+use datafusion_physical_plan::ExecutionPlanProperties;
 use datafusion_physical_plan::metrics::BaselineMetrics;
+use futures::future::{BoxFuture, Shared};
 use futures::stream::{self};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
@@ -1431,6 +1434,169 @@ impl ExecutionPlan for FlatMatchQueryExec {
 
     fn supports_limit_pushdown(&self) -> bool {
         false
+    }
+}
+
+type SharedRerankBatchesFuture =
+    Shared<BoxFuture<'static, std::result::Result<Arc<Vec<RecordBatch>>, Arc<str>>>>;
+
+#[derive(Debug)]
+struct SharedRerankEntry {
+    context: Weak<datafusion::execution::TaskContext>,
+    future: SharedRerankBatchesFuture,
+}
+
+#[derive(Debug, Default)]
+struct SharedRerankState {
+    queries: Mutex<HashMap<(usize, usize), SharedRerankEntry>>,
+}
+
+/// Shares one execution of a single-partition vector-candidate plan between
+/// flat BM25 scoring and vector-order tie-break joining in `fts_rerank`.
+#[derive(Debug)]
+pub(crate) struct SharedRerankInputExec {
+    input: Arc<dyn ExecutionPlan>,
+    state: Arc<SharedRerankState>,
+    properties: Arc<PlanProperties>,
+}
+
+impl SharedRerankInputExec {
+    pub(crate) fn pair(
+        input: Arc<dyn ExecutionPlan>,
+    ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
+        let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
+            Arc::new(CoalescePartitionsExec::new(input))
+        } else {
+            input
+        };
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(input.schema()),
+            Partitioning::RoundRobinBatch(1),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        let state = Arc::new(SharedRerankState::default());
+        (
+            Arc::new(Self {
+                input: input.clone(),
+                state: state.clone(),
+                properties: properties.clone(),
+            }),
+            Arc::new(Self {
+                input,
+                state,
+                properties,
+            }),
+        )
+    }
+}
+
+impl DisplayAs for SharedRerankInputExec {
+    fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match t {
+            DisplayFormatType::Default
+            | DisplayFormatType::Verbose
+            | DisplayFormatType::TreeRender => write!(f, "SharedRerankInput"),
+        }
+    }
+}
+
+impl ExecutionPlan for SharedRerankInputExec {
+    fn name(&self) -> &str {
+        "SharedRerankInputExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        vec![Distribution::SinglePartition]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "SharedRerankInputExec expected 1 child, got {}",
+                children.len()
+            )));
+        }
+        let input = children.pop().expect("length checked");
+        Ok(Arc::new(Self {
+            input,
+            state: self.state.clone(),
+            properties: self.properties.clone(),
+        }))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> DataFusionResult<SendableRecordBatchStream> {
+        if partition != 0 {
+            return Err(DataFusionError::Internal(format!(
+                "SharedRerankInputExec only supports partition 0, got {partition}"
+            )));
+        }
+        let future = {
+            let mut queries = self.state.queries.lock().map_err(|_| {
+                DataFusionError::Internal("shared rerank input lock poisoned".to_string())
+            })?;
+            queries.retain(|_, entry| entry.context.strong_count() > 0);
+            let key = (Arc::as_ptr(&context) as usize, partition);
+            if let Some(entry) = queries.get(&key) {
+                entry.future.clone()
+            } else {
+                let input = self.input.clone();
+                let ctx = context.clone();
+                let future: SharedRerankBatchesFuture = async move {
+                    let stream = input
+                        .execute(partition, ctx)
+                        .map_err(|err| Arc::<str>::from(err.to_string()))?;
+                    let batches = stream
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .map_err(|err| Arc::<str>::from(err.to_string()))?;
+                    Ok(Arc::new(batches))
+                }
+                .boxed()
+                .shared();
+                queries.insert(
+                    key,
+                    SharedRerankEntry {
+                        context: Arc::downgrade(&context),
+                        future: future.clone(),
+                    },
+                );
+                future
+            }
+        };
+        let schema = self.input.schema();
+        let stream = stream::once(async move {
+            let batches = future
+                .await
+                .map_err(|message| DataFusionError::Execution(message.to_string()))?;
+            Ok::<_, DataFusionError>(stream::iter(
+                (0..batches.len()).map(move |idx| Ok::<_, DataFusionError>(batches[idx].clone())),
+            ))
+        })
+        .try_flatten();
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
