@@ -193,6 +193,7 @@ mod lifecycle;
 mod physical_handle;
 mod position_cache;
 mod prewarm_cache;
+mod prewarm_cache_size;
 mod query;
 mod same_position_union;
 mod scoring;
