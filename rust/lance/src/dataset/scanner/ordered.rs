@@ -15,9 +15,9 @@ use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Colum
 use lance_core::ROW_ADDR;
 use lance_core::datatypes::OnMissing;
 use lance_file::version::ConcreteFileVersion;
-use lance_index::scalar::AnyQuery;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::registry::IndexOrderingCapability;
+use lance_index::scalar::{AnyQuery, SargableQuery};
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -496,8 +496,31 @@ impl Scanner {
                 return Err(residual_filter(format!("index query `{index_query}`")));
             }
         };
+        let indices = self
+            .dataset
+            .load_indices()
+            .await
+            .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
+        let same_col_filter_search = match exact_index_query {
+            Some(ScalarIndexExpr::Query(search))
+                if indices.iter().any(|index| {
+                    index.name == search.index_name && index.keyed_field() == Some(field.id)
+                }) =>
+            {
+                Some(search)
+            }
+            _ => None,
+        };
+        // When point/membership/null lookup planning preferred a coexisting
+        // Bitmap index on the order column, keep eligible BTree indices on that
+        // column available to ordered planning (including cursor pagination)
+        // while preserving the filter index's coverage semantics.
+        let can_substitute_ordered_index = same_col_filter_search.is_some_and(|search| {
+            search.index_type.eq_ignore_ascii_case("Bitmap")
+                && is_btree_prunable_query(search.query.as_ref())
+        });
         let filter_covered = if let Some(index_query) = exact_index_query
-            && !is_cursor
+            && (!is_cursor || can_substitute_ordered_index)
         {
             let (relevant_frags, _, stale_rows) = self
                 .partition_frags_by_coverage(index_query, fragments.clone())
@@ -522,24 +545,12 @@ impl Scanner {
         } else {
             None
         };
-        let indices = self
-            .dataset
-            .load_indices()
-            .await
-            .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
-        let pinned_same_col_index = match exact_index_query {
-            Some(ScalarIndexExpr::Query(search))
-                if indices.iter().any(|index| {
-                    index.name == search.index_name && index.keyed_field() == Some(field.id)
-                }) =>
-            {
-                Some(search.index_name.as_str())
-            }
-            _ => None,
-        };
+        let pinned_same_col_index = same_col_filter_search
+            .filter(|_| !can_substitute_ordered_index)
+            .map(|search| search.index_name.as_str());
         if is_cursor
             && let Some(ScalarIndexExpr::Query(search)) = exact_index_query
-            && pinned_same_col_index.is_none()
+            && same_col_filter_search.is_none()
         {
             return Err(residual_filter(format!(
                 "the filter's search of index '{}'",
@@ -638,8 +649,7 @@ impl Scanner {
                 decline = OrderedIndexDecline::PartialCoverage {
                     column: column.clone(),
                     index: index.name.clone(),
-                    indexed_fragments: (!is_coverage_unknown)
-                        .then(|| btree_bitmap.intersection_len(&dataset_frag_bitmap) as usize),
+                    indexed_fragments: (!is_coverage_unknown).then_some(usable_fragments),
                     fragments: fragments.len(),
                 };
                 continue;
@@ -676,7 +686,7 @@ impl Scanner {
             }
 
             let (pruning_query, rem_filter_expr) = match exact_index_query {
-                Some(expr) => split_ordered_index_expr(expr, &index.name),
+                Some(expr) => split_ordered_index_expr(expr, &index.name, &indices, field.id),
                 None => (None, None),
             };
             let has_pruning_query = pruning_query.is_some();
@@ -1008,28 +1018,48 @@ impl Scanner {
     }
 }
 
-/// Extract at most one conjunctive leaf query targeting `index_name` for B-tree
-/// page pruning while preserving all remaining predicates as an exact row-address
+fn is_btree_prunable_query(query: &dyn AnyQuery) -> bool {
+    query
+        .as_any()
+        .downcast_ref::<SargableQuery>()
+        .is_some_and(|q| !matches!(q, SargableQuery::FullTextSearch(_)))
+}
+
+/// Extract at most one conjunctive leaf query targeting `index_name` (or an
+/// exact coexisting Bitmap `SargableQuery` on the same field) for B-tree page
+/// pruning while preserving all remaining predicates as an exact row-address
 /// filter expression.
 fn split_ordered_index_expr(
     expr: &ScalarIndexExpr,
     index_name: &str,
+    indices: &[IndexMetadata],
+    field_id: i32,
 ) -> (Option<Arc<dyn AnyQuery>>, Option<ScalarIndexExpr>) {
     fn extract_once(
         expr: &ScalarIndexExpr,
         index_name: &str,
+        indices: &[IndexMetadata],
+        field_id: i32,
         extracted: &mut Option<Arc<dyn AnyQuery>>,
     ) -> Option<ScalarIndexExpr> {
         match expr {
             ScalarIndexExpr::Query(search)
-                if extracted.is_none() && search.index_name == index_name =>
+                if extracted.is_none()
+                    && (search.index_name == index_name
+                        || (!search.needs_recheck
+                            && search.index_type.eq_ignore_ascii_case("Bitmap")
+                            && is_btree_prunable_query(search.query.as_ref())
+                            && indices.iter().any(|index| {
+                                index.name == search.index_name
+                                    && index.keyed_field() == Some(field_id)
+                            }))) =>
             {
                 *extracted = Some(search.query.clone());
                 None
             }
             ScalarIndexExpr::And(lhs, rhs) => {
-                let left = extract_once(lhs, index_name, extracted);
-                let right = extract_once(rhs, index_name, extracted);
+                let left = extract_once(lhs, index_name, indices, field_id, extracted);
+                let right = extract_once(rhs, index_name, indices, field_id, extracted);
                 match (left, right) {
                     (None, None) => None,
                     (Some(only), None) | (None, Some(only)) => Some(only),
@@ -1041,7 +1071,7 @@ fn split_ordered_index_expr(
     }
 
     let mut pruning = None;
-    let remaining = extract_once(expr, index_name, &mut pruning);
+    let remaining = extract_once(expr, index_name, indices, field_id, &mut pruning);
     (pruning, remaining)
 }
 
@@ -2961,5 +2991,215 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ordered_read_and_cursor_survive_coexisting_bitmap() {
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::{
+            IndexType,
+            scalar::{BuiltinIndexType, ScalarIndexParams},
+        };
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int32, true),
+            Field::new("y", DataType::Int32, false),
+        ]));
+        let xs: Vec<Option<i32>> = (0..600)
+            .map(|i| match i % 3 {
+                0 => Some(1),
+                1 => Some(2),
+                _ => None,
+            })
+            .collect();
+        let ys: Vec<i32> = (0..600).map(|i| i % 5).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(xs)),
+                Arc::new(Int32Array::from(ys)),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            "memory://ordered_survives_coexisting_bitmap",
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 300,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                Some("x_btree".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["x"],
+                IndexType::Bitmap,
+                Some("x_bitmap".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["y"],
+                IndexType::BTree,
+                Some("y_btree".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Point / IN / IS NULL / compound AND filters on x keep OrderedIndexScan on x_btree
+        // (including OrderedIndexMode::Required and bounded row scanning).
+        for (filter, expected_rows) in [
+            ("x = 1", 2),
+            ("x IN (1, 2, 3, 4)", 2),
+            ("x IS NULL", 2),
+            ("x = 1 AND y = 0", 2),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(filter)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+                .unwrap()
+                .limit(Some(2), None)
+                .unwrap()
+                .ordered_index(OrderedIndexMode::Required);
+            let plan = scan.explain_plan(true).await.unwrap();
+            assert!(
+                plan.contains("OrderedIndexScan: index=x_btree")
+                    && !plan.contains("SortExec")
+                    && !plan.contains("x_bitmap"),
+                "expected OrderedIndexScan on x_btree without x_bitmap for `{filter}`, got:\n{plan}"
+            );
+            let got = scan.try_into_batch().await.unwrap();
+            assert_eq!(got.num_rows(), expected_rows);
+
+            let mut baseline = dataset.scan();
+            baseline
+                .ordered_index(OrderedIndexMode::Off)
+                .filter(filter)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+                .unwrap()
+                .limit(Some(2), None)
+                .unwrap();
+            let expected = baseline.try_into_batch().await.unwrap();
+            assert_eq!(&got["x"], &expected["x"], "mismatch for `{filter}`");
+        }
+
+        // Cursor path (try_ordered_read_unbounded) also survives coexisting Bitmap.
+        for filter in ["x = 1", "x IN (1, 2, 3, 4)", "x IS NULL"] {
+            let mut scan = dataset.scan();
+            scan.filter(filter).unwrap();
+            let mut filter_plan = scan.create_filter_plan(true, None, None).await.unwrap();
+            let cursor_plan = scan
+                .try_ordered_read_unbounded(
+                    &[ColumnOrdering::asc_nulls_last("x".into())],
+                    &mut filter_plan,
+                    None,
+                )
+                .await
+                .unwrap();
+            let display = format!("{:?}", cursor_plan);
+            assert!(
+                display.contains("x_btree"),
+                "cursor plan should use x_btree for `{filter}`, got: {display}"
+            );
+        }
+
+        // Coverage semantics: if a partial Bitmap was created first (fragment 0 only)
+        // and BTree covers both fragments (0 and 1), fast_search and cursor must
+        // retain the filter index's coverage instead of silently expanding it.
+        let batch_partial = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+            ],
+        )
+        .unwrap();
+        let mut partial_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch_partial.clone())], schema.clone()),
+            "memory://ordered_partial_bitmap_coverage",
+            None,
+        )
+        .await
+        .unwrap();
+        partial_ds
+            .create_index(
+                &["x"],
+                IndexType::Bitmap,
+                Some("x_bitmap".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                false,
+            )
+            .await
+            .unwrap();
+        partial_ds
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch_partial)], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+        partial_ds
+            .create_index(
+                &["x"],
+                IndexType::BTree,
+                Some("x_btree".into()),
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // Cursor must decline with PartialCoverage because filter index x_bitmap covers 1/2 frags.
+        let mut cursor_scan = partial_ds.scan();
+        cursor_scan.filter("x = 1").unwrap();
+        let mut fp = cursor_scan
+            .create_filter_plan(true, None, None)
+            .await
+            .unwrap();
+        let err = cursor_scan
+            .try_ordered_read_unbounded(
+                &[ColumnOrdering::asc_nulls_last("x".into())],
+                &mut fp,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, OrderedIndexDecline::PartialCoverage { .. }),
+            "expected PartialCoverage when partial Bitmap was selected, got: {err:?}"
+        );
+
+        // fast_search=true must only return the 1 row from fragment 0 covered by x_bitmap.
+        let mut fast = partial_ds.scan();
+        fast.filter("x = 1")
+            .unwrap()
+            .fast_search()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+            .unwrap()
+            .limit(Some(10), None)
+            .unwrap()
+            .ordered_index(OrderedIndexMode::Required);
+        let fast_batch = fast.try_into_batch().await.unwrap();
+        assert_eq!(fast_batch.num_rows(), 1);
     }
 }
