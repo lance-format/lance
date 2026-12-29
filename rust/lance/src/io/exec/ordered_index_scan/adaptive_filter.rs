@@ -505,7 +505,7 @@ impl AdaptiveFilterPlan {
 struct CandidateCursor {
     stream: SendableRecordBatchStream,
     buffered: VecDeque<RecordBatch>,
-    exhausted: bool,
+    upstream_exhausted: bool,
 }
 
 impl CandidateCursor {
@@ -513,8 +513,12 @@ impl CandidateCursor {
         Self {
             stream,
             buffered: VecDeque::new(),
-            exhausted: false,
+            upstream_exhausted: false,
         }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.upstream_exhausted && self.buffered.is_empty()
     }
 
     fn prepend(&mut self, batch: RecordBatch) {
@@ -532,11 +536,13 @@ impl CandidateCursor {
         while collected < max_rows {
             let next = if let Some(batch) = self.buffered.pop_front() {
                 batch
+            } else if self.upstream_exhausted {
+                break;
             } else {
                 match self.stream.try_next().await? {
                     Some(batch) => batch,
                     None => {
-                        self.exhausted = true;
+                        self.upstream_exhausted = true;
                         break;
                     }
                 }
@@ -599,7 +605,7 @@ pub(super) async fn execute_adaptive_indexed_stream(
     let mut batch_size = plan.initial_batch_rows;
     let mut need_full_restart = false;
 
-    while matched_rows < fetch && !cursor.exhausted {
+    while matched_rows < fetch && !cursor.is_exhausted() {
         control
             .probe_yield_rows
             .store(batch_size, Ordering::Relaxed);
@@ -657,7 +663,7 @@ pub(super) async fn execute_adaptive_indexed_stream(
         }
         probed_rows += n;
 
-        if matched_rows >= fetch || cursor.exhausted {
+        if matched_rows >= fetch || cursor.is_exhausted() {
             break;
         }
 
@@ -698,7 +704,7 @@ pub(super) async fn execute_adaptive_indexed_stream(
         return exec.masked_indexed_stream(partition, context, mask).await;
     }
 
-    if matched_rows >= fetch || cursor.exhausted {
+    if matched_rows >= fetch || cursor.is_exhausted() {
         exec.metrics.new_count("prefix_hits", partition).add(1);
         return Ok(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -757,6 +763,8 @@ fn mask_continuation_stream(
         while state.remaining > 0 {
             let batch = if let Some(buffered) = state.cursor.buffered.pop_front() {
                 buffered
+            } else if state.cursor.upstream_exhausted {
+                break;
             } else {
                 match state.cursor.stream.try_next().await? {
                     Some(batch) => batch,

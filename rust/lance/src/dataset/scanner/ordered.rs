@@ -3418,6 +3418,51 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, baseline, "scattered={scattered}");
 
+            // When scatter bailout rejects a short final batch that already
+            // reached upstream EOF, buffered candidates must still flow through
+            // mask continuation instead of being dropped as exhausted.
+            if scattered {
+                for (predicate, expect_full_limit) in [
+                    ("cat = 7 AND ts BETWEEN 4588 AND 4607", true),
+                    ("cat = 7 AND ts BETWEEN 4598 AND 4607", false),
+                ] {
+                    let mut short_scan = dataset.scan();
+                    short_scan
+                        .project(&["ts"])
+                        .unwrap()
+                        .filter(predicate)
+                        .unwrap()
+                        .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                        .unwrap()
+                        .limit(Some(10), Some(0))
+                        .unwrap();
+                    let short_plan = short_scan.analyze_plan().await.unwrap();
+                    assert!(
+                        short_plan.contains("prefix_fallbacks=1")
+                            && metric_count(&short_plan, "prefix_batches").unwrap_or(0) == 0
+                            && metric_count(&short_plan, "prefix_rows").unwrap_or(0) == 0
+                            && metric_count(&short_plan, "indices_loaded") == Some(1),
+                        "{predicate}: short final scattered batch must fall back to mask continuation without issuing takes: {short_plan}"
+                    );
+                    let short_actual = short_scan.try_into_batch().await.unwrap();
+                    let short_expected = short_scan
+                        .ordered_index(OrderedIndexMode::Off)
+                        .try_into_batch()
+                        .await
+                        .unwrap();
+                    if expect_full_limit {
+                        assert_eq!(short_expected.num_rows(), 10, "{predicate}");
+                    } else {
+                        assert!(
+                            short_expected.num_rows() > 0 && short_expected.num_rows() < 10,
+                            "{predicate}: expected partial match count, got {}",
+                            short_expected.num_rows()
+                        );
+                    }
+                    assert_eq!(short_actual, short_expected, "{predicate}");
+                }
+            }
+
             // Verify cloud 2-hit ski-rental warming & warm page-cache reuse:
             // on a 32 MiB cache where the ~1228 pages fit inside capacity/2,
             // query 1 probes for immediate O(1) speedup, query 2 warms the
