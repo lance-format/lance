@@ -1058,14 +1058,13 @@ the FRI when loaded. The <a href="../indexing/#inspect-indexes-and-index-coverag
 checks only the first requirement. If Lance cannot verify both, <code>compact_files</code> fails with
 <code>Cannot compact with defer_index_remap</code> and lists the blocking indices and reasons.</p>
 <ul>
-<li>Current BTree, Bitmap, LabelList, ListElement, NGram, RTree, ZoneMap, BloomFilter and
-  inverted (full-text) indices support deferred remapping when they store row addresses.</li>
-<li>JSON (including JSON over BTree), FM and MinHash LSH indices block deferred remapping
-  even when every segment reports <code>results_are_row_addrs=True</code>. Rebuilding the same index type
-  does not change this.</li>
-<li>Older segments may store stable row IDs or lack index details. For a supported scalar type,
-  rebuild the index with its original options and <code>replace=True</code>. Lance also rejects index
-  types and versions it cannot read.</li>
+<li>Current BTree, Bitmap, LabelList, ListElement, NGram, RTree, ZoneMap, BloomFilter, FM,
+  MinHash LSH, JSON (over a compatible address-domain scalar target index), and inverted
+  (full-text) indices support deferred remapping when they store row addresses.</li>
+<li>Older segments may store stable row IDs or lack index details (including legacy JSON or
+  MinHash LSH segments, or JSON indices over an incompatible target). For a supported scalar
+  type, rebuild the index with its original options and <code>replace=True</code>. Lance also rejects
+  custom plugins without FRI support and index types or versions it cannot read.</li>
 <li>Vector indices on these tables store stable row IDs by default.</li>
 </ul>
 <p>If an index blocks deferred remapping, use <code>dataset.optimize.compact_files(defer_index_remap=False)</code>
