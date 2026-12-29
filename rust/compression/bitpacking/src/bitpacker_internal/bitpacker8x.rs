@@ -27,6 +27,8 @@ mod avx2 {
     };
 
     #[allow(non_snake_case)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn or_collapse_to_u32(accumulator: DataType) -> u32 {
         let a__b__c__d__e__f__g__h_ = accumulator;
         let ______a__b________e__f = _mm256_srli_si256(a__b__c__d__e__f__g__h_, 8);
@@ -38,6 +40,8 @@ mod avx2 {
         (cadb | gehf) as u32
     }
 
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn compute_delta(curr: DataType, prev: DataType) -> DataType {
         let left_shift = _mm256_slli_si256(curr, 4);
         let curr_shift = _mm256_srli_si256(curr, 12);
@@ -49,6 +53,8 @@ mod avx2 {
     }
 
     #[allow(non_snake_case)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn integrate_delta(prev: DataType, delta: DataType) -> DataType {
         let offset_repeat = _mm256_shuffle_epi32(prev, 0xff);
         let offset = _mm256_permute2f128_si256(offset_repeat, offset_repeat, 3 | (8 << 4));
@@ -65,10 +71,14 @@ mod avx2 {
         _mm256_add_epi32(high_offset, offsetted_halved_prefix_sum)
     }
 
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn add(left: DataType, right: DataType) -> DataType {
         _mm256_add_epi32(left, right)
     }
 
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn sub(left: DataType, right: DataType) -> DataType {
         _mm256_sub_epi32(left, right)
     }
