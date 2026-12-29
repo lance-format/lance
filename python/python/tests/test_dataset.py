@@ -1150,6 +1150,51 @@ def test_dataset_append(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("operation", ["append", "merge_insert"])
+@pytest.mark.parametrize(
+    "data_type, values",
+    [
+        pytest.param(pa.list_(pa.string()), [["a", None], None, ["b"]], id="list"),
+        pytest.param(pa.large_list(pa.int64()), [[1], [], [2, 3]], id="large_list"),
+        pytest.param(
+            pa.list_(pa.struct([("x", pa.int64())]), 2),
+            [[{"x": 1}, {"x": 2}], [{"x": 3}, None], [{"x": 4}, {"x": 5}]],
+            id="fixed_size_list",
+        ),
+        pytest.param(
+            pa.struct([("tags", pa.list_(pa.string()))]),
+            [{"tags": ["a"]}, {"tags": None}, {"tags": ["b"]}],
+            id="list_in_struct",
+        ),
+        pytest.param(
+            pa.map_(pa.string(), pa.int64()),
+            [[("a", 1)], [], [("b", 2), ("c", None)]],
+            id="map",
+        ),
+    ],
+)
+def test_write_nested_column_read_from_parquet(
+    tmp_path: Path, operation, data_type, values
+):
+    # Parquet renames the list items and map entries that pa.table creates.
+    schema = pa.schema([("id", pa.int64()), ("nested", data_type)])
+    table = pa.table({"id": [1, 2, 3], "nested": values}, schema=schema)
+    dataset = lance.write_dataset(
+        table.slice(0, 1), tmp_path / "test", data_storage_version="2.2"
+    )
+
+    pq.write_table(table.slice(1), tmp_path / "new.parquet")
+    new_rows = pq.read_table(tmp_path / "new.parquet")
+    assert str(new_rows.schema.field("nested").type) != str(data_type)
+    if operation == "append":
+        dataset.insert(new_rows)
+    else:
+        dataset.merge_insert("id").when_not_matched_insert_all().execute(new_rows)
+
+    assert dataset.schema == schema
+    assert dataset.to_table().to_pylist() == table.to_pylist()
+
+
 def test_dataset_from_record_batch_iterable(tmp_path: Path):
     base_dir = tmp_path / "test"
 
