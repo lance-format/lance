@@ -237,11 +237,8 @@ impl SharedAdmittedTasks {
         let peak_live_units = Arc::new(AtomicUsize::new(0));
 
         let shared_payload_reader = scan_budget.payload_reader();
-        let mut units = FilteredReadStream::split_multipart_units(
-            units,
-            scan_budget.clone(),
-            read_budget.clone(),
-        );
+        let mut units =
+            FilteredReadStream::split_multipart_units(units, scan_budget, read_budget.clone());
         let producer_completed = completed_batches.clone();
         let producer_wakeup = wakeup.clone();
         let worker_cancel = cancel.clone();
