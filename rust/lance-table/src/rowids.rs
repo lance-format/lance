@@ -22,6 +22,8 @@ mod encoded_array;
 mod index;
 mod mask;
 mod offsets;
+#[doc(hidden)]
+pub mod prepared;
 mod runs;
 pub mod segment;
 mod serde;

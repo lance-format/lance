@@ -11,6 +11,7 @@ use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, InlineRowIds, ROW_ID_FIELD_ID, RowIdMeta};
+use lance_table::rowids::prepared::PreparedFragment;
 use rayon::prelude::*;
 
 use crate::session::caches::{DeletionFileKey, RowIdSequenceKey};
@@ -29,7 +30,7 @@ pub struct RowIdFragmentRegistry {
 }
 
 type FragmentBuildKey = (CacheNamespace, InternalCacheKey, Option<InternalCacheKey>);
-type FragmentBuild = tokio::sync::Mutex<Option<Arc<super::resolve::PreparedFragment>>>;
+type FragmentBuild = tokio::sync::Mutex<Option<Arc<PreparedFragment>>>;
 type GroupBuildKey = (CacheNamespace, InternalCacheKey);
 type GroupBuild = tokio::sync::Mutex<Option<Weak<super::group::MergedSourceGroup>>>;
 #[derive(Default)]
@@ -53,7 +54,7 @@ struct GroupBuildEntry {
 #[derive(Default)]
 struct FragmentBuildEntry {
     build: Weak<FragmentBuild>,
-    active: Weak<super::resolve::PreparedFragment>,
+    active: Weak<PreparedFragment>,
 }
 
 impl RowIdFragmentRegistry {
@@ -95,7 +96,7 @@ impl RowIdFragmentRegistry {
         &self,
         namespace: CacheNamespace,
         key: &PreparedRowIdFragmentKey,
-        active: &Arc<super::resolve::PreparedFragment>,
+        active: &Arc<PreparedFragment>,
     ) -> Result<()> {
         let mut fragments = self.fragments.lock().map_err(|error| {
             Error::internal(format!("row id fragment build registry poisoned: {error}"))
