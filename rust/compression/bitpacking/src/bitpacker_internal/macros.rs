@@ -72,7 +72,11 @@ macro_rules! pack_unpack_with_bits {
             }
 
             #[$cpufeature]
-            pub(crate) unsafe fn unpack<const NUM_BITS: usize, Output: Sink>(compressed: &[u8], mut output: Output) -> usize {
+            pub(crate) unsafe fn unpack<const NUM_BITS: usize, Output: Sink>(compressed: &[u8], output: Output) -> usize {
+                // A sink larger than two registers arrives by pointer. Moving it into a local
+                // lets LLVM keep its state in registers when this function is not inlined;
+                // otherwise every output store forces the state to be reloaded from memory.
+                let mut output = output;
                 let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
                 assert!(compressed.len() >= num_bytes_per_block, "Compressed array seems too small. ({} < {}) ", compressed.len(), num_bytes_per_block);
 
