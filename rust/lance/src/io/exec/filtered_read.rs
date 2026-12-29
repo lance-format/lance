@@ -22,7 +22,7 @@ use stream::{
     consolidated_stream,
 };
 
-use budgeted::{MultipartConsumers, SharedUnits};
+use budgeted::{MultipartConsumers, SharedAdmittedTasks};
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
 use physical_windows::PhysicalReadWindows;
 #[cfg(test)]
@@ -313,6 +313,49 @@ impl FilteredReadGlobalMetrics {
     }
 }
 
+/// Owned decode timer shared by producer-driven decode tasks so each decode
+/// records its duration once on completion, error, or cancellation.
+#[derive(Clone)]
+pub(super) struct SharedDecodeMetrics {
+    time: Time,
+    counter: Arc<StoreCounter>,
+}
+
+impl SharedDecodeMetrics {
+    pub(super) fn new(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        store: &Storage,
+    ) -> Self {
+        Self {
+            time: metrics.new_time(DECODE_TIME_METRIC, partition),
+            counter: Arc::new(store.counter(METRIC_SCAN_DECODE_TIME)),
+        }
+    }
+
+    pub(super) fn timer(&self) -> OwnedScanTimer {
+        OwnedScanTimer {
+            time: self.time.clone(),
+            counter: self.counter.clone(),
+            start: Instant::now(),
+        }
+    }
+}
+
+pub(super) struct OwnedScanTimer {
+    time: Time,
+    counter: Arc<StoreCounter>,
+    start: Instant,
+}
+
+impl Drop for OwnedScanTimer {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        self.time.add_duration(elapsed);
+        self.counter.increment(elapsed.as_nanos().max(1) as u64);
+    }
+}
+
 /// Partition metrics for the FilteredReadExec node
 ///
 /// These represent work that is divisible by partition and this work is reported on the
@@ -322,8 +365,9 @@ pub struct FilteredReadPartitionMetrics {
     /// Large means the scan is I/O bound.
     task_wait_time: Time,
     /// Wall time of the decode tasks themselves. Tasks run concurrently, so the
-    /// sum can exceed the elapsed time.
-    decode_time: Time,
+    /// sum can exceed the elapsed time. `None` when producer-driven decode tasks
+    /// record directly to [`SharedDecodeMetrics`].
+    decode_time: Option<Time>,
     baseline_metrics: BaselineMetrics,
     /// The two timers again, as cumulative process-wide `metrics` counters a
     /// scrape can read while the scan runs; the plan metrics exist only once
@@ -336,7 +380,21 @@ impl FilteredReadPartitionMetrics {
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize, store: &Storage) -> Self {
         Self {
             task_wait_time: metrics.new_time(TASK_WAIT_TIME_METRIC, partition),
-            decode_time: metrics.new_time(DECODE_TIME_METRIC, partition),
+            decode_time: Some(metrics.new_time(DECODE_TIME_METRIC, partition)),
+            baseline_metrics: BaselineMetrics::new(metrics, partition),
+            task_wait_counter: store.counter(METRIC_SCAN_TASK_WAIT_TIME),
+            decode_counter: store.counter(METRIC_SCAN_DECODE_TIME),
+        }
+    }
+
+    pub(super) fn new_shared_decode(
+        metrics: &ExecutionPlanMetricsSet,
+        partition: usize,
+        store: &Storage,
+    ) -> Self {
+        Self {
+            task_wait_time: metrics.new_time(TASK_WAIT_TIME_METRIC, partition),
+            decode_time: None,
             baseline_metrics: BaselineMetrics::new(metrics, partition),
             task_wait_counter: store.counter(METRIC_SCAN_TASK_WAIT_TIME),
             decode_counter: store.counter(METRIC_SCAN_DECODE_TIME),
@@ -344,24 +402,24 @@ impl FilteredReadPartitionMetrics {
     }
 
     fn task_wait_timer(&self) -> ScanTimer<'_> {
-        ScanTimer::new(&self.task_wait_time, &self.task_wait_counter)
+        ScanTimer::new(Some(&self.task_wait_time), &self.task_wait_counter)
     }
 
     fn decode_timer(&self) -> ScanTimer<'_> {
-        ScanTimer::new(&self.decode_time, &self.decode_counter)
+        ScanTimer::new(self.decode_time.as_ref(), &self.decode_counter)
     }
 }
 
 /// Records the same elapsed duration to a plan timer and its facade counter when
 /// dropped, including when the future is cancelled or the stream ends early.
 struct ScanTimer<'a> {
-    time: &'a Time,
+    time: Option<&'a Time>,
     counter: &'a StoreCounter,
     start: Instant,
 }
 
 impl<'a> ScanTimer<'a> {
-    fn new(time: &'a Time, counter: &'a StoreCounter) -> Self {
+    fn new(time: Option<&'a Time>, counter: &'a StoreCounter) -> Self {
         Self {
             time,
             counter,
@@ -373,7 +431,9 @@ impl<'a> ScanTimer<'a> {
 impl Drop for ScanTimer<'_> {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
-        self.time.add_duration(elapsed);
+        if let Some(time) = self.time {
+            time.add_duration(elapsed);
+        }
         self.counter.increment(elapsed.as_nanos().max(1) as u64);
     }
 }
@@ -1161,9 +1221,10 @@ impl FilteredReadExec {
                     materialization_context,
                     true,
                     scan_budget,
+                    Some(&metrics),
                 )
                 .map_err(|e| DataFusionError::External(e.into()))?;
-                if let Some(shared) = &new_running_stream.budgeted_units {
+                if let Some(shared) = &new_running_stream.budgeted_tasks {
                     consumers.attach(shared);
                 }
                 let first_stream = new_running_stream.get_stream(&metrics, partition);
@@ -1231,6 +1292,16 @@ impl FilteredReadExec {
 
     pub fn index_input(&self) -> Option<&Arc<dyn ExecutionPlan>> {
         self.input.row_set_plan()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn peak_live_units(&self) -> Option<usize> {
+        self.running_stream
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.budgeted_tasks.as_ref())
+            .map(SharedAdmittedTasks::peak_live_units)
     }
 
     pub(crate) fn with_native_scalar_index_range(&self, range: Range<u64>) -> Result<Option<Self>> {
@@ -1855,6 +1926,7 @@ impl RowStreamRead {
             self.materialization_context.clone(),
             false,
             self.scan_budget.as_ref().map(ScanBudget::sibling),
+            None,
         )?)
     }
 

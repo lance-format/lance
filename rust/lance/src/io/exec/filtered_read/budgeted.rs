@@ -6,17 +6,58 @@
 
 use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
+use std::task::{Context, Poll};
 
+use futures::stream::FuturesUnordered;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);
 pub(super) type FragmentUnitStream = BoxStream<'static, Result<FragmentUnit>>;
+pub(super) type ReadyBatch = (MaterializedBlobBatch, Arc<UnitCredit>);
+type UnitBatchStream = BoxStream<'static, Result<MaterializedReadBatchesFut>>;
+type AdmittedUnitStream = (u64, Arc<UnitCredit>, UnitBatchStream);
+type UnitReadOutput = (u64, Arc<UnitCredit>, Result<UnitBatchStream>);
+type UnitDecodeOutput = (Arc<UnitCredit>, Result<Vec<MaterializedBlobBatch>>);
+
+/// Tracks one admitted unit across setup, stream draining, active decode,
+/// pending handoff, and queued ready batches until its last batch is popped
+/// by a consumer or dropped on cancellation.
+#[derive(Debug)]
+pub(super) struct UnitCredit {
+    live: Arc<AtomicUsize>,
+    wakeup: Arc<Notify>,
+}
+
+impl UnitCredit {
+    fn acquire(
+        live: &Arc<AtomicUsize>,
+        #[cfg(test)] peak_live: &Arc<AtomicUsize>,
+        wakeup: &Arc<Notify>,
+    ) -> Arc<Self> {
+        let now = live.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(test)]
+        peak_live.fetch_max(now, Ordering::Relaxed);
+        let _ = now;
+        Arc::new(Self {
+            live: live.clone(),
+            wakeup: wakeup.clone(),
+        })
+    }
+}
+
+impl Drop for UnitCredit {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
+        self.wakeup.notify_one();
+    }
+}
 
 /// The plan may keep its shared stream after all returned partitions are gone.
 /// The last consumer closes and drains the queue even if the producer has
-/// already finished, since queued units own fragment readers and reservations.
+/// already finished, since queued batches own reservations and unit credits.
 #[derive(Debug, Default)]
 pub(super) struct MultipartConsumers {
     state: Mutex<ConsumerState>,
@@ -26,7 +67,7 @@ pub(super) struct MultipartConsumers {
 struct ConsumerState {
     active: usize,
     queue: Option<(
-        async_channel::Receiver<Result<FragmentUnit>>,
+        async_channel::Receiver<Result<ReadyBatch>>,
         CancellationToken,
     )>,
 }
@@ -37,8 +78,9 @@ impl MultipartConsumers {
         MultipartConsumer(self.clone())
     }
 
-    pub(super) fn attach(&self, shared: &SharedUnits) {
-        self.state.lock().unwrap().queue = Some((shared.units.clone(), shared.cancel.clone()));
+    pub(super) fn attach(&self, shared: &SharedAdmittedTasks) {
+        self.state.lock().unwrap().queue =
+            Some((shared.ready_batches.clone(), shared.cancel.clone()));
     }
 }
 
@@ -49,52 +91,272 @@ impl Drop for MultipartConsumer {
         let mut state = self.0.state.lock().unwrap();
         state.active -= 1;
         if state.active == 0
-            && let Some((units, cancel)) = state.queue.take()
+            && let Some((ready_batches, cancel)) = state.queue.take()
         {
-            units.close();
+            ready_batches.close();
             cancel.cancel();
-            while units.try_recv().is_ok() {}
+            while ready_batches.try_recv().is_ok() {}
         }
     }
 }
 
-/// The units of a budgeted read, which its partitions take from a bounded
-/// channel, so a partition whose consumer stops polling holds no lock the
-/// others need.
-pub(super) struct SharedUnits {
-    units: async_channel::Receiver<Result<FragmentUnit>>,
+enum StreamPoll {
+    Item(Arc<UnitCredit>, Result<MaterializedReadBatchesFut>),
+    Exhausted,
+}
+
+/// Polls admitted unit streams in ascending `unit_seq` order (oldest-ready
+/// first) so a delayed first fragment never head-of-line blocks ready later
+/// fragments while still draining older reservations promptly.
+fn poll_oldest_ready_stream(
+    streams: &mut Vec<AdmittedUnitStream>,
+    cx: &mut Context<'_>,
+) -> Poll<StreamPoll> {
+    let mut i = 0;
+    while i < streams.len() {
+        let poll = std::panic::catch_unwind(AssertUnwindSafe(|| streams[i].2.poll_next_unpin(cx)));
+        match poll {
+            Ok(Poll::Ready(Some(item))) => {
+                let credit = streams[i].1.clone();
+                return Poll::Ready(StreamPoll::Item(credit, item));
+            }
+            Ok(Poll::Ready(None)) => {
+                drop(streams.remove(i));
+                return Poll::Ready(StreamPoll::Exhausted);
+            }
+            Ok(Poll::Pending) => {
+                i += 1;
+            }
+            Err(_) => {
+                let (_, credit, _) = streams.remove(i);
+                return Poll::Ready(StreamPoll::Item(
+                    credit,
+                    Err(Error::internal(
+                        "polling budgeted unit stream panicked".to_string(),
+                    )),
+                ));
+            }
+        }
+    }
+    Poll::Pending
+}
+
+/// Producer-driven admitted decode and ready-batch pool shared by all
+/// partitions of a budgeted multi-partition read.
+///
+/// Decodes run independently in spawned tasks so a paused or suspended
+/// partition holds zero decode futures, zero `UnitReservation` / `Reservation`
+/// bytes, zero `GateProbe`s, and zero Blob v2 payload tickets. Partitions poll
+/// cloned receivers via `Stream::poll_next` (broadcast wakeups) so a suspended
+/// receiver never swallows wakeups needed by active siblings.
+pub(super) struct SharedAdmittedTasks {
+    ready_batches: async_channel::Receiver<Result<ReadyBatch>>,
+    completed_batches: Arc<AtomicUsize>,
+    wakeup: Arc<Notify>,
     /// Shared with every partition's stream, which may outlive the plan.
     producer: Arc<SpawnedTask<()>>,
     cancel: CancellationToken,
-    scan_budget: ScanBudget,
-    /// Units each partition reads ahead: the scan's read-ahead split among
-    /// its partitions.
-    readahead: usize,
+    #[cfg(test)]
+    peak_live_units: Arc<AtomicUsize>,
 }
 
-impl SharedUnits {
+impl SharedAdmittedTasks {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        mut units: FragmentUnitStream,
+        units: FragmentUnitStream,
         readahead: usize,
         partitions: usize,
         scan_budget: ScanBudget,
+        shared_decode_metrics: Option<SharedDecodeMetrics>,
+        #[cfg(test)] decode_probe: Option<Arc<row_stream::DecodeProbe>>,
     ) -> Self {
-        let (sender, receiver) = async_channel::bounded(readahead.max(1));
+        let readahead = readahead.max(1);
+        let decode_concurrency = partitions.max(1);
+        let initial_units = partitions.min(readahead).max(1);
+        let (ready_tx, ready_rx) = async_channel::bounded(partitions.max(4));
         let cancel = CancellationToken::new();
+        let producer_live = Arc::new(AtomicUsize::new(0));
+        let completed_batches = Arc::new(AtomicUsize::new(0));
+        let wakeup = Arc::new(Notify::new());
+        #[cfg(test)]
+        let peak_live_units = Arc::new(AtomicUsize::new(0));
+
+        let shared_payload_reader = scan_budget.payload_reader();
+        let mut units = FilteredReadStream::split_units(units, scan_budget.clone());
+        let producer_completed = completed_batches.clone();
+        let producer_wakeup = wakeup.clone();
+        #[cfg(test)]
+        let producer_peak_live = peak_live_units.clone();
+
         let produce = capture_compute_concurrency(async move {
+            let mut units_exhausted = false;
+            let mut next_unit_seq = 0u64;
+            let mut pending_reads: FuturesUnordered<SpawnedTask<UnitReadOutput>> =
+                FuturesUnordered::new();
+            let mut ready_streams: Vec<AdmittedUnitStream> = Vec::new();
+            let mut active_decodes: FuturesUnordered<SpawnedTask<UnitDecodeOutput>> =
+                FuturesUnordered::new();
+            let mut pending_ready: VecDeque<Result<ReadyBatch>> = VecDeque::new();
+
             loop {
-                // A panic would otherwise close the channel, which partitions
-                // take as the end of the read.
-                let (unit, last) = match AssertUnwindSafe(units.next()).catch_unwind().await {
-                    Ok(Some(unit)) => (unit, false),
-                    Ok(None) => return,
-                    Err(_) => (
-                        Err(Error::internal("producing read units panicked".to_string())),
-                        true,
-                    ),
-                };
-                if sender.send(unit).await.is_err() || last {
+                // Drain decoded batches strictly outside the inner `select!` so
+                // branch preemption can never drop a popped item.
+                while let Some(item) = pending_ready.pop_front() {
+                    if ready_tx.send(item).await.is_err() {
+                        return;
+                    }
+                }
+
+                if units_exhausted
+                    && pending_reads.is_empty()
+                    && ready_streams.is_empty()
+                    && active_decodes.is_empty()
+                {
                     return;
+                }
+
+                let current_unit_cap = || {
+                    initial_units
+                        .saturating_add(producer_completed.load(Ordering::Acquire))
+                        .min(readahead)
+                };
+                let can_pull_unit =
+                    !units_exhausted && producer_live.load(Ordering::Acquire) < current_unit_cap();
+                let can_spawn_decode =
+                    active_decodes.len() < decode_concurrency && !ready_streams.is_empty();
+                let waiting_for_unit_slot = !units_exhausted && !can_pull_unit;
+
+                let wakeup_fut = producer_wakeup.notified();
+                tokio::pin!(wakeup_fut);
+                if waiting_for_unit_slot {
+                    wakeup_fut.as_mut().enable();
+                    if producer_live.load(Ordering::Acquire) < current_unit_cap() {
+                        continue;
+                    }
+                }
+
+                // Intentionally non-biased so `units.next()` (S3 prefetch) is
+                // never starved by steady decode/stream activity.
+                tokio::select! {
+                    Some(decode_res) = active_decodes.next(), if !active_decodes.is_empty() => {
+                        match decode_res {
+                            Ok((credit, Ok(batches))) => {
+                                for batch in batches {
+                                    if batch.batch().num_rows() > 0 {
+                                        pending_ready.push_back(Ok((batch, credit.clone())));
+                                    }
+                                }
+                            }
+                            Ok((_credit, Err(err))) => {
+                                let _ = ready_tx.send(Err(err)).await;
+                                return;
+                            }
+                            Err(join_err) => {
+                                let _ = ready_tx
+                                    .send(Err(Error::internal(format!(
+                                        "decoding budgeted batch panicked: {join_err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    stream_poll = std::future::poll_fn(|cx| {
+                        poll_oldest_ready_stream(&mut ready_streams, cx)
+                    }), if can_spawn_decode => {
+                        match stream_poll {
+                            StreamPoll::Item(credit, Ok(batch_fut)) => {
+                                #[cfg(test)]
+                                let batch_fut = match &decode_probe {
+                                    Some(probe) => probe.clone().observe(batch_fut),
+                                    None => batch_fut,
+                                };
+                                let decode_metrics = shared_decode_metrics.clone();
+                                let decode_task = SpawnedTask::spawn(capture_compute_concurrency(
+                                    async move {
+                                        let _decode_timer =
+                                            decode_metrics.as_ref().map(SharedDecodeMetrics::timer);
+                                        let res = AssertUnwindSafe(batch_fut)
+                                            .catch_unwind()
+                                            .await
+                                            .unwrap_or_else(|_| {
+                                                Err(Error::internal(
+                                                    "decoding budgeted batch panicked".to_string(),
+                                                ))
+                                            });
+                                        (credit, res)
+                                    }
+                                    .in_current_span(),
+                                ));
+                                active_decodes.push(decode_task);
+                            }
+                            StreamPoll::Item(_credit, Err(err)) => {
+                                let _ = ready_tx.send(Err(err)).await;
+                                return;
+                            }
+                            StreamPoll::Exhausted => {}
+                        }
+                    }
+                    Some(read_res) = pending_reads.next(), if !pending_reads.is_empty() => {
+                        match read_res {
+                            Ok((unit_seq, credit, Ok(stream))) => {
+                                let idx = ready_streams
+                                    .partition_point(|(seq, _, _)| *seq < unit_seq);
+                                ready_streams.insert(idx, (unit_seq, credit, stream));
+                            }
+                            Ok((_unit_seq, _credit, Err(err))) => {
+                                let _ = ready_tx.send(Err(err)).await;
+                                return;
+                            }
+                            Err(join_err) => {
+                                let _ = ready_tx
+                                    .send(Err(Error::internal(format!(
+                                        "reading budgeted unit panicked: {join_err}"
+                                    ))))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    maybe_unit = AssertUnwindSafe(units.next()).catch_unwind(), if can_pull_unit => {
+                        match maybe_unit {
+                            Ok(Some(Ok(unit))) => {
+                                let unit_seq = next_unit_seq;
+                                next_unit_seq += 1;
+                                let credit = UnitCredit::acquire(
+                                    &producer_live,
+                                    #[cfg(test)]
+                                    &producer_peak_live,
+                                    &producer_wakeup,
+                                );
+                                let admission = scan_budget.admission();
+                                let read_task = FilteredReadStream::read_budgeted_unit_with_credit(
+                                    admission,
+                                    unit,
+                                    unit_seq,
+                                    credit,
+                                    shared_payload_reader.clone(),
+                                );
+                                pending_reads.push(read_task);
+                            }
+                            Ok(Some(Err(err))) => {
+                                let _ = ready_tx.send(Err(err)).await;
+                                return;
+                            }
+                            Ok(None) => {
+                                units_exhausted = true;
+                            }
+                            Err(_) => {
+                                let _ = ready_tx
+                                    .send(Err(Error::internal(
+                                        "producing read units panicked".to_string(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    () = &mut wakeup_fut, if waiting_for_unit_slot => {}
                 }
             }
         });
@@ -107,28 +369,39 @@ impl SharedUnits {
             }
         });
         Self {
-            units: receiver,
+            ready_batches: ready_rx,
+            completed_batches,
+            wakeup,
             producer: Arc::new(producer),
             cancel,
-            scan_budget,
-            readahead: readahead.div_ceil(partitions.max(1)),
+            #[cfg(test)]
+            peak_live_units,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn peak_live_units(&self) -> usize {
+        self.peak_live_units.load(Ordering::Relaxed)
     }
 }
 
 impl FilteredReadStream {
     /// The read's tasks under a read memory limit. With several partitions, the
-    /// partitions take the units from the returned [`SharedUnits`] instead
-    /// and the task stream is empty.
+    /// partitions pull completed batches from the returned
+    /// [`SharedAdmittedTasks`] instead and the task stream is empty.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn budgeted_streams(
         opener: FragmentOpener,
         scoped_fragments: Vec<ScopedFragmentRead>,
         readahead: usize,
         threading_mode: FilteredReadThreadingMode,
         scan_budget: ScanBudget,
+        plan_metrics: Option<&ExecutionPlanMetricsSet>,
+        storage: &Storage,
+        #[cfg(test)] decode_probe: Option<Arc<row_stream::DecodeProbe>>,
     ) -> (
         BoxStream<'static, Result<MaterializedReadBatchesFut>>,
-        Option<SharedUnits>,
+        Option<SharedAdmittedTasks>,
     ) {
         if scan_budget.is_whole_read()
             && !scoped_fragments
@@ -139,15 +412,34 @@ impl FilteredReadStream {
                 Self::budgeted_whole_read_stream(opener, scoped_fragments, readahead, scan_budget);
             return (tasks, None);
         }
-        let units =
-            Self::budgeted_unit_stream(opener, scoped_fragments, readahead, scan_budget.clone());
+        let unordered = matches!(
+            threading_mode,
+            FilteredReadThreadingMode::MultiplePartitions(_)
+        );
+        let units = Self::budgeted_unit_stream(
+            opener,
+            scoped_fragments,
+            readahead,
+            scan_budget.clone(),
+            unordered,
+        );
         match threading_mode {
             FilteredReadThreadingMode::OnePartitionMultipleThreads(_) => (
                 Self::budgeted_task_stream(units, readahead, scan_budget),
                 None,
             ),
             FilteredReadThreadingMode::MultiplePartitions(partitions) => {
-                let shared = SharedUnits::new(units, readahead, partitions, scan_budget);
+                let shared_decode_metrics =
+                    plan_metrics.map(|m| SharedDecodeMetrics::new(m, 0, storage));
+                let shared = SharedAdmittedTasks::new(
+                    units,
+                    readahead,
+                    partitions,
+                    scan_budget,
+                    shared_decode_metrics,
+                    #[cfg(test)]
+                    decode_probe,
+                );
                 (futures::stream::empty().boxed(), Some(shared))
             }
         }
@@ -160,34 +452,43 @@ impl FilteredReadStream {
         scoped_fragments: Vec<ScopedFragmentRead>,
         readahead: usize,
         scan: ScanBudget,
+        unordered: bool,
     ) -> FragmentUnitStream {
-        futures::stream::iter(scoped_fragments)
-            .map(move |scoped_fragment| {
-                let scan = scan.clone();
-                let opener = opener.clone();
-                SpawnedTask::spawn(capture_compute_concurrency(
-                    async move {
-                        let fragment = opener.open(scoped_fragment).await?;
-                        if let Some(units) = fragment.window_units(scan.clone()).await? {
-                            return Ok::<_, Error>(units);
-                        }
-                        let units = fragment.plan_units(&scan).await?;
-                        Ok::<_, Error>(
-                            futures::stream::iter(
-                                units
-                                    .into_iter()
-                                    .map(move |unit| Ok((fragment.clone(), unit))),
-                            )
-                            .boxed(),
-                        )
+        let open_tasks = futures::stream::iter(scoped_fragments).map(move |scoped_fragment| {
+            let scan = scan.clone();
+            let opener = opener.clone();
+            SpawnedTask::spawn(capture_compute_concurrency(
+                async move {
+                    let fragment = opener.open(scoped_fragment).await?;
+                    if let Some(units) = fragment.window_units(scan.clone()).await? {
+                        return Ok::<_, Error>(units);
                     }
-                    .in_current_span(),
-                ))
-                .map(|thread_result| thread_result.unwrap())
+                    let units = fragment.plan_units(&scan).await?;
+                    Ok::<_, Error>(
+                        futures::stream::iter(
+                            units
+                                .into_iter()
+                                .map(move |unit| Ok((fragment.clone(), unit))),
+                        )
+                        .boxed(),
+                    )
+                }
+                .in_current_span(),
+            ))
+            .map(|thread_result| {
+                thread_result.unwrap_or_else(|e| {
+                    Err(Error::internal(format!("opening fragment panicked: {e}")))
+                })
             })
-            .buffered(readahead)
-            .try_flatten()
-            .boxed()
+        });
+        if unordered {
+            open_tasks
+                .buffer_unordered(readahead.max(1))
+                .try_flatten()
+                .boxed()
+        } else {
+            open_tasks.buffered(readahead.max(1)).try_flatten().boxed()
+        }
     }
 
     /// Reads a unit once the budget admits it, in its own task so units are
@@ -212,6 +513,46 @@ impl FilteredReadStream {
         };
         SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
             .map(|thread_result| thread_result.unwrap())
+    }
+
+    /// Reads a unit for `SharedAdmittedTasks` with a tracked [`UnitCredit`]
+    /// and a scan-wide Blob v2 payload reader.
+    fn read_budgeted_unit_with_credit(
+        admission: UnitAdmission,
+        unit: FragmentUnit,
+        unit_seq: u64,
+        credit: Arc<UnitCredit>,
+        payload_reader: BudgetReader,
+    ) -> SpawnedTask<UnitReadOutput> {
+        let read = async move {
+            let (fragment, mut unit) = unit;
+            let res = AssertUnwindSafe(async {
+                if fragment.reached_soft_limit() {
+                    return Ok::<_, Error>(futures::stream::empty().boxed());
+                }
+                let unit_reservation = admission.reserve_unit(&mut unit).await;
+                // The limit may have been reached while the unit waited.
+                if fragment.reached_soft_limit() {
+                    return Ok(futures::stream::empty().boxed());
+                }
+                fragment
+                    .read_ranges_with_payload_reader(
+                        unit.ranges,
+                        Some(unit_reservation),
+                        Some(payload_reader),
+                    )
+                    .await
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::internal(
+                    "reading budgeted unit panicked".to_string(),
+                ))
+            });
+            (unit_seq, credit, res)
+        };
+        SpawnedTask::spawn(capture_compute_concurrency(read.in_current_span()))
     }
 
     /// Reads the units with up to `readahead` of them admitted ahead, taking
@@ -247,23 +588,68 @@ impl FilteredReadStream {
             .boxed()
     }
 
-    /// One partition's tasks from the shared units, admitted with its own
-    /// reader since partitions are consumed independently.
-    pub(super) fn partition_task_stream(
-        shared: &SharedUnits,
-    ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
-        let scan_budget = shared.scan_budget.sibling();
-        let units = (shared.units.clone(), shared.producer.clone());
-        let units = futures::stream::unfold(units, |(units, producer)| async move {
-            let unit = units.recv().await.ok()?;
-            Some((unit, (units, producer)))
+    /// One partition's output stream from [`SharedAdmittedTasks`].
+    ///
+    /// Uses a pinned cloned `Receiver` polled via `Stream::poll_next`
+    /// (broadcast wakeups) and drops each batch's reservation synchronously
+    /// via `into_batch()` before yielding, so a paused or suspended partition
+    /// holds zero reservations and never starves active siblings.
+    pub(super) fn partition_batch_stream(
+        shared: &SharedAdmittedTasks,
+        partition_metrics: Arc<FilteredReadPartitionMetrics>,
+        global_metrics: Arc<FilteredReadGlobalMetrics>,
+        scan_scheduler: Arc<ScanScheduler>,
+    ) -> BoxStream<'static, DataFusionResult<RecordBatch>> {
+        let ready = Box::pin(shared.ready_batches.clone());
+        let completed_batches = shared.completed_batches.clone();
+        let wakeup = shared.wakeup.clone();
+        let producer = shared.producer.clone();
+        let global_metrics_final = global_metrics.clone();
+        let scan_scheduler_final = scan_scheduler.clone();
+        let partition_metrics_final = partition_metrics.clone();
+        futures::stream::try_unfold(
+            (ready, completed_batches, wakeup, producer),
+            move |(mut ready, completed_batches, wakeup, producer)| {
+                let partition_metrics = partition_metrics.clone();
+                let global_metrics = global_metrics.clone();
+                let scan_scheduler = scan_scheduler.clone();
+                async move {
+                    let _timer = partition_metrics.baseline_metrics.elapsed_compute().timer();
+                    let maybe_batch = {
+                        let _timer = partition_metrics.task_wait_timer();
+                        ready.next().await
+                    };
+                    if let Some(batch_res) = maybe_batch {
+                        let (batch, credit) = batch_res?;
+                        completed_batches.fetch_add(1, Ordering::AcqRel);
+                        wakeup.notify_one();
+                        let record_batch = batch.into_batch();
+                        drop(credit);
+                        partition_metrics
+                            .baseline_metrics
+                            .record_output(record_batch.num_rows());
+                        global_metrics.io_metrics.record(&scan_scheduler);
+                        Ok::<_, lance_core::Error>(Some((
+                            record_batch,
+                            (ready, completed_batches, wakeup, producer),
+                        )))
+                    } else {
+                        global_metrics.io_metrics.record(&scan_scheduler);
+                        partition_metrics.baseline_metrics.done();
+                        Ok(None)
+                    }
+                }
+                .instrument(tracing::debug_span!("filtered_read_task"))
+            },
+        )
+        .finally(move || {
+            global_metrics_final
+                .io_metrics
+                .record(&scan_scheduler_final);
+            partition_metrics_final.baseline_metrics.done();
         })
-        .boxed();
-        Self::split_units(units, scan_budget.clone())
-            .map(move |unit| Self::read_budgeted_unit(scan_budget.admission(), unit))
-            .buffered(shared.readahead.max(1))
-            .try_flatten()
-            .boxed()
+        .map_err(|e: lance_core::Error| DataFusionError::External(e.into()))
+        .boxed()
     }
 
     /// Reads the fragments under one reservation for the whole read, taken
@@ -735,5 +1121,86 @@ impl RowStreamRead {
             }
         })
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::types::Int32Type;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::ExecutionPlan;
+    use futures::TryStreamExt;
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_datagen::{array, gen_batch};
+    use lance_file::version::LanceFileVersion;
+
+    use super::row_stream::DecodeProbe;
+    use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::io::exec::filtered_read::{
+        FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
+    };
+    use crate::session::Session;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn budgeted_multipart_decode_probe_observes_and_bounds_decodes() {
+        let dir = TempStrDir::default();
+        gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .into_dataset_with_params(
+                &dir,
+                FragmentCount::from(8),
+                FragmentRowCount::from(1024),
+                Some(WriteParams {
+                    max_rows_per_file: 1024,
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(
+            DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+                .with_session(Arc::new(
+                    Session::default().with_read_memory_limit(64 * 1024 * 1024),
+                ))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let probe = Arc::new(DecodeProbe::default());
+        let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(256);
+        options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
+        options.decode_probe = Some(probe.clone());
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+        let ctx = Arc::new(TaskContext::default());
+        let partitions = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            futures::future::try_join_all((0..4).map(|p| {
+                plan.execute(p, ctx.clone())
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+            })),
+        )
+        .await
+        .expect("budgeted multipart decode_probe scan timed out")
+        .unwrap();
+        let total_rows: usize = partitions.iter().flatten().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, 8 * 1024);
+        assert!(
+            probe.polls() > 0,
+            "Stage 3 decode_probe must observe decodes"
+        );
+        assert!(
+            probe.peak() <= 4,
+            "decode concurrency {} exceeded partition cap 4",
+            probe.peak()
+        );
+        let budget = dataset.session.read_budget().unwrap();
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.waiting_readers(), 0);
     }
 }

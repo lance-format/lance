@@ -271,6 +271,16 @@ impl OpenedFragmentRead {
         ranges: Vec<Range<u64>>,
         unit_reservation: Option<Arc<UnitReservation>>,
     ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
+        self.read_ranges_with_payload_reader(ranges, unit_reservation, None)
+            .await
+    }
+
+    pub(super) async fn read_ranges_with_payload_reader(
+        &self,
+        ranges: Vec<Range<u64>>,
+        unit_reservation: Option<Arc<UnitReservation>>,
+        shared_payload_reader: Option<BudgetReader>,
+    ) -> Result<BoxStream<'static, Result<MaterializedReadBatchesFut>>> {
         let dataset = self.dataset.clone();
         let global_metrics = self.global_metrics.clone();
         let fragment_counted = self.fragment_counted.clone();
@@ -289,7 +299,8 @@ impl OpenedFragmentRead {
         let fragment_id = self.fragment_id;
         let fragment_id_column = self.fragment_id_column.clone();
         let unit_reservation_for_output = unit_reservation.clone();
-        let payload_reader = unit_reservation.as_ref().map(|unit| unit.payload_reader());
+        let payload_reader = shared_payload_reader
+            .or_else(|| unit_reservation.as_ref().map(|unit| unit.payload_reader()));
         // A unit records its requests so its reservation covers what it loads.
         let unit_reader = unit_reservation
             .as_ref()

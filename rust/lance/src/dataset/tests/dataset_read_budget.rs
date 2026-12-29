@@ -5331,3 +5331,842 @@ async fn assert_narrow_pages_read_once(
         .map(|page| page.buffers.iter().map(|(_, size)| *size).max().unwrap())
         .collect()
 }
+
+/// Test object-store wrapper that holds non-HEAD reads matching `path_substr`
+/// until [`Self::release`] is called.
+#[derive(Debug)]
+struct GatingStoreWrapper {
+    path_substr: String,
+    released: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+    entered_count: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl GatingStoreWrapper {
+    fn new(path_substr: impl Into<String>) -> Self {
+        Self {
+            path_substr: path_substr.into(),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            release: Arc::new(tokio::sync::Notify::new()),
+            entered_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.release.notify_waiters();
+    }
+
+    async fn wait_entered(&self) {
+        within(15, async {
+            loop {
+                let notified = self.entered.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self
+                    .entered_count
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > 0
+                {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+}
+
+#[derive(Debug)]
+struct GatingBackend {
+    inner: Arc<dyn lance_io::storage::StorageBackend>,
+    path_substr: String,
+    released: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+    entered_count: Arc<std::sync::atomic::AtomicUsize>,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+impl GatingBackend {
+    async fn wait_if_gated(&self, location: &lance_io::storage::Path) {
+        if !location.as_ref().contains(&self.path_substr) {
+            return;
+        }
+        self.entered_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.entered.notify_waiters();
+        loop {
+            let notified = self.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.released.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl std::fmt::Display for GatingBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GatingBackend({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl lance_io::storage::StorageBackend for GatingBackend {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.inner.list_paginated(prefix, options).await
+    }
+
+    async fn put_opts(
+        &self,
+        location: &lance_io::storage::Path,
+        bytes: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
+        self.inner.put_opts(location, bytes, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::backend::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
+        if !options.head {
+            self.wait_if_gated(location).await;
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &lance_io::storage::Path,
+        ranges: &[Range<u64>],
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
+        self.wait_if_gated(location).await;
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            lance_io::storage::Result<lance_io::storage::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.inner.rename_opts(from, to, opts).await
+    }
+}
+
+impl lance_io::storage::BackendWrapper for GatingStoreWrapper {
+    fn wrap(
+        &self,
+        _storage_prefix: &str,
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(GatingBackend {
+            inner: original,
+            path_substr: self.path_substr.clone(),
+            released: self.released.clone(),
+            release: self.release.clone(),
+            entered_count: self.entered_count.clone(),
+            entered: self.entered.clone(),
+        })
+    }
+}
+
+struct FlagWaker {
+    woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl FlagWaker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            woken: std::sync::atomic::AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn is_woken(&self) -> bool {
+        self.woken.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn wait_woken(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_woken() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl futures::task::ArcWake for FlagWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self
+            .woken
+            .store(true, std::sync::atomic::Ordering::Release);
+        arc_self.notify.notify_waiters();
+    }
+}
+
+async fn open_with_wrapper(
+    dir: &str,
+    limit: u64,
+    wrapper: Arc<dyn lance_io::storage::BackendWrapper>,
+) -> Arc<Dataset> {
+    let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![wrapper],
+            ..Default::default()
+        })
+        .with_session(Arc::new(Session::default().with_read_memory_limit(limit)))
+        .load()
+        .await
+        .unwrap();
+    Arc::new(dataset)
+}
+
+async fn write_blob_v2_dataset_sized(
+    dir: &str,
+    fragments: usize,
+    rows_per_fragment: usize,
+    payload_bytes: usize,
+) {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        blob_field("blobs", true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..fragments)
+        .map(|f| {
+            let base = f * rows_per_fragment;
+            let ids = Arc::new(Int32Array::from_iter_values(
+                base as i32..(base + rows_per_fragment) as i32,
+            ));
+            let mut builder = crate::blob::BlobArrayBuilder::new(rows_per_fragment);
+            for r in 0..rows_per_fragment {
+                let fill = ((base + r) % 251) as u8;
+                builder.push_bytes(&vec![fill; payload_bytes]).unwrap();
+            }
+            RecordBatch::try_new(schema.clone(), vec![ids, builder.finish().unwrap()]).unwrap()
+        })
+        .collect();
+    Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        dir,
+        Some(WriteParams {
+            max_rows_per_file: rows_per_fragment,
+            data_storage_version: Some(LanceFileVersion::Stable),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+}
+
+/// Polling cloned receivers via `Stream::poll_next` broadcasts wakeups so a
+/// waiter suspended before a sibling never swallows the wakeup for Unit A.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_suspended_waiter_broadcast_wakeup() {
+    let dir = TempStrDir::default();
+    gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset_with_params(
+            &dir,
+            FragmentCount::from(2),
+            FragmentRowCount::from(1024),
+            Some(WriteParams {
+                max_rows_per_file: 1024,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let unbudgeted = open(&dir, None).await;
+    let expected = by_id(vec![unbudgeted.scan().try_into_batch().await.unwrap()]).unwrap();
+    let frag0_path = unbudgeted.fragments()[0].files[0].path.clone();
+
+    let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
+    let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(1024)
+        .with_fragment_readahead(1);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut p0 = plan.execute(0, ctx.clone()).unwrap();
+    let mut p1 = plan.execute(1, ctx).unwrap();
+
+    // Register Partition 0 first, then Partition 1, while Unit A is gated.
+    let mut p0_fut = Box::pin(p0.try_next());
+    let mut p1_fut = Box::pin(p1.try_next());
+    let w0 = FlagWaker::new();
+    let w1 = FlagWaker::new();
+    let waker0 = futures::task::waker_ref(&w0);
+    let waker1 = futures::task::waker_ref(&w1);
+    let mut cx0 = std::task::Context::from_waker(&waker0);
+    let mut cx1 = std::task::Context::from_waker(&waker1);
+    assert!(p0_fut.as_mut().poll(&mut cx0).is_pending());
+    assert!(p1_fut.as_mut().poll(&mut cx1).is_pending());
+
+    gate.wait_entered().await;
+    gate.release();
+
+    // Verify Partition 1's own waker is notified via broadcast wakeup BEFORE
+    // repolling Partition 1 (while Partition 0 stays suspended throughout).
+    within(15, w1.wait_woken()).await;
+    assert!(
+        w1.is_woken(),
+        "Partition 1's waker must be broadcast-notified despite Partition 0 registering first"
+    );
+
+    // Never repoll Partition 0; Partition 1 must wake and drain both units.
+    let mut batches = Vec::new();
+    let first = within(15, p1_fut).await.unwrap().unwrap();
+    batches.push(first);
+    batches.extend(within(15, p1.try_collect::<Vec<_>>()).await.unwrap());
+    assert_eq!(by_id(batches).unwrap(), expected);
+
+    drop(p0_fut);
+    drop(p0);
+    assert_released_eventually(&dataset).await;
+}
+
+/// Suspending Partition 0 mid-`Poll::Pending` (including on unknown-width
+/// compressed columns that trigger a `StartGate` probe under a 1-unit tight
+/// budget) never deadlocks Partition 1.
+#[rstest]
+#[case::known_width_normal_decode(false)]
+#[case::unknown_width_start_gate_probe(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_mid_poll_suspension_liveness(#[case] compressed_unknown: bool) {
+    let dir = TempStrDir::default();
+    if compressed_unknown {
+        let field = Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+            COMPRESSION_META_KEY.into(),
+            "zstd".into(),
+        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            field,
+        ]));
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|f| {
+                let base = f * 256;
+                let ids = Arc::new(Int32Array::from_iter_values(base..base + 256));
+                let vals = Arc::new(StringArray::from(
+                    (0..256)
+                        .map(|i| format!("row-{}-{}", base + i, "x".repeat(512)))
+                        .collect::<Vec<_>>(),
+                ));
+                RecordBatch::try_new(schema.clone(), vec![ids, vals]).unwrap()
+            })
+            .collect();
+        Dataset::write(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+            &dir,
+            Some(WriteParams {
+                max_rows_per_file: 256,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    } else {
+        write(&dir, LanceFileVersion::V2_2, Shape::Int, 4, None).await;
+    }
+
+    let unbudgeted = open(&dir, None).await;
+    let expected = by_id(vec![unbudgeted.scan().try_into_batch().await.unwrap()]).unwrap();
+    let frag0_path = unbudgeted.fragments()[0].files[0].path.clone();
+
+    let limit = 16 * 1024;
+    let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
+    let dataset = open_with_wrapper(&dir, limit, gate.clone()).await;
+    let other_query = dataset
+        .session
+        .read_budget()
+        .unwrap()
+        .reader(QueryId::unique())
+        .charge(limit);
+
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(64);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut p0 = plan.execute(0, ctx.clone()).unwrap();
+    let p1 = plan.execute(1, ctx).unwrap();
+
+    // Suspend Partition 0 while Fragment 0 is still gated (`Poll::Pending`),
+    // then unblock storage and never repoll Partition 0.
+    let mut p0_fut = Box::pin(p0.try_next());
+    let w0 = FlagWaker::new();
+    let waker0 = futures::task::waker_ref(&w0);
+    let mut cx0 = std::task::Context::from_waker(&waker0);
+    assert!(p0_fut.as_mut().poll(&mut cx0).is_pending());
+    gate.release();
+
+    let drained = within(30, p1.try_collect::<Vec<_>>()).await.unwrap();
+    assert_eq!(by_id(drained).unwrap(), expected);
+
+    drop(p0_fut);
+    drop(p0);
+    drop(other_query);
+    assert_released_eventually(&dataset).await;
+}
+
+/// Under a tight read budget on Blob v2 (`materialization_readahead_bytes = None`),
+/// all units share one scan-wide `payload_reader` so stalled partitions never
+/// amplify payload overdrafts across `P` units.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_partitions_blob_v2_stalled_overdraft_bounded() {
+    let dir = TempStrDir::default();
+    const FRAGS: usize = 8;
+    const ROWS_PER_FRAG: usize = 16;
+    const PAYLOAD_BYTES: usize = 128 * 1024;
+    const BATCH_SIZE: u32 = 8; // 1 MiB per materialized payload batch
+    write_blob_v2_dataset_sized(&dir, FRAGS, ROWS_PER_FRAG, PAYLOAD_BYTES).await;
+
+    let unbudgeted = open(&dir, None).await;
+    let mut scan = unbudgeted.scan();
+    scan.project(&["id", "blobs"])
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .batch_size(BATCH_SIZE as usize);
+    let expected = by_id(vec![scan.try_into_batch().await.unwrap()]).unwrap();
+
+    // Limit smaller than one 1 MiB payload batch so every payload batch overdraws.
+    let limit = 256 * 1024;
+    let gate = Arc::new(GatingStoreWrapper::new("/data/"));
+    let dataset = open_with_wrapper(&dir, limit, gate.clone()).await;
+    let projection = dataset
+        .empty_projection()
+        .union_columns(["id", "blobs"], OnMissing::Error)
+        .unwrap()
+        .with_blob_handling(BlobHandling::AllBinary);
+    let mut options = FilteredReadOptions::new(projection).with_batch_size(BATCH_SIZE);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(8);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut partitions: Vec<_> = (0..8)
+        .map(|p| plan.execute(p, ctx.clone()).unwrap())
+        .collect();
+
+    // Start the scan without popping any batch, then release storage and let
+    // the producer run while all 8 consumers remain stalled.
+    let mut p0_fut = Box::pin(partitions[0].try_next());
+    let w0 = FlagWaker::new();
+    let waker0 = futures::task::waker_ref(&w0);
+    let mut cx0 = std::task::Context::from_waker(&waker0);
+    assert!(p0_fut.as_mut().poll(&mut cx0).is_pending());
+    gate.release();
+
+    let budget = dataset.session.read_budget().unwrap();
+    let one_payload_batch = BATCH_SIZE as u64 * PAYLOAD_BYTES as u64;
+    within(15, async {
+        while budget.stats().peak_reserved_bytes < one_payload_batch {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let stalled_peak = budget.stats().peak_reserved_bytes;
+    // Per-unit payload_readers would overdraw ~8 MiB across 8 units; a single
+    // shared payload_reader caps stalled overdraft strictly below two oversized
+    // payload batches (~1 MiB payload + descriptor/unit overhead).
+    assert!(
+        stalled_peak < 2 * one_payload_batch,
+        "stalled Blob v2 peak_reserved_bytes {stalled_peak} indicates multi-unit payload overdraft amplification"
+    );
+
+    let mut all_batches = Vec::new();
+    if let Some(b) = within(30, p0_fut).await.unwrap() {
+        all_batches.push(b);
+    }
+    let rest = within(
+        30,
+        futures::future::try_join_all(partitions.into_iter().map(|p| p.try_collect::<Vec<_>>())),
+    )
+    .await
+    .unwrap();
+    all_batches.extend(rest.into_iter().flatten());
+    assert_eq!(by_id(all_batches).unwrap(), expected);
+    assert_released_eventually(&dataset).await;
+}
+
+/// When Blob v2 `materialization_readahead_bytes` (1-batch admission) combines
+/// with `batch_size_bytes` splitting, a consumer pausing after 1 split chunk
+/// never starves a sibling draining the remaining chunks and subsequent batches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_blob_v2_materialization_split_liveness() {
+    let dir = TempStrDir::default();
+    write_blob_v2_dataset_sized(&dir, 4, 64, 8 * 1024).await;
+
+    let unbudgeted = open(&dir, None).await;
+    let mut scan = unbudgeted.scan();
+    scan.project(&["id", "blobs"])
+        .unwrap()
+        .blob_handling(BlobHandling::AllBinary)
+        .batch_size(32);
+    let expected = by_id(vec![scan.try_into_batch().await.unwrap()]).unwrap();
+
+    let dataset = open(&dir, Some(4 * 1024 * 1024)).await;
+    let projection = dataset
+        .empty_projection()
+        .union_columns(["id", "blobs"], OnMissing::Error)
+        .unwrap()
+        .with_blob_handling(BlobHandling::AllBinary);
+    let mut options = FilteredReadOptions::new(projection)
+        .with_batch_size(32)
+        .with_materialization_readahead_bytes(256 * 1024)
+        .with_file_reader_options(FileReaderOptions {
+            batch_size_bytes: Some(64 * 1024),
+            ..Default::default()
+        });
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(2);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut p0 = plan.execute(0, ctx.clone()).unwrap();
+    let p1 = plan.execute(1, ctx).unwrap();
+
+    // Partition 0 takes one split chunk and pauses; Partition 1 must drain all
+    // remaining chunks and unblock subsequent materialization admissions.
+    let mut batches = vec![within(15, p0.try_next()).await.unwrap().unwrap()];
+    assert!(batches[0].num_rows() < 32, "expected split chunk");
+    batches.extend(within(30, p1.try_collect::<Vec<_>>()).await.unwrap());
+    batches.extend(within(15, p0.try_collect::<Vec<_>>()).await.unwrap());
+
+    assert_eq!(by_id(batches).unwrap(), expected);
+    assert_released_eventually(&dataset).await;
+}
+
+/// Live-unit credits stay strictly bounded by `initial_units` while all
+/// consumers are stalled before popping their first batch, independently of
+/// physical storage GET counts.
+#[rstest]
+#[case::readahead_above_partitions(4, 16, 4)]
+#[case::readahead_one(4, 1, 1)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_live_unit_credit_high_water_mark(
+    #[case] partitions: usize,
+    #[case] readahead: usize,
+    #[case] expected_initial_cap: usize,
+) {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Int, 20, None).await;
+    let expected = read(&open(&dir, None).await, Read::Scan, 1024, rows).await;
+
+    let gate = Arc::new(GatingStoreWrapper::new("/data/"));
+    let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
+    // One output batch per fragment (3276 <= 4096) so all `expected_initial_cap`
+    // admitted units fit in the 4-entry `ready_batches` queue without blocking
+    // `ready_tx.send` before reaching the cap.
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(4096)
+        .with_fragment_readahead(readahead);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(partitions);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut streams: Vec<_> = (0..partitions)
+        .map(|p| plan.execute(p, ctx.clone()).unwrap())
+        .collect();
+
+    let mut p0_fut = Box::pin(streams[0].try_next());
+    let w0 = FlagWaker::new();
+    let waker0 = futures::task::waker_ref(&w0);
+    let mut cx0 = std::task::Context::from_waker(&waker0);
+    assert!(p0_fut.as_mut().poll(&mut cx0).is_pending());
+    gate.release();
+
+    within(15, async {
+        while plan.peak_live_units().await.unwrap_or(0) < expected_initial_cap {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let peak_live = plan
+        .peak_live_units()
+        .await
+        .expect("budgeted multipart scan must expose peak_live_units");
+    assert!(
+        peak_live <= expected_initial_cap,
+        "stalled consumers admitted {peak_live} live units > initial_units={expected_initial_cap}"
+    );
+    assert_eq!(peak_live, expected_initial_cap);
+
+    let mut all = Vec::new();
+    if let Some(first) = within(30, p0_fut).await.unwrap() {
+        all.push(first);
+    }
+    let rest = within(
+        30,
+        futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
+    )
+    .await
+    .unwrap();
+    all.extend(rest.into_iter().flatten());
+    assert_eq!(by_id(all).unwrap(), expected);
+    assert_released_eventually(&dataset).await;
+}
+
+/// A delayed Fragment 0 data read must not head-of-line block batches from
+/// Fragments 1..3 from reaching active partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_budgeted_partitions_delayed_first_fragment_no_hol_block() {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::Int, 4, None).await;
+    let unbudgeted = open(&dir, None).await;
+    let expected = read(&unbudgeted, Read::Scan, 1024, rows).await;
+    let frag0_path = unbudgeted.fragments()[0].files[0].path.clone();
+
+    let gate = Arc::new(GatingStoreWrapper::new(frag0_path));
+    let dataset = open_with_wrapper(&dir, 64 * 1024 * 1024, gate.clone()).await;
+    let mut options = FilteredReadOptions::basic_full_read(&dataset)
+        .with_batch_size(1024)
+        .with_fragment_readahead(4);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut streams: Vec<_> = (0..4)
+        .map(|p| plan.execute(p, ctx.clone()).unwrap())
+        .collect();
+
+    // Ensure Fragment 0's read has actually entered the gate, then verify
+    // Partition 0 still receives a batch from Fragments 1..3 while Fragment 0
+    // remains blocked.
+    let first_fut = streams[0].try_next();
+    let ((), first) = within(15, async { tokio::join!(gate.wait_entered(), first_fut) }).await;
+    let first = first.unwrap().unwrap();
+    assert!(first.num_rows() > 0);
+
+    gate.release();
+    let mut all = vec![first];
+    let rest = within(
+        30,
+        futures::future::try_join_all(streams.into_iter().map(|s| s.try_collect::<Vec<_>>())),
+    )
+    .await
+    .unwrap();
+    all.extend(rest.into_iter().flatten());
+    assert_eq!(by_id(all).unwrap(), expected);
+    assert_released_eventually(&dataset).await;
+}
+
+/// Regression test for OSS-3712: under a 60 GiB read memory limit on a
+/// 15-fragment narrow table with 30 partitions, all 30 partitions participate
+/// instead of only the first 4 taking every fragment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_partitions_fairness_30_partitions_15_fragments() {
+    let dir = TempStrDir::default();
+    const FRAGMENTS: u32 = 15;
+    const ROWS_PER_FRAG: u32 = 4096;
+    const PARTITIONS: usize = 30;
+    gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("value", array::step::<Int32Type>())
+        .into_dataset_with_params(
+            &dir,
+            FragmentCount::from(FRAGMENTS),
+            FragmentRowCount::from(ROWS_PER_FRAG),
+            Some(WriteParams {
+                max_rows_per_file: ROWS_PER_FRAG as usize,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let unbudgeted = open(&dir, None).await;
+    let expected = by_id(vec![unbudgeted.scan().try_into_batch().await.unwrap()]).unwrap();
+    let dataset = open(&dir, Some(60 * 1024 * 1024 * 1024)).await;
+
+    // (a) Synchronized initial demand: all 30 partitions start together and
+    // must all receive decoded batches.
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(256);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(PARTITIONS);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let ctx = context();
+    let barrier = Arc::new(tokio::sync::Barrier::new(PARTITIONS));
+    let per_partition = within(
+        30,
+        futures::future::try_join_all((0..PARTITIONS).map(|p| {
+            let mut stream = plan.execute(p, ctx.clone()).unwrap();
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                let mut batches = Vec::new();
+                while let Some(batch) = stream.try_next().await? {
+                    batches.push(batch);
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Ok::<_, datafusion::error::DataFusionError>(batches)
+            }
+        })),
+    )
+    .await
+    .unwrap();
+    let active_partitions = per_partition
+        .iter()
+        .filter(|batches| batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0)
+        .count();
+    assert_eq!(
+        active_partitions, PARTITIONS,
+        "expected all {PARTITIONS} partitions active on 15-fragment scan under 60 GiB limit"
+    );
+    let all: Vec<_> = per_partition.into_iter().flatten().collect();
+    assert_eq!(by_id(all).unwrap(), expected);
+    assert_released_eventually(&dataset).await;
+
+    // (b) Unthrottled run: exact row equality and non-zero shared decode_time.
+    let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(256);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(PARTITIONS);
+    let plan = FilteredReadExec::try_new(dataset.clone(), options, None).unwrap();
+    let fast = within(
+        30,
+        futures::future::try_join_all((0..PARTITIONS).map(|p| {
+            plan.execute(p, ctx.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        by_id(fast.into_iter().flatten().collect()).unwrap(),
+        expected
+    );
+    let decode_time = plan
+        .metrics()
+        .unwrap()
+        .sum_by_name("decode_time")
+        .map(|v| v.as_usize())
+        .unwrap_or(0);
+    assert!(
+        decode_time > 0,
+        "shared decode_time metric must be recorded"
+    );
+    assert_released_eventually(&dataset).await;
+}
+
+/// Dropping all partition streams while the plan stays alive cancels the
+/// producer and releases all reservations; and a 30-partition scan under a
+/// tight memory budget keeps `peak_reserved_bytes` bounded without 30x
+/// overdraft amplification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_budgeted_partitions_cancel_with_retained_plan_and_tight_memory_30p() {
+    let dir = TempStrDir::default();
+    let rows = write(&dir, LanceFileVersion::V2_2, Shape::FixedBinary, 16, None).await;
+    let expected = read(&open(&dir, None).await, Read::Scan, 1024, rows).await;
+
+    // (a) Cancel all 4 partition streams while retaining `plan`.
+    let cancel_ds = open(&dir, Some(1024 * 1024)).await;
+    let mut options = FilteredReadOptions::basic_full_read(&cancel_ds).with_batch_size(128);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
+    let plan = FilteredReadExec::try_new(cancel_ds.clone(), options, None).unwrap();
+    let ctx = context();
+    let mut streams: Vec<_> = (0..4)
+        .map(|p| plan.execute(p, ctx.clone()).unwrap())
+        .collect();
+    let first = within(15, streams[0].try_next()).await.unwrap().unwrap();
+    assert!(first.num_rows() > 0);
+    drop(streams);
+    assert_released_eventually(&cancel_ds).await;
+    drop(plan);
+
+    // (b) 30 partitions under a tight 16 MiB budget stay memory-bounded.
+    let limit = 16 * 1024 * 1024;
+    let tight_ds = open(&dir, Some(limit)).await;
+    let budget = tight_ds.session.read_budget().unwrap();
+    budget.reset_peak();
+    let mut options = FilteredReadOptions::basic_full_read(&tight_ds).with_batch_size(256);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(30);
+    let plan = FilteredReadExec::try_new(tight_ds.clone(), options, None).unwrap();
+    let partitions = within(
+        60,
+        futures::future::try_join_all((0..30).map(|p| {
+            plan.execute(p, ctx.clone())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        by_id(partitions.into_iter().flatten().collect()).unwrap(),
+        expected
+    );
+    let peak = budget.stats().peak_reserved_bytes;
+    assert!(
+        peak <= limit + 2 * DEFAULT_MIN_UNIT_BYTES,
+        "tight-memory 30p peak_reserved_bytes {peak} exceeded bound {}",
+        limit + 2 * DEFAULT_MIN_UNIT_BYTES
+    );
+    assert_released_eventually(&tight_ds).await;
+}

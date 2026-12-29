@@ -1221,6 +1221,66 @@ async fn test_io_metrics_recorded_when_filter_matches_no_rows() {
     );
 }
 
+#[tokio::test]
+async fn test_io_metrics_recorded_when_budgeted_multipart_filter_matches_no_rows() {
+    let fixture = TestFixture::new().await;
+    let budgeted = Arc::new(
+        crate::dataset::builder::DatasetBuilder::from_uri(fixture.dataset.uri())
+            .with_session(Arc::new(
+                crate::session::Session::default().with_read_memory_limit(64 * 1024 * 1024),
+            ))
+            .load()
+            .await
+            .unwrap(),
+    );
+    let filter_plan = fixture.filter_plan("not_indexed > 10000", false).await;
+    let mut options = FilteredReadOptions::basic_full_read(&budgeted).with_filter_plan(filter_plan);
+    options.threading_mode = FilteredReadThreadingMode::MultiplePartitions(4);
+    let filtered_read =
+        Arc::new(FilteredReadExec::try_new(budgeted.clone(), options, None).unwrap());
+    let ctx = Arc::new(TaskContext::default());
+    let batches = futures::future::try_join_all((0..4).map(|p| {
+        filtered_read
+            .execute(p, ctx.clone())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .flatten()
+            .map(|b| b.num_rows())
+            .sum::<usize>(),
+        0,
+        "filter should match no rows"
+    );
+
+    let metrics = filtered_read.metrics().unwrap();
+    let rows_scanned = metrics
+        .sum_by_name("rows_scanned")
+        .map(|v| v.as_usize())
+        .unwrap_or(0);
+    assert!(
+        rows_scanned > 0,
+        "rows_scanned ({rows_scanned}) should be > 0"
+    );
+    let bytes_read = metrics
+        .sum_by_name("bytes_read")
+        .map(|v| v.as_usize())
+        .unwrap_or(0);
+    assert!(
+        bytes_read > 0,
+        "bytes_read ({bytes_read}) should be > 0 on budgeted multipart no-match scan"
+    );
+    let iops = metrics
+        .sum_by_name("iops")
+        .map(|v| v.as_usize())
+        .unwrap_or(0);
+    assert!(iops > 0, "iops ({iops}) should be > 0");
+}
+
 /// Test that direct execution gives the same result as get_plan + execute_with_plan
 #[test_log::test(tokio::test)]
 async fn test_plan_batch_trip() {
@@ -1593,7 +1653,14 @@ fn test_scan_timers_reach_the_metrics_facade() {
                 drop(cancelled);
 
                 assert!(partition_metrics.task_wait_time.value() > 0);
-                assert!(partition_metrics.decode_time.value() > 0);
+                assert!(
+                    partition_metrics
+                        .decode_time
+                        .as_ref()
+                        .expect("default partition metrics must record decode_time")
+                        .value()
+                        > 0
+                );
                 assert!(total_counter(METRIC_SCAN_TASK_WAIT_TIME) > wait_before);
                 assert!(total_counter(METRIC_SCAN_DECODE_TIME) > decode_before);
 
