@@ -1257,6 +1257,10 @@ mod tests {
     struct ControlledDelayStore {
         inner: Arc<dyn StorageBackend>,
         delay_lookup_head_until_page_get: bool,
+        /// Extra fixed delay on the lookup HEAD, to make the outcome of a
+        /// concurrent page prefetch deterministic in tests that assert it seeds
+        /// the cache.
+        lookup_delay: Option<std::time::Duration>,
         stall_page_gets: Arc<std::sync::atomic::AtomicBool>,
         page_get_started: Arc<tokio::sync::Notify>,
         page_get_started_count: Arc<AtomicUsize>,
@@ -1308,6 +1312,9 @@ mod tests {
                     if self.page_get_started_count.load(Ordering::SeqCst) == 0 {
                         notified.await;
                     }
+                }
+                if let Some(delay) = self.lookup_delay {
+                    tokio::time::sleep(delay).await;
                 }
             }
             if is_page && !options.head {
@@ -1386,6 +1393,7 @@ mod tests {
     #[derive(Debug)]
     struct LimitControlledWrapper {
         delay_lookup_head_until_page_get: bool,
+        lookup_delay: Option<std::time::Duration>,
         stall_page_gets: Arc<std::sync::atomic::AtomicBool>,
         page_get_started: Arc<tokio::sync::Notify>,
         page_get_started_count: Arc<AtomicUsize>,
@@ -1403,6 +1411,7 @@ mod tests {
             Arc::new(ControlledDelayStore {
                 inner: original,
                 delay_lookup_head_until_page_get: self.delay_lookup_head_until_page_get,
+                lookup_delay: self.lookup_delay,
                 stall_page_gets: self.stall_page_gets.clone(),
                 page_get_started: self.page_get_started.clone(),
                 page_get_started_count: self.page_get_started_count.clone(),
@@ -1650,6 +1659,7 @@ mod tests {
             let lookup_head_seen = Arc::new(AtomicUsize::new(0));
             let wrapper = LimitControlledWrapper {
                 delay_lookup_head_until_page_get: delay_lookup_head,
+                lookup_delay: None,
                 stall_page_gets: stall_page_gets.clone(),
                 page_get_started,
                 page_get_started_count: page_get_started_count.clone(),
@@ -1815,8 +1825,33 @@ mod tests {
             "recovered prefetch must execute a new physical page_data.lance GET, got {}",
             started2.load(Ordering::SeqCst)
         );
+        // A load only seeds the cache when its own page prefetch completes before
+        // opening the lookup (it never waits for a slow prefetch). On a fresh
+        // store, delay the lookup HEAD so the >2 MiB memory-backed page GET wins
+        // that race deterministically.
+        let recovery_store = {
+            let mut os = new_store()
+                .with_block_size(2 * 1024 * 1024)
+                .with_io_parallelism(2)
+                .unwrap();
+            os.apply_wrapper(&LimitControlledWrapper {
+                delay_lookup_head_until_page_get: false,
+                lookup_delay: Some(std::time::Duration::from_millis(200)),
+                stall_page_gets: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                page_get_started: Arc::new(tokio::sync::Notify::new()),
+                page_get_started_count: Arc::new(AtomicUsize::new(0)),
+                page_get_release: Arc::new(tokio::sync::Notify::new()),
+                lookup_head_seen: Arc::new(AtomicUsize::new(0)),
+                max_permits: 2,
+            });
+            Arc::new(LanceIndexStore::new(
+                Arc::new(os),
+                valid_dir.clone(),
+                Arc::new(LanceCache::with_capacity(64 << 20)),
+            ))
+        };
         let recovery_cache = LanceCache::with_capacity(64 << 20);
-        let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
+        let _ = BTreeIndex::load(recovery_store, None, &recovery_cache, true)
             .await
             .unwrap();
         assert!(
