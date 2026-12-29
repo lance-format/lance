@@ -989,11 +989,12 @@ async fn test_static_filter_pushdown_wire_safe_gate_and_merge() {
     let expected: Vec<i32> = (100..150).filter(|v| v % 2 == 0).collect();
     assert_eq!(got, expected);
     // Static pushdown pruned out-of-range fragments 0, 1, 3 (only fragment 2 has 100..150).
-    let io = io_probe.lock().unwrap();
-    assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[0]), 0);
-    assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[1]), 0);
-    assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[3]), 0);
-    drop(io);
+    {
+        let io = io_probe.lock().unwrap();
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[0]), 0);
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[1]), 0);
+        assert_eq!(io.data_file_gets_for_fragment(&dataset.fragments()[3]), 0);
+    }
 
     // (a2) ScalarIndexExec where refine_filter was None: pushing static filter MUST set
     // refine_filter so exact index hits still evaluate the pushed predicate, AND must
