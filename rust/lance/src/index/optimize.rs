@@ -403,7 +403,9 @@ pub(crate) fn stores_legacy_row_ids(segment: &IndexMetadata) -> bool {
     if segment.results_are_row_addrs() {
         return false;
     }
-    if segment_has_minhashlsh_details(segment) {
+    if segment_has_minhashlsh_details(segment)
+        || super::segment::plugin_needs_address_upgrade(segment)
+    {
         return true;
     }
     let Some(details) = segment.index_details.as_ref() else {

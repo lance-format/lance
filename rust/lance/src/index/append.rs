@@ -874,6 +874,7 @@ async fn merge_scalar_indices<'a>(
     // today.
     let migrated_to_row_addrs = |segment: &IndexMetadata| {
         has_legacy_row_id_domain(index_type)
+            || super::segment::plugin_needs_address_upgrade(segment)
             || segment
                 .index_details
                 .as_deref()

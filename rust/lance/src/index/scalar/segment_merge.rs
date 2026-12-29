@@ -26,7 +26,7 @@ use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::label_list::LabelListIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::list_element::ListElementIndex;
-use lance_index::scalar::registry::VALUE_COLUMN_NAME;
+use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
 use lance_index::scalar::{ScalarIndex, TrainingCriteria, TrainingOrdering};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
@@ -389,6 +389,7 @@ pub(in crate::index) enum RowMergeKind {
     Fm,
     Inverted,
     RTree,
+    Plugin(&'static str),
 }
 
 impl RowMergeKind {
@@ -423,9 +424,45 @@ impl RowMergeKind {
         } else if segment_has_rtree_details(segment) {
             Some(Self::RTree)
         } else {
-            None
+            if !segment.results_are_row_addrs() {
+                return None;
+            }
+            let details = segment.index_details.as_deref()?;
+            let registry = &super::SCALAR_INDEX_PLUGIN_REGISTRY;
+            let plugin = registry.get_plugin_by_details(details).ok()?;
+            plugin.row_merger()?;
+            let ty = registry.canonical_details_type_name(&details.type_url)?;
+            Some(Self::Plugin(ty))
         }
     }
+}
+
+// A merge may replace every source, leaving no peer to check the new
+// segment against at commit time.
+fn validate_plugin_output(
+    plugin: &dyn ScalarIndexPlugin,
+    sources: &[&prost_types::Any],
+    output: &CreatedIndex,
+) -> Result<()> {
+    let name = plugin.name();
+    if !sources.first().is_some_and(|source| {
+        super::index_details_type_matches(&source.type_url, &output.index_details.type_url)
+    }) {
+        return Err(Error::index(format!(
+            "{name} merger returned incompatible details {}",
+            output.index_details.type_url
+        )));
+    }
+    let version = output.index_version;
+    if plugin.row_address_version().is_none_or(|min| version < min)
+        || version > plugin.version()
+        || i32::try_from(version).is_err()
+    {
+        return Err(Error::index(format!(
+            "{name} merger returned unsupported row-address version {version}"
+        )));
+    }
+    plugin.validate_new_segments_against_existing(sources, &[&output.index_details])
 }
 
 impl RowMergePlan {
@@ -440,6 +477,7 @@ impl RowMergePlan {
         let segments = merge.segments();
         let column = merge.field_path();
         let name = match self.kind {
+            RowMergeKind::Plugin(name) => name,
             RowMergeKind::BTree => "BTree",
             RowMergeKind::Bitmap => "Bitmap",
             RowMergeKind::LabelList => "LabelList",
@@ -513,6 +551,48 @@ impl RowMergePlan {
                     .await?
                 }
             }
+            RowMergeKind::Plugin(_) => {
+                let registry = &super::SCALAR_INDEX_PLUGIN_REGISTRY;
+                let details = segments[0]
+                    .index_details
+                    .as_deref()
+                    .ok_or_else(|| Error::index(format!("Missing {name} index details")))?;
+                let plugin = registry.get_plugin_by_details(details)?;
+                let merger = plugin
+                    .row_merger()
+                    .ok_or_else(|| Error::not_supported(format!("{name} has no row merger")))?;
+                if segments
+                    .iter()
+                    .any(|source| RowMergeKind::for_segment(source) != Some(self.kind))
+                {
+                    return Err(Error::invalid_input(format!(
+                        "{name} merge requires compatible row-address segments"
+                    )));
+                }
+                let opened = open_dyn_sources(dataset, column, segments, staged).await?;
+                let data = self
+                    .take_training_stream(
+                        dataset,
+                        column,
+                        &opened[0].update_criteria().data_criteria,
+                    )
+                    .await?;
+                let output = merger
+                    .merge_segments(
+                        &opened,
+                        data,
+                        store,
+                        &self.source_filters,
+                        progress.as_ref(),
+                    )
+                    .await?;
+                let sources = segments
+                    .iter()
+                    .filter_map(|s| s.index_details.as_deref())
+                    .collect::<Vec<_>>();
+                validate_plugin_output(plugin, &sources, &output)?;
+                output
+            }
             RowMergeKind::Json => {
                 let mut created = super::json::open_and_merge_segments(
                     dataset, column, segments, self, store, staged,
@@ -584,5 +664,36 @@ impl RowMergePlan {
             }
         };
         Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_index::pbold::LabelListIndexDetails;
+    use lance_index::scalar::label_list::LabelListIndexPlugin;
+
+    #[test]
+    fn plugin_merge_rejects_an_unreadable_or_legacy_output() {
+        let plugin = LabelListIndexPlugin;
+        let details = prost_types::Any::from_msg(&LabelListIndexDetails::default()).unwrap();
+        let mut output = CreatedIndex {
+            index_details: details.clone(),
+            index_version: plugin.version(),
+            files: vec![],
+        };
+        validate_plugin_output(&plugin, &[&details], &output).unwrap();
+        for version in [
+            plugin.row_address_version().unwrap() - 1,
+            plugin.version() + 1,
+        ] {
+            output.index_version = version;
+            let err = validate_plugin_output(&plugin, &[&details], &output).unwrap_err();
+            assert!(err.to_string().contains("unsupported row-address version"));
+        }
+        output.index_version = plugin.version();
+        output.index_details.type_url = "external.UnknownIndexDetails".into();
+        let err = validate_plugin_output(&plugin, &[&details], &output).unwrap_err();
+        assert!(err.to_string().contains("incompatible details"));
     }
 }

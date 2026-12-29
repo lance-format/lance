@@ -127,6 +127,20 @@ pub(crate) fn validate_segment_index_details(
     Ok(())
 }
 
+/// A row merger only accepts physical addresses. When a plugin has migrated
+/// to that domain, rebuild older segments together instead of splitting them
+/// into independent tasks that would mix stable ids and addresses.
+pub(crate) fn plugin_needs_address_upgrade(segment: &IndexMetadata) -> bool {
+    !segment.results_are_row_addrs()
+        && segment.index_details.as_deref().is_some_and(|details| {
+            super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
+                .get_plugin_by_details(details)
+                .is_ok_and(|plugin| {
+                    plugin.row_merger().is_some() && plugin.row_address_version().is_some()
+                })
+        })
+}
+
 /// Whether optimize can fold several segments of this kind into one without
 /// rescanning the table. Delegates scalar merge support to [`ScalarIndexPlugin::supports_merge`],
 /// plus legacy details-less BTree and JSON path wrappers over mergeable targets.
@@ -136,7 +150,10 @@ pub(crate) fn segment_has_merge_primitive(segment: &IndexMetadata) -> bool {
         || segment.index_details.as_deref().is_some_and(|details| {
             super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY
                 .get_plugin_by_details(details)
-                .is_ok_and(|plugin| plugin.supports_merge())
+                .is_ok_and(|plugin| {
+                    plugin.supports_merge()
+                        && (plugin.row_merger().is_none() || segment.results_are_row_addrs())
+                })
                 || super::scalar::json::merge_target_type(details).is_some()
         })
 }

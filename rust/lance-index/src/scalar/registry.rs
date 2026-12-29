@@ -23,7 +23,7 @@ use crate::registry::IndexPluginRegistry;
 use crate::scalar::RowIdRemapper;
 use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::{
-    CreatedIndex, IndexStore, ScalarIndex,
+    CreatedIndex, IndexStore, OldIndexDataFilter, ScalarIndex,
     expression::{ScalarIndexPlanner, ScalarQueryParser},
 };
 use lance_index_core::remapping::BatchRowIdRemapper;
@@ -147,6 +147,34 @@ pub struct QueryDomain {
     /// segments on `data_type` alone, preserving the behavior of indices whose
     /// segments are not wrappers that can hold one type for different queries.
     pub identity: Option<Vec<u8>>,
+}
+
+/// Merges physical scalar segments whose postings use row addresses.
+///
+/// A plugin opts in through [`ScalarIndexPlugin::row_merger`]. Lance opens the
+/// sources with their remappers and computes live coverage. The merger owns
+/// the on-disk format, including the output details and version.
+///
+/// ```
+/// # use lance_index::scalar::registry::{ScalarIndexPlugin, ScalarIndexMerger};
+/// fn merger(plugin: &dyn ScalarIndexPlugin) -> Option<&dyn ScalarIndexMerger> {
+///     plugin.row_merger()
+/// }
+/// ```
+#[async_trait]
+pub trait ScalarIndexMerger: Send + Sync {
+    /// Apply each filter to the corresponding source before adding new rows.
+    /// A missing filter keeps the whole source. A missing stream means a pure
+    /// merge. Otherwise the stream satisfies the first source's update criteria
+    /// and contains only uncovered or replacement rows.
+    async fn merge_segments(
+        &self,
+        sources: &[Arc<dyn ScalarIndex>],
+        new_data: Option<SendableRecordBatchStream>,
+        destination: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        progress: &dyn IndexBuildProgress,
+    ) -> Result<CreatedIndex>;
 }
 
 /// A trait for scalar index plugins
@@ -436,7 +464,14 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
     /// Whether this plugin provides an N:1 multi-segment merge primitive during
     /// `optimize_indices`.
     fn supports_merge(&self) -> bool {
-        false
+        self.row_merger().is_some()
+    }
+
+    /// Supply the row-address merger used by optimize and staged segment merges.
+    /// Implementations must also declare [`Self::row_address_version`] and
+    /// accept incremental updates. See [`ScalarIndexMerger`].
+    fn row_merger(&self) -> Option<&dyn ScalarIndexMerger> {
+        None
     }
 
     /// Whether uncommitted v0 staged builds of this plugin can translate retired

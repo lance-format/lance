@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, LazyLock, OnceLock};
 
-use arrow_array::{RecordBatchIterator, record_batch};
+use arrow_array::{ListArray, RecordBatch, RecordBatchIterator, record_batch, types::Int32Type};
 use arrow_schema::{DataType, Field};
 use datafusion::execution::SendableRecordBatchStream;
 use lance::{
@@ -23,12 +23,15 @@ use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_index::{
     IndexType,
     metrics::NoOpMetricsCollector,
+    optimize::OptimizeOptions,
     progress::IndexBuildProgress,
     registry::IndexPluginRegistry,
     scalar::{
-        CreatedIndex, IndexStore, RowIdRemapper, ScalarIndex, ScalarIndexParams,
+        CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper, ScalarIndex,
+        ScalarIndexParams,
         expression::{SargableQueryParser, ScalarQueryParser},
-        registry::{BasicTrainer, ScalarIndexPlugin, TrainingRequest},
+        label_list::{LabelListIndex, LabelListIndexPlugin},
+        registry::{BasicTrainer, ScalarIndexMerger, ScalarIndexPlugin, TrainingRequest},
         seed::{IndexSeedWriter, SEED_META_KEY_PREFIX},
         zonemap::{ZoneMapIndexPlugin, ZoneMapSeedVersion, ZoneMapSeedWriter},
     },
@@ -59,6 +62,7 @@ const ROWS_PER_ZONE: u64 = 2;
 // Every test registers before its first dataset operation, even when tests run concurrently.
 static REGISTRATION: LazyLock<()> = LazyLock::new(|| {
     register_scalar_index_plugin::<ExampleIndexDetails, ExampleIndexPlugin>().unwrap();
+    register_scalar_index_plugin::<TagsIndexDetails, TagsPlugin>().unwrap();
 });
 
 #[async_trait]
@@ -603,4 +607,213 @@ async fn commit_external_segments_replaces_only_overlapping_coverage() {
         .open_scalar_index("value", &replaced.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct TagsIndexDetails {}
+
+impl Name for TagsIndexDetails {
+    const NAME: &'static str = "TagsIndexDetails";
+    const PACKAGE: &'static str = "example.index";
+}
+
+#[derive(Debug, Default)]
+struct TagsPlugin;
+
+#[async_trait]
+impl BasicTrainer for TagsPlugin {
+    fn new_training_request(
+        &self,
+        params: &str,
+        field: &Field,
+    ) -> Result<Box<dyn TrainingRequest>> {
+        LabelListIndexPlugin.new_training_request(params, field)
+    }
+
+    async fn train_index(
+        &self,
+        data: SendableRecordBatchStream,
+        store: &dyn IndexStore,
+        request: Box<dyn TrainingRequest>,
+        fragments: Option<Vec<u32>>,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        let mut created = LabelListIndexPlugin
+            .train_index(data, store, request, fragments, progress)
+            .await?;
+        created.index_details = prost_types::Any::from_msg(&TagsIndexDetails {})?;
+        Ok(created)
+    }
+}
+
+#[async_trait]
+impl ScalarIndexPlugin for TagsPlugin {
+    fn name(&self) -> &str {
+        "Tags"
+    }
+    fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
+        Some(self)
+    }
+    fn provides_exact_answer(&self) -> bool {
+        false
+    }
+    fn version(&self) -> u32 {
+        LabelListIndexPlugin.version()
+    }
+    fn current_minor_version(&self, _: u32, _: &prost_types::Any) -> Option<u32> {
+        Some(0)
+    }
+    fn row_address_version(&self) -> Option<u32> {
+        LabelListIndexPlugin.row_address_version()
+    }
+    fn row_merger(&self) -> Option<&dyn ScalarIndexMerger> {
+        Some(self)
+    }
+    fn new_query_parser(
+        &self,
+        name: String,
+        details: &prost_types::Any,
+    ) -> Option<Box<dyn ScalarQueryParser>> {
+        LabelListIndexPlugin.new_query_parser(name, details)
+    }
+    async fn load_index(
+        &self,
+        store: Arc<dyn IndexStore>,
+        details: &prost_types::Any,
+        version: u32,
+        remapper: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        LabelListIndexPlugin
+            .load_index(store, details, version, remapper, cache)
+            .await
+    }
+}
+
+#[async_trait]
+impl ScalarIndexMerger for TagsPlugin {
+    async fn merge_segments(
+        &self,
+        sources: &[Arc<dyn ScalarIndex>],
+        data: Option<SendableRecordBatchStream>,
+        store: &dyn IndexStore,
+        filters: &[Option<OldIndexDataFilter>],
+        progress: &dyn IndexBuildProgress,
+    ) -> Result<CreatedIndex> {
+        assert_eq!(sources.len(), 2);
+        assert_eq!(filters.len(), sources.len());
+        let indices = sources
+            .iter()
+            .map(|s| s.as_any().downcast_ref::<LabelListIndex>().unwrap())
+            .collect::<Vec<_>>();
+        let mut created =
+            LabelListIndex::merge_segments(&indices, data, store, filters, progress).await?;
+        created.index_details = prost_types::Any::from_msg(&TagsIndexDetails {})?;
+        Ok(created)
+    }
+}
+
+#[rstest]
+#[case::postings_only(false)]
+#[case::with_new_rows(true)]
+#[tokio::test]
+async fn merge_external_segments(#[case] append: bool) {
+    LazyLock::force(&REGISTRATION);
+    let tags = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1)]),
+        None,
+        Some(vec![Some(2), None]),
+        Some(vec![]),
+        Some(vec![Some(1)]),
+    ]);
+    let batch =
+        RecordBatch::try_from_iter([("tags", Arc::new(tags) as arrow_array::ArrayRef)]).unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.slice(0, 4))], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::new("tags".into());
+    let mut segments = Vec::new();
+    for id in [0, 1] {
+        let segment = ds
+            .create_index_builder(&["tags"], IndexType::Scalar, &params)
+            .name("tags_idx".into())
+            .fragments(vec![id])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        segments.push(segment);
+    }
+    if !append {
+        // The staged path must not reinterpret a legacy segment's stable IDs
+        // as addresses, even if it belongs to a mergeable plugin.
+        let mut legacy = segments.clone();
+        legacy[0].index_version =
+            lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+        let err = ds.merge_existing_index_segments(legacy).await.unwrap_err();
+        assert!(
+            err.to_string().contains("same supported index type"),
+            "{err}"
+        );
+        let merged = ds
+            .merge_existing_index_segments(segments.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.index_details.unwrap().type_url,
+            TagsIndexDetails::type_url()
+        );
+    }
+    ds.commit_existing_index_segments("tags_idx", "tags", segments)
+        .await
+        .unwrap();
+    if append {
+        ds.append(
+            RecordBatchIterator::new([Ok(batch.slice(4, 1))], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    ds.optimize_indices(&OptimizeOptions::merge(usize::MAX).max_rows_per_task(Some(2)))
+        .await
+        .unwrap();
+    let indices = ds.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(
+        indices[0].index_details.as_ref().unwrap().type_url,
+        TagsIndexDetails::type_url()
+    );
+    assert_eq!(
+        indices[0].fragment_bitmap.as_ref().unwrap().len(),
+        ds.fragments().len() as u64
+    );
+    for predicate in [
+        "array_has(tags, 1)",
+        "array_has(tags, 2)",
+        "NOT array_has(tags, 1)",
+    ] {
+        let mut indexed = ds.scan();
+        indexed.filter(predicate).unwrap();
+        assert!(
+            indexed
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("ScalarIndex")
+        );
+        let mut scan = ds.scan();
+        scan.filter(predicate).unwrap().use_scalar_index(false);
+        assert_eq!(
+            indexed.try_into_batch().await.unwrap(),
+            scan.try_into_batch().await.unwrap()
+        );
+    }
 }
