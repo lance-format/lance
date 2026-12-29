@@ -1417,7 +1417,7 @@ fn restore_keeps_the_snapshot_and_the_higher_watermarks(
         manifest.version = u64::from(id);
         manifest.max_fragment_id = Some(id);
         manifest.next_row_id = u64::from(id) * 10;
-        manifest.max_allocated_field_id = Some(i32::try_from(id).unwrap() + 2);
+        manifest.max_allocated_field_id = Some(FieldId::from(i32::try_from(id).unwrap() + 2));
         manifest.max_clustering_id = id + 1;
         manifest
     };
@@ -1430,7 +1430,7 @@ fn restore_keeps_the_snapshot_and_the_higher_watermarks(
     let restored = Transaction::prepare_restore(target, &current, &config, "restore.txn").unwrap();
     assert_eq!(restored.max_fragment_id, Some(8));
     assert_eq!(restored.next_row_id, 80);
-    assert_eq!(restored.max_allocated_field_id, Some(10));
+    assert_eq!(restored.max_allocated_field_id, Some(FieldId::from(10)));
     assert_eq!(restored.max_clustering_id, 9);
     assert_ne!(
         restored.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
