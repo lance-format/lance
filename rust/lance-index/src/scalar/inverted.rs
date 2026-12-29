@@ -1237,6 +1237,7 @@ impl InvertedIndexPlugin {
             }
         };
         let details = decode_inverted_details(index_details)?;
+        warn_raw_legacy_pre_frostem_details(&details);
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -1289,6 +1290,30 @@ where
     )
     .is_some();
     remap_budget::open(open, constrained).await
+}
+
+/// Warn once per process when a direct `lance-index` caller passes raw
+/// un-normalized `InvertedIndexDetails` from a pre-Lance-11 (`rust-stemmers`)
+/// stemmed segment. Callers in `lance` normalize details before reaching the
+/// plugin and emit per-segment query warnings from their own shared openers.
+fn warn_raw_legacy_pre_frostem_details(details: &pbold::InvertedIndexDetails) {
+    if !should_warn_raw_legacy_pre_frostem_details(details) {
+        return;
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    log::warn!(
+        "Full-text index segment predates Lance 11.0.0 (rust-stemmers / Snowball 2), \
+         while Lance >=11.0.0 uses frostem (Snowball 3). Stemmed queries may miss older \
+         documents for affected words until the index is rebuilt via optimize_indices() \
+         or create_index(..., replace=True)."
+    );
+}
+
+fn should_warn_raw_legacy_pre_frostem_details(details: &pbold::InvertedIndexDetails) -> bool {
+    details.posting_format_version.is_none() && details.stem
 }
 
 #[async_trait]
@@ -1362,6 +1387,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .with_physical_cache()
             .await?;
         let details = decode_inverted_details(index_details)?;
+        warn_raw_legacy_pre_frostem_details(&details);
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -1405,6 +1431,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .with_physical_cache()
             .await?;
         let details = decode_inverted_details(index_details)?;
+        warn_raw_legacy_pre_frostem_details(&details);
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -1800,5 +1827,103 @@ mod tests {
             assert_eq!(request.parameters.posting_block_size(), DEFAULT_BLOCK_SIZE);
             assert_eq!(request.parameters.has_positions(), expected_with_position);
         }
+    }
+
+    #[test]
+    fn test_should_warn_raw_legacy_pre_frostem_details() {
+        let legacy_stemmed = pbold::InvertedIndexDetails {
+            stem: true,
+            posting_format_version: None,
+            ..Default::default()
+        };
+        assert!(should_warn_raw_legacy_pre_frostem_details(&legacy_stemmed));
+
+        let legacy_unstemmed = pbold::InvertedIndexDetails {
+            stem: false,
+            posting_format_version: None,
+            ..Default::default()
+        };
+        assert!(!should_warn_raw_legacy_pre_frostem_details(
+            &legacy_unstemmed
+        ));
+
+        let modern_stemmed = pbold::InvertedIndexDetails {
+            stem: true,
+            posting_format_version: Some(2),
+            ..Default::default()
+        };
+        assert!(!should_warn_raw_legacy_pre_frostem_details(&modern_stemmed));
+    }
+
+    #[tokio::test]
+    async fn test_load_index_with_remapping_accepts_raw_legacy_pre_frostem_details() {
+        use crate::scalar::lance_format::LanceIndexStore;
+        use crate::scalar::registry::VALUE_COLUMN_NAME;
+        use arrow_array::{RecordBatch, StringArray, UInt64Array};
+        use arrow_schema::Schema;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use lance_core::ROW_ADDR;
+        use lance_core::cache::LanceCache;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_io::storage::{Path as ObjectPath, Storage};
+
+        let dir = TempStrDir::default();
+        let store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            ObjectPath::from_filesystem_path(dir.as_str()).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["university", "school"])),
+                Arc::new(UInt64Array::from(vec![0u64, 1u64])),
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let mut builder = InvertedIndexBuilder::new(InvertedIndexParams::default().stem(true))
+            .at_index_version(2);
+        builder.update(stream, store.as_ref(), None).await.unwrap();
+
+        let raw_details = prost_types::Any::from_msg(&pbold::InvertedIndexDetails {
+            stem: true,
+            posting_format_version: None,
+            ..Default::default()
+        })
+        .unwrap();
+        let cache = LanceCache::no_cache();
+        let plugin = InvertedIndexPlugin;
+
+        // Exercise all three raw-details load entrypoints (load_index,
+        // load_index_with_remapping, load_index_partitions) with raw
+        // pre-Lance-11 details (`posting_format_version: None, stem: true`).
+        plugin
+            .load_index(store.clone(), &raw_details, 2, None, &cache)
+            .await
+            .unwrap();
+        plugin
+            .load_index_with_remapping(store.clone(), &raw_details, 2, None, &cache)
+            .await
+            .unwrap();
+        plugin
+            .load_index_partitions(
+                store,
+                &raw_details,
+                2,
+                None,
+                None,
+                Arc::from([0u64]),
+                &cache,
+            )
+            .await
+            .unwrap();
     }
 }

@@ -1477,6 +1477,7 @@ pub(crate) async fn open_scalar_index_with_plan(
         None,
         resolved,
         scope,
+        purpose,
         metrics,
         None,
         || async {},
@@ -1599,6 +1600,7 @@ where
         None,
         resolved,
         scope,
+        super::frag_reuse::OpenPurpose::Query,
         metrics,
         shared,
         admit_cold_load,
@@ -1623,6 +1625,7 @@ pub(super) async fn open_scalar_index_with_remapping(
         None,
         resolved,
         ScalarCacheScope::Mapping,
+        super::frag_reuse::OpenPurpose::Maintenance,
         metrics,
         None,
         || async {},
@@ -1728,6 +1731,7 @@ async fn open_and_load_scalar_index_with_cold_admit<G, F, Fut, R>(
     preloaded_details: Option<Arc<prost_types::Any>>,
     resolved: Option<(Uuid, ResolvedRemapping)>,
     mut scope: ScalarCacheScope,
+    purpose: super::frag_reuse::OpenPurpose,
     metrics: &dyn MetricsCollector,
     shared: Option<&IndexReadSchedulers>,
     admit_cold_load: F,
@@ -1743,6 +1747,13 @@ where
         Some(details) => details,
         None => fetch_index_details(dataset, column, index).await?,
     };
+    if purpose == super::frag_reuse::OpenPurpose::Query {
+        inverted::warn_if_legacy_pre_frostem_segment_for_query(
+            index,
+            column,
+            index_details.as_ref(),
+        )?;
+    }
     if list_element::is_list_element(&index_details) {
         index_details = list_element::details_for_open(dataset.schema(), index, index_details)?;
     }
@@ -2330,6 +2341,13 @@ impl<'a> AdmittedFtsSnapshot<'a> {
         if index.params().get_document_granularity() != DocumentGranularity::Row {
             return Err(Error::backpressure("admitted FTS requires row documents"));
         }
+        if inverted::raw_inverted_details_missing_posting_format_version(&stored)?
+            && InvertedIndexDetails::try_from(index.params())
+                .map(|details| details.stem)
+                .unwrap_or(false)
+        {
+            inverted::warn_legacy_pre_frostem_segment_for_query(&stored, &field.canonical_path);
+        }
         Ok(index)
     }
 
@@ -2409,6 +2427,11 @@ pub async fn open_inverted_index_partitions(
             index_details.type_url
         )));
     }
+    inverted::warn_if_legacy_pre_frostem_segment_for_query(
+        &index,
+        &field.canonical_path,
+        index_details.as_ref(),
+    )?;
 
     let stored = super::loading::load_all_indices(dataset).await?;
     let Some(raw_ids) = partition_ids else {
@@ -2429,6 +2452,7 @@ pub async fn open_inverted_index_partitions(
             Some(index_details),
             resolved,
             scope,
+            super::frag_reuse::OpenPurpose::Query,
             metrics,
             None,
             || async {},

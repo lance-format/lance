@@ -17,11 +17,15 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
+use lance_index::pbold::InvertedIndexDetails;
+use lance_index::scalar::inverted::{
+    INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin, is_inverted_details_type,
+};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use lance_index::scalar::{RowAddrTranslator, materialize_remap};
 use lance_index::{IndexType, metrics::NoOpMetricsCollector, progress::NoopIndexBuildProgress};
+use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -386,14 +390,60 @@ pub(crate) async fn remap_index_with_budget(
                             )
                             .await?
                         } else {
+                            let source_missing_pfv =
+                                super::scalar::inverted::raw_inverted_details_missing_posting_format_version(
+                                    matched,
+                                )?;
+                            if super::scalar::inverted::is_legacy_pre_frostem_stemmed_segment(
+                                dataset,
+                                &field_path,
+                                matched,
+                            )
+                            .await?
+                            {
+                                log::warn!(
+                                    "Remapping pre-Lance-11 (rust-stemmers / Snowball 2) stemmed \
+                                     FTS index '{}' (segment {}, column '{}') without \
+                                     re-tokenizing postings; run optimize_indices() or \
+                                     create_index(..., replace=True) to rebuild with frostem \
+                                     (Snowball 3).",
+                                    matched.name,
+                                    matched.uuid,
+                                    field_path,
+                                );
+                            }
                             let row_id_map = prepend_fragment_aliases(dataset, matched, row_id_map);
-                            inverted_index
+                            let mut created = inverted_index
                                 .remap_with_columns(
                                     row_id_map.as_ref().as_ref(),
                                     &new_store,
                                     &matched.covering_fields,
                                 )
-                                .await?
+                                .await?;
+                            if source_missing_pfv
+                                && is_inverted_details_type(&created.index_details.type_url)
+                            {
+                                let mut details = InvertedIndexDetails::decode(
+                                    created.index_details.value.as_slice(),
+                                )
+                                .map_err(|err| {
+                                    Error::io(format!(
+                                        "failed to decode remapped InvertedIndexDetails payload: {err}"
+                                    ))
+                                })?;
+                                super::scalar::inverted::maybe_preserve_legacy_posting_format_provenance(
+                                    source_missing_pfv,
+                                    created.index_version as i32,
+                                    &mut details,
+                                );
+                                created.index_details = prost_types::Any::from_msg(&details)
+                                    .map_err(|err| {
+                                        Error::io(format!(
+                                            "failed to encode remapped InvertedIndexDetails payload: {err}"
+                                        ))
+                                    })?;
+                            }
+                            created
                         }
                     }
                     // BitmapIndex::remap_index_map (also used by LabelList) reads

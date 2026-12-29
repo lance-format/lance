@@ -2432,7 +2432,15 @@ async fn merge_indices_impl<'a>(
             };
             match index_type {
                 IndexType::Inverted => {
-                    let selected = if upgrade || !fts_segments_to_replace.is_empty() {
+                    let legacy_stemmer_mismatch = !upgrade
+                        && super::scalar::inverted::index_has_legacy_pre_frostem_stemmed_segments(
+                            &dataset,
+                            old_indices,
+                        )
+                        .await?;
+                    let selected = if legacy_stemmer_mismatch {
+                        Some(old_indices.to_vec())
+                    } else if upgrade || !fts_segments_to_replace.is_empty() {
                         Some(select_segments_to_merge(
                             dataset.as_ref(),
                             old_indices,
@@ -2487,7 +2495,19 @@ async fn merge_indices_impl<'a>(
                         && old_indices
                             .iter()
                             .any(|segment| !segment.results_are_row_addrs());
-                    if requires_old_data || legacy_domain_mismatch || upgrade {
+                    if legacy_stemmer_mismatch {
+                        log::warn!(
+                            "Full-text index '{}' contains pre-Lance-11 (rust-stemmers / Snowball 2) \
+                             stemmed segments; atomically rebuilding the full index from table rows \
+                             using frostem (Snowball 3) to restore recall.",
+                            reference_idx.name
+                        );
+                    }
+                    if requires_old_data
+                        || legacy_domain_mismatch
+                        || legacy_stemmer_mismatch
+                        || upgrade
+                    {
                         // An upgrade rebuilds these segments over the
                         // fragments they cover; the others read the column.
                         let scope = if upgrade {

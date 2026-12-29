@@ -412,4 +412,53 @@ mod tests {
         assert!(stream.advance());
         assert_eq!(stream.token().text, "ανετ");
     }
+
+    /// Hardcoded golden stem vectors covering all 18 supported Snowball 3
+    /// (`frostem`) languages so any future stemmer upgrade that changes
+    /// persisted postings breaks CI loudly instead of causing silent recall
+    /// loss on existing indexes.
+    #[rstest::rstest]
+    #[case::arabic(Language::Arabic, "والكتابات", "والكتابا")]
+    #[case::danish(Language::Danish, "hestens", "hest")]
+    #[case::dutch(Language::Dutch, "paarden", "paar")]
+    #[case::english_university(Language::English, "university", "universiti")]
+    #[case::english_international(Language::English, "international", "internat")]
+    #[case::english_organic(Language::English, "organic", "organic")]
+    #[case::english_added(Language::English, "added", "add")]
+    #[case::english_school(Language::English, "school", "school")]
+    #[case::english_running(Language::English, "running", "run")]
+    #[case::english_pear(Language::English, "pear", "pear")]
+    #[case::english_unicode(Language::English, "café", "café")]
+    #[case::finnish(Language::Finnish, "taloissa", "talo")]
+    #[case::french(Language::French, "chevaux", "cheval")]
+    #[case::french_z_apostrophe(Language::French, "z'animaux", "animal")]
+    #[case::german(Language::German, "häusern", "haus")]
+    #[case::greek(Language::Greek, "αντιθετε", "ανετ")]
+    #[case::hungarian(Language::Hungarian, "házakban", "ház")]
+    #[case::italian(Language::Italian, "cavalli", "cavall")]
+    #[case::norwegian(Language::Norwegian, "hestens", "hest")]
+    #[case::portuguese(Language::Portuguese, "corações", "coraçõ")]
+    #[case::romanian(Language::Romanian, "caselor", "cas")]
+    #[case::russian(Language::Russian, "машины", "машин")]
+    #[case::spanish(Language::Spanish, "caballos", "caball")]
+    #[case::swedish(Language::Swedish, "hästarna", "häst")]
+    #[case::tamil(Language::Tamil, "மரங்கள்", "மரங்")]
+    #[case::turkish(Language::Turkish, "evlerimizden", "ev")]
+    fn test_golden_stem_vectors_all_languages(
+        #[case] language: Language,
+        #[case] word: &str,
+        #[case] expected: &str,
+    ) {
+        let mut analyzer = TextAnalyzer::builder(RawTokenizer::default())
+            .filter(Stemmer::new(language))
+            .build();
+        let mut stream = analyzer.token_stream(word);
+        assert!(stream.advance(), "expected token for {language:?}:{word}");
+        assert_eq!(
+            stream.token().text,
+            expected,
+            "stemmer drift detected for {language:?}:{word}"
+        );
+        assert!(!stream.advance());
+    }
 }

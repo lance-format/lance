@@ -386,6 +386,16 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
 
 ## 11.0.0
 
+* Full-text search stemming switched from `rust-stemmers` (Snowball 2) to
+  `frostem` (Snowball 3), changing stems for some words in 14 of 18 languages
+  (for example, English `university`, `international`, `organic`, and `added`).
+  Existing stemmed full-text indexes created before Lance 11.0.0 log a runtime
+  warning on query and are automatically rebuilt from table rows during
+  ordinary `optimize_indices()`. You can also rebuild explicitly with
+  `create_scalar_index(..., replace=True)`. Pre-11.0.0 stemmed indexes that
+  were already remapped or optimized on Lance 11.0.0 through 16.x can no longer
+  be detected automatically and must be rebuilt manually with `replace=True`.
+
 * `document_granularity="list_element"` requires v3 reader capability,
   independently of the posting format. See
   [Upgrade Writers Before Using Newer Indices](#upgrade-writers-before-using-newer-indices).

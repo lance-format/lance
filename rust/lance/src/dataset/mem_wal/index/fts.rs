@@ -6032,8 +6032,21 @@ impl FtsMemIndexPlugin {
                 })?,
             None => pbold::InvertedIndexDetails::default(),
         };
+        let raw_missing_posting_format_version = details.posting_format_version.is_none();
         let details =
             crate::index::scalar::inverted::normalize_inverted_details(index_meta, details)?;
+        if raw_missing_posting_format_version && details.stem {
+            // Emit directly without touching the query-path dedup set so MemWAL
+            // writer/recovery initialization never suppresses subsequent query warnings.
+            log::warn!(
+                "MemWAL resolved base-table full-text index '{}' (segment {}) built before \
+                 Lance 11.0.0 with rust-stemmers (Snowball 2), while MemWAL indexes new rows \
+                 with frostem (Snowball 3). Run optimize_indices() or create_index(..., \
+                 replace=True) on the base table to rebuild legacy postings.",
+                name,
+                index_meta.uuid,
+            );
+        }
         let params = InvertedIndexParams::try_from(&details)?;
 
         // The index covers the resolved path, the name a query uses.

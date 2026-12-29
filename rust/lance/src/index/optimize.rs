@@ -928,10 +928,19 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             } else {
                 Vec::new()
             };
+        let migrate_legacy_pre_frostem = !consolidate::is_consolidation(options)
+            && super::scalar::inverted::index_has_legacy_pre_frostem_stemmed_segments(
+                dataset, &segments,
+            )
+            .await?;
         // Keep the existing no-op shortcut for scalar-only fields. On a vector
         // field the normal planner still checks coverage and rebalance policy
         // when there are no owners, including for pre-details and tagged indices.
-        if refresh.is_empty() && field_rules_out_vector_index(dataset, &segments) && *covered {
+        if !migrate_legacy_pre_frostem
+            && refresh.is_empty()
+            && field_rules_out_vector_index(dataset, &segments)
+            && *covered
+        {
             continue;
         }
         // Split tasks write the dataset's current LabelList domain. Keep an
@@ -951,6 +960,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // it is none. Inverted stays unsplit under stable row ids until its
         // merge drops stale postings (issue #8085).
         let split = bounded
+            && !migrate_legacy_pre_frostem
             && !segments.iter().any(|s| super::fts_covering::needs_rescan(dataset, s))
             && !consolidate::is_consolidation(options)
             && segment_has_merge_primitive(last)
@@ -1188,6 +1198,8 @@ async fn unsplit_index_needs_rewrite(
         || segments
             .iter()
             .any(|s| super::fts_covering::needs_rescan(dataset, s))
+        || super::scalar::inverted::index_has_legacy_pre_frostem_stemmed_segments(dataset, segments)
+            .await?
     {
         return Ok(true);
     }
@@ -2317,11 +2329,12 @@ async fn commit_optimize_indices_with_config(
     let mut new_indices = Vec::new();
     for (name, segments) in by_name {
         let incoming = validate_segment_metadata(&name, &segments)?;
-        // A retained segment and a new one must not both answer for a fragment.
-        for old in committed_segments
+        let retained_for_name: Vec<&IndexMetadata> = committed_segments
             .iter()
             .filter(|segment| segment.name == name && !replaced.contains(&segment.uuid))
-        {
+            .collect();
+        // A retained segment and a new one must not both answer for a fragment.
+        for old in &retained_for_name {
             let effective = old
                 .effective_fragment_bitmap(planned.fragment_bitmap())
                 .unwrap_or_default();
@@ -2332,6 +2345,14 @@ async fn commit_optimize_indices_with_config(
                     old.uuid
                 )));
             }
+        }
+        if !retained_for_name.is_empty() {
+            let coexisting: Vec<&IndexMetadata> = retained_for_name
+                .into_iter()
+                .chain(segments.iter())
+                .collect();
+            super::scalar::inverted::reject_mixed_stemmer_epoch_segments(&planned, &coexisting)
+                .await?;
         }
         new_indices.extend(segments);
     }

@@ -2052,6 +2052,8 @@ async fn decide_segment_commit_with_contracts(
         // coexist, so a full rebuild can change the analyzer settings.
         let segments = coexisting_indices.clone().cloned().collect::<Vec<_>>();
         scalar::inverted::load_segment_details(dataset, column, &segments).await?;
+        let segment_refs = segments.iter().collect::<Vec<_>>();
+        scalar::inverted::reject_mixed_stemmer_epoch_segments(dataset, &segment_refs).await?;
     }
 
     // The query planner ranks coexisting vector segments under one contract.
