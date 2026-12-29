@@ -2486,25 +2486,22 @@ impl InvertedIndex {
                                                         let mut iter =
                                                             seed.to_iterator(memory.as_deref())?;
                                                         iter.seek_lower_bound(win_start);
-                                                        window_postings.push(iter);
+                                                        if iter
+                                                            .current_doc_id()
+                                                            .is_some_and(|doc| doc < win_end)
+                                                        {
+                                                            window_postings.push(iter);
+                                                        } else if matches!(operator, Operator::And)
+                                                        {
+                                                            // AND requires every term to have a
+                                                            // posting inside `[win_start, win_end)`.
+                                                            drop(iter);
+                                                            drop(window_postings);
+                                                            drop(window_postings_memory);
+                                                            return Ok(());
+                                                        }
                                                     }
-                                                    let window_empty = match operator {
-                                                        Operator::And => {
-                                                            window_postings.iter().any(|p| {
-                                                                p.current_doc_id().is_none_or(
-                                                                    |doc| doc >= win_end,
-                                                                )
-                                                            })
-                                                        }
-                                                        Operator::Or => {
-                                                            window_postings.iter().all(|p| {
-                                                                p.current_doc_id().is_none_or(
-                                                                    |doc| doc >= win_end,
-                                                                )
-                                                            })
-                                                        }
-                                                    };
-                                                    if window_empty {
+                                                    if window_postings.is_empty() {
                                                         drop(window_postings);
                                                         drop(window_postings_memory);
                                                         return Ok(());

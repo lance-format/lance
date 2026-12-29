@@ -8732,3 +8732,403 @@ async fn test_bm25_search_prepared_after_piecewise_monotonic_selective_flat_sear
     assert_eq!(paginated, oracle);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_piecewise_monotonic_partial_or_exhaustion_memory()
+-> Result<()> {
+    // Regression for Step 2A r3: when an OR sub-window has 21 query terms but
+    // only 1 term has postings inside `[win_start, win_end)`, the 20 exhausted
+    // OR iterators MUST NOT be retained into `Wand` conversion so a bounded
+    // pool does not reserve 20 unnecessary `PostingIterator` boxes.
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::scalar::inverted::query::FtsSearchAfter;
+    use crate::scalar::inverted::wand::{PostingIterator, wand_conversion_overlap_bytes};
+    use datafusion_execution::memory_pool::TrackConsumersPool;
+    use lance_io::storage::Path;
+
+    #[derive(Debug)]
+    struct PeakPool {
+        inner: GreedyMemoryPool,
+        peak: AtomicUsize,
+    }
+    impl std::fmt::Display for PeakPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "PeakPool({})", self.inner)
+        }
+    }
+    impl MemoryPool for PeakPool {
+        fn name(&self) -> &str {
+            "PeakPool"
+        }
+        fn grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+        }
+        fn shrink(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+        fn try_grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.peak
+                .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+        fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(Storage::memory()),
+        Path::from("piecewise_monotonic_partial_or_exhaustion_mem"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    // Run 0 (docs 0..10, row_addrs 200..210): holds 20 distinct terms `t01..t20`.
+    // Run 1 (docs 10..18, row_addrs 10..18): holds ONLY `t00` (repeated twice so
+    // its BM25 score dominates and Phase A saturates solely inside run 1).
+    let mut owned_rows: Vec<(String, String, u64)> = Vec::new();
+    for i in 0..10u64 {
+        let a = format!("t{:02}", i * 2 + 1);
+        let b = format!("t{:02}", i * 2 + 2);
+        owned_rows.push((a, b, 200 + i));
+    }
+    for i in 0..8u64 {
+        owned_rows.push(("t00".to_owned(), "t00".to_owned(), 10 + i));
+    }
+    let row_refs: Vec<(&str, &str, u64)> = owned_rows
+        .iter()
+        .map(|(a, b, addr)| (a.as_str(), b.as_str(), *addr))
+        .collect();
+    write_pair_partition_with_position(&store, 0, &row_refs, false).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(16 << 20)).await?;
+    let runs = index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .address_projection_for_search(None, None)
+        .await?
+        .0
+        .monotonic_row_address_runs()
+        .expect("2-run partition");
+    assert_eq!(runs.runs().len(), 2);
+
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(2)));
+    let single_tokens = Tokens::new(vec!["t00".to_owned()], DocType::Text);
+    let single_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            single_tokens,
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let mut all_term_names = vec!["t00".to_owned()];
+    for i in 1..=20u64 {
+        all_term_names.push(format!("t{:02}", i));
+    }
+    let multi_tokens = Tokens::new(all_term_names, DocType::Text);
+    let multi_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            multi_tokens,
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+
+    // Get exact score of `t00` from page 1, then run continuation cursor at
+    // `(score(t00), row_addr=11)` so run 1 fills limit=2 (row_addrs 12, 13) and
+    // run 0 (`min_row_addr = 200`) is pruned via cursor-tie saturation.
+    let first_page = index
+        .bm25_search_prepared_after(
+            single_prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(first_page.len(), 2);
+    let cursor = Some(FtsSearchAfter::new(first_page[1].1, first_page[1].0));
+
+    // Measure 1-term OR control peak (same surviving clause count in run 1).
+    let control_probe = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(64 << 20),
+        peak: AtomicUsize::new(0),
+    });
+    let control_pool: Arc<dyn MemoryPool> = control_probe.clone();
+    let control_page = index
+        .bm25_search_prepared_after_with_memory(
+            single_prepared,
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(control_pool.clone()),
+            FtsSearchMemory::for_pool(&control_pool),
+        )
+        .await?;
+    assert_eq!(control_page.rows.len(), 2);
+    let expected_rows = control_page.rows.clone();
+    drop(control_page);
+    assert_eq!(control_pool.reserved(), 0);
+    let control_peak = control_probe.peak.load(Ordering::Relaxed);
+
+    // Measure 21-term OR peak & every individual `try_grow` size (20 terms
+    // exhausted before run 1's window).
+    #[derive(Debug)]
+    struct TracePool {
+        inner: GreedyMemoryPool,
+        grows: std::sync::Mutex<Vec<usize>>,
+        peak: AtomicUsize,
+        post_drop_peak: AtomicUsize,
+        saw_initial_drop: std::sync::atomic::AtomicBool,
+    }
+    impl std::fmt::Display for TracePool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "TracePool({})", self.inner)
+        }
+    }
+    impl MemoryPool for TracePool {
+        fn name(&self) -> &str {
+            "TracePool"
+        }
+        fn grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            let now = self.inner.reserved();
+            self.peak.fetch_max(now, Ordering::Relaxed);
+            if self.saw_initial_drop.load(Ordering::Relaxed) {
+                self.post_drop_peak.fetch_max(now, Ordering::Relaxed);
+            }
+        }
+        fn shrink(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+            let peak = self.peak.load(Ordering::Relaxed);
+            if peak > 0 && self.inner.reserved() * 4 < peak {
+                self.saw_initial_drop.store(true, Ordering::Relaxed);
+            }
+        }
+        fn try_grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)?;
+            self.grows.lock().unwrap().push(additional);
+            let now = self.inner.reserved();
+            self.peak.fetch_max(now, Ordering::Relaxed);
+            if self.saw_initial_drop.load(Ordering::Relaxed) {
+                self.post_drop_peak.fetch_max(now, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+        fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    let multi_probe = Arc::new(TracePool {
+        inner: GreedyMemoryPool::new(64 << 20),
+        grows: std::sync::Mutex::new(Vec::new()),
+        peak: AtomicUsize::new(0),
+        post_drop_peak: AtomicUsize::new(0),
+        saw_initial_drop: std::sync::atomic::AtomicBool::new(false),
+    });
+    let multi_pool: Arc<dyn MemoryPool> = multi_probe.clone();
+    let multi_page = index
+        .bm25_search_prepared_after_with_memory(
+            multi_prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(multi_pool.clone()),
+            FtsSearchMemory::for_pool(&multi_pool),
+        )
+        .await?;
+    assert_eq!(multi_page.rows, expected_rows);
+    drop(multi_page);
+    assert_eq!(multi_pool.reserved(), 0);
+
+    let one_term_overlap = wand_conversion_overlap_bytes(Operator::Or, 1);
+    let twenty_one_term_overlap = wand_conversion_overlap_bytes(Operator::Or, 21);
+    assert!(
+        twenty_one_term_overlap - one_term_overlap >= 20 * std::mem::size_of::<PostingIterator>(),
+        "unneeded 21-term overlap must exceed 1-term overlap by >= 20 PostingIterator boxes"
+    );
+    let grows = multi_probe.grows.lock().unwrap().clone();
+    assert!(
+        grows.contains(&one_term_overlap),
+        "run_subwindow must reserve exact 1-survivor conversion overlap ({one_term_overlap}), grows={grows:?}"
+    );
+    assert!(
+        !grows.contains(&twenty_one_term_overlap),
+        "run_subwindow must NOT reserve unpruned 21-term conversion overlap ({twenty_one_term_overlap})"
+    );
+    assert!(
+        multi_probe.saw_initial_drop.load(Ordering::Relaxed),
+        "initial 21-term postings must drop before run_subwindow executes"
+    );
+    let post_drop_peak = multi_probe.post_drop_peak.load(Ordering::Relaxed);
+    let initial_peak = multi_probe.peak.load(Ordering::Relaxed);
+    // Retaining all 20 exhausted iterators inside run_subwindow would hold all
+    // 21 decompressed iterators concurrently (> initial_peak / 2) plus the
+    // unneeded 21-term conversion overlap. Dropping exhausted OR iterators
+    // keeps the sub-window peak near the 1-term control peak.
+    assert!(
+        post_drop_peak < initial_peak / 2,
+        "post-drop run_subwindow peak ({post_drop_peak}) must stay far below initial 21-iterator peak ({initial_peak})"
+    );
+    assert!(
+        post_drop_peak
+            < control_peak
+                + 20 * std::mem::size_of::<PostingIterator>()
+                + (twenty_one_term_overlap - one_term_overlap),
+        "post-drop run_subwindow peak ({post_drop_peak}) must stay below unpruned 21-term conversion floor"
+    );
+
+    // Direct isolated conversion-budget test (no MaxScore scratch or initial
+    // multi-term loading noise): construct a capacity-50 Vec containing ONLY 1
+    // surviving OR iterator (simulating 49 exhausted OR terms dropped before
+    // `Wand` conversion) while keeping all 50 Vec slots charged until handoff.
+    let mut sparse_postings: Vec<PostingIterator> = Vec::with_capacity(50);
+    let vec_cap_bytes = sparse_postings.capacity() * std::mem::size_of::<PostingIterator>();
+    let live_iter = {
+        let mut iter = PostingIterator::new(
+            "t00".to_owned(),
+            0,
+            0,
+            PostingList::Plain(PlainPostingList::new(
+                arrow::buffer::ScalarBuffer::from(vec![10u64, 11, 12]),
+                arrow::buffer::ScalarBuffer::from(vec![2.0f32, 2.0, 2.0]),
+                None,
+                None,
+            )),
+            100,
+        );
+        iter.seek_lower_bound(10);
+        iter
+    };
+    sparse_postings.push(live_iter);
+    let exact_conv_budget = vec_cap_bytes + wand_conversion_overlap_bytes(Operator::Or, 1);
+    let unpruned_50_budget = vec_cap_bytes + wand_conversion_overlap_bytes(Operator::Or, 50);
+    assert!(exact_conv_budget < unpruned_50_budget);
+
+    let iso_pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        GreedyMemoryPool::new(exact_conv_budget),
+        NonZeroUsize::new(8).unwrap(),
+    ));
+    let iso_mem = FtsSearchMemory::for_pool(&iso_pool);
+    let handoff_res = iso_mem.as_ref().unwrap().reservation();
+    handoff_res.try_grow(vec_cap_bytes)?;
+    handoff_res.try_grow(wand_conversion_overlap_bytes(
+        Operator::Or,
+        sparse_postings.len(),
+    ))?;
+    let scorer = Arc::new(MemBM25Scorer::new(
+        100,
+        10,
+        HashMap::from([("t00".to_owned(), 3usize)]),
+    ));
+    let docs = DocSet::default();
+    let wand = crate::scalar::inverted::wand::Wand::new(
+        Operator::Or,
+        sparse_postings.into_iter(),
+        &docs,
+        scorer,
+    )
+    .with_memory_handoff(iso_mem.as_deref(), None, Some(handoff_res))?;
+    // After handoff, the 50-slot Vec reservation is released and only the 1
+    // boxed live iterator + 4-slot BinaryHeap remain charged.
+    assert_eq!(
+        iso_pool.reserved(),
+        wand_conversion_overlap_bytes(Operator::Or, 1)
+    );
+    drop(wand);
+    assert_eq!(iso_pool.reserved(), 0);
+
+    // 1 byte below the independently calculated conversion budget MUST refuse.
+    let mut sparse_postings_2: Vec<PostingIterator> = Vec::with_capacity(50);
+    let live_iter_2 = PostingIterator::new(
+        "t00".to_owned(),
+        0,
+        0,
+        PostingList::Plain(PlainPostingList::new(
+            arrow::buffer::ScalarBuffer::from(vec![10u64, 11, 12]),
+            arrow::buffer::ScalarBuffer::from(vec![2.0f32, 2.0, 2.0]),
+            None,
+            None,
+        )),
+        100,
+    );
+    sparse_postings_2.push(live_iter_2);
+    let tight_iso_pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        GreedyMemoryPool::new(exact_conv_budget - 1),
+        NonZeroUsize::new(8).unwrap(),
+    ));
+    let tight_iso_mem = FtsSearchMemory::for_pool(&tight_iso_pool);
+    let tight_res = tight_iso_mem.as_ref().unwrap().reservation();
+    tight_res.try_grow(vec_cap_bytes)?;
+    let conv_err = tight_res
+        .try_grow(wand_conversion_overlap_bytes(
+            Operator::Or,
+            sparse_postings_2.len(),
+        ))
+        .expect_err("1 byte below isolated conversion budget must refuse");
+    assert!(
+        conv_err.to_string().contains("Resources exhausted"),
+        "{conv_err}"
+    );
+    drop(sparse_postings_2);
+    drop(tight_res);
+    assert_eq!(tight_iso_pool.reserved(), 0);
+
+    Ok(())
+}

@@ -461,10 +461,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         // skip runs, and walking from it re-scans the same
                         // blocks on every dead window.
                         let first_docs = list.block_first_docs();
+                        let block_limit = match max_doc_inclusive {
+                            Some(max_doc) => first_docs
+                                .partition_point(|&first| u64::from(first) <= max_doc)
+                                .min(bounds.len()),
+                            None => bounds.len(),
+                        };
                         let mut block_idx = first_docs
                             .partition_point(|&first| u64::from(first) <= window_min)
                             .saturating_sub(1);
-                        while block_idx < bounds.len()
+                        while block_idx < block_limit
                             && self.floor_mode.rejects_upper_bound(
                                 f64::from(query_weight * bounds[block_idx]),
                                 self.threshold,
@@ -472,7 +478,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         {
                             block_idx += 1;
                         }
-                        window_min = if block_idx < bounds.len() {
+                        window_min = if block_idx < block_limit {
                             window_min.max(u64::from(list.block_least_doc_id(block_idx)))
                         } else {
                             TERMINATED_DOC_ID
