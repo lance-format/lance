@@ -377,40 +377,45 @@ pub(crate) fn validate_nearest_query(query: &dyn Array, k: usize) -> Result<()> 
     validate_query_non_null(query)
 }
 
-/// Coerce a non-null query for a Float16 column as the dataset scanner does.
-pub(super) fn coerce_f16_query(query: ArrayRef) -> Result<ArrayRef> {
+/// Coerce a non-null query for a Float16 or Float64 column, whose element type
+/// is `element`, as the dataset scanner does.
+pub(super) fn coerce_float_query(query: ArrayRef, element: &DataType) -> Result<ArrayRef> {
+    if query.data_type() == element {
+        return Ok(query);
+    }
     match query.data_type() {
-        DataType::Float16 => Ok(query),
         DataType::Float32 => Ok(coerce_float_vector(
             query.as_primitive::<Float32Type>(),
-            FloatType::Float16,
+            FloatType::try_from(element)?,
         )?),
         dtype => Err(Error::invalid_input(format!(
-            "Float16 vector column requires a Float16 or Float32 query, got {dtype}"
+            "{element} vector column requires a {element} or Float32 query, got {dtype}"
         ))),
     }
 }
 
-/// Validate a single list query for a Float16 column and coerce its values.
-pub(super) fn coerce_f16_fsl_query(
+/// Validate a single list query for a Float16 or Float64 column, whose element
+/// type is `element`, and coerce its values.
+pub(super) fn coerce_float_fsl_query(
     query: &FixedSizeListArray,
     dim: i32,
+    element: &DataType,
 ) -> Result<FixedSizeListArray> {
     validate_query_non_null(query)?;
     if query.len() != 1 || query.value_length() != dim {
         return Err(Error::invalid_input(format!(
-            "Float16 vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
+            "{element} vector search expects one query of dimension {dim}, got {} vectors of dimension {}",
             query.len(),
             query.value_length()
         )));
     }
-    if query.value_type() == DataType::Float16 {
+    if &query.value_type() == element {
         return Ok(query.clone());
     }
     Ok(FixedSizeListArray::try_new(
-        std::sync::Arc::new(Field::new("item", DataType::Float16, true)),
+        std::sync::Arc::new(Field::new("item", element.clone(), true)),
         dim,
-        coerce_f16_query(query.value(0))?,
+        coerce_float_query(query.value(0), element)?,
         None,
     )?)
 }
