@@ -1938,10 +1938,10 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
     if spill && (use_index_join || !use_index) {
         // The hash and index joins spill carried row lineage into RowIdMeta::Column,
         // which pins the base version across concurrent commits. The legacy index
-        // probe keeps it inline.
+        // probe keeps it inline. Publication retries cannot lift the version fence.
         let err = tx
             .commit_with()
-            .with_max_retries(0)
+            .with_max_retries(3)
             .execute()
             .await
             .unwrap_err();

@@ -54,8 +54,12 @@ To recover, upgrade the writers, then rebuild the index with its original option
   **Staged merges that spill row lineage no longer rebase.** On tables with
   `lance.row_lineage.spill` enabled, an indexed merge in a staged transaction can
   now spill the lineage of updated rows, as an unindexed merge already could. The
-  transaction then conflicts with a concurrent commit instead of rebasing over
-  it. The same `use_index_join` option keeps the previous behavior.
+  transaction then conflicts with a concurrent commit. Commit retries cannot
+  rebase the spilled lineage, and the commit attempt consumes the transaction.
+  On this conflict, open the latest dataset version, start a new transaction
+  with `begin_experimental_transaction()` and replay all staged operations.
+  To keep the previous behavior, call `.use_index_join(false)` on the Rust
+  staged merge builder before executing the merge.
 
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
