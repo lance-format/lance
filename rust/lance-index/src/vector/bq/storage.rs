@@ -8372,7 +8372,7 @@ mod tests {
             k,
             None,
             None,
-            |id| row_ids[id],
+            |id| row_ids[id as usize],
             &mut dense_heap,
             &mut dense_dists,
             &mut dense_u16,
