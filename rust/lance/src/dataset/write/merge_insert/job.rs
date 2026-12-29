@@ -63,7 +63,7 @@ use datafusion::{
         runtime_env::RuntimeEnv,
         session_state::SessionStateBuilder,
     },
-    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan},
+    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan, Operator},
     optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
@@ -74,8 +74,12 @@ use datafusion::{
     },
     physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner},
     prelude::DataFrame,
+    scalar::ScalarValue,
 };
-use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+use datafusion_physical_expr::{
+    LexOrdering, PhysicalSortExpr,
+    expressions::{BinaryExpr, CaseExpr, Column, Literal},
+};
 use futures::{
     StreamExt, TryStreamExt,
     stream::{self},
@@ -649,12 +653,9 @@ impl MergeInsertJob {
             .on
             .iter()
             .map(|col| {
-                let source_key = Column::new_with_schema(col, source_input.schema().as_ref())?;
-                let target_key =
-                    Column::new_with_schema(&format!("target_{}", col), target.schema().as_ref())?;
                 Ok::<_, Error>((
-                    Arc::new(source_key) as Arc<dyn PhysicalExpr>,
-                    Arc::new(target_key) as Arc<dyn PhysicalExpr>,
+                    indexed_join_key(col, source_input.schema().as_ref())?,
+                    indexed_join_key(&format!("target_{}", col), target.schema().as_ref())?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -3263,6 +3264,31 @@ impl TargetScanBudget {
 /// lowercases them and splits them at dots unless they are quoted.
 fn quoted_join_column(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The key that the indexed merge sorts and joins the column `name` by.
+///
+/// A sort places `-0.0` before `+0.0`, but the sort-merge join takes them as one
+/// key. With another key column after this one, its inputs would then not be in
+/// the order it expects, and it would miss matches. So the key is
+/// `CASE WHEN name = -0.0 THEN 0.0 ELSE name END`. Arithmetic such as adding
+/// `0.0` would also replace the zeros, but it can turn one NaN into another, and
+/// those are different keys.
+fn indexed_join_key(name: &str, schema: &Schema) -> Result<Arc<dyn PhysicalExpr>> {
+    let column = Column::new_with_schema(name, schema)?;
+    let data_type = schema.field(column.index()).data_type();
+    if !data_type.is_floating() {
+        return Ok(Arc::new(column));
+    }
+    let column: Arc<dyn PhysicalExpr> = Arc::new(column);
+    let zero = ScalarValue::new_zero(data_type)?;
+    let negative_zero = Literal::new(zero.arithmetic_negate()?);
+    let is_negative_zero = BinaryExpr::new(column.clone(), Operator::Eq, Arc::new(negative_zero));
+    Ok(Arc::new(CaseExpr::try_new(
+        None,
+        vec![(Arc::new(is_negative_zero), Arc::new(Literal::new(zero)))],
+        Some(column),
+    )?))
 }
 
 /// The session a merge plans and executes in: the job's session with
