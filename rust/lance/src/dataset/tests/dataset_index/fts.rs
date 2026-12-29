@@ -130,6 +130,66 @@ async fn test_fts_fuzzy_query() {
     );
 }
 
+#[rstest]
+#[case::fuzzy(Some(1), false)]
+#[case::prefix(Some(0), true)]
+#[tokio::test]
+async fn test_fts_expanded_scores_and_pages_are_deterministic(
+    #[case] fuzziness: Option<u32>,
+    #[case] last_as_prefix: bool,
+    #[values(0, 1)] indexed_fragments: usize,
+) {
+    let text = "cat cats cats catt catt catt cata cata cata cata cate cate cate cate cate";
+    let fragments = (0..4)
+        .map(|fragment| {
+            (fragment * 10..(fragment + 1) * 10)
+                .map(|id| (id, Some(text)))
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    let dataset = restricted_match_dataset(&fragments, indexed_fragments, false).await;
+    let query = MatchQuery::new("cat".to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_fuzziness(fuzziness)
+        .with_last_as_prefix(last_as_prefix);
+    // All queried rows use flat scoring, including residual fragments when an
+    // index exists. The indexed fragment still contributes corpus statistics.
+    let mut expected_score = None;
+    for _ in 0..4 {
+        let mut ids = Vec::with_capacity(30);
+        for offset in (0..30).step_by(10) {
+            let batch = dataset
+                .scan()
+                .project(&["id"])
+                .unwrap()
+                .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
+                .unwrap()
+                .prefilter(true)
+                .filter("id >= 10")
+                .unwrap()
+                .limit(Some(10), Some(offset))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            ids.extend(
+                batch["id"]
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+            for score in batch[SCORE_COL].as_primitive::<Float32Type>().values() {
+                assert_eq!(
+                    score.to_bits(),
+                    *expected_score.get_or_insert(score.to_bits())
+                );
+            }
+        }
+        assert_eq!(ids, (10..40).collect::<Vec<_>>());
+    }
+}
+
 #[tokio::test]
 async fn test_fts_on_multiple_columns() {
     let params = InvertedIndexParams::default();
