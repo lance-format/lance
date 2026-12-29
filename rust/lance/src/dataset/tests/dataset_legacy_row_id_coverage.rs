@@ -1852,6 +1852,11 @@ async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair(
 ///    unrelated-column `UPDATE`: reads fail closed with exact parity while
 ///    `confirmed_damaged` stays false and `optimize_indices()` triggers no
 ///    rebuild or writer fence.
+/// 5. Indexed-column `UPDATE` on one row (`id = 0`) followed by `DELETE` of
+///    that row (both whole-fragment deletion and deletion-vector tombstone on a
+///    multi-row fragment) and an unrelated-column `UPDATE` on a different row
+///    (`id = 1`): reads fail closed with exact parity while `confirmed_damaged`
+///    stays false and `optimize_indices()` triggers no rebuild or writer fence.
 #[tokio::test]
 async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence() {
     let n = 20i32;
@@ -2264,5 +2269,454 @@ async fn test_healthy_min_merge_beyond_pub_scan_and_project_drop_no_writer_fence
         let after_idx = after_unrelated.load_indices_by_name("k_idx").await.unwrap();
         assert_eq!(after_idx[0].uuid, uuid_before);
         assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 5. Indexed-column `UPDATE` on `id = 0`, followed by `DELETE` of `id = 0`
+    //    (both deleted-fragment and live-fragment-with-deletion-vector subcases),
+    //    then unrelated-column `UPDATE` on `id = 1`: damage must NOT propagate
+    //    across unrelated rows or deleted rows into an automatic bit-18 fence.
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_uuid, build_version) =
+            downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+                .await;
+
+        // 5a. Update `k` on `id = 0` (even when falsely claimed in `k_idx`),
+        //     delete `id = 0`, then update unrelated `g` on `id = 1`.
+        let mut after_k = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("k", "999")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let moved_k_frag = after_k.fragments().last().unwrap().id as u32;
+        falsely_claim_fragments(&mut after_k, "k_idx", &[moved_k_frag], build_version).await;
+        after_k.delete("id = 0").await.unwrap();
+
+        let mut after_g = UpdateBuilder::new(Arc::new(after_k))
+            .update_where("id = 1")
+            .unwrap()
+            .set("g", "42")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+
+        assert_filter_parity(&after_g, &["k = 0", "k = 1", "k = 999", "k != 1", "g = 42"]).await;
+        let staleness = after_g
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap();
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "deleted indexed update + unrelated update on another row must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&after_g, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(plan.tasks.is_empty());
+        let version_before = after_g.manifest.version;
+        let flags_before = after_g.manifest.writer_feature_flags;
+        let uuid_before = after_g.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        after_g
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_g.manifest.version, version_before);
+        assert_eq!(after_g.manifest.writer_feature_flags, flags_before);
+        let after_idx = after_g.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 5b. Deletion-vector subcase: falsely claim `id = 0` updated in `k`,
+    //     compact so `id = 0` shares a fragment with healthy rows, then delete
+    //     `id = 0` via deletion vector (fragment stays live with deletion_file).
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_uuid, build_version) =
+            downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+                .await;
+        let mut after_k = UpdateBuilder::new(Arc::new(ds))
+            .update_where("id = 0")
+            .unwrap()
+            .set("k", "999")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset
+            .as_ref()
+            .clone();
+        let moved_k_frag = after_k.fragments().last().unwrap().id as u32;
+        falsely_claim_fragments(&mut after_k, "k_idx", &[moved_k_frag], build_version).await;
+        compact_files(
+            &mut after_k,
+            CompactionOptions {
+                target_rows_per_fragment: 1000,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_k.fragments().len(), 1);
+        after_k.delete("id = 0").await.unwrap();
+        assert!(
+            after_k.fragments()[0].deletion_file.is_some(),
+            "precondition: compacted fragment must retain a deletion file for id = 0"
+        );
+        assert_filter_parity(&after_k, &["k = 0", "k = 1", "k = 999", "k != 1"]).await;
+        let staleness = after_k
+            .legacy_row_id_scalar_staleness("k_idx")
+            .await
+            .unwrap();
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "tombstoned damaged row in deletion vector must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&after_k, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(plan.tasks.is_empty());
+        let version_before = after_k.manifest.version;
+        let flags_before = after_k.manifest.writer_feature_flags;
+        after_k
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(after_k.manifest.version, version_before);
+        assert_eq!(after_k.manifest.writer_feature_flags, flags_before);
+    }
+}
+
+/// Simulates an authentic `lance-spark 0.8.0` / Core 12 position-delta `UPDATE`
+/// (`Operation::Update(RewriteRows)` with BOTH `fields_modified: []` and
+/// `fields_for_preserving_frag_bitmap: []`) that falsely preserves the
+/// rewritten fragment inside `index_name`'s `fragment_bitmap` without leaving
+/// any intermediate `UpdateBuilder` transaction in `dataset`'s history.
+async fn apply_legacy_spark_empty_field_update(
+    dir: &std::path::Path,
+    dataset: &mut Dataset,
+    index_name: &str,
+    build_version: u64,
+    predicate: &str,
+    column: &str,
+    expr: &str,
+) -> u64 {
+    let tmp_dir = TempStrDir::default();
+    copy_dir_recursive(dir, std::path::Path::new(tmp_dir.as_str()));
+    let tmp_ds = Dataset::open(tmp_dir.as_str()).await.unwrap();
+    let read_ver = tmp_ds.manifest.version;
+    let tmp_updated = UpdateBuilder::new(Arc::new(tmp_ds))
+        .update_where(predicate)
+        .unwrap()
+        .set(column, expr)
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let spark_ver = tmp_updated.manifest.version;
+    assert_eq!(spark_ver, read_ver + 1);
+
+    for subdir in ["data", "_deletions"] {
+        let src = std::path::Path::new(tmp_dir.as_str()).join(subdir);
+        if src.exists() {
+            copy_dir_recursive(&src, &dir.join(subdir));
+        }
+    }
+
+    let orig_tx = tmp_updated
+        .read_transaction_by_version(spark_ver)
+        .await
+        .unwrap()
+        .expect("UpdateBuilder commit must record a transaction");
+    let (removed_fragment_ids, updated_fragments, new_fragments) = match orig_tx.operation {
+        Operation::Update {
+            removed_fragment_ids,
+            updated_fragments,
+            new_fragments,
+            ..
+        } => (removed_fragment_ids, updated_fragments, new_fragments),
+        other => panic!("expected Operation::Update, got {other:?}"),
+    };
+    let moved_frag_ids: Vec<u32> = new_fragments.iter().map(|f| f.id as u32).collect();
+    let spark_tx = Transaction::new(
+        read_ver,
+        Operation::Update {
+            removed_fragment_ids,
+            updated_fragments,
+            new_fragments,
+            fields_modified: vec![],
+            compacted_sstables: vec![],
+            mem_wal_dir_id: None,
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteRows),
+            inserted_rows_filter: None,
+            updated_fragment_offsets: None,
+        },
+        None,
+    );
+
+    let mut stored = dataset
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    let idx = stored
+        .iter_mut()
+        .find(|idx| idx.name == index_name)
+        .expect("index must exist");
+    idx.dataset_version = build_version;
+    let bm = idx.fragment_bitmap.get_or_insert_with(RoaringBitmap::new);
+    for frag_id in moved_frag_ids {
+        bm.insert(frag_id);
+    }
+
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.fragments = tmp_updated.manifest.fragments.clone();
+    manifest.max_fragment_id = tmp_updated.manifest.max_fragment_id;
+    manifest.next_row_id = tmp_updated.manifest.next_row_id;
+    dataset.manifest = Arc::new(manifest);
+    persist_fixture_with_transaction(dataset, stored, Some(to_format_tx(&spark_tx))).await;
+    assert_eq!(dataset.manifest.version, spark_ver);
+    spark_ver
+}
+
+/// Regression for genuine `lance-spark 0.8.0` / Core 12 empty-field-list
+/// `Operation::Update(RewriteRows)` (`fields_modified: []` and
+/// `fields_for_preserving_frag_bitmap: []`):
+/// 1. Unrelated-column Spark `UPDATE SET g = 42`: keeps conservative exact
+///    reads WITHOUT setting `confirmed_damaged` or activating bit 18
+///    (`FLAG_ROW_ADDR_INDICES`) on `optimize_indices()`, preserving active
+///    Spark 0.8.0/0.9.0 writer compatibility (`ENT-5368`).
+/// 2. Indexed-column Spark `UPDATE SET k = 999`: keeps 100% exact reads before
+///    and after compaction via conservative fallback without an automatic
+///    unverified fence, and repairs cleanly under explicit `retrain: true`.
+#[tokio::test]
+async fn test_spark_empty_field_list_update_unrelated_vs_indexed_no_false_fence() {
+    let n = 20i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = vec![1; n as usize];
+    let texts: Vec<&str> = vec!["row"; n as usize];
+    let batch = make_kv_batch(&ids, &ks, &gs, &texts);
+
+    // 1. Unrelated-column Spark 0.8.0 empty-field UPDATE (`SET g = 42`):
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_uuid, build_version) =
+            downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+                .await;
+
+        let spark_ver = apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "k_idx",
+            build_version,
+            "id < 3",
+            "g",
+            "42",
+        )
+        .await;
+        // Precondition: stored transaction has both field lists empty.
+        let stored_tx = ds
+            .read_transaction_by_version(spark_ver)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stored_tx.operation,
+            Operation::Update {
+                ref fields_modified,
+                ref fields_for_preserving_frag_bitmap,
+                update_mode: Some(UpdateMode::RewriteRows),
+                ..
+            } if fields_modified.is_empty() && fields_for_preserving_frag_bitmap.is_empty()
+        ));
+
+        assert_filter_parity(&ds, &["k = 0", "k = 2", "k = 5", "k != 0", "g = 42"]).await;
+        let staleness = ds.legacy_row_id_scalar_staleness("k_idx").await.unwrap();
+        assert!(
+            !staleness.is_empty(),
+            "empty-field Spark UPDATE must still fail closed on reads"
+        );
+        assert!(
+            staleness.values().all(|s| !s.confirmed_damaged),
+            "empty-field Spark unrelated UPDATE must NOT set confirmed_damaged"
+        );
+        let plan = plan_optimize_indices(&ds, &OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            plan.tasks.is_empty(),
+            "empty-field Spark unrelated UPDATE must NOT schedule automatic rebuild / writer fence"
+        );
+        let version_before = ds.manifest.version;
+        let flags_before = ds.manifest.writer_feature_flags;
+        let uuid_before = ds.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+        ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(ds.manifest.version, version_before);
+        assert_eq!(ds.manifest.writer_feature_flags, flags_before);
+        let after_idx = ds.load_indices_by_name("k_idx").await.unwrap();
+        assert_eq!(after_idx[0].uuid, uuid_before);
+        assert!(!after_idx[0].results_are_row_addrs());
+    }
+
+    // 2. Indexed-column Spark 0.8.0 empty-field UPDATE (`SET k = 999`):
+    {
+        let dir = TempStrDir::default();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            dir.as_str(),
+            Some(srid_write_params(1000)),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_uuid, build_version) =
+            downgrade_index_to_legacy_version(&mut ds, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+                .await;
+
+        let spark_ver = apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "k_idx",
+            build_version,
+            "id < 3",
+            "k",
+            "999",
+        )
+        .await;
+        let stored_tx = ds
+            .read_transaction_by_version(spark_ver)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            stored_tx.operation,
+            Operation::Update {
+                ref fields_modified,
+                ref fields_for_preserving_frag_bitmap,
+                update_mode: Some(UpdateMode::RewriteRows),
+                ..
+            } if fields_modified.is_empty() && fields_for_preserving_frag_bitmap.is_empty()
+        ));
+
+        assert_filter_parity(&ds, &["k = 999", "k = 0", "k != 999", "k != 0"]).await;
+        assert_eq!(query_ids(&ds, "k = 999", true).await.len(), 3);
+        assert_eq!(query_ids(&ds, "k = 0", true).await.len(), 0);
+
+        // Exact reads survive compaction as well.
+        compact_files(
+            &mut ds,
+            CompactionOptions {
+                target_rows_per_fragment: 1000,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_filter_parity(&ds, &["k = 999", "k = 0", "k != 999", "k != 0"]).await;
+        let staleness = ds.legacy_row_id_scalar_staleness("k_idx").await.unwrap();
+        assert!(staleness.values().all(|s| !s.confirmed_damaged));
+        assert!(
+            plan_optimize_indices(&ds, &OptimizeOptions::default())
+                .await
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+
+        // Explicit `retrain: true` repairs and upgrades to address-domain v1.
+        ds.optimize_indices(&OptimizeOptions {
+            retrain: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(ds.load_indices_by_name("k_idx").await.unwrap()[0].results_are_row_addrs());
+        assert_filter_parity(&ds, &["k = 999", "k = 0", "k != 999", "k != 0"]).await;
     }
 }

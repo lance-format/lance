@@ -50,6 +50,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::segment::{
     index_is_usable, segment_has_inverted_details, segment_has_vector_details,
 };
+use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Dataset, Error, Result};
 
 use super::fts::local_build_version;
@@ -538,7 +539,7 @@ async fn is_step4_history_commit_clean(
             };
             Ok(!merge_affects_index(prev, fragments, schema, segment, true))
         }
-        Operation::Project { schema } => {
+        Operation::Project { schema, .. } => {
             if version == 0 {
                 return Ok(false);
             }
@@ -620,22 +621,18 @@ enum Step5VersionClass {
     /// walk once an indexed `DataOverlay` has been seen.
     Rewrite,
     /// History is missing/pruned or the commit is an operation whose safety
-    /// could not be proven (`Unknown`, non-overlay `CompositeOperation`,
-    /// unverified `Project`/`Update`/`Merge`). Stops the prefix walk so reads
-    /// fail closed conservatively, WITHOUT providing positive evidence of
-    /// indexed-value damage for automatic repair.
+    /// could not be proven (`Restore`, `Overwrite`, legacy Spark `RewriteRows`
+    /// updates with empty field lists, `Unknown`, non-overlay
+    /// `CompositeOperation`, unverified `Project`/`Update`/`Merge`). Stops the
+    /// prefix walk so reads fail closed conservatively, WITHOUT providing
+    /// positive evidence of indexed-value damage for automatic repair.
     Unverified,
-    /// `Operation::Restore` or `Operation::Overwrite`: replaces/reverts table
-    /// state, so earlier commits in `(wm, v)` may no longer survive in the
-    /// live snapshot. Stops the query safety proof AND clears any earlier
-    /// active damaging commit from being attributed to later updates.
-    RevertOrReplace,
     /// Commit whose read transaction positively proves an indexed-value
-    /// mutation or legacy empty-field-list update (`fields_for_preserving_frag_bitmap`
-    /// empty, indexed field modified/replaced, or `Merge` changing indexed data
-    /// files/types). Stops the prefix walk immediately AND sets
-    /// `confirmed_damaged = true` for rows whose update version still reflects
-    /// this commit without an intervening revert/replace.
+    /// mutation (`fields_modified` / `fields_for_preserving_frag_bitmap`
+    /// explicitly naming an indexed field, `DataReplacement(data_change=true)`
+    /// touching an indexed field, or `Merge` changing indexed data files/types).
+    /// Stops the prefix walk immediately AND records `v` as confirmed damaging
+    /// for live rows in claimed fragments whose `last_updated_at == v`.
     ConfirmedDamaging,
 }
 
@@ -662,7 +659,7 @@ async fn classify_step5_version(
             data_change: false, ..
         } => Ok(Step5VersionClass::SafeNonUpdating),
         Operation::Rewrite { .. } => Ok(Step5VersionClass::Rewrite),
-        Operation::Project { schema } => {
+        Operation::Project { schema, .. } => {
             if version == 0 {
                 return Ok(Step5VersionClass::Unverified);
             }
@@ -762,9 +759,6 @@ async fn classify_step5_version(
             fields_modified,
             ..
         } => {
-            if fields_for_preserving_frag_bitmap.is_empty() {
-                return Ok(Step5VersionClass::ConfirmedDamaging);
-            }
             let prev_schema = if version > 0 {
                 cache
                     .checkout_snapshot(dataset, version - 1)
@@ -773,22 +767,30 @@ async fn classify_step5_version(
             } else {
                 None
             };
-            let safe = !field_list_affects_index(
+            let affects = field_list_affects_index(
                 fields_for_preserving_frag_bitmap,
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
-            ) && !field_list_affects_index(
+            ) || field_list_affects_index(
                 fields_modified,
                 segment,
                 dataset.schema(),
                 prev_schema.as_ref(),
             );
-            Ok(if safe {
-                Step5VersionClass::SafeUnrelatedUpdate
-            } else {
-                Step5VersionClass::ConfirmedDamaging
-            })
+            if affects {
+                return Ok(Step5VersionClass::ConfirmedDamaging);
+            }
+            if fields_for_preserving_frag_bitmap.is_empty() {
+                // Legacy Spark 0.8.0/0.9.0 position-delta UPDATEs omit both
+                // `fields_modified` and `fields_for_preserving_frag_bitmap`
+                // even for unrelated-column updates. Fail closed on reads
+                // without declaring positive indexed-column damage (avoiding
+                // an unnecessary bit-18 writer fence against active Spark
+                // writers).
+                return Ok(Step5VersionClass::Unverified);
+            }
+            Ok(Step5VersionClass::SafeUnrelatedUpdate)
         }
         Operation::Update {
             update_mode: Some(UpdateMode::RewriteColumns),
@@ -840,9 +842,6 @@ async fn classify_step5_version(
                     Step5VersionClass::ConfirmedDamaging
                 },
             )
-        }
-        Operation::Restore { .. } | Operation::Overwrite { .. } => {
-            Ok(Step5VersionClass::RevertOrReplace)
         }
         _ => Ok(Step5VersionClass::Unverified),
     }
@@ -1060,9 +1059,9 @@ fn collect_stale_offsets(
     confirmed_damage_watermark: u64,
     step5: &Step5Outcome,
     live_overlay_offsets: &HashMap<u64, RoaringBitmap>,
-) -> (RoaringBitmap, bool) {
+) -> (RoaringBitmap, RoaringBitmap) {
     let mut stale = RoaringBitmap::new();
-    let mut confirmed_damaged = false;
+    let mut confirmed_damaged_offsets = RoaringBitmap::new();
     let mut ci = 0usize;
     let mut ui = 0usize;
     let mut c_rem = created.runs.first().map_or(0, |run| run.len());
@@ -1091,24 +1090,24 @@ fn collect_stale_offsets(
         if c_ver > watermark {
             stale.insert_range(pos..end);
             if c_ver > confirmed_damage_watermark {
-                confirmed_damaged = true;
+                confirmed_damaged_offsets.insert_range(pos..end);
             }
         } else if u_ver > watermark && !step5.safe_updates.contains(&u_ver) {
-            let mut run_has_stale = false;
             if let Some(overlay_offsets) = live_overlay_offsets.get(&u_ver) {
                 let mut run_offsets = RoaringBitmap::new();
                 run_offsets.insert_range(pos..end);
                 run_offsets -= overlay_offsets;
                 if !run_offsets.is_empty() {
+                    if step5.is_confirmed_unsafe_update(u_ver) {
+                        confirmed_damaged_offsets |= &run_offsets;
+                    }
                     stale |= run_offsets;
-                    run_has_stale = true;
                 }
             } else {
                 stale.insert_range(pos..end);
-                run_has_stale = true;
-            }
-            if run_has_stale && step5.is_confirmed_unsafe_update(u_ver) {
-                confirmed_damaged = true;
+                if step5.is_confirmed_unsafe_update(u_ver) {
+                    confirmed_damaged_offsets.insert_range(pos..end);
+                }
             }
         }
         pos = end;
@@ -1116,7 +1115,7 @@ fn collect_stale_offsets(
         u_rem -= step;
     }
 
-    (stale, confirmed_damaged)
+    (stale, confirmed_damaged_offsets)
 }
 
 async fn compute_legacy_row_id_staleness(
@@ -1261,71 +1260,56 @@ async fn compute_legacy_row_id_staleness(
             };
             let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
             let mut outcome = Step5Outcome::default();
-            let mut safe_prefix_open = true;
             let mut seen_indexed_overlay = false;
-            let mut active_confirmed_unsafe = false;
+            let mut stopped_at = end_v;
             for v in (wm + 1)..=end_v {
                 let class = classify_step5_version(dataset, segment, v, &mut cache).await?;
-                if safe_prefix_open {
-                    match class {
-                        Step5VersionClass::SafeUnrelatedUpdate => {
-                            if seen_indexed_overlay {
-                                safe_prefix_open = false;
-                            } else {
-                                outcome.safe_updates.insert(v);
-                            }
+                match class {
+                    Step5VersionClass::SafeUnrelatedUpdate => {
+                        if seen_indexed_overlay {
+                            stopped_at = v;
+                            break;
                         }
-                        Step5VersionClass::SafeUnrelatedOverlay => {
-                            if seen_indexed_overlay {
-                                outcome.live_overlays.insert(v);
-                            } else {
-                                outcome.safe_updates.insert(v);
-                            }
-                        }
-                        Step5VersionClass::LiveDataOverlay => {
-                            seen_indexed_overlay = true;
+                        outcome.safe_updates.insert(v);
+                    }
+                    Step5VersionClass::SafeUnrelatedOverlay => {
+                        if seen_indexed_overlay {
                             outcome.live_overlays.insert(v);
-                        }
-                        Step5VersionClass::SafeNonUpdating => {}
-                        Step5VersionClass::Rewrite => {
-                            if seen_indexed_overlay {
-                                safe_prefix_open = false;
-                            }
-                        }
-                        Step5VersionClass::Unverified
-                        | Step5VersionClass::RevertOrReplace
-                        | Step5VersionClass::ConfirmedDamaging => {
-                            safe_prefix_open = false;
+                        } else {
+                            outcome.safe_updates.insert(v);
                         }
                     }
-                }
-                match class {
+                    Step5VersionClass::LiveDataOverlay => {
+                        seen_indexed_overlay = true;
+                        outcome.live_overlays.insert(v);
+                    }
+                    Step5VersionClass::SafeNonUpdating => {}
+                    Step5VersionClass::Rewrite => {
+                        if seen_indexed_overlay {
+                            stopped_at = v;
+                            break;
+                        }
+                    }
+                    Step5VersionClass::Unverified => {
+                        stopped_at = v;
+                        break;
+                    }
                     Step5VersionClass::ConfirmedDamaging => {
                         outcome.confirmed_unsafe_versions.insert(v);
-                        active_confirmed_unsafe = true;
-                    }
-                    Step5VersionClass::RevertOrReplace | Step5VersionClass::Unverified => {
-                        // A Restore/Overwrite (or missing/unverified history)
-                        // may have reverted earlier damaging commits; do not
-                        // attribute subsequent updates to them.
-                        active_confirmed_unsafe = false;
-                    }
-                    _ => {
-                        if active_confirmed_unsafe {
-                            outcome.confirmed_unsafe_versions.insert(v);
-                        }
+                        stopped_at = v;
+                        break;
                     }
                 }
             }
-            // For observed `u_ver > end_v` beyond the prefix walk budget, do
-            // not blindly extrapolate an earlier damaging commit across
-            // uninspected versions (an intervening Restore could have reverted
-            // it); instead directly probe observed `u_ver > end_v` commits for
-            // positive `ConfirmedDamaging` evidence.
-            if max_u_ver > end_v {
+            // Directly probe observed `u_ver > stopped_at` (either after a
+            // stopped safety prefix or beyond the lookup budget) for per-commit
+            // positive `ConfirmedDamaging` evidence, without propagating an
+            // earlier damaging commit onto unrelated rows touched by later
+            // commits.
+            if max_u_ver > stopped_at {
                 for &u_ver in observed_u_vers
                     .iter()
-                    .filter(|&&v| v > end_v)
+                    .filter(|&&v| v > stopped_at)
                     .take(MAX_DIRECT_UNSAFE_PROBES)
                 {
                     if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
@@ -1350,7 +1334,7 @@ async fn compute_legacy_row_id_staleness(
             let outcome = step5_by_wm.get(&wm).unwrap_or(&empty_outcome);
             let live_overlay_offsets =
                 live_overlay_offsets_by_version(fragment, &outcome.live_overlays);
-            let (stale_offsets, frag_confirmed_damaged) = collect_stale_offsets(
+            let (stale_offsets, confirmed_damaged_offsets) = collect_stale_offsets(
                 &created,
                 &updated,
                 wm,
@@ -1361,7 +1345,18 @@ async fn compute_legacy_row_id_staleness(
             if stale_offsets.is_empty() {
                 continue;
             }
-            seg_staleness.confirmed_damaged |= frag_confirmed_damaged;
+            if !seg_staleness.confirmed_damaged && !confirmed_damaged_offsets.is_empty() {
+                let has_live_damaged_row = if let Some(deletion_file) = &fragment.deletion_file {
+                    let deleted =
+                        read_dataset_deletion_file(dataset, fragment.id, deletion_file).await?;
+                    confirmed_damaged_offsets
+                        .iter()
+                        .any(|offset| !deleted.contains(offset))
+                } else {
+                    true
+                };
+                seg_staleness.confirmed_damaged |= has_live_damaged_row;
+            }
             let stale_len = stale_offsets.len();
             let physical_u64 = physical_rows as u64;
             if is_legacy_fts
@@ -1423,10 +1418,10 @@ mod tests {
             collect_stale_offsets(&created, &updated, 2, 2, &outcome, &live_overlays);
         let expected: RoaringBitmap = [5u32, 6, 8, 9, 10, 11].into_iter().collect();
         assert_eq!(stale, expected);
-        assert!(confirmed);
+        assert_eq!(confirmed, expected);
 
         // Unverified update beyond budget (c_ver <= w, no confirmed unsafe commit):
-        // query still marks stale (fail closed), but `confirmed_damaged` stays false!
+        // query still marks stale (fail closed), but `confirmed_damaged_offsets` stays empty!
         let unverified_created = seq_from_runs(&[(4, 1)]);
         let unverified_updated = seq_from_runs(&[(2, 1), (2, 99)]);
         let unverified_outcome = Step5Outcome::default();
@@ -1439,11 +1434,11 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(unverified_stale, RoaringBitmap::from_iter([2u32, 3]));
-        assert!(!unverified_confirmed);
+        assert!(unverified_confirmed.is_empty());
 
         // Unresolved publication watermark (`confirmed_damage_watermark == u64::MAX`):
         // rows with `c_ver > watermark` fail closed on reads without setting
-        // `confirmed_damaged`.
+        // `confirmed_damaged_offsets`.
         let unresolved_created = seq_from_runs(&[(2, 1), (2, 4)]);
         let unresolved_updated = seq_from_runs(&[(2, 1), (2, 4)]);
         let (unresolved_stale, unresolved_confirmed) = collect_stale_offsets(
@@ -1455,6 +1450,6 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(unresolved_stale, RoaringBitmap::from_iter([2u32, 3]));
-        assert!(!unresolved_confirmed);
+        assert!(unresolved_confirmed.is_empty());
     }
 }
