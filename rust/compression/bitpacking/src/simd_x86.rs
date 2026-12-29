@@ -112,6 +112,7 @@ macro_rules! impl_x86_backend {
             #[allow(unused_assignments)]
             #[target_feature(enable = $feat)]
             unsafe fn pack_8_partial<const W: usize>(input: *const u8, output: *mut MaybeUninit<u8>) {
+                const { assert!(W > 0 && W < 8) };
                 let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
                 // SAFETY: `input` points to 1024 bytes.
                 let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
@@ -150,6 +151,7 @@ macro_rules! impl_x86_backend {
             #[allow(unused_assignments)]
             #[target_feature(enable = $feat)]
             unsafe fn unpack_8_partial<const W: usize>(input: *const u8, output: *mut MaybeUninit<u8>) {
+                const { assert!(W > 0 && W < 8) };
                 let mask_w = core::hint::black_box($splat8((1u8 << W) - 1));
                 // SAFETY: `input` holds `128 * W` bytes (`W >= 1`) and `output` holds 1024 bytes.
                 let mut src = unsafe { $load_fn(input, 0) };
@@ -278,6 +280,7 @@ macro_rules! impl_x86_backend {
                     #[allow(unused_assignments)]
                     #[target_feature(enable = $feat)]
                     unsafe fn $pack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+                        const { assert!(W > 0 && W < $bits) };
                         let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
                         // SAFETY: `input` holds 1024 elements.
                         let mut tmp = $and_fn(unsafe { $load_fn(input, 0) }, mask_w);
@@ -316,6 +319,7 @@ macro_rules! impl_x86_backend {
                     #[allow(unused_assignments)]
                     #[target_feature(enable = $feat)]
                     unsafe fn $unpack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+                        const { assert!(W > 0 && W < $bits) };
                         let mask_w = core::hint::black_box($splat(((1 as $ty) << W) - 1));
                         // SAFETY: `input` holds `$lanes * W` elements (`W >= 1`) and `output` holds 1024.
                         let mut src = unsafe { $load_fn(input, 0) };

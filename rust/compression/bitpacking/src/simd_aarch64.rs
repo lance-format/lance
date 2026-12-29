@@ -210,6 +210,7 @@ macro_rules! impl_neon_word_type {
         #[allow(unused_assignments)]
         #[inline]
         unsafe fn $pack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+            const { assert!(W > 0 && W < $bits) };
             // SAFETY: NEON is guaranteed by the module `target_feature = "neon"` gate.
             let mask_w = unsafe { $splat(((1 as $ty) << W) - 1) };
             // SAFETY: `input` holds 1024 elements.
@@ -250,6 +251,7 @@ macro_rules! impl_neon_word_type {
         #[allow(unused_assignments)]
         #[inline]
         unsafe fn $unpack_partial<const W: usize>(input: *const $ty, output: *mut MaybeUninit<$ty>) {
+            const { assert!(W > 0 && W < $bits) };
             // SAFETY: NEON is guaranteed by the module `target_feature = "neon"` gate.
             let mask_w = unsafe { $splat(((1 as $ty) << W) - 1) };
             // SAFETY: `input` holds `$lanes * W` elements (`W >= 1`).

@@ -25,6 +25,8 @@ macro_rules! pack_unpack_with_bits {
             // The row arithmetic below is constant for each `NUM_BITS`, so LLVM folds it.
             #[$cpufeature]
             pub(crate) unsafe fn pack<const NUM_BITS: usize, TDeltaComputer: Transformer>(input_arr: &[u32], output_arr: &mut [u8], mut delta_computer: TDeltaComputer) -> usize {
+                // Keeps every shift count below 32, which the NEON shift helpers rely on.
+                const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
                 let num_bytes_per_block = NUM_BITS * BLOCK_LEN / 8;
                 assert_eq!(input_arr.len(), BLOCK_LEN, "Input block too small {}, (expected {})", input_arr.len(), BLOCK_LEN);
                 assert!(output_arr.len() >= num_bytes_per_block, "Output array too small (numbits {}). {} <= {}", NUM_BITS, output_arr.len(), num_bytes_per_block);
@@ -73,6 +75,8 @@ macro_rules! pack_unpack_with_bits {
 
             #[$cpufeature]
             pub(crate) unsafe fn unpack<const NUM_BITS: usize, Output: Sink>(compressed: &[u8], output: Output) -> usize {
+                // Keeps every shift count below 32, which the NEON shift helpers rely on.
+                const { assert!(NUM_BITS > 0 && NUM_BITS < 32) };
                 // A sink larger than two registers arrives by pointer. Moving it into a local
                 // lets LLVM keep its state in registers when this function is not inlined;
                 // otherwise every output store forces the state to be reloaded from memory.
