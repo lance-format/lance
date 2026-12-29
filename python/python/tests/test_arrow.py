@@ -275,8 +275,11 @@ def test_bf16_pandas_astype_empty(provide_pandas, dtype):
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
-    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
-    series = BFloat16Array.from_numpy(values).to_pandas()
+    values = np.array([0x8000, 0x7F81, 0x3F80, 0xFFC3, 0xFF82], dtype=np.uint16).view(
+        np.dtype(bfloat16)
+    )
+    chunks = [BFloat16Array.from_numpy(values), bfloat16_array([None, 2.0])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
     with np.errstate(all="raise"):
         expected = np.array(series.tolist(), dtype=dtype)
         assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
