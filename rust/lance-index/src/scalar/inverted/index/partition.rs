@@ -765,7 +765,7 @@ pub struct InvertedPartition {
     pub(super) member_split_probe: Option<Arc<AtomicUsize>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct CursorPruningOptions {
     pub(super) min_doc_id: u64,
     pub(super) max_doc_id_exclusive: Option<u64>,
@@ -773,6 +773,7 @@ pub(super) struct CursorPruningOptions {
     pub(super) strict_prefix_of_cursor: bool,
     pub(super) partition_min_row_addr: Option<u64>,
     pub(super) initial_floor: Option<(f32, super::super::wand::CompetitiveFloorMode)>,
+    pub(super) postings_memory: Option<MemoryReservation>,
 }
 
 impl InvertedPartition {
@@ -1958,6 +1959,14 @@ impl InvertedPartition {
             return Ok((Vec::new(), false));
         }
 
+        let postings_memory = cursor_pruning.postings_memory;
+        if let Some(reservation) = postings_memory.as_ref() {
+            reserve_bytes(
+                Some(reservation),
+                super::super::wand::wand_conversion_overlap_bytes(operator, postings.len()),
+            )?;
+        }
+
         let (hits, saturated) = if let Some(scorer) = impact_scorer {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold)
@@ -1983,7 +1992,7 @@ impl InvertedPartition {
             }
             let mut wand = wand
                 .with_tiebreak_coordinates(tiebreak_coordinates)
-                .with_memory(memory, candidates)?;
+                .with_memory_handoff(memory, candidates, postings_memory)?;
             let hits = wand.search(params, metrics)?;
             (hits, wand.local_cursor_tier_saturated())
         } else {
@@ -2009,7 +2018,7 @@ impl InvertedPartition {
             }
             let mut wand = wand
                 .with_tiebreak_coordinates(tiebreak_coordinates)
-                .with_memory(memory, candidates)?;
+                .with_memory_handoff(memory, candidates, postings_memory)?;
             let hits = wand.search(params, metrics)?;
             (hits, wand.local_cursor_tier_saturated())
         };

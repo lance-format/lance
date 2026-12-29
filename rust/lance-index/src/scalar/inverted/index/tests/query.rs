@@ -8314,7 +8314,7 @@ async fn test_bm25_search_prepared_after_piecewise_monotonic_exhausted_window_me
 
     let index = InvertedIndex::load(store, None, &LanceCache::with_capacity(16 << 20)).await?;
     let tokens = Tokens::new(vec!["alpha".to_owned(), "beta".to_owned()], DocType::Text);
-    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(1)));
     let prepared = Arc::new(
         crate::scalar::inverted::prepare_bm25_query_with_operator(
             std::slice::from_ref(&index),
@@ -8475,5 +8475,260 @@ async fn test_bm25_search_prepared_after_piecewise_monotonic_exhausted_window_me
     );
     assert_eq!(tight_pool.reserved(), 0);
 
+    // Step 2A r2 regression 1: large limit on a sparse/exhausted continuation
+    // must NOT pre-reserve `min(limit, live_len)` entries for `merged_topk`.
+    let large_limit_params = Arc::new(FtsSearchParams::new().with_limit(Some(100_000)));
+    let large_probe = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(64 << 20),
+        peak: AtomicUsize::new(0),
+    });
+    let large_probe_pool: Arc<dyn MemoryPool> = large_probe.clone();
+    let large_page = index
+        .bm25_search_prepared_after_with_memory(
+            prepared,
+            large_limit_params,
+            Operator::And,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(large_probe_pool.clone()),
+            FtsSearchMemory::for_pool(&large_probe_pool),
+        )
+        .await?;
+    assert!(large_page.is_empty());
+    drop(large_page);
+    assert_eq!(large_probe_pool.reserved(), 0);
+    assert_eq!(
+        large_probe.peak.load(Ordering::Relaxed),
+        peak,
+        "large limit on exhausted continuation must not grow peak reservation"
+    );
+
+    // Step 2A r2 regression 2: nonempty single-term OR sub-window must cover
+    // the exact `Wand::new` conversion overlap and hand off the reservation
+    // cleanly without double-charging `PostingIterator` during search.
+    let single_tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let single_params = Arc::new(FtsSearchParams::new().with_limit(Some(2)));
+    let single_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            single_tokens,
+            &single_params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let single_probe = Arc::new(PeakPool {
+        inner: GreedyMemoryPool::new(64 << 20),
+        peak: AtomicUsize::new(0),
+    });
+    let single_probe_pool: Arc<dyn MemoryPool> = single_probe.clone();
+    let single_page = index
+        .bm25_search_prepared_after_with_memory(
+            single_prepared.clone(),
+            single_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(single_probe_pool.clone()),
+            FtsSearchMemory::for_pool(&single_probe_pool),
+        )
+        .await?;
+    assert_eq!(single_page.rows.len(), 2);
+    drop(single_page);
+    assert_eq!(single_probe_pool.reserved(), 0);
+
+    let single_peak = single_probe.peak.load(Ordering::Relaxed);
+    let min_conversion_bytes =
+        std::mem::size_of::<crate::scalar::inverted::wand::PostingIterator>()
+            + crate::scalar::inverted::wand::wand_conversion_overlap_bytes(Operator::Or, 1);
+    assert!(
+        single_peak >= min_conversion_bytes,
+        "nonempty 1-term OR peak ({single_peak}) must cover Vec + Wand::new conversion ({min_conversion_bytes} bytes)"
+    );
+    let exact_single_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(single_peak));
+    let exact_single_page = index
+        .bm25_search_prepared_after_with_memory(
+            single_prepared.clone(),
+            single_params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(exact_single_pool.clone()),
+            FtsSearchMemory::for_pool(&exact_single_pool),
+        )
+        .await?;
+    assert_eq!(exact_single_page.rows.len(), 2);
+    drop(exact_single_page);
+    assert_eq!(exact_single_pool.reserved(), 0);
+
+    let tight_single_pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        GreedyMemoryPool::new(single_peak - 1),
+        NonZeroUsize::new(8).unwrap(),
+    ));
+    let single_err = index
+        .bm25_search_prepared_after_with_memory(
+            single_prepared,
+            single_params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            cursor,
+            1.0,
+            None,
+            Some(tight_single_pool.clone()),
+            FtsSearchMemory::for_pool(&tight_single_pool),
+        )
+        .await
+        .expect_err("nonempty 1-term OR sub-window must refuse 1 byte below peak");
+    assert!(
+        single_err.to_string().contains("Resources exhausted")
+            || single_err.to_string().contains("Failed to allocate"),
+        "expected memory-budget refusal, got: {single_err}"
+    );
+    assert_eq!(tight_single_pool.reserved(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_piecewise_monotonic_selective_flat_search_parity()
+-> Result<()> {
+    // Regression test for `DocVisibility::Selected` (`<= 10%` allow-list ->
+    // `flat_search_sorted` via `RoaringBitmap::range`) over a 4-run
+    // piecewise-monotonic partition: verifies full multi-page continuation
+    // (covering both Phase A cursor-tier saturation and Phase A + Phase B
+    // cross-tier transitions, plus empty sub-window skips) matches exhaustive
+    // `(score DESC, row_addr ASC)` order bit-for-bit with zero pool leaks.
+    use std::num::NonZeroUsize;
+
+    use crate::scalar::inverted::query::FtsSearchAfter;
+    use datafusion_execution::memory_pool::TrackConsumersPool;
+    use lance_io::storage::Path;
+
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(Storage::memory()),
+        Path::from("piecewise_monotonic_selective_flat_search"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut rows: Vec<(String, String, u64)> = Vec::new();
+    // 4 interleaved monotonic runs × 100 docs = 400 docs; 2 score tiers.
+    for run_idx in 0..4u64 {
+        for i in 0..100u64 {
+            let row_addr = i * 4 + run_idx + 10;
+            let (first, second) = if (i + run_idx) % 3 == 0 {
+                ("cloud".to_owned(), "cloud".to_owned())
+            } else {
+                ("cloud".to_owned(), "padding".to_owned())
+            };
+            rows.push((first, second, row_addr));
+        }
+    }
+    let row_refs: Vec<(&str, &str, u64)> = rows
+        .iter()
+        .map(|(a, b, addr)| (a.as_str(), b.as_str(), *addr))
+        .collect();
+    write_pair_partition_with_position(&store, 0, &row_refs, false).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
+    let runs = index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .address_projection_for_search(None, None)
+        .await?
+        .0
+        .monotonic_row_address_runs()
+        .expect("4-run partition must decompose into monotonic runs");
+    assert_eq!(runs.runs().len(), 4);
+
+    // Select 15 rows (~3.75% <= 10% FLAT_SEARCH_PERCENT_THRESHOLD) spanning
+    // runs 0, 1, and 3 while leaving run 2 empty to exercise empty-window skip.
+    let selected_addrs: Vec<u64> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, _, addr))| {
+            let run_idx = idx / 100;
+            let local = idx % 100;
+            (run_idx != 2 && local % 20 == 5).then_some(*addr)
+        })
+        .collect();
+    assert!(selected_addrs.len() * 100 <= 10 * rows.len());
+    let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(selected_addrs));
+    let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(mask));
+
+    let tokens = Tokens::new(vec!["cloud".to_owned()], DocType::Text);
+    let oracle_params = Arc::new(FtsSearchParams::new().with_limit(Some(rows.len())));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            tokens,
+            &oracle_params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let oracle = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            oracle_params,
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            None,
+        )
+        .await?;
+    assert_eq!(oracle.len(), 15);
+
+    // Walk every page with page_size = 3 under a tracked memory pool.
+    let pool: Arc<dyn MemoryPool> = Arc::new(TrackConsumersPool::new(
+        GreedyMemoryPool::new(64 << 20),
+        NonZeroUsize::new(8).unwrap(),
+    ));
+    let page_params = Arc::new(FtsSearchParams::new().with_limit(Some(3)));
+    let mut cursor = None;
+    let mut paginated = Vec::new();
+    loop {
+        let page = index
+            .bm25_search_prepared_after_with_memory(
+                prepared.clone(),
+                page_params.clone(),
+                Operator::Or,
+                filter.clone(),
+                Arc::new(NoOpMetricsCollector),
+                cursor,
+                1.0,
+                None,
+                Some(pool.clone()),
+                FtsSearchMemory::for_pool(&pool),
+            )
+            .await?;
+        let rows_out = page.rows.clone();
+        drop(page);
+        assert_eq!(pool.reserved(), 0);
+        if rows_out.is_empty() {
+            break;
+        }
+        let &(last_addr, last_score) = rows_out.last().unwrap();
+        cursor = Some(FtsSearchAfter::new(last_score, last_addr));
+        paginated.extend(rows_out);
+    }
+    assert_eq!(paginated, oracle);
     Ok(())
 }

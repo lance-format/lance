@@ -2387,14 +2387,16 @@ impl InvertedIndex {
                                             }
                                             drop(postings);
 
-                                            let initial_cap =
-                                                phase_limit.min(address_projection.live_len());
+                                            // Start empty: `merge_monotonic_run_results`
+                                            // allocates exact merged output capacity only
+                                            // when a sub-window produces hits, avoiding
+                                            // upfront reservations for large sparse limits.
                                             let mut merged_topk: FtsSearchResults<(
                                                 DocId,
                                                 f32,
                                                 u64,
                                             )> = FtsSearchResults::with_capacity(
-                                                initial_cap,
+                                                0,
                                                 memory.as_deref(),
                                             )?;
                                             let canonical_score = |raw: f32| {
@@ -2444,7 +2446,10 @@ impl InvertedIndex {
                                                     u64,
                                                 )>|
                                                  -> Result<()> {
-                                                    if win_start >= win_end {
+                                                    if win_start >= win_end
+                                                        || !visibility
+                                                            .has_selected_in_range(win_start, win_end)
+                                                    {
                                                         return Ok(());
                                                     }
                                                     let window_postings_memory = memory
@@ -2462,6 +2467,21 @@ impl InvertedIndex {
                                                     )?;
                                                     let mut window_postings =
                                                         Vec::with_capacity(seeds.len());
+                                                    let actual_vec_bytes = window_postings
+                                                        .capacity()
+                                                        .saturating_mul(std::mem::size_of::<
+                                                            PostingIterator,
+                                                        >(
+                                                        ));
+                                                    if let Some(extra) = actual_vec_bytes
+                                                        .checked_sub(postings_vec_bytes)
+                                                        && extra > 0
+                                                    {
+                                                        reserve_bytes(
+                                                            window_postings_memory.as_ref(),
+                                                            extra,
+                                                        )?;
+                                                    }
                                                     for seed in &seeds {
                                                         let mut iter =
                                                             seed.to_iterator(memory.as_deref())?;
@@ -2489,24 +2509,6 @@ impl InvertedIndex {
                                                         drop(window_postings_memory);
                                                         return Ok(());
                                                     }
-                                                    // Cover the transient conversion overlap inside
-                                                    // `Wand::new`, where `window_postings` coexists
-                                                    // with newly boxed iterators and `head`/`lead`
-                                                    // buffers before `Wand::with_memory` runs.
-                                                    let wand_new_overlap_bytes = postings_vec_bytes
-                                                        .saturating_add(
-                                                            seeds
-                                                                .len()
-                                                                .next_power_of_two()
-                                                                .saturating_mul(
-                                                                    std::mem::size_of::<usize>()
-                                                                        * 4,
-                                                                ),
-                                                        );
-                                                    reserve_bytes(
-                                                        window_postings_memory.as_ref(),
-                                                        wand_new_overlap_bytes,
-                                                    )?;
                                                     let window_min_addr =
                                                         u32::try_from(win_start).ok().and_then(
                                                             |d| {
@@ -2544,12 +2546,13 @@ impl InvertedIndex {
                                                                 partition_min_row_addr:
                                                                     window_min_addr,
                                                                 initial_floor,
+                                                                postings_memory:
+                                                                    window_postings_memory,
                                                             },
                                                             &coordinates,
                                                             memory.as_deref(),
                                                             window_candidate_memory.as_ref(),
                                                         )?;
-                                                    drop(window_postings_memory);
                                                     let window_scored =
                                                         rescore_candidates_slice_with_memory(
                                                             &idf_by_position,
@@ -2584,7 +2587,10 @@ impl InvertedIndex {
                                                     u64,
                                                 )>|
                                                  -> Result<()> {
-                                                    if win_start >= win_end {
+                                                    if win_start >= win_end
+                                                        || !visibility
+                                                            .has_selected_in_range(win_start, win_end)
+                                                    {
                                                         return Ok(());
                                                     }
                                                     let old_worst = (merged.rows.len()
@@ -2851,6 +2857,7 @@ impl InvertedIndex {
                                                     partition_min_row_addr: hull
                                                         .map(|(min, _)| min),
                                                     initial_floor: None,
+                                                    postings_memory: None,
                                                 },
                                                 &coordinates,
                                                 memory.as_deref(),

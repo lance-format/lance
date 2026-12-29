@@ -513,6 +513,23 @@ pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f
     }
 }
 
+/// Exact upper bound on the transient heap allocations made inside `Wand::new`
+/// while consuming `num_postings` from an incoming `Vec<PostingIterator>`
+/// (before `Wand::with_memory_handoff` takes ownership and shrinks away the
+/// consumed `Vec` reservation).
+pub(in crate::scalar::inverted) fn wand_conversion_overlap_bytes(
+    operator: Operator,
+    num_postings: usize,
+) -> usize {
+    let boxed_iterators = num_postings.saturating_mul(size_of::<PostingIterator>());
+    let container_slots = match operator {
+        Operator::And => num_postings
+            .saturating_mul(size_of::<Box<PostingIterator>>().saturating_add(size_of::<f32>())),
+        Operator::Or => num_postings.saturating_mul(size_of::<HeadPosting>()),
+    };
+    boxed_iterators.saturating_add(container_slots)
+}
+
 // we were using row id as doc id in the past, which is u64,
 // but now we are using the index as doc id, which is u32.
 // so here WAND is a generic struct that can be used for both u32 and u64 doc ids.
@@ -523,8 +540,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         documents: &'a D,
         scorer: S,
     ) -> Self {
-        let mut head = BinaryHeap::new();
-        let mut lead = Vec::new();
+        let cap = postings.size_hint().0;
+        let mut head = if operator == Operator::Or {
+            BinaryHeap::with_capacity(cap)
+        } else {
+            BinaryHeap::new()
+        };
+        let mut lead = if operator == Operator::And {
+            Vec::with_capacity(cap)
+        } else {
+            Vec::new()
+        };
         let mut has_grouped_terms = false;
         for posting in postings {
             if posting.current_doc_id().is_none() {
@@ -655,20 +681,42 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn with_memory(
-        mut self,
+        self,
         memory: Option<&'a FtsSearchMemory>,
         candidates: Option<&'a MemoryReservation>,
     ) -> Result<Self> {
+        self.with_memory_handoff(memory, candidates, None)
+    }
+
+    pub(super) fn with_memory_handoff(
+        mut self,
+        memory: Option<&'a FtsSearchMemory>,
+        candidates: Option<&'a MemoryReservation>,
+        handoff: Option<MemoryReservation>,
+    ) -> Result<Self> {
         if let Some(memory) = memory {
-            let scratch = memory.reservation();
-            reserve_bytes(
-                Some(&scratch),
-                self.head.capacity() * size_of::<HeadPosting>()
-                    + self.lead.capacity() * size_of::<Box<PostingIterator>>()
-                    + self.num_terms * size_of::<PostingIterator>()
-                    + self.and_clause_bounds.len() * size_of::<f32>(),
-            )?;
+            let actual_bytes = self.head.capacity() * size_of::<HeadPosting>()
+                + self.lead.capacity() * size_of::<Box<PostingIterator>>()
+                + self.num_terms * size_of::<PostingIterator>()
+                + self.and_clause_bounds.len() * size_of::<f32>();
+            let scratch = match handoff {
+                Some(reservation) => {
+                    let current = reservation.size();
+                    if actual_bytes > current {
+                        reserve_bytes(Some(&reservation), actual_bytes - current)?;
+                    } else if current > actual_bytes {
+                        reservation.shrink(current - actual_bytes);
+                    }
+                    reservation
+                }
+                None => {
+                    let scratch = memory.reservation();
+                    reserve_bytes(Some(&scratch), actual_bytes)?;
+                    scratch
+                }
+            };
             self.scratch = Some(scratch);
         }
         self.memory = memory;
@@ -1029,6 +1077,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         if self.operator == Operator::Or
+            && let Some((num_docs_selected, documents)) = self
+                .documents
+                .sorted_flat_documents_in_range(self.min_doc_id, self.max_doc_id_exclusive)
+            && num_docs_selected.saturating_mul(100)
+                <= (*FLAT_SEARCH_PERCENT_THRESHOLD as usize).saturating_mul(self.documents.len())
+        {
+            return self.flat_search_sorted(params, documents, metrics);
+        }
+
+        if self.operator == Operator::Or
             && let Some((num_docs_selected, documents)) = self.documents.flat_documents()
             && num_docs_selected.saturating_mul(100)
                 <= (*FLAT_SEARCH_PERCENT_THRESHOLD as usize).saturating_mul(self.documents.len())
@@ -1236,7 +1294,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         // Posting iterators are forward-only, so selected DocIds are sorted
         // before driving the sparse executor.
-        self.prepare_disjunction()?;
         let min_doc_id = self.min_doc_id;
         let max_doc_id_exclusive = self.max_doc_id_exclusive;
         let in_range = |doc_id: u64| {
@@ -1260,6 +1317,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 .sorted_unstable()
                 .collect::<Vec<_>>()
         };
+        self.flat_search_sorted(params, documents, metrics)
+    }
+
+    fn flat_search_sorted(
+        &mut self,
+        params: &FtsSearchParams,
+        documents: impl IntoIterator<Item = (u64, u64)>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        let limit = params.limit.unwrap_or(usize::MAX);
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
+            return Ok(vec![]);
+        }
+
+        self.prepare_disjunction()?;
         let is_compressed = self
             .head
             .peek()

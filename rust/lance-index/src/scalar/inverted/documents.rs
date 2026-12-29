@@ -2221,6 +2221,57 @@ impl DocVisibility {
             Self::All | Self::Filtered { .. } => None,
         }
     }
+
+    /// Iterate selected `DocId`s in `[start, end_exclusive)` directly via
+    /// `RoaringBitmap::range` in ascending `DocId` order with O(log containers)
+    /// seek and zero full-bitmap scan or allocation.
+    pub(crate) fn iter_range(
+        &self,
+        start: u64,
+        end_exclusive: Option<u64>,
+    ) -> Option<Box<dyn Iterator<Item = DocId> + '_>> {
+        match self {
+            Self::Selected(selected) => {
+                let Ok(lo) = u32::try_from(start) else {
+                    return Some(Box::new(std::iter::empty()));
+                };
+                match end_exclusive {
+                    Some(end) => {
+                        if end <= start {
+                            return Some(Box::new(std::iter::empty()));
+                        }
+                        match u32::try_from(end) {
+                            Ok(hi) => Some(Box::new(selected.range(lo..hi).map(DocId::new))),
+                            Err(_) => Some(Box::new(selected.range(lo..).map(DocId::new))),
+                        }
+                    }
+                    None => Some(Box::new(selected.range(lo..).map(DocId::new))),
+                }
+            }
+            Self::All | Self::Filtered { .. } => None,
+        }
+    }
+
+    /// Return `false` if this visibility provably contains no selected `DocId`
+    /// in `[start, end_exclusive)` (O(log containers) for `Selected`;
+    /// conservative `true` for `All` and `Filtered`).
+    pub(crate) fn has_selected_in_range(&self, start: u64, end_exclusive: u64) -> bool {
+        if start >= end_exclusive {
+            return false;
+        }
+        match self {
+            Self::Selected(selected) => {
+                let Ok(lo) = u32::try_from(start) else {
+                    return false;
+                };
+                match u32::try_from(end_exclusive) {
+                    Ok(hi) => selected.range(lo..hi).next().is_some(),
+                    Err(_) => selected.range(lo..).next().is_some(),
+                }
+            }
+            Self::All | Self::Filtered { .. } => true,
+        }
+    }
 }
 
 /// A request's row-ID translation, excluded from reader-free cache snapshots.
