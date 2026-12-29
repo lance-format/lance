@@ -2400,7 +2400,8 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             &NoOpMetricsCollector,
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("segment-only retrieval must fail");
         assert!(
             matches!(seg_only_err, Error::NotSupported { .. }),
             "{label}: expected NotSupported on segment-only resolve_fts_target, got {seg_only_err}"
@@ -2422,6 +2423,69 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "{label}: full-table resolve_fts_target must force full flat fallback with no legacy segments"
         );
         assert_eq!(full_target.uncovered_fragments.len(), ds.fragments().len());
+    }
+
+    // 6. Unbounded vector rerank (`q.limit == None`) with reversed physical and
+    // relevance order + scanner `.limit(Some(1), None)` must still return the
+    // highest-scoring document (not physical row 0).
+    {
+        let reversed_texts = [
+            "beta filler filler filler filler filler",
+            "alpha alpha",
+            "alpha",
+        ];
+        let dir = TempStrDir::default();
+        let (mut ds, build_version) = build_srid_with_vector_and_legacy_inverted_index(
+            std::path::Path::new(dir.as_str()),
+            &reversed_texts,
+            &vectors,
+            1000,
+            &params,
+        )
+        .await;
+        let healthy_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(1)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_top1.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1],
+            "precondition: physical row 1 ('alpha alpha') must outscore physical row 0"
+        );
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id < 3",
+            "g",
+            "42",
+        )
+        .await;
+
+        let rerank_unbounded_top1 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &rerank_unbounded_top1,
+            &healthy_top1,
+            "unbounded vector rerank with scanner limit(1) must sort by BM25 score DESC",
+        );
     }
 }
 

@@ -3498,7 +3498,17 @@ impl Scanner {
                             Some(Vec::new()),
                         )
                         .await?;
-                    return Self::combine_fts_leaf_plans(None, Some(flat_plan), &params);
+                    let sort_exprs = Self::fts_score_sort_exprs(flat_plan.schema().as_ref())?;
+                    if params.limit == Some(0) {
+                        return zero_candidate_plan(flat_plan, sort_exprs.into());
+                    }
+                    let flat_plan = Arc::new(RepartitionExec::try_new(
+                        flat_plan,
+                        Partitioning::RoundRobinBatch(1),
+                    )?);
+                    return Ok(Arc::new(
+                        SortExec::new(sort_exprs.into(), flat_plan).with_fetch(params.limit),
+                    ));
                 }
                 let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
                 let resolved =
