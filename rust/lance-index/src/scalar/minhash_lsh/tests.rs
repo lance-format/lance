@@ -1284,3 +1284,441 @@ async fn test_scan_summary_empty_signatures_and_document_mismatch() {
     assert!(matches!(error, Error::CorruptFile { .. }));
     assert!(error.to_string().contains("records 1 documents"));
 }
+
+#[derive(Debug)]
+struct TestBatchRemapper {
+    map: HashMap<u64, Option<u64>>,
+    fail_with: Option<String>,
+    wrong_len: bool,
+    calls: std::sync::atomic::AtomicUsize,
+    max_chunk: std::sync::atomic::AtomicUsize,
+}
+
+impl TestBatchRemapper {
+    fn new(map: HashMap<u64, Option<u64>>) -> Self {
+        Self {
+            map,
+            fail_with: None,
+            wrong_len: false,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            max_chunk: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::scalar::BatchRowIdRemapper for TestBatchRemapper {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+        self.calls.fetch_add(1, Relaxed);
+        self.max_chunk.fetch_max(row_ids.len(), Relaxed);
+        if let Some(msg) = &self.fail_with {
+            return Err(Error::execution(msg.clone()));
+        }
+        if self.wrong_len {
+            return Ok(Vec::new());
+        }
+        Ok(row_ids
+            .iter()
+            .map(|id| self.map.get(id).copied().unwrap_or(Some(*id)))
+            .collect())
+    }
+}
+
+#[rstest]
+#[case::dense(0)]
+#[case::sparse(3000)]
+#[tokio::test]
+async fn test_minhash_batch_remapper_sparse_dense_resident_and_maintenance(
+    #[case] num_fillers: usize,
+) {
+    use crate::scalar::LEGACY_TRAFFIC_ONLY;
+    use crate::scalar::registry::ScalarIndexPlugin;
+
+    assert!(MinHashLshIndexPlugin.supports_batch_row_id_remapping());
+
+    let (bases, _) = near_duplicate_corpus(1 + num_fillers, 60);
+    let mut words: Vec<&str> = bases[0].split(' ').collect();
+    words[59] = "zzz";
+    let near = words.join(" ");
+    let mut texts = vec![bases[0].as_str(); 200];
+    texts.extend(std::iter::repeat_n(near.as_str(), 200));
+    texts.extend(bases[1..].iter().map(String::as_str));
+
+    let (_tmpdir, store) = test_store();
+    let builder = default_builder().with_page_rows(8).unwrap();
+    let details = builder.params().details_any().unwrap();
+    builder
+        .train(text_stream(&rows_from(&texts), 64), store.as_ref())
+        .await
+        .unwrap();
+
+    // Map every row i -> fragment 10 + i (deleting every 5th row).
+    let compacted = |i: u64| (10u64 << 32) | i;
+    let map: HashMap<u64, Option<u64>> = (0..texts.len() as u64)
+        .map(|i| (i, (i % 5 != 0).then(|| compacted(i))))
+        .collect();
+    let remapper = Arc::new(TestBatchRemapper::new(map.clone()));
+
+    let loaded = MinHashLshIndexPlugin
+        .load_index_with_remapping(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION,
+            Some(remapper.clone()),
+            &LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let loaded_mh = loaded.as_any().downcast_ref::<MinHashLshIndex>().unwrap();
+    let mut mh = Arc::try_unwrap(
+        MinHashLshIndex::load_with_declared_version(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION,
+            Some(MinHashRemapper::Batch(remapper.clone())),
+            &LanceCache::no_cache(),
+        )
+        .await
+        .unwrap(),
+    )
+    .ok()
+    .unwrap();
+    mh.candidate_batch = 32;
+    mh.window_pages = 128;
+
+    let legacy_index = MinHashLshIndex::load(
+        store.clone(),
+        &details,
+        Some(Arc::new(TestRemapper(map.clone()))),
+        &LanceCache::no_cache(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        search(loaded_mh, &near, 10).await,
+        search(&legacy_index, &near, 10).await
+    );
+
+    // Exercises both `scorer.done(floor)` (limit=10, 201, 250) and `next_in_level -> None`
+    // (limit=500) across dense and sparse walks.
+    for limit in [10, 201, 250, 500] {
+        let got = search(&mh, &near, limit).await;
+        let expected = search(&legacy_index, &near, limit).await;
+        assert_eq!(got, expected, "num_fillers={num_fillers}, limit={limit}");
+        assert!(
+            got.iter()
+                .all(|h| h.row_id >> 32 == 10 && (h.row_id & 0xffff_ffff) % 5 != 0)
+        );
+    }
+    assert!(remapper.calls.load(Relaxed) > 0);
+    assert!(remapper.max_chunk.load(Relaxed) <= MINHASH_BATCH_REMAP_CHUNK_SIZE);
+
+    // Resident signatures path (`prewarm` -> `score_batch` resident).
+    let cache = LanceCache::with_capacity(64 << 20);
+    let res_loaded = MinHashLshIndexPlugin
+        .load_index_with_remapping(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION,
+            Some(remapper.clone()),
+            &cache,
+        )
+        .await
+        .unwrap();
+    res_loaded.prewarm().await.unwrap();
+    let res_mh = res_loaded
+        .as_any()
+        .downcast_ref::<MinHashLshIndex>()
+        .unwrap();
+    assert_eq!(
+        search(res_mh, &near, 250).await,
+        search(&legacy_index, &near, 250).await
+    );
+
+    if num_fillers == 0 {
+        // `scan_signatures` with batch remapper filters in the remapped domain.
+        let allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            compacted(1),
+            compacted(5), // deleted by remapper
+            compacted(6),
+        ]));
+        let mut sig_stream = res_mh.scan_signatures(Arc::new(allowed));
+        let mut got_addrs = Vec::new();
+        while let Some(batch) = sig_stream.try_next().await.unwrap() {
+            got_addrs.extend(
+                batch[ROW_ADDR]
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        assert_eq!(got_addrs, vec![compacted(1), compacted(6)]);
+
+        // `merge_segments` and `remap_with` on a batch-remapped index.
+        let (_dir_m, merged_store) = test_store();
+        let created = MinHashLshIndex::merge_segments(
+            &[(res_mh, None)],
+            None,
+            merged_store.as_ref(),
+            noop_progress(),
+        )
+        .await
+        .unwrap();
+        let merged = load(
+            &merged_store,
+            &created.index_details,
+            &LanceCache::no_cache(),
+        )
+        .await;
+        assert_eq!(merged.num_docs(), texts.len() - texts.len() / 5);
+        assert_eq!(
+            search(&merged, &near, 250).await,
+            search(&legacy_index, &near, 250).await
+        );
+
+        let (_dir_r, remapped_store) = test_store();
+        let second_map: HashMap<u64, Option<u64>> = (0..texts.len() as u64)
+            .filter(|i| i % 5 != 0)
+            .map(|i| (compacted(i), Some((20u64 << 32) | i)))
+            .collect();
+        let second_remap = lance_core::utils::row_addr_remap::RowAddrRemap::Direct(second_map);
+        let created_r = res_mh
+            .remap(&second_remap, remapped_store.as_ref())
+            .await
+            .unwrap();
+        let remapped = load(
+            &remapped_store,
+            &created_r.index_details,
+            &LanceCache::no_cache(),
+        )
+        .await;
+        let hits = search(&remapped, &near, 10).await;
+        assert!(hits.iter().all(|h| h.row_id >> 32 == 20));
+
+        // `rebind_with_remapping` returns None (MinHash opens file readers asynchronously on
+        // cache miss / remapping change); `load_index_with_remapping(..., None, ...)` binds
+        // identity while reusing the cache.
+        assert!(
+            MinHashLshIndexPlugin
+                .rebind_with_remapping(res_loaded.as_ref(), store.clone(), None)
+                .unwrap()
+                .is_none()
+        );
+        let rebound = MinHashLshIndexPlugin
+            .load_index_with_remapping(
+                store.clone(),
+                &details,
+                MINHASH_LSH_INDEX_VERSION,
+                None,
+                &cache,
+            )
+            .await
+            .unwrap();
+        let rebound_mh = rebound.as_any().downcast_ref::<MinHashLshIndex>().unwrap();
+        assert_eq!(
+            ids(&search(rebound_mh, &near, 5).await),
+            vec![200, 201, 202, 203, 204]
+        );
+
+        LEGACY_TRAFFIC_ONLY
+            .scope((), async {
+                assert!(
+                    MinHashLshIndexPlugin
+                        .load_index_with_remapping(
+                            store.clone(),
+                            &details,
+                            MINHASH_LSH_INDEX_VERSION,
+                            Some(remapper.clone()),
+                            &LanceCache::no_cache(),
+                        )
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+
+        // Error propagation: remapper error and mismatched output length fail closed.
+        let mut failing = TestBatchRemapper::new(HashMap::new());
+        failing.fail_with = Some("injected minhash remap error".into());
+        let fail_loaded = MinHashLshIndexPlugin
+            .load_index_with_remapping(
+                store.clone(),
+                &details,
+                MINHASH_LSH_INDEX_VERSION,
+                Some(Arc::new(failing)),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let fail_mh = fail_loaded
+            .as_any()
+            .downcast_ref::<MinHashLshIndex>()
+            .unwrap();
+        let err = fail_mh
+            .search_text(&near, 10, &RowAddrMask::all_rows(), &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected minhash remap error"),
+            "{err}"
+        );
+
+        let mut bad_len = TestBatchRemapper::new(HashMap::new());
+        bad_len.wrong_len = true;
+        let bad_len_loaded = MinHashLshIndexPlugin
+            .load_index_with_remapping(
+                store,
+                &details,
+                MINHASH_LSH_INDEX_VERSION,
+                Some(Arc::new(bad_len)),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let bad_len_mh = bad_len_loaded
+            .as_any()
+            .downcast_ref::<MinHashLshIndex>()
+            .unwrap();
+        let err = bad_len_mh
+            .search_text(&near, 10, &RowAddrMask::all_rows(), &NoOpMetricsCollector)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("returned 0 results for 10 inputs"),
+            "{err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_minhash_declared_vs_physical_version_mismatch_fails_closed() {
+    use crate::scalar::registry::ScalarIndexPlugin;
+    use lance_core::ROW_ID;
+
+    let (_tmpdir, store) = test_store();
+    let (bases, _) = near_duplicate_corpus(4, 40);
+    let rows = corpus_rows(&bases, &[]);
+    let builder = default_builder();
+    let details = builder.params().details_any().unwrap();
+    builder
+        .train(text_stream(&rows, 4), store.as_ref())
+        .await
+        .unwrap();
+
+    // Physical file is v1 (`_rowaddr`): declared_version=0 must fail with CorruptFile,
+    // declared_version > MINHASH_LSH_INDEX_VERSION must fail with NotSupported.
+    let err_v0 = MinHashLshIndexPlugin
+        .load_index(store.clone(), &details, 0, None, &LanceCache::no_cache())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err_v0, Error::CorruptFile { .. }), "{err_v0}");
+
+    let err_future = MinHashLshIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION + 1,
+            None,
+            &LanceCache::no_cache(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err_future, Error::NotSupported { .. }),
+        "{err_future}"
+    );
+
+    // Rewrite `signatures.lance` to physical v0 (`_rowid`): declared_version=1 must fail
+    // closed on both `load_index` and `load_index_with_remapping`, while declared_version=0 succeeds.
+    // Rewrite both `bands.lance` and `signatures.lance` to genuine physical v0 (`_rowid`).
+    let bands_reader = store.open_index_file(BANDS_FILENAME).await.unwrap();
+    let mut bands_meta = bands_reader.schema().metadata.clone();
+    bands_meta.insert("minhash_lsh_index_version".into(), "0".into());
+    let bands_batch = bands_reader
+        .read_range(0..bands_reader.num_rows(), None)
+        .await
+        .unwrap();
+    let mut bands_writer = store
+        .new_index_file(BANDS_FILENAME, bands_batch.schema())
+        .await
+        .unwrap();
+    let page_table_buf = bands_meta["minhash_lsh_page_table_buffer"]
+        .parse::<u32>()
+        .unwrap();
+    let page_table = bands_reader
+        .read_global_buffer(page_table_buf)
+        .await
+        .unwrap();
+    let new_buf = bands_writer.add_global_buffer(page_table).await.unwrap();
+    bands_meta.insert("minhash_lsh_page_table_buffer".into(), new_buf.to_string());
+    bands_writer.write_record_batch(bands_batch).await.unwrap();
+    bands_writer.finish_with_metadata(bands_meta).await.unwrap();
+
+    let reader = store.open_index_file(SIGNATURES_FILENAME).await.unwrap();
+    let mut meta = reader.schema().metadata.clone();
+    meta.insert("minhash_lsh_index_version".into(), "0".into());
+    let batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+    let v0_fields: Vec<Arc<arrow_schema::Field>> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| {
+            if f.name() == ROW_ADDR {
+                Arc::new(arrow_schema::Field::new(
+                    ROW_ID,
+                    f.data_type().clone(),
+                    f.is_nullable(),
+                ))
+            } else {
+                Arc::clone(f)
+            }
+        })
+        .collect();
+    let v0_schema = Arc::new(arrow_schema::Schema::new(v0_fields));
+    let v0_batch = RecordBatch::try_new(v0_schema.clone(), batch.columns().to_vec()).unwrap();
+    let mut writer = store
+        .new_index_file(SIGNATURES_FILENAME, v0_schema)
+        .await
+        .unwrap();
+    writer.write_record_batch(v0_batch).await.unwrap();
+    writer.finish_with_metadata(meta).await.unwrap();
+
+    let err_v1 = MinHashLshIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION,
+            None,
+            &LanceCache::no_cache(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err_v1, Error::CorruptFile { .. }), "{err_v1}");
+
+    let err_v1_batch = MinHashLshIndexPlugin
+        .load_index_with_remapping(
+            store.clone(),
+            &details,
+            MINHASH_LSH_INDEX_VERSION,
+            Some(Arc::new(TestBatchRemapper::new(HashMap::new()))),
+            &LanceCache::no_cache(),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err_v1_batch, Error::CorruptFile { .. }),
+        "{err_v1_batch}"
+    );
+
+    let ok_v0 = MinHashLshIndexPlugin
+        .load_index(store, &details, 0, None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    assert!(!ok_v0.results_are_row_addresses());
+}

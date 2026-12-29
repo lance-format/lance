@@ -844,7 +844,14 @@ async fn supports_v0_translation(dataset: &Dataset, segment: &IndexMetadata) -> 
                 return Ok(false);
             };
             Ok(json.target_details.as_ref().is_some_and(|target| {
-                SCALAR_INDEX_PLUGIN_REGISTRY
+                !matches!(
+                    IndexDetailsType::from_url(&target.type_url),
+                    Some(
+                        IndexDetailsType::Json
+                            | IndexDetailsType::Vector
+                            | IndexDetailsType::Inverted
+                    )
+                ) && SCALAR_INDEX_PLUGIN_REGISTRY
                     .get_plugin_by_details(target)
                     .is_ok_and(|plugin| {
                         plugin.supports_staged_v0_translation()

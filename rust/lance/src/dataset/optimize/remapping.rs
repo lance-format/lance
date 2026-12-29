@@ -240,8 +240,8 @@ async fn remap_index_v0_with_snapshot(
                 && matches!(
                     curr_index_meta
                         .index_details
-                        .as_ref()
-                        .and_then(|details| IndexDetailsType::from_url(&details.type_url)),
+                        .as_deref()
+                        .and_then(IndexDetailsType::backing_type),
                     Some(IndexDetailsType::BloomFilter | IndexDetailsType::ZoneMap)
                 );
             let Some(bitmap) = bitmap_after_remap.filter(|_| can_rebuild) else {

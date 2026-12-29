@@ -45,7 +45,10 @@ use lance_core::utils::tokio::{
 };
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_index_core::remapping::{RowAddrTranslator, RowAddrTranslatorRef};
+use lance_index_core::remapping::{
+    BatchRowIdRemapper, RowAddrTranslator, RowAddrTranslatorRef, check_batch_remapping_entry,
+    remap_row_ids_async,
+};
 use roaring::RoaringBitmap;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -93,6 +96,13 @@ const FM_WORKING_SET_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const FM_BUDGET_UNIT_BYTES: usize = 256 * 1024;
 /// Bound per-chunk LF locate frontier and resolved SA buffers (~128 KiB total).
 const LOCATE_CHUNK_SIZE: usize = 4_096;
+/// Bound per-chunk async `BatchRowIdRemapper` translation calls in FM-Index locate,
+/// merge, remap, and fragment-coverage paths.
+const FM_BATCH_REMAP_CHUNK_SIZE: usize = LOCATE_CHUNK_SIZE;
+/// Conservative O(1) scratch reservation charged ONLY when `FmRemapper::Batch` is active.
+/// Covers caller chunk buffers + `remap_row_ids_async` + `FragmentReuseIndex` +
+/// uncached 32-block `StablePartition` row-map chunk decode (`<= 8.25 MiB`) + counters (`<= 9.05 MiB` total).
+const FM_BATCH_REMAP_SCRATCH_BYTES: usize = 10 * 1024 * 1024;
 /// Base scratch reservation for hot-path chunked locate (frontier + resolved SA + overhead).
 const FM_HOT_SCRATCH_BASE_BYTES: usize = 192 * 1024;
 /// Upper bound on wavelet blocks cached locally per resident locate invocation (128 × ~33 KiB ≈ 4.1 MiB;
@@ -359,6 +369,7 @@ impl FMWorkingSetBudget {
         num_docs: usize,
         total_wavelet_rows: usize,
         sa_samples_len: usize,
+        with_batch_remapper: bool,
     ) -> usize {
         let wavelet_slots = total_wavelet_rows.saturating_mul(size_of::<Option<Arc<RankBitVec>>>());
         let wavelet_blocks = total_wavelet_rows
@@ -368,10 +379,16 @@ impl FMWorkingSetBudget {
             .div_ceil(BLOCK_WORDS)
             .min(FM_HOT_SA_CACHE_MAX_BLOCKS)
             .saturating_mul(FM_RANK_BLOCK_ALLOC_BYTES);
+        let batch_overhead = if with_batch_remapper {
+            FM_BATCH_REMAP_SCRATCH_BYTES.saturating_add(num_docs.saturating_mul(size_of::<u64>()))
+        } else {
+            0
+        };
         Self::hot_scratch_bytes(num_docs)
             .saturating_add(wavelet_slots)
             .saturating_add(wavelet_blocks)
             .saturating_add(sa_blocks)
+            .saturating_add(batch_overhead)
     }
 
     fn metadata_and_doc_map_bytes(file_size_bytes: u64, num_docs_hint: usize) -> usize {
@@ -399,35 +416,47 @@ impl FMWorkingSetBudget {
     /// partition search (reader + hex metadata, raw batch + `concat_batches` transient,
     /// `local_blocks` cap, windowed SA sub-batch transient + retained decoded SA blocks,
     /// doc-map decode, and locate scratch).
-    fn io_reservation_bytes(file_size_bytes: u64, num_docs_hint: usize) -> usize {
+    fn io_reservation_bytes(
+        file_size_bytes: u64,
+        num_docs_hint: usize,
+        with_batch_remapper: bool,
+    ) -> usize {
         let scratch = Self::hot_scratch_bytes(num_docs_hint);
         let meta_and_docmap = Self::metadata_and_doc_map_bytes(file_size_bytes, num_docs_hint);
         // SA lookups are strictly windowed to FM_MAX_SA_BATCH_READ_ROWS (16 blocks):
         // 2x transient read/concat + 1x retained decoded map = 1.5 MiB.
         let sa_bound = FM_MAX_SA_BATCH_READ_ROWS * BLOCK_BYTES * 3;
-        if file_size_bytes > 0 && file_size_bytes <= FM_SMALL_PARTITION_MAX_FILE_BYTES {
-            let file_bytes = file_size_bytes as usize;
-            // Phase 1 (single-shot read_range): reader_meta + raw + concat <= 2 * file_bytes + overhead.
-            let read_phase = FM_READER_METADATA_OVERHEAD_BYTES
-                .saturating_add(file_bytes.saturating_mul(2))
-                .saturating_add(scratch);
-            // Phase 2 (search + chunked locate): metadata + decoded doc_map + local_blocks cap
-            // (or raw wavelet_batch if > cap, which is <= file_bytes) + windowed SA + scratch.
-            let locate_phase = meta_and_docmap
-                .saturating_add(FM_MAX_LOCAL_DECODED_BYTES)
-                .saturating_add(sa_bound)
-                .saturating_add(scratch);
-            read_phase.max(locate_phase)
+        let base_res =
+            if file_size_bytes > 0 && file_size_bytes <= FM_SMALL_PARTITION_MAX_FILE_BYTES {
+                let file_bytes = file_size_bytes as usize;
+                // Phase 1 (single-shot read_range): reader_meta + raw + concat <= 2 * file_bytes + overhead.
+                let read_phase = FM_READER_METADATA_OVERHEAD_BYTES
+                    .saturating_add(file_bytes.saturating_mul(2))
+                    .saturating_add(scratch);
+                // Phase 2 (search + chunked locate): metadata + decoded doc_map + local_blocks cap
+                // (or raw wavelet_batch if > cap, which is <= file_bytes) + windowed SA + scratch.
+                let locate_phase = meta_and_docmap
+                    .saturating_add(FM_MAX_LOCAL_DECODED_BYTES)
+                    .saturating_add(sa_bound)
+                    .saturating_add(scratch);
+                read_phase.max(locate_phase)
+            } else {
+                // Chunked path for large partitions (including 250k-row partitions with ~8 MiB hex
+                // metadata): no full-partition wavelet_batch; max read batch is FM_MAX_BATCH_READ_ROWS
+                // (2 MiB raw -> 4 MiB transient), plus local_blocks cap + metadata/doc_map + SA + scratch.
+                let batch_transient = FM_MAX_BATCH_READ_ROWS * BLOCK_BYTES * 2;
+                meta_and_docmap
+                    .saturating_add(batch_transient)
+                    .saturating_add(FM_MAX_LOCAL_DECODED_BYTES)
+                    .saturating_add(sa_bound)
+                    .saturating_add(scratch)
+            };
+        if with_batch_remapper {
+            base_res
+                .saturating_add(FM_BATCH_REMAP_SCRATCH_BYTES)
+                .saturating_add(num_docs_hint.saturating_mul(size_of::<u64>()))
         } else {
-            // Chunked path for large partitions (including 250k-row partitions with ~8 MiB hex
-            // metadata): no full-partition wavelet_batch; max read batch is FM_MAX_BATCH_READ_ROWS
-            // (2 MiB raw -> 4 MiB transient), plus local_blocks cap + metadata/doc_map + SA + scratch.
-            let batch_transient = FM_MAX_BATCH_READ_ROWS * BLOCK_BYTES * 2;
-            meta_and_docmap
-                .saturating_add(batch_transient)
-                .saturating_add(FM_MAX_LOCAL_DECODED_BYTES)
-                .saturating_add(sa_bound)
-                .saturating_add(scratch)
+            base_res
         }
     }
 
@@ -448,18 +477,27 @@ impl FMWorkingSetBudget {
     /// - Write phase (`write_partition_addresses`): 2x reader schema metadata + `addresses`
     ///   (<= 0.25x) + hex-encoded `row_ids` (<= 0.5x) + cloned output metadata (<= 1.0x)
     ///   + 64-row streaming read/write buffers (4 MiB) <= 4x `file_size_bytes` + 4 MiB.
-    fn rewrite_reservation_bytes(file_size_bytes: u64, with_translator: bool) -> usize {
+    fn rewrite_reservation_bytes(
+        file_size_bytes: u64,
+        with_translator: bool,
+        with_batch_remapper: bool,
+    ) -> usize {
         const REWRITE_STREAM_BUFFER_BYTES: usize = 64 * BLOCK_BYTES * 2; // 4 MiB
         let base = FM_READER_METADATA_OVERHEAD_BYTES.saturating_add(REWRITE_STREAM_BUFFER_BYTES);
+        let batch_overhead = if with_batch_remapper {
+            FM_BATCH_REMAP_SCRATCH_BYTES
+        } else {
+            0
+        };
         if file_size_bytes == 0 {
-            return base;
+            return base.saturating_add(batch_overhead);
         }
         let file_bytes = file_size_bytes as usize;
         let write_phase = file_bytes
             .saturating_mul(4)
             .saturating_add(REWRITE_STREAM_BUFFER_BYTES)
             .max(base);
-        if with_translator {
+        let phase_peak = if with_translator {
             let translate_phase = file_bytes
                 .saturating_mul(4)
                 .saturating_add(file_bytes / 2)
@@ -468,7 +506,8 @@ impl FMWorkingSetBudget {
             write_phase.max(translate_phase)
         } else {
             write_phase
-        }
+        };
+        phase_peak.saturating_add(batch_overhead)
     }
 }
 
@@ -1106,7 +1145,7 @@ impl FMIndexState {
             store,
             partitions: Arc::clone(&self.partitions),
             total_index_size_bytes,
-            fri,
+            fri: fri.map(FmRemapper::Legacy),
             io_parallelism,
             index_cache: WeakLanceCache::from(cache),
             budget: Arc::clone(&GLOBAL_FM_BUDGET),
@@ -2190,6 +2229,33 @@ impl SeenDocsBitset {
     }
 }
 
+#[derive(Clone)]
+enum FmRemapper {
+    Legacy(Arc<dyn RowIdRemapper>),
+    Batch(Arc<dyn BatchRowIdRemapper>),
+}
+
+impl std::fmt::Debug for FmRemapper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Legacy(_) => f.write_str("FmRemapper::Legacy(..)"),
+            Self::Batch(_) => f.write_str("FmRemapper::Batch(..)"),
+        }
+    }
+}
+
+#[inline]
+fn push_bounded_row_addr(result: &mut Vec<u64>, addr: u64, max_len: usize) {
+    if result.len() == result.capacity() {
+        let remaining = max_len.saturating_sub(result.len());
+        if remaining > 0 {
+            let grow = result.capacity().max(64).min(remaining);
+            result.reserve_exact(grow);
+        }
+    }
+    result.push(addr);
+}
+
 #[inline]
 fn remap_row_addr(raw: u64, fri: Option<&dyn RowIdRemapper>) -> Option<u64> {
     if raw == RowAddress::TOMBSTONE_ROW {
@@ -2201,6 +2267,159 @@ fn remap_row_addr(raw: u64, fri: Option<&dyn RowIdRemapper>) -> Option<u64> {
             .filter(|&addr| addr != RowAddress::TOMBSTONE_ROW),
         None => Some(raw),
     }
+}
+
+/// Pure-resident asynchronous chunked locate + immediate per-chunk `BatchRowIdRemapper`
+/// translation over cached entries. Returns `Ok(None)` immediately on any cache miss so
+/// the caller can release `hot_permit` before entering `search_partition_io`.
+#[allow(clippy::too_many_arguments)]
+async fn try_locate_resident_batch(
+    partition_id: u64,
+    header: &FMPartitionHeader,
+    directory: Option<&FMPartitionDirectory>,
+    doc_map: &FMPartitionDocMap,
+    index_cache: &WeakLanceCache,
+    batch_remapper: &dyn BatchRowIdRemapper,
+    lo: usize,
+    hi: usize,
+    #[cfg(test)] budget: &Arc<FMWorkingSetBudget>,
+) -> Result<Option<Vec<u64>>> {
+    let mut seen_docs = SeenDocsBitset::new(header.num_docs);
+    let mut result = Vec::new();
+    let chunk_cap = FM_BATCH_REMAP_CHUNK_SIZE.min(hi - lo).min(header.num_docs);
+    let mut chunk_raw: Vec<u64> = Vec::with_capacity(chunk_cap);
+    let mut sa_block_cache: HashMap<u32, Arc<FMSaBlock>> = HashMap::new();
+    let total_wavelet_rows = directory.map_or(0, |d| d.prefix_ranks.len());
+    let mut wavelet_block_cache: Vec<Option<Arc<RankBitVec>>> = vec![None; total_wavelet_rows];
+    let mut cached_wavelet_blocks: usize = 0;
+    #[cfg(test)]
+    let _scratch_guard = LiveBytesGuard::new(
+        Arc::clone(budget),
+        seen_docs.allocated_bytes()
+            + wavelet_block_cache.capacity() * size_of::<Option<Arc<RankBitVec>>>()
+            + chunk_raw.capacity() * size_of::<u64>()
+            + LOCATE_CHUNK_SIZE.min(hi - lo) * 2 * size_of::<(usize, usize)>(),
+    );
+
+    let mut chunk_start = lo;
+    while chunk_start < hi && !seen_docs.all_matched() {
+        if chunk_start > lo {
+            tokio::task::yield_now().await;
+        }
+        let chunk_end = (chunk_start + LOCATE_CHUNK_SIZE).min(hi);
+        chunk_raw.clear();
+        for i in chunk_start..chunk_end {
+            let mut pos = i;
+            let mut steps = 0usize;
+            let text_pos = loop {
+                if pos.is_multiple_of(SA_SAMPLE_RATE)
+                    && (pos / SA_SAMPLE_RATE) < header.sa_samples_len
+                {
+                    let sa_idx = pos / SA_SAMPLE_RATE;
+                    let sa_block_idx = (sa_idx / BLOCK_WORDS) as u32;
+                    let sa_block = if sa_block_cache.contains_key(&sa_block_idx) {
+                        &sa_block_cache[&sa_block_idx]
+                    } else {
+                        let Some(b) = index_cache.try_get_immediate_with_key(&FMSaBlockKey {
+                            partition_id,
+                            block_idx: sa_block_idx,
+                        }) else {
+                            return Ok(None);
+                        };
+                        if sa_block_cache.len() >= FM_HOT_SA_CACHE_MAX_BLOCKS {
+                            sa_block_cache.clear();
+                        }
+                        sa_block_cache.entry(sa_block_idx).or_insert(b)
+                    };
+                    let sample = sa_block.offsets.get(sa_idx % BLOCK_WORDS).ok_or_else(|| {
+                        Error::index(format!("FM-Index SA sample index {sa_idx} out of bounds"))
+                    })?;
+                    break (sample + steps) % header.bwt_len;
+                }
+                if steps >= header.bwt_len {
+                    log::warn!(
+                        "FM-Index SA locate exceeded {} steps, possible index corruption",
+                        header.bwt_len
+                    );
+                    break 0;
+                }
+                let Some(dir) = directory else {
+                    return Ok(None);
+                };
+                if header.num_bwt_nodes == 0 {
+                    break 0;
+                }
+                let mut node_idx = 0usize;
+                let (c, rank) = loop {
+                    let row = dir.row_for_access(node_idx, pos)?;
+                    let block: &RankBitVec = if let Some(ref b) = wavelet_block_cache[row] {
+                        b.as_ref()
+                    } else {
+                        #[cfg(test)]
+                        budget
+                            .hot_wavelet_cache_lookups
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(b) = index_cache.try_get_immediate_with_key(&FMWaveletBlockKey {
+                            partition_id,
+                            row: row as u32,
+                        }) else {
+                            return Ok(None);
+                        };
+                        if cached_wavelet_blocks >= FM_HOT_WAVELET_CACHE_MAX_BLOCKS {
+                            wavelet_block_cache.fill(None);
+                            cached_wavelet_blocks = 0;
+                        }
+                        cached_wavelet_blocks += 1;
+                        wavelet_block_cache[row] = Some(b);
+                        wavelet_block_cache[row]
+                            .as_deref()
+                            .expect("wavelet block just inserted")
+                    };
+                    let local = pos % BLOCK_BITS;
+                    let bit = block.get_bit(local);
+                    let r1 = dir.prefix_ranks[row] as usize + block.rank1(local);
+                    let (ref left, ref right) = header.children[node_idx];
+                    if bit {
+                        pos = r1;
+                        match right {
+                            WaveletChild::Leaf(b) => break (*b, pos),
+                            WaveletChild::Node(next) => node_idx = *next,
+                        }
+                    } else {
+                        pos -= r1;
+                        match left {
+                            WaveletChild::Leaf(b) => break (*b, pos),
+                            WaveletChild::Node(next) => node_idx = *next,
+                        }
+                    }
+                };
+                pos = header.c_table[c as usize] + rank;
+                steps += 1;
+            };
+
+            let doc_idx = doc_map.doc_for_position(text_pos);
+            if doc_idx < header.num_docs && seen_docs.insert(doc_idx) {
+                let raw = doc_map.raw_row_ids[doc_idx];
+                if raw != RowAddress::TOMBSTONE_ROW {
+                    chunk_raw.push(raw);
+                }
+                if seen_docs.all_matched() {
+                    break;
+                }
+            }
+        }
+        if !chunk_raw.is_empty() {
+            let mapped = remap_row_ids_async(batch_remapper, &chunk_raw).await?;
+            for addr in mapped.into_iter().flatten() {
+                if addr != RowAddress::TOMBSTONE_ROW {
+                    push_bounded_row_addr(&mut result, addr, header.num_docs);
+                }
+            }
+        }
+        chunk_start = chunk_end;
+    }
+
+    Ok(Some(result))
 }
 
 /// Pure-resident synchronous backward search + chunked locate over cached entries.
@@ -3077,13 +3296,14 @@ impl<'a> PartitionReadSession<'a> {
         &mut self,
         header: &FMPartitionHeader,
         mut directory: Option<Arc<FMPartitionDirectory>>,
-        fri: Option<&dyn RowIdRemapper>,
+        fri: Option<&FmRemapper>,
         lo: usize,
         hi: usize,
         cache_blocks: bool,
     ) -> Result<Vec<u64>> {
         let mut seen_docs = SeenDocsBitset::new(header.num_docs);
         let mut result = Vec::new();
+        let mut pending_raw: Vec<u64> = Vec::new();
         let occurrences = hi - lo;
         let single_chunk = occurrences <= LOCATE_CHUNK_SIZE;
         let mut doc_map: Option<Arc<FMPartitionDocMap>> = None;
@@ -3143,8 +3363,42 @@ impl<'a> PartitionReadSession<'a> {
             for text_pos in fallback_positions {
                 let doc_idx = dm.doc_for_position(text_pos);
                 if doc_idx < header.num_docs && seen_docs.insert(doc_idx) {
-                    if let Some(addr) = remap_row_addr(dm.raw_row_ids[doc_idx], fri) {
-                        result.push(addr);
+                    let raw = dm.raw_row_ids[doc_idx];
+                    match fri {
+                        None => {
+                            if let Some(addr) = remap_row_addr(raw, None) {
+                                result.push(addr);
+                            }
+                        }
+                        Some(FmRemapper::Legacy(legacy)) => {
+                            if let Some(addr) = remap_row_addr(raw, Some(legacy.as_ref())) {
+                                result.push(addr);
+                            }
+                        }
+                        Some(FmRemapper::Batch(batch)) => {
+                            if raw != RowAddress::TOMBSTONE_ROW {
+                                if pending_raw.capacity() == 0 {
+                                    pending_raw.reserve_exact(
+                                        FM_BATCH_REMAP_CHUNK_SIZE.min(header.num_docs),
+                                    );
+                                }
+                                pending_raw.push(raw);
+                                if pending_raw.len() >= FM_BATCH_REMAP_CHUNK_SIZE {
+                                    let mapped =
+                                        remap_row_ids_async(batch.as_ref(), &pending_raw).await?;
+                                    for addr in mapped.into_iter().flatten() {
+                                        if addr != RowAddress::TOMBSTONE_ROW {
+                                            push_bounded_row_addr(
+                                                &mut result,
+                                                addr,
+                                                header.num_docs,
+                                            );
+                                        }
+                                    }
+                                    pending_raw.clear();
+                                }
+                            }
+                        }
                     }
                     if seen_docs.all_matched() {
                         break;
@@ -3193,8 +3447,43 @@ impl<'a> PartitionReadSession<'a> {
                     let text_pos = (sample + steps) % header.bwt_len;
                     let doc_idx = dm.doc_for_position(text_pos);
                     if doc_idx < header.num_docs && seen_docs.insert(doc_idx) {
-                        if let Some(addr) = remap_row_addr(dm.raw_row_ids[doc_idx], fri) {
-                            result.push(addr);
+                        let raw = dm.raw_row_ids[doc_idx];
+                        match fri {
+                            None => {
+                                if let Some(addr) = remap_row_addr(raw, None) {
+                                    result.push(addr);
+                                }
+                            }
+                            Some(FmRemapper::Legacy(legacy)) => {
+                                if let Some(addr) = remap_row_addr(raw, Some(legacy.as_ref())) {
+                                    result.push(addr);
+                                }
+                            }
+                            Some(FmRemapper::Batch(batch)) => {
+                                if raw != RowAddress::TOMBSTONE_ROW {
+                                    if pending_raw.capacity() == 0 {
+                                        pending_raw.reserve_exact(
+                                            FM_BATCH_REMAP_CHUNK_SIZE.min(header.num_docs),
+                                        );
+                                    }
+                                    pending_raw.push(raw);
+                                    if pending_raw.len() >= FM_BATCH_REMAP_CHUNK_SIZE {
+                                        let mapped =
+                                            remap_row_ids_async(batch.as_ref(), &pending_raw)
+                                                .await?;
+                                        for addr in mapped.into_iter().flatten() {
+                                            if addr != RowAddress::TOMBSTONE_ROW {
+                                                push_bounded_row_addr(
+                                                    &mut result,
+                                                    addr,
+                                                    header.num_docs,
+                                                );
+                                            }
+                                        }
+                                        pending_raw.clear();
+                                    }
+                                }
+                            }
                         }
                         if seen_docs.all_matched() {
                             break;
@@ -3205,6 +3494,18 @@ impl<'a> PartitionReadSession<'a> {
             }
 
             chunk_start = chunk_end;
+        }
+
+        if let Some(FmRemapper::Batch(batch)) = fri
+            && !pending_raw.is_empty()
+        {
+            let mapped = remap_row_ids_async(batch.as_ref(), &pending_raw).await?;
+            for addr in mapped.into_iter().flatten() {
+                if addr != RowAddress::TOMBSTONE_ROW {
+                    push_bounded_row_addr(&mut result, addr, header.num_docs);
+                }
+            }
+            pending_raw.clear();
         }
 
         Ok(result)
@@ -3218,7 +3519,7 @@ pub struct FMIndexScalarIndex {
     store: Arc<dyn IndexStore>,
     partitions: Arc<[FMIndexPartitionMeta]>,
     total_index_size_bytes: u64,
-    fri: Option<Arc<dyn RowIdRemapper>>,
+    fri: Option<FmRemapper>,
     io_parallelism: usize,
     index_cache: WeakLanceCache,
     budget: Arc<FMWorkingSetBudget>,
@@ -3246,17 +3547,52 @@ fn partition_metadata_usize(metadata: &HashMap<String, String>, key: &str) -> Re
 }
 
 impl FMIndexScalarIndex {
+    #[inline]
+    fn has_batch_remapper(&self) -> bool {
+        matches!(self.fri, Some(FmRemapper::Batch(_)))
+    }
+
     async fn load(
         store: Arc<dyn IndexStore>,
         fri: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<Self>> {
-        Self::load_with_budget(store, fri, cache, Arc::clone(&GLOBAL_FM_BUDGET)).await
+        Self::load_with_remapper_and_budget(
+            store,
+            fri.map(FmRemapper::Legacy),
+            cache,
+            Arc::clone(&GLOBAL_FM_BUDGET),
+        )
+        .await
     }
 
+    async fn load_with_remapping(
+        store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<Self>> {
+        Self::load_with_remapper_and_budget(
+            store,
+            remapping.map(FmRemapper::Batch),
+            cache,
+            Arc::clone(&GLOBAL_FM_BUDGET),
+        )
+        .await
+    }
+
+    #[cfg(test)]
     async fn load_with_budget(
         store: Arc<dyn IndexStore>,
         fri: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        budget: Arc<FMWorkingSetBudget>,
+    ) -> Result<Arc<Self>> {
+        Self::load_with_remapper_and_budget(store, fri.map(FmRemapper::Legacy), cache, budget).await
+    }
+
+    async fn load_with_remapper_and_budget(
+        store: Arc<dyn IndexStore>,
+        fri: Option<FmRemapper>,
         cache: &LanceCache,
         budget: Arc<FMWorkingSetBudget>,
     ) -> Result<Arc<Self>> {
@@ -3351,25 +3687,55 @@ impl FMIndexScalarIndex {
         }))
     }
 
-    fn row_addresses(&self, reader: &dyn IndexReader) -> Result<Vec<u64>> {
+    async fn row_addresses(&self, reader: &dyn IndexReader) -> Result<Vec<u64>> {
         let encoded = reader
             .schema()
             .metadata
             .get("row_ids")
             .ok_or_else(|| Error::invalid_input("FMIndex partition is missing row_ids"))?;
-        let bytes = decode_hex_u64_box(
+        let mut addresses = decode_hex_u64_box(
             encoded,
             "FMIndex partition contains a truncated row address",
-        )?;
-        Ok(bytes
-            .iter()
-            .map(|&address| match &self.fri {
-                Some(fri) if address != RowAddress::TOMBSTONE_ROW => fri
-                    .remap_row_id(address)
-                    .unwrap_or(RowAddress::TOMBSTONE_ROW),
-                _ => address,
-            })
-            .collect())
+        )?
+        .into_vec();
+        match &self.fri {
+            None => {}
+            Some(FmRemapper::Legacy(fri)) => {
+                for address in &mut addresses {
+                    if *address != RowAddress::TOMBSTONE_ROW {
+                        *address = fri
+                            .remap_row_id(*address)
+                            .filter(|&addr| addr != RowAddress::TOMBSTONE_ROW)
+                            .unwrap_or(RowAddress::TOMBSTONE_ROW);
+                    }
+                }
+            }
+            Some(FmRemapper::Batch(batch)) => {
+                let chunk_cap = FM_BATCH_REMAP_CHUNK_SIZE.min(addresses.len());
+                let mut live_indices = Vec::with_capacity(chunk_cap);
+                let mut live_addrs = Vec::with_capacity(chunk_cap);
+                for chunk_start in (0..addresses.len()).step_by(FM_BATCH_REMAP_CHUNK_SIZE) {
+                    let chunk_end = (chunk_start + FM_BATCH_REMAP_CHUNK_SIZE).min(addresses.len());
+                    live_indices.clear();
+                    live_addrs.clear();
+                    for (offset, &address) in addresses[chunk_start..chunk_end].iter().enumerate() {
+                        if address != RowAddress::TOMBSTONE_ROW {
+                            live_indices.push(chunk_start + offset);
+                            live_addrs.push(address);
+                        }
+                    }
+                    if !live_addrs.is_empty() {
+                        let mapped = remap_row_ids_async(batch.as_ref(), &live_addrs).await?;
+                        for (slot, remapped) in live_indices.iter().zip(mapped) {
+                            addresses[*slot] = remapped
+                                .filter(|&addr| addr != RowAddress::TOMBSTONE_ROW)
+                                .unwrap_or(RowAddress::TOMBSTONE_ROW);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(addresses)
     }
 
     // The suffix array locates documents by slot. Keep the blocks and document
@@ -3502,10 +3868,11 @@ impl FMIndexScalarIndex {
                         .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
                             partition.size_bytes,
                             false,
+                            index.has_batch_remapper(),
                         ))
                         .await?;
                     let reader = index.store.open_index_file(&partition.path).await?;
-                    let row_addrs = index.row_addresses(reader.as_ref())?;
+                    let row_addrs = index.row_addresses(reader.as_ref()).await?;
                     let row_addrs = if let Some(filter) = filter {
                         let addresses = arrow_array::UInt64Array::from(row_addrs);
                         let keep = filter.filter_row_ids(&addresses);
@@ -3616,11 +3983,12 @@ impl FMIndexScalarIndex {
             .acquire(FMWorkingSetBudget::rewrite_reservation_bytes(
                 partition.size_bytes,
                 true,
+                self.has_batch_remapper(),
             ))
             .await?;
         let tombstone = RowAddress::TOMBSTONE_ROW;
         let reader = self.store.open_index_file(&partition.path).await?;
-        let stored = self.row_addresses(reader.as_ref())?;
+        let stored = self.row_addresses(reader.as_ref()).await?;
         let mapping = translator
             .resolve(
                 stored
@@ -3688,16 +4056,16 @@ impl FMIndexScalarIndex {
         &self,
         partition: &FMIndexPartitionMeta,
     ) -> Result<RoaringBitmap> {
-        let _permit = self
-            .budget
-            .acquire(FMWorkingSetBudget::metadata_and_doc_map_bytes(
-                partition.size_bytes,
-                0,
-            ))
-            .await?;
+        let reserve = FMWorkingSetBudget::metadata_and_doc_map_bytes(partition.size_bytes, 0)
+            .saturating_add(if self.has_batch_remapper() {
+                FM_BATCH_REMAP_SCRATCH_BYTES
+            } else {
+                0
+            });
+        let _permit = self.budget.acquire(reserve).await?;
         let reader = self.store.open_index_file(&partition.path).await?;
         let mut part_frags = RoaringBitmap::new();
-        for address in self.row_addresses(reader.as_ref())? {
+        for address in self.row_addresses(reader.as_ref()).await? {
             if address != RowAddress::TOMBSTONE_ROW {
                 part_frags.insert(RowAddress::from(address).fragment_id());
             }
@@ -3982,58 +4350,86 @@ impl FMIndexScalarIndex {
                 header.num_docs,
                 header.total_wavelet_rows,
                 header.sa_samples_len,
+                self.has_batch_remapper(),
             ))
             .await?;
 
-        let located = if hi - lo >= FM_SPAWN_CPU_MIN_OCCURRENCES {
-            let partition_id = part.id;
-            let index_cache = self.index_cache.clone();
-            let fri = self.fri.clone();
-            #[cfg(test)]
-            let budget = Arc::clone(&self.budget);
-            // Move `hot_permit` into the CPU task so cancellation cannot release the
-            // working-set reservation until the last buffer owner drops.
-            spawn_cpu(move || {
-                let _permit = hot_permit;
-                #[cfg(test)]
-                {
-                    budget
-                        .hot_cpu_offloads
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if let Some((entered, release)) = &budget.cpu_offload_barriers {
-                        entered.wait();
-                        release.wait();
-                    }
-                }
-                try_locate_resident(
-                    partition_id,
+        let located = match &self.fri {
+            Some(FmRemapper::Batch(batch)) => {
+                // Keep `hot_permit` alive across every locate chunk and async batch
+                // translation call; Rust drops it automatically on completion, miss,
+                // error, or cancellation.
+                let res = try_locate_resident_batch(
+                    part.id,
                     &header,
                     directory.as_deref(),
                     &doc_map,
-                    &index_cache,
-                    fri.as_deref(),
+                    &self.index_cache,
+                    batch.as_ref(),
                     lo,
                     hi,
                     #[cfg(test)]
-                    &budget,
+                    &self.budget,
                 )
-            })
-            .await?
-        } else {
-            let res = try_locate_resident(
-                part.id,
-                &header,
-                directory.as_deref(),
-                &doc_map,
-                &self.index_cache,
-                self.fri.as_deref(),
-                lo,
-                hi,
-                #[cfg(test)]
-                &self.budget,
-            )?;
-            drop(hot_permit);
-            res
+                .await?;
+                drop(hot_permit);
+                res
+            }
+            None | Some(FmRemapper::Legacy(_)) => {
+                let legacy_fri = match &self.fri {
+                    Some(FmRemapper::Legacy(fri)) => Some(Arc::clone(fri)),
+                    _ => None,
+                };
+                if hi - lo >= FM_SPAWN_CPU_MIN_OCCURRENCES {
+                    let partition_id = part.id;
+                    let index_cache = self.index_cache.clone();
+                    #[cfg(test)]
+                    let budget = Arc::clone(&self.budget);
+                    // Move `hot_permit` into the CPU task so cancellation cannot release the
+                    // working-set reservation until the last buffer owner drops.
+                    spawn_cpu(move || {
+                        let _permit = hot_permit;
+                        #[cfg(test)]
+                        {
+                            budget
+                                .hot_cpu_offloads
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if let Some((entered, release)) = &budget.cpu_offload_barriers {
+                                entered.wait();
+                                release.wait();
+                            }
+                        }
+                        try_locate_resident(
+                            partition_id,
+                            &header,
+                            directory.as_deref(),
+                            &doc_map,
+                            &index_cache,
+                            legacy_fri.as_deref(),
+                            lo,
+                            hi,
+                            #[cfg(test)]
+                            &budget,
+                        )
+                    })
+                    .await?
+                } else {
+                    let res = try_locate_resident(
+                        part.id,
+                        &header,
+                        directory.as_deref(),
+                        &doc_map,
+                        &self.index_cache,
+                        legacy_fri.as_deref(),
+                        lo,
+                        hi,
+                        #[cfg(test)]
+                        &self.budget,
+                    )?;
+                    drop(hot_permit);
+                    res
+                }
+            }
         };
 
         if located.is_some() {
@@ -4064,7 +4460,11 @@ impl FMIndexScalarIndex {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<u64>> {
         let num_docs_hint = (part.size_bytes as usize / 32).max(PARTITION_SIZE);
-        let reserve = FMWorkingSetBudget::io_reservation_bytes(part.size_bytes, num_docs_hint);
+        let reserve = FMWorkingSetBudget::io_reservation_bytes(
+            part.size_bytes,
+            num_docs_hint,
+            self.has_batch_remapper(),
+        );
         let permit = self.budget.acquire(reserve).await?;
         let mut session = PartitionReadSession::new(
             part,
@@ -4108,7 +4508,7 @@ impl FMIndexScalarIndex {
             .locate_range(
                 &header,
                 directory,
-                self.fri.as_deref(),
+                self.fri.as_ref(),
                 lo,
                 hi,
                 cache_locate_blocks,
@@ -4981,6 +5381,10 @@ impl ScalarIndexPlugin for FMIndexPlugin {
         true
     }
 
+    fn supports_batch_row_id_remapping(&self) -> bool {
+        true
+    }
+
     fn old_data_address_domain(&self, _reference_index: &dyn ScalarIndex) -> bool {
         true
     }
@@ -5059,6 +5463,73 @@ impl ScalarIndexPlugin for FMIndexPlugin {
     ) -> Result<Arc<dyn ScalarIndex>> {
         let _ = details.to_msg::<pb::FmIndexDetails>().unwrap_or_default();
         Ok(FMIndexScalarIndex::load(store, fri, cache).await? as Arc<dyn ScalarIndex>)
+    }
+
+    async fn load_index_with_remapping(
+        &self,
+        store: Arc<dyn IndexStore>,
+        details: &prost_types::Any,
+        _index_version: u32,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        if remapping.is_some() {
+            check_batch_remapping_entry()?;
+        }
+        let _ = details.to_msg::<pb::FmIndexDetails>().unwrap_or_default();
+        Ok(
+            FMIndexScalarIndex::load_with_remapping(store, remapping, cache).await?
+                as Arc<dyn ScalarIndex>,
+        )
+    }
+
+    fn rebind_with_remapping(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        check_batch_remapping_entry()?;
+        let fm = index
+            .as_any()
+            .downcast_ref::<FMIndexScalarIndex>()
+            .ok_or_else(|| Error::internal("cached FM index has an unexpected type"))?;
+        let io_parallelism = index_store.io_parallelism().max(1);
+        Ok(Some(Arc::new(FMIndexScalarIndex {
+            store: index_store,
+            partitions: Arc::clone(&fm.partitions),
+            total_index_size_bytes: fm.total_index_size_bytes,
+            fri: remapping.map(FmRemapper::Batch),
+            io_parallelism,
+            index_cache: fm.index_cache.clone(),
+            budget: Arc::clone(&fm.budget),
+            cached_totals: OnceLock::new(),
+        }) as Arc<dyn ScalarIndex>))
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        check_batch_remapping_entry()?;
+        let fm = index
+            .as_any()
+            .downcast_ref::<FMIndexScalarIndex>()
+            .ok_or_else(|| Error::internal("cached FM index has an unexpected type"))?;
+        let io_parallelism = index_store.io_parallelism().max(1);
+        Ok(Some(Arc::new(FMIndexScalarIndex {
+            store: index_store,
+            partitions: Arc::clone(&fm.partitions),
+            total_index_size_bytes: fm.total_index_size_bytes,
+            fri: remapping.map(FmRemapper::Batch),
+            io_parallelism,
+            index_cache: WeakLanceCache::from(cache),
+            budget: Arc::clone(&fm.budget),
+            cached_totals: OnceLock::new(),
+        }) as Arc<dyn ScalarIndex>))
     }
     async fn load_statistics(
         &self,
@@ -7401,7 +7872,11 @@ mod tests {
         let weak_cache = WeakLanceCache::from(&tiny_quick_cache);
         let budget = Arc::new(FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES));
         let permit = budget
-            .acquire(FMWorkingSetBudget::io_reservation_bytes(0, header.num_docs))
+            .acquire(FMWorkingSetBudget::io_reservation_bytes(
+                0,
+                header.num_docs,
+                false,
+            ))
             .await
             .unwrap();
         let part_meta = FMIndexPartitionMeta {
@@ -7589,7 +8064,7 @@ mod tests {
         let budget = FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES);
         let file_250k_short: u64 = 8_500_000;
         let prewarm_res = FMWorkingSetBudget::prewarm_reservation_bytes(file_250k_short);
-        let io_res = FMWorkingSetBudget::io_reservation_bytes(file_250k_short, 250_000);
+        let io_res = FMWorkingSetBudget::io_reservation_bytes(file_250k_short, 250_000, false);
 
         let prewarm_permits = budget.permits_for_bytes(prewarm_res);
         let max_concurrent_prewarm = budget.max_permits / prewarm_permits;
@@ -7606,9 +8081,9 @@ mod tests {
         );
 
         let merge_rewrite_res =
-            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, false);
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, false, false);
         let remap_rewrite_res =
-            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, true);
+            FMWorkingSetBudget::rewrite_reservation_bytes(file_250k_short, true, false);
         let max_concurrent_merge =
             (budget.max_permits / budget.permits_for_bytes(merge_rewrite_res)) as usize;
         let max_concurrent_remap =
@@ -7627,7 +8102,8 @@ mod tests {
         );
 
         let file_1m1_one_byte: u64 = 36_000_000;
-        let io_res_1m1 = FMWorkingSetBudget::io_reservation_bytes(file_1m1_one_byte, 1_100_000);
+        let io_res_1m1 =
+            FMWorkingSetBudget::io_reservation_bytes(file_1m1_one_byte, 1_100_000, false);
         let prewarm_res_1m1 = FMWorkingSetBudget::prewarm_reservation_bytes(file_1m1_one_byte);
         let max_io_1m1 = (budget.max_permits / budget.permits_for_bytes(io_res_1m1)) as usize;
         let max_prewarm_1m1 =
@@ -7648,7 +8124,8 @@ mod tests {
         //    holding the full permit pool so no concurrent FM open can overlap it.
         let budget = Arc::new(budget);
         let file_5m_one_byte: u64 = 170_000_000;
-        let io_res_5m = FMWorkingSetBudget::io_reservation_bytes(file_5m_one_byte, 5_000_000);
+        let io_res_5m =
+            FMWorkingSetBudget::io_reservation_bytes(file_5m_one_byte, 5_000_000, false);
         let prewarm_res_5m = FMWorkingSetBudget::prewarm_reservation_bytes(file_5m_one_byte);
         let stats_res_5m = FMWorkingSetBudget::metadata_and_doc_map_bytes(file_5m_one_byte, 0);
         assert!(io_res_5m > FM_WORKING_SET_BUDGET_BYTES);
@@ -8023,9 +8500,9 @@ mod tests {
 
         // Verify hot resident reservation strictly bounds worst-case retained blocks across
         // concurrent searches even for oversized partitions exceeding FM_HOT_WAVELET_CACHE_MAX_BLOCKS.
-        let res_85 = FMWorkingSetBudget::hot_resident_reservation_bytes(10_000, 85, 100_000);
+        let res_85 = FMWorkingSetBudget::hot_resident_reservation_bytes(10_000, 85, 100_000, false);
         let res_4096 =
-            FMWorkingSetBudget::hot_resident_reservation_bytes(250_000, 4_096, 1_000_000);
+            FMWorkingSetBudget::hot_resident_reservation_bytes(250_000, 4_096, 1_000_000, false);
         let max_conc_85 = (budget.max_permits / budget.permits_for_bytes(res_85)) as usize;
         let max_conc_4096 = (budget.max_permits / budget.permits_for_bytes(res_4096)) as usize;
         assert!(max_conc_85 * res_85 <= FM_WORKING_SET_BUDGET_BYTES);
@@ -8678,5 +9155,586 @@ mod tests {
             .await
             .unwrap();
         assert!(bad_idx.calculate_included_frags().await.is_err());
+    }
+
+    #[derive(Debug)]
+    struct TestBatchRemapper {
+        map: HashMap<u64, Option<u64>>,
+        fail_with: Option<String>,
+        wrong_len: bool,
+        max_seen_chunk: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TestBatchRemapper {
+        fn new(map: HashMap<u64, Option<u64>>) -> Self {
+            Self {
+                map,
+                fail_with: None,
+                wrong_len: false,
+                max_seen_chunk: std::sync::atomic::AtomicUsize::new(0),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BatchRowIdRemapper for TestBatchRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.max_seen_chunk
+                .fetch_max(row_ids.len(), std::sync::atomic::Ordering::SeqCst);
+            if let Some(msg) = &self.fail_with {
+                return Err(Error::execution(msg.clone()));
+            }
+            if self.wrong_len {
+                return Ok(Vec::new());
+            }
+            Ok(row_ids
+                .iter()
+                .map(|id| self.map.get(id).copied().unwrap_or(Some(*id)))
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_batch_remapper_resident_io_early_exit_cache_and_maintenance() {
+        use crate::scalar::LEGACY_TRAFFIC_ONLY;
+        use crate::scalar::registry::ScalarIndexPlugin;
+        use lance_select::RowAddrTreeMap;
+        use std::sync::atomic::Ordering;
+
+        assert!(FMIndexPlugin.supports_batch_row_id_remapping());
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let make_store = |name: &str| {
+            Arc::new(LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                Path::from_filesystem_path(tempdir.path())
+                    .unwrap()
+                    .join(name),
+                Arc::new(LanceCache::no_cache()),
+            ))
+        };
+
+        // Build 1 partition with 500 docs where every doc has 10 'a' bytes
+        // (5,000 occurrences > LOCATE_CHUNK_SIZE=4,096) so searching for "a"
+        // crosses multiple locate chunks AND hits `seen_docs.all_matched()`
+        // early exit before the end of the range.
+        let src_store = make_store("src");
+        let num_docs = 500usize;
+        let docs: Vec<(u64, String)> = (0..num_docs)
+            .map(|i| {
+                let addr = u64::from(RowAddress::new_from_parts(1, i as u32));
+                (addr, format!("aaaaaaaaaa doc_{i:04}"))
+            })
+            .collect();
+        let doc_refs: Vec<(u64, &[u8])> = docs.iter().map(|(a, s)| (*a, s.as_bytes())).collect();
+        let fm = FMIndex::build(&doc_refs).unwrap();
+        write_fmindex(&fm, src_store.as_ref(), &fmindex_partition_path(0), None)
+            .await
+            .unwrap();
+
+        let map_a: HashMap<u64, Option<u64>> = (0..num_docs)
+            .map(|i| {
+                let old = u64::from(RowAddress::new_from_parts(1, i as u32));
+                let new = if i % 5 == 0 {
+                    None
+                } else {
+                    Some(u64::from(RowAddress::new_from_parts(10, i as u32)))
+                };
+                (old, new)
+            })
+            .collect();
+        let map_b: HashMap<u64, Option<u64>> = (0..num_docs)
+            .map(|i| {
+                let old = u64::from(RowAddress::new_from_parts(1, i as u32));
+                let new = if i % 3 == 0 {
+                    None
+                } else {
+                    Some(u64::from(RowAddress::new_from_parts(20, i as u32)))
+                };
+                (old, new)
+            })
+            .collect();
+        let expected_a: RowAddrTreeMap = (0..num_docs)
+            .filter(|i| i % 5 != 0)
+            .map(|i| u64::from(RowAddress::new_from_parts(10, i as u32)))
+            .collect();
+        let expected_b: RowAddrTreeMap = (0..num_docs)
+            .filter(|i| i % 3 != 0)
+            .map(|i| u64::from(RowAddress::new_from_parts(20, i as u32)))
+            .collect();
+
+        let details = prost_types::Any::from_msg(&crate::pb::FmIndexDetails::default()).unwrap();
+        let remapper_a = Arc::new(TestBatchRemapper::new(map_a));
+        let remapper_b = Arc::new(TestBatchRemapper::new(map_b));
+
+        // 1. IO path (no cache) with early `seen_docs.all_matched()` exit.
+        let io_idx = FMIndexPlugin
+            .load_index_with_remapping(
+                src_store.clone(),
+                &details,
+                0,
+                Some(remapper_a.clone() as Arc<dyn BatchRowIdRemapper>),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let SearchResult::Exact(got_io) = io_idx
+            .search(
+                &TextQuery::StringContains("a".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact IO search result");
+        };
+        assert_eq!(got_io.true_rows(), expected_a);
+        assert!(remapper_a.calls.load(Ordering::SeqCst) > 0);
+        assert!(
+            remapper_a.max_seen_chunk.load(Ordering::SeqCst) <= FM_BATCH_REMAP_CHUNK_SIZE,
+            "chunk exceeded FM_BATCH_REMAP_CHUNK_SIZE"
+        );
+
+        // 2. Resident path (QuickCache-backed so `try_search_partition_resident` runs) +
+        //    shared raw doc-map cache isolation between two handles with different remappers.
+        let shared_cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_capacity(64 << 20),
+        ));
+        let res_a = FMIndexPlugin
+            .load_index_with_remapping(
+                src_store.clone(),
+                &details,
+                0,
+                Some(remapper_a.clone() as Arc<dyn BatchRowIdRemapper>),
+                &shared_cache,
+            )
+            .await
+            .unwrap();
+        res_a.prewarm().await.unwrap();
+        let SearchResult::Exact(got_res_a) = res_a
+            .search(
+                &TextQuery::StringContains("a".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact resident search result for A");
+        };
+        assert_eq!(got_res_a.true_rows(), expected_a);
+
+        // Rebind to remapper_b reusing the same cache -> must NOT see remapper_a's output.
+        let res_b = FMIndexPlugin
+            .rebind_with_remapping_and_cache(
+                res_a.as_ref(),
+                src_store.clone(),
+                Some(remapper_b.clone() as Arc<dyn BatchRowIdRemapper>),
+                &shared_cache,
+            )
+            .unwrap()
+            .unwrap();
+        let SearchResult::Exact(got_res_b) = res_b
+            .search(
+                &TextQuery::StringContains("a".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact rebound search result for B");
+        };
+        assert_eq!(got_res_b.true_rows(), expected_b);
+
+        // Rebind via `rebind_with_remapping` back to identity (None) -> raw addresses.
+        let res_id = FMIndexPlugin
+            .rebind_with_remapping(res_b.as_ref(), src_store.clone(), None)
+            .unwrap()
+            .unwrap();
+        let SearchResult::Exact(got_id) = res_id
+            .search(
+                &TextQuery::StringContains("doc_0005".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact identity search result");
+        };
+        assert_eq!(
+            got_id.true_rows(),
+            RowAddrTreeMap::from_iter([u64::from(RowAddress::new_from_parts(1, 5))])
+        );
+
+        // LEGACY_TRAFFIC_ONLY guard rejects batch entry points.
+        LEGACY_TRAFFIC_ONLY
+            .scope((), async {
+                assert!(
+                    FMIndexPlugin
+                        .load_index_with_remapping(
+                            src_store.clone(),
+                            &details,
+                            0,
+                            Some(remapper_a.clone() as Arc<dyn BatchRowIdRemapper>),
+                            &LanceCache::no_cache(),
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    FMIndexPlugin
+                        .rebind_with_remapping(
+                            res_a.as_ref(),
+                            src_store.clone(),
+                            Some(remapper_b.clone() as Arc<dyn BatchRowIdRemapper>),
+                        )
+                        .is_err()
+                );
+            })
+            .await;
+
+        // 3. Maintenance paths on a batch-remapped index: merge_segments & remap_with.
+        let fm_a = res_a.as_any().downcast_ref::<FMIndexScalarIndex>().unwrap();
+        let merged_store = make_store("merged");
+        FMIndexScalarIndex::merge_segments(
+            &[fm_a],
+            None,
+            merged_store.as_ref(),
+            &[None],
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap();
+        let merged_idx = FMIndexScalarIndex::load(merged_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let SearchResult::Exact(got_merged) = merged_idx
+            .search(
+                &TextQuery::StringContains("a".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact merged search result");
+        };
+        assert_eq!(got_merged.true_rows(), expected_a);
+
+        // remap_with composes on top of batch-remapped addresses (shift fragment 10 -> 30).
+        let second_map: HashMap<u64, Option<u64>> = (0..num_docs)
+            .filter(|i| i % 5 != 0)
+            .map(|i| {
+                let from = u64::from(RowAddress::new_from_parts(10, i as u32));
+                let to = u64::from(RowAddress::new_from_parts(30, i as u32));
+                (from, Some(to))
+            })
+            .collect();
+        let remap = RowAddrRemap::direct(second_map);
+        let remapped_store = make_store("remapped");
+        fm_a.remap_with(RowAddrTranslatorRef::Sync(&remap), remapped_store.as_ref())
+            .await
+            .unwrap();
+        let remapped_idx = FMIndexScalarIndex::load(remapped_store, None, &LanceCache::no_cache())
+            .await
+            .unwrap();
+        let SearchResult::Exact(got_remapped) = remapped_idx
+            .search(
+                &TextQuery::StringContains("a".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact remapped search result");
+        };
+        let expected_30: RowAddrTreeMap = (0..num_docs)
+            .filter(|i| i % 5 != 0)
+            .map(|i| u64::from(RowAddress::new_from_parts(30, i as u32)))
+            .collect();
+        assert_eq!(got_remapped.true_rows(), expected_30);
+
+        // 4. Error propagation: remapper error and mismatched output length fail closed.
+        let mut failing = TestBatchRemapper::new(HashMap::new());
+        failing.fail_with = Some("injected batch remap failure".into());
+        let fail_idx = FMIndexPlugin
+            .load_index_with_remapping(
+                src_store.clone(),
+                &details,
+                0,
+                Some(Arc::new(failing)),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let err = fail_idx
+            .search(
+                &TextQuery::StringContains("doc_0001".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected batch remap failure"),
+            "{err}"
+        );
+
+        let mut bad_len = TestBatchRemapper::new(HashMap::new());
+        bad_len.wrong_len = true;
+        let bad_len_idx = FMIndexPlugin
+            .load_index_with_remapping(
+                src_store,
+                &details,
+                0,
+                Some(Arc::new(bad_len)),
+                &LanceCache::no_cache(),
+            )
+            .await
+            .unwrap();
+        let err = bad_len_idx
+            .search(
+                &TextQuery::StringContains("doc_0001".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("returned 0 results for 1 inputs"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fmindex_batch_remapper_budget_capacities_and_cancellation() {
+        use std::sync::atomic::Ordering;
+
+        // 1. Semaphore-rounded FMWorkingSetBudget proof for BOTH 250K (8.5 MiB) and
+        //    1.1M (36 MiB) partitions with `with_batch_remapper = true`, plus zero
+        //    overhead when `with_batch_remapper = false`.
+        let budget = FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES);
+        let file_250k: u64 = 8_500_000;
+        let file_1m1: u64 = 36_000_000;
+
+        // Zero-overhead check on non-batch paths.
+        let io_250k_no_batch = FMWorkingSetBudget::io_reservation_bytes(file_250k, 250_000, false);
+        let io_250k_batch = FMWorkingSetBudget::io_reservation_bytes(file_250k, 250_000, true);
+        assert_eq!(
+            io_250k_batch - io_250k_no_batch,
+            FM_BATCH_REMAP_SCRATCH_BYTES + 250_000 * size_of::<u64>()
+        );
+        let hot_250k_no_batch =
+            FMWorkingSetBudget::hot_resident_reservation_bytes(250_000, 4_096, 1_000_000, false);
+        let hot_250k_batch =
+            FMWorkingSetBudget::hot_resident_reservation_bytes(250_000, 4_096, 1_000_000, true);
+        assert_eq!(
+            hot_250k_batch - hot_250k_no_batch,
+            FM_BATCH_REMAP_SCRATCH_BYTES + 250_000 * size_of::<u64>()
+        );
+
+        // 250K-row partition: IO peak = 30 MiB base + 10 MiB batch scratch + 2 MiB result = 42 MiB.
+        let max_io_250k = (budget.max_permits / budget.permits_for_bytes(io_250k_batch)) as usize;
+        let peak_io_250k = 30 * 1024 * 1024 + FM_BATCH_REMAP_SCRATCH_BYTES + 250_000 * 8;
+        assert!(
+            max_io_250k * peak_io_250k <= FM_WORKING_SET_BUDGET_BYTES,
+            "250k batch IO concurrency {max_io_250k} * {peak_io_250k} > 256 MiB (res={io_250k_batch})"
+        );
+        // 250K-row rewrite with batch remapper: merge (36 + 10 = 46 MiB) and remap (38 + 10 = 48 MiB).
+        let merge_250k = FMWorkingSetBudget::rewrite_reservation_bytes(file_250k, false, true);
+        let remap_250k = FMWorkingSetBudget::rewrite_reservation_bytes(file_250k, true, true);
+        assert!(
+            (budget.max_permits / budget.permits_for_bytes(merge_250k)) as usize
+                * (36 * 1024 * 1024 + FM_BATCH_REMAP_SCRATCH_BYTES)
+                <= FM_WORKING_SET_BUDGET_BYTES
+        );
+        assert!(
+            (budget.max_permits / budget.permits_for_bytes(remap_250k)) as usize
+                * (38 * 1024 * 1024 + FM_BATCH_REMAP_SCRATCH_BYTES)
+                <= FM_WORKING_SET_BUDGET_BYTES
+        );
+
+        // 1.1M-row partition: IO peak = (2.5 * 36M + 12 MiB) + 10 MiB scratch + 8.8 MiB result.
+        let io_1m1_batch = FMWorkingSetBudget::io_reservation_bytes(file_1m1, 1_100_000, true);
+        let max_io_1m1 = (budget.max_permits / budget.permits_for_bytes(io_1m1_batch)) as usize;
+        let peak_io_1m1 = (file_1m1 as usize * 5 / 2)
+            + 12 * 1024 * 1024
+            + FM_BATCH_REMAP_SCRATCH_BYTES
+            + 1_100_000 * 8;
+        assert!(
+            max_io_1m1 * peak_io_1m1 <= FM_WORKING_SET_BUDGET_BYTES,
+            "1.1M batch IO concurrency {max_io_1m1} * {peak_io_1m1} > 256 MiB (res={io_1m1_batch})"
+        );
+        let hot_1m1_batch = FMWorkingSetBudget::hot_resident_reservation_bytes(
+            1_100_000, 1_100_000, 2_200_000, true,
+        );
+        let max_hot_1m1 = (budget.max_permits / budget.permits_for_bytes(hot_1m1_batch)) as usize;
+        // Hot resident peak: seen_docs (~137.5 KiB) + result (8.8 MiB exact-capped) + 10 MiB scratch.
+        let peak_hot_1m1 =
+            (1_100_000 / 8) + 1_100_000 * 8 + FM_BATCH_REMAP_SCRATCH_BYTES + 1024 * 1024;
+        assert!(
+            max_hot_1m1 * peak_hot_1m1 <= FM_WORKING_SET_BUDGET_BYTES,
+            "1.1M batch hot concurrency {max_hot_1m1} * {peak_hot_1m1} > 256 MiB (res={hot_1m1_batch})"
+        );
+
+        // 2. Bounded `result.capacity() <= header.num_docs` on high-match and high-delete resident
+        //    workloads (including powers-of-two + 1 where naive Vec::push would 2x overallocate).
+        let num_docs = 5_000usize;
+        let mut high_match = Vec::new();
+        for i in 0..num_docs {
+            push_bounded_row_addr(&mut high_match, i as u64, num_docs);
+        }
+        assert_eq!(high_match.len(), num_docs);
+        assert!(
+            high_match.capacity() <= num_docs,
+            "capacity {} exceeded num_docs {num_docs}",
+            high_match.capacity()
+        );
+
+        let tempdir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            Path::from_filesystem_path(tempdir.path()).unwrap(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let docs: Vec<(u64, String)> = (0..num_docs)
+            .map(|i| {
+                (
+                    u64::from(RowAddress::new_from_parts(1, i as u32)),
+                    format!("xx_{i}"),
+                )
+            })
+            .collect();
+        let doc_refs: Vec<(u64, &[u8])> = docs.iter().map(|(a, s)| (*a, s.as_bytes())).collect();
+        let fm = FMIndex::build(&doc_refs).unwrap();
+        write_fmindex(&fm, store.as_ref(), &fmindex_partition_path(0), None)
+            .await
+            .unwrap();
+        let cap_cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_capacity(64 << 20),
+        ));
+        let cap_budget = Arc::new(FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES));
+        let cap_idx = FMIndexScalarIndex::load_with_remapper_and_budget(
+            store.clone(),
+            None,
+            &cap_cache,
+            Arc::clone(&cap_budget),
+        )
+        .await
+        .unwrap();
+        cap_idx.prewarm().await.unwrap();
+        let weak_cap_cache = WeakLanceCache::from(&cap_cache);
+        let header = weak_cap_cache
+            .try_get_immediate_with_key(&FMPartitionHeaderKey { partition_id: 0 })
+            .unwrap();
+        let directory =
+            weak_cap_cache.try_get_immediate_with_key(&FMPartitionDirectoryKey { partition_id: 0 });
+        let doc_map = weak_cap_cache
+            .try_get_immediate_with_key(&FMPartitionDocMapKey { partition_id: 0 })
+            .unwrap();
+        // Locate all occurrences of "xx_" (one per document).
+        let (lo, hi) = (
+            header.c_table[b'x' as usize],
+            header.c_table[b'x' as usize + 1],
+        );
+
+        let remapper_keep_all = Arc::new(TestBatchRemapper::new(HashMap::new()));
+        let out_all = try_locate_resident_batch(
+            0,
+            &header,
+            directory.as_deref(),
+            &doc_map,
+            &weak_cap_cache,
+            remapper_keep_all.as_ref(),
+            lo,
+            hi,
+            &cap_budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out_all.len(), num_docs);
+        assert!(out_all.capacity() <= num_docs);
+        assert!(
+            remapper_keep_all.max_seen_chunk.load(Ordering::SeqCst) <= FM_BATCH_REMAP_CHUNK_SIZE
+        );
+
+        let delete_99_pct: HashMap<u64, Option<u64>> = (0..num_docs)
+            .map(|i| {
+                let addr = u64::from(RowAddress::new_from_parts(1, i as u32));
+                (addr, (i % 100 == 0).then_some(addr))
+            })
+            .collect();
+        let remapper_sparse = Arc::new(TestBatchRemapper::new(delete_99_pct));
+        let out_sparse = try_locate_resident_batch(
+            0,
+            &header,
+            directory.as_deref(),
+            &doc_map,
+            &weak_cap_cache,
+            remapper_sparse.as_ref(),
+            lo,
+            hi,
+            &cap_budget,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(out_sparse.len(), 50);
+        assert!(out_sparse.capacity() <= num_docs);
+        assert!(remapper_sparse.max_seen_chunk.load(Ordering::SeqCst) <= FM_BATCH_REMAP_CHUNK_SIZE);
+
+        // 3. Mid-translation cancellation releases `hot_permit` promptly.
+        #[derive(Debug)]
+        struct PausingRemapper {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl BatchRowIdRemapper for PausingRemapper {
+            async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(row_ids.iter().copied().map(Some).collect())
+            }
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let test_budget = Arc::new(FMWorkingSetBudget::new(FM_WORKING_SET_BUDGET_BYTES));
+        let cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_capacity(64 << 20),
+        ));
+        let idx = FMIndexScalarIndex::load_with_remapper_and_budget(
+            store,
+            Some(FmRemapper::Batch(Arc::new(PausingRemapper {
+                entered: Arc::clone(&entered),
+                release,
+            }))),
+            &cache,
+            Arc::clone(&test_budget),
+        )
+        .await
+        .unwrap();
+        idx.prewarm().await.unwrap();
+        assert_eq!(test_budget.permits_in_use.load(Ordering::SeqCst), 0);
+
+        let search_handle = tokio::spawn(async move {
+            idx.search(
+                &TextQuery::StringContains("xx_".into()),
+                &crate::metrics::NoOpMetricsCollector,
+            )
+            .await
+        });
+        entered.notified().await;
+        assert!(
+            test_budget.permits_in_use.load(Ordering::SeqCst) > 0,
+            "hot_permit must be held while async translation is in flight"
+        );
+        search_handle.abort();
+        let _ = search_handle.await;
+        assert_eq!(
+            test_budget.permits_in_use.load(Ordering::SeqCst),
+            0,
+            "cancelling search mid-translation must release hot_permit"
+        );
     }
 }

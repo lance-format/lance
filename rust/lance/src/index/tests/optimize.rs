@@ -1170,7 +1170,7 @@ async fn test_optimize_reports_segment_open_errors(
 }
 
 #[tokio::test]
-async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
+async fn untranslatable_optimize_under_tagged_history_preserves_usable_coverage() {
     let mut dataset = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
@@ -1178,6 +1178,17 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
             array::cycle_utf8_literals(&["hello world", "lance"]),
         )
         .into_ram_dataset(FragmentCount(4), FragmentRowCount(2))
+        .await
+        .unwrap();
+    let untranslatable_params = ScalarIndexParams::new("LegacyNoBatchTest".to_string());
+    dataset
+        .create_index(
+            &["i"],
+            IndexType::Scalar,
+            Some("legacy_idx".into()),
+            &untranslatable_params,
+            false,
+        )
         .await
         .unwrap();
     dataset
@@ -1229,7 +1240,21 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         .await
         .unwrap();
 
-    let before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    let fm_before = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(fm_before.len(), 1);
+    assert_eq!(
+        fm_before[0].fragment_bitmap,
+        Some(RoaringBitmap::from_iter([2, 3, 4, 5]))
+    );
+    assert!(
+        dataset
+            .unindexed_fragments("text_idx")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let before = dataset.load_indices_by_name("legacy_idx").await.unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(
         before[0].fragment_bitmap,
@@ -1240,7 +1265,11 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         None
     );
     assert_eq!(
-        dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+        dataset
+            .unindexed_fragments("legacy_idx")
+            .await
+            .unwrap()
+            .len(),
         2
     );
 
@@ -1252,14 +1281,18 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
             .await
             .unwrap();
         assert_eq!(
-            dataset.load_indices_by_name("text_idx").await.unwrap(),
+            dataset.load_indices_by_name("legacy_idx").await.unwrap(),
             before
         );
         assert_eq!(
-            dataset.unindexed_fragments("text_idx").await.unwrap().len(),
+            dataset
+                .unindexed_fragments("legacy_idx")
+                .await
+                .unwrap()
+                .len(),
             2
         );
-        dataset.index_statistics("text_idx").await.unwrap();
+        dataset.index_statistics("legacy_idx").await.unwrap();
     }
 
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &OptimizeOptions::default())
@@ -1269,7 +1302,7 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
     assert!(plan.merges.is_empty());
 
     let error = dataset
-        .optimize_indices(&OptimizeOptions::default().index_names(vec!["text_idx".into()]))
+        .optimize_indices(&OptimizeOptions::default().index_names(vec!["legacy_idx".into()]))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
@@ -1301,7 +1334,10 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
         .await
         .unwrap();
-    assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].reference.name, "legacy_idx");
+    assert_eq!(plan.merges.len(), 1);
+    assert_eq!(plan.merges[0].group, plan.tasks[0].group);
     let error = dataset
         .optimize_indices(&bounded.index_names(vec!["text_idx".into()]))
         .await
@@ -1313,14 +1349,10 @@ async fn fm_optimize_under_tagged_history_preserves_usable_coverage() {
         .optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
-    assert!(
-        dataset
-            .unindexed_fragments("text_idx")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    dataset.index_statistics("text_idx").await.unwrap();
+    for name in ["legacy_idx", "text_idx"] {
+        assert!(dataset.unindexed_fragments(name).await.unwrap().is_empty());
+        dataset.index_statistics(name).await.unwrap();
+    }
 }
 
 #[rstest]
@@ -1344,13 +1376,13 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
         )
         .await
         .unwrap();
-    let fm_params = ScalarIndexParams::for_builtin(BuiltinIndexType::Fm);
+    let untranslatable_params = ScalarIndexParams::new("LegacyNoBatchTest".to_string());
     dataset
         .create_index(
             &["text"],
-            IndexType::Fm,
+            IndexType::Scalar,
             Some("text_idx".into()),
-            &fm_params,
+            &untranslatable_params,
             false,
         )
         .await
@@ -1440,7 +1472,7 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
     // A sibling on a fragment outside the rewrite history is directly readable.
     // It must also be preserved when the old segment cannot be translated.
     let sibling = dataset
-        .create_index_builder(&["text"], IndexType::Fm, &fm_params)
+        .create_index_builder(&["text"], IndexType::Scalar, &untranslatable_params)
         .name("text_idx".into())
         .fragments(vec![4])
         .replace(true)
@@ -1527,9 +1559,6 @@ async fn test_optimize_skips_an_index_without_fragment_reuse_translation(
 
 /// Under a tagged history a stored bitmap is not coverage, so an upgrade
 /// rebuilds each segment over the coverage the tagged reader derives for it.
-///
-/// FM is left out: any optimize of one over rewritten fragments yields a
-/// segment the tagged reader excludes.
 #[rstest]
 #[case::btree("i", IndexType::BTree)]
 #[case::inverted("text", IndexType::Inverted)]

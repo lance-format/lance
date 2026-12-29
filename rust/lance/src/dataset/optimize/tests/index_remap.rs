@@ -437,13 +437,6 @@ async fn test_addr_domain_index_after_compaction_with_stable_row_ids(
         defer_index_remap,
         ..Default::default()
     };
-    if defer_index_remap && index_type == IndexType::Fm {
-        // FM is not admitted to deferred compaction on stable-row-ID tables.
-        let error = plan_compaction(&dataset, &options).await.unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("`addr_idx`"), "{error}");
-        return;
-    }
     let metrics = compact_files(&mut dataset, options, None).await.unwrap();
     assert_eq!(metrics.fragments_removed, 2);
 
