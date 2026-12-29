@@ -2156,18 +2156,48 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         )
         .await?;
 
+    // Opening a shard reads its footer. Those reads are independent, so
+    // prefetch them in order while the previous shard is being validated; the
+    // readers are then moved into `shard_infos` below. The IVF protobuf is
+    // decoded only in the serial consumption loop: it owns the full centroid
+    // tensor, so buffering decoded protobufs would multiply centroid memory by
+    // the prefetch concurrency and bypass the merge memory budget.
+    let shard_prefetch_concurrency = storage.io_parallelism().clamp(1, aux_paths.len().max(1));
+    let mut prefetched = futures::stream::iter(0..aux_paths.len())
+        .map(|index| {
+            let aux = &aux_paths[index];
+            let sched = &sched;
+            async move {
+                let fh = sched.open_file(aux, &CachedFileSize::unknown()).await?;
+                let reader = V2Reader::try_open(
+                    fh,
+                    None,
+                    Arc::default(),
+                    &lance_core::cache::LanceCache::no_cache(),
+                    V2ReaderOptions::default(),
+                )
+                .await?;
+                let meta = reader.metadata();
+                let shard_format_version = meta.version();
+                let dt = meta
+                    .file_schema
+                    .metadata
+                    .get(DISTANCE_TYPE_KEY)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::index(format!("Missing {} in shard", DISTANCE_TYPE_KEY))
+                    })?;
+                Ok::<_, Error>((reader, shard_format_version, dt))
+            }
+        })
+        .buffered(shard_prefetch_concurrency);
+
     // Iterate over each shard auxiliary file and merge its metadata and collect lengths
     for (idx, aux) in aux_paths.iter().enumerate() {
-        let fh = sched.open_file(aux, &CachedFileSize::unknown()).await?;
-        let reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &lance_core::cache::LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
-        let meta = reader.metadata();
+        let (reader, shard_format_version, dt) = prefetched
+            .next()
+            .await
+            .ok_or_else(|| Error::internal("shard prefetch ended early".to_string()))??;
         let idx_path = aux
             .parent()
             .unwrap_or_default()
@@ -2177,15 +2207,10 @@ async fn merge_partial_vector_auxiliary_files_with_config(
 
         // Inherit format version from the first shard file
         if format_version.is_none() {
-            format_version = Some(meta.version());
+            format_version = Some(shard_format_version);
         }
 
         // Read distance type
-        let dt = meta
-            .file_schema
-            .metadata
-            .get(DISTANCE_TYPE_KEY)
-            .ok_or_else(|| Error::index(format!("Missing {} in shard", DISTANCE_TYPE_KEY)))?;
         let dt: DistanceType = DistanceType::try_from(dt.as_str())?;
         if distance_type.is_none() {
             distance_type = Some(dt);
@@ -2234,7 +2259,9 @@ async fn merge_partial_vector_auxiliary_files_with_config(
             }
         }
 
-        // Read IVF lengths from global buffer
+        // Read IVF lengths from the global buffer only now, in the serial
+        // consumer, so decoded centroid tensors are not retained per queued
+        // shard.
         let pb_ivf = try_read_ivf_proto(&reader)
             .await?
             .ok_or_else(|| Error::index("IVF meta missing".to_string()))?;
@@ -3223,6 +3250,70 @@ mod tests {
         );
     }
 
+    /// Centroid-bearing shards must merge under a constrained memory budget.
+    /// The prefetch holds readers only, so the decoded centroid tensors are
+    /// never retained per queued shard.
+    #[tokio::test]
+    async fn test_merge_centroid_bearing_shards_under_constrained_budget() {
+        let storage = Storage::memory();
+        let index_dir = Path::from("constrained/uuid");
+        let partial0 = index_dir.clone().join("partial_0");
+        let partial1 = index_dir.clone().join("partial_1");
+        let aux0 = partial0.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let aux1 = partial1.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let dim = 8_i32;
+        let nlist = 4_usize;
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..nlist * dim as usize).map(|v| v as f32)),
+            dim,
+        )
+        .unwrap();
+
+        write_flat_partial_aux_with_centroids(
+            &storage,
+            &aux0,
+            dim,
+            &[2, 1, 0, 1],
+            0,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_2,
+            Some(centroids.clone()),
+        )
+        .await
+        .unwrap();
+        write_flat_partial_aux_with_centroids(
+            &storage,
+            &aux1,
+            dim,
+            &[1, 0, 2, 1],
+            4,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_2,
+            Some(centroids),
+        )
+        .await
+        .unwrap();
+
+        let output_dir = Path::from("constrained/output");
+        let config = MergeMemoryConfig::for_memory_limit(Some(64 * 1024 * 1024), 512, Some(1));
+        merge_partial_vector_auxiliary_files_with_config(
+            &storage,
+            &[aux0, aux1],
+            &output_dir,
+            None,
+            crate::progress::noop_progress(),
+            false,
+            config,
+        )
+        .await
+        .unwrap();
+
+        let digest = read_segment_content_digest(&storage, &output_dir)
+            .await
+            .unwrap();
+        assert_eq!(digest.num_rows, 8);
+    }
+
     async fn write_flat_partial_aux(
         store: &Storage,
         aux_path: &Path,
@@ -3231,6 +3322,30 @@ mod tests {
         base_row_id: u64,
         distance_type: DistanceType,
         file_version: ConcreteFileVersion,
+    ) -> Result<usize> {
+        write_flat_partial_aux_with_centroids(
+            store,
+            aux_path,
+            dim,
+            lengths,
+            base_row_id,
+            distance_type,
+            file_version,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_flat_partial_aux_with_centroids(
+        store: &Storage,
+        aux_path: &Path,
+        dim: i32,
+        lengths: &[u32],
+        base_row_id: u64,
+        distance_type: DistanceType,
+        file_version: ConcreteFileVersion,
+        centroids: Option<FixedSizeListArray>,
     ) -> Result<usize> {
         let arrow_schema = ArrowSchema::new(vec![
             (*ROW_ID_FIELD).clone(),
@@ -3252,12 +3367,13 @@ mod tests {
         // Distance type metadata for this shard.
         v2w.add_schema_metadata(DISTANCE_TYPE_KEY, distance_type.to_string());
 
-        // IVF metadata: only lengths are needed by the merger.
+        // IVF metadata: lengths are always needed; centroids only when the
+        // caller supplies them (used to exercise the centroid-bearing path).
         let ivf_meta = pb::Ivf {
             centroids: Vec::new(),
             offsets: Vec::new(),
             lengths: lengths.to_vec(),
-            centroids_tensor: None,
+            centroids_tensor: centroids.as_ref().map(pb::Tensor::try_from).transpose()?,
             loss: None,
         };
         let buf = Bytes::from(ivf_meta.encode_to_vec());
