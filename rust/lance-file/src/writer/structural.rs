@@ -39,7 +39,7 @@ use lance_encoding::{
 };
 use lance_io::storage::Path;
 use lance_io::{
-    spill::{SpillResources, SpillStore},
+    spill::{Spill, SpillResources, SpillStore},
     storage::Storage,
     traits::Writer as ObjectWriter,
 };
@@ -178,16 +178,26 @@ impl<'a> SpillChunkPrefetcher<'a> {
                 .ok_or_else(|| Error::internal("spill chunk prefetcher exhausted early"))?;
             self.in_flight_bytes = self.in_flight_bytes.saturating_sub(len);
             let data = result?;
+            if data.len() != len {
+                return Err(Error::io(format!(
+                    "short read from page metadata spill: expected {len} bytes, got {}",
+                    data.len()
+                )));
+            }
             pages.extend(decode_spilled_chunk(&data)?);
         }
         Ok(pages)
     }
 }
 
+enum PageSpillBacking {
+    Path { storage: Arc<Storage>, path: Path },
+    Spill(Box<dyn Spill>),
+}
+
 struct PageMetadataSpill {
     writer: Box<dyn ObjectWriter>,
-    storage: Arc<Storage>,
-    path: Path,
+    backing: PageSpillBacking,
     position: u64,
     column_buffers: Vec<Vec<u8>>,
     column_chunks: Vec<Vec<(u64, usize)>>,
@@ -198,16 +208,35 @@ struct PageMetadataSpill {
 impl PageMetadataSpill {
     async fn new(storage: Arc<Storage>, path: Path, num_columns: usize) -> Result<Self> {
         let writer = storage.create(&path).await?;
-        Ok(Self {
+        Ok(Self::from_backing(
             writer,
-            storage,
-            path,
+            PageSpillBacking::Path { storage, path },
+            num_columns,
+        ))
+    }
+
+    fn from_spill(
+        writer: Box<dyn ObjectWriter>,
+        spill: Box<dyn Spill>,
+        num_columns: usize,
+    ) -> Self {
+        Self::from_backing(writer, PageSpillBacking::Spill(spill), num_columns)
+    }
+
+    fn from_backing(
+        writer: Box<dyn ObjectWriter>,
+        backing: PageSpillBacking,
+        num_columns: usize,
+    ) -> Self {
+        Self {
+            writer,
+            backing,
             position: 0,
             column_buffers: vec![Vec::new(); num_columns],
             column_chunks: vec![Vec::new(); num_columns],
             buffered_bytes: 0,
             buffered_columns: Vec::new(),
-        })
+        }
     }
 
     async fn append_page(
@@ -261,6 +290,39 @@ impl PageMetadataSpill {
         self.flush().await?;
         ObjectWriter::shutdown(self.writer.as_mut()).await?;
         Ok(())
+    }
+
+    async fn into_reader(
+        mut self,
+    ) -> Result<(
+        Vec<Vec<(u64, usize)>>,
+        Box<dyn lance_io::traits::Reader>,
+        Option<Box<dyn Spill>>,
+        usize,
+    )> {
+        self.shutdown_writer().await?;
+        let Self {
+            writer,
+            backing,
+            column_chunks,
+            ..
+        } = self;
+        // Drop the writer before opening a reader to uphold Spill's
+        // write-before-read contract.
+        drop(writer);
+        match backing {
+            PageSpillBacking::Path { storage, path } => {
+                let reader = storage.open(&path).await?;
+                let io_parallelism = storage.io_parallelism();
+                Ok((column_chunks, reader, None, io_parallelism))
+            }
+            PageSpillBacking::Spill(spill) => {
+                let reader = spill.reader().await?;
+                let io_parallelism =
+                    get_num_compute_intensive_cpus().clamp(1, MAX_SPILL_PREFETCH_CHUNKS);
+                Ok((column_chunks, reader, Some(spill), io_parallelism))
+            }
+        }
     }
 }
 
@@ -346,6 +408,7 @@ pub struct StructuralFileSink {
     global_buffers: Vec<GlobalBufferPlacement>,
     active_gbo_stream: Option<ActiveGboStream>,
     page_spill: Option<PageSpillState>,
+    in_memory_page_metadata_bytes: usize,
     page_buffer_tail: Option<PageBufferTail>,
     resource_metadata: Option<ResourceMetadata>,
 }
@@ -361,6 +424,7 @@ impl StructuralFileSink {
             global_buffers: Vec::new(),
             active_gbo_stream: None,
             page_spill: None,
+            in_memory_page_metadata_bytes: 0,
             page_buffer_tail: None,
             resource_metadata: None,
         }
@@ -450,6 +514,43 @@ impl StructuralFileSink {
 
     pub fn with_page_metadata_spill(&mut self, storage: Arc<Storage>, path: Path) {
         self.page_spill = Some(PageSpillState::Pending(storage, path));
+    }
+
+    pub async fn spill_page_metadata_if_needed(
+        &mut self,
+        spill_store: &dyn SpillStore,
+    ) -> Result<()> {
+        self.spill_page_metadata_if_needed_with_limit(spill_store, DEFAULT_SPILL_BUFFER_LIMIT)
+            .await
+    }
+
+    pub(crate) async fn spill_page_metadata_if_needed_with_limit(
+        &mut self,
+        spill_store: &dyn SpillStore,
+        limit_bytes: usize,
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        if self.has_resources()
+            || self.page_spill.is_some()
+            || self.in_memory_page_metadata_bytes < limit_bytes
+        {
+            return Ok(());
+        }
+        // Arm the poison guard before allocating or draining resident pages so
+        // any error (e.g. DiskCapExceeded) or future cancellation fails closed.
+        let guard = self.arm_poison_guard()?;
+        let (writer, spill) = spill_store.new_spill().await?;
+        let mut active = PageMetadataSpill::from_spill(writer, spill, self.num_columns as usize);
+        for (column_index, column) in self.column_metadata.iter_mut().enumerate() {
+            for page in std::mem::take(&mut column.pages) {
+                active.append_page(column_index, &page).await?;
+            }
+        }
+        active.flush().await?;
+        self.in_memory_page_metadata_bytes = 0;
+        self.page_spill = Some(PageSpillState::Active(active));
+        guard.disarm();
+        Ok(())
     }
 
     pub fn initialize_columns(&mut self, num_columns: u32) {
@@ -601,7 +702,12 @@ impl StructuralFileSink {
         }
         match &mut self.page_spill {
             Some(PageSpillState::Active(spill)) => spill.append_page(column_index, &page).await?,
-            None => self.column_metadata[column_index].pages.push(page),
+            None => {
+                self.in_memory_page_metadata_bytes = self
+                    .in_memory_page_metadata_bytes
+                    .saturating_add(page.encoded_len());
+                self.column_metadata[column_index].pages.push(page);
+            }
             Some(PageSpillState::Pending(..)) => unreachable!(),
         }
         Ok(())
@@ -787,15 +893,12 @@ impl StructuralFileSink {
         let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
         let spill_state = self.page_spill.take();
-        let (spill_chunks, spill_reader, spill_io_parallelism) =
-            if let Some(PageSpillState::Active(mut spill)) = spill_state {
-                spill.shutdown_writer().await?;
-                let reader = spill.storage.open(&spill.path).await?;
-                let io_parallelism = spill.storage.io_parallelism();
-                let chunks = std::mem::take(&mut spill.column_chunks);
-                (chunks, Some(reader), io_parallelism)
+        let (spill_chunks, spill_reader, _spill_guard, spill_io_parallelism) =
+            if let Some(PageSpillState::Active(spill)) = spill_state {
+                let (chunks, reader, spill_guard, io_parallelism) = spill.into_reader().await?;
+                (chunks, Some(reader), spill_guard, io_parallelism)
             } else {
-                (Vec::new(), None, 1)
+                (Vec::new(), None, None, 1)
             };
 
         let mut prefetcher = spill_reader
@@ -2668,9 +2771,14 @@ mod eager_tests {
         // Point active spill state at a missing sidecar path so `open()` fails
         // after `write_column_metadatas` takes `column_metadata` and `page_spill`.
         match sink.page_spill.as_mut() {
-            Some(super::PageSpillState::Active(spill)) => {
-                spill.path = Path::from("missing_spill_sidecar.tmp");
-            }
+            Some(super::PageSpillState::Active(spill)) => match &mut spill.backing {
+                super::PageSpillBacking::Path { path, .. } => {
+                    *path = Path::from("missing_spill_sidecar.tmp");
+                }
+                super::PageSpillBacking::Spill(_) => {
+                    std::panic!("expected Path spill backing");
+                }
+            },
             other => std::panic!("expected Active spill state, got {}", other.is_some()),
         }
 
@@ -2955,7 +3063,7 @@ mod eager_tests {
         // 3) Chunk read error propagates and fails cleanly.
         let fail_offset = chunks[2][0].0;
         let reader = FakeSpillReader {
-            data,
+            data: data.clone(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             max_in_flight: Arc::new(AtomicUsize::new(0)),
             fail_offset: Some(fail_offset),
@@ -2972,5 +3080,284 @@ mod eager_tests {
             err.to_string().contains("injected chunk read error"),
             "unexpected: {err}"
         );
+
+        // 4) Truncated/short chunk read must be rejected explicitly rather than silently decoded.
+        #[derive(Debug)]
+        struct ShortReadSpillReader {
+            data: Bytes,
+        }
+
+        impl DeepSizeOf for ShortReadSpillReader {
+            fn deep_size_of_children(&self, _ctx: &mut DeepSizeContext) -> usize {
+                0
+            }
+        }
+
+        impl Reader for ShortReadSpillReader {
+            fn path(&self) -> &Path {
+                unreachable!()
+            }
+
+            fn block_size(&self) -> usize {
+                1024
+            }
+
+            fn io_parallelism(&self) -> usize {
+                4
+            }
+
+            fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+                let len = self.data.len();
+                async move { Ok(len) }.boxed()
+            }
+
+            fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                self.get_range_u64(range.start as u64..range.end as u64)
+            }
+
+            fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, StorageResult<Bytes>> {
+                let data = self.data.clone();
+                async move {
+                    let start = range.start as usize;
+                    let end = (range.end as usize).saturating_sub(1).max(start);
+                    Ok(data.slice(start..end))
+                }
+                .boxed()
+            }
+
+            fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+                let data = self.data.clone();
+                async move { Ok(data) }.boxed()
+            }
+        }
+
+        let short_reader = ShortReadSpillReader { data };
+        let mut prefetcher =
+            super::SpillChunkPrefetcher::with_limits(&short_reader, &chunks, 4, 1024);
+        let err = prefetcher
+            .next_column_pages(chunks[0].len())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("short read from page metadata spill"),
+            "expected short-read error, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_spill_page_metadata_if_needed_lazy_disk_cap_cancellation_and_resources_noop() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        use lance_derive::async_trait;
+        use lance_io::object_writer::WriteResult;
+        use lance_io::spill::{
+            LocalSpillStore, PreparedSpillIo, Spill, SpillResources, SpillStore,
+        };
+        use lance_io::storage::{Path, Storage};
+        use lance_io::traits::{Reader as ObjectReader, Writer as ObjectWriterTrait};
+
+        fn make_page(priority: u64) -> pbfile::column_metadata::Page {
+            pbfile::column_metadata::Page {
+                buffer_offsets: vec![priority * 64],
+                buffer_sizes: vec![64],
+                length: 100,
+                encoding: None,
+                priority,
+            }
+        }
+
+        // 1) Lazy threshold: below limit creates 0 spill files; above limit spills to SpillStore,
+        //    reads back exact pages in write_column_metadatas, and reclaims spill on completion.
+        let spill_store = LocalSpillStore::new().unwrap();
+        let metrics = spill_store.metrics();
+        let storage = Storage::memory();
+        let writer = storage
+            .create(&Path::from("structural_spill_meta.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.initialize_columns(2);
+        for i in 0..8u64 {
+            sink.column_metadata[0].pages.push(make_page(i));
+            sink.in_memory_page_metadata_bytes += 64;
+        }
+        for i in 10..14u64 {
+            sink.column_metadata[1].pages.push(make_page(i));
+            sink.in_memory_page_metadata_bytes += 64;
+        }
+
+        // High limit -> no spill created.
+        sink.spill_page_metadata_if_needed_with_limit(&spill_store, 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(metrics.snapshot().files_created, 0);
+
+        // Low limit -> spills to SpillStore.
+        sink.spill_page_metadata_if_needed_with_limit(&spill_store, 128)
+            .await
+            .unwrap();
+        assert_eq!(metrics.snapshot().files_created, 1);
+        assert_eq!(metrics.snapshot().live_files, 1);
+        assert!(sink.column_metadata[0].pages.is_empty());
+        assert!(sink.column_metadata[1].pages.is_empty());
+        assert_eq!(sink.in_memory_page_metadata_bytes, 0);
+
+        // Push a few more pages after spill activation and flush again (reuses same spill file).
+        sink.column_metadata[0].pages.push(make_page(99));
+        sink.in_memory_page_metadata_bytes += 64;
+        sink.spill_page_metadata_if_needed_with_limit(&spill_store, 128)
+            .await
+            .unwrap();
+        assert_eq!(metrics.snapshot().files_created, 1);
+
+        let positions = sink.write_column_metadatas().await.unwrap();
+        assert_eq!(positions.len(), 2);
+        let usage = metrics.snapshot();
+        assert_eq!(usage.live_files, 0, "spill must be reclaimed: {usage:?}");
+        assert_eq!(
+            usage.charged_bytes, 0,
+            "charged bytes must drop to 0: {usage:?}"
+        );
+        assert!(usage.bytes_written > 0 && usage.bytes_read > 0);
+
+        // 2) DiskCapExceeded poisons the sink and cleans up live_files/charged_bytes.
+        let capped_store = LocalSpillStore::with_cap(0).unwrap();
+        let capped_metrics = capped_store.metrics();
+        let writer = storage
+            .create(&Path::from("structural_spill_cap.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.initialize_columns(1);
+        sink.column_metadata[0].pages.push(make_page(1));
+        sink.in_memory_page_metadata_bytes = 512;
+        let err = sink
+            .spill_page_metadata_if_needed_with_limit(&capped_store, 128)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }),
+            "expected DiskCapExceeded, got: {err:?}"
+        );
+        let retry_err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            retry_err.to_string().contains("cannot continue"),
+            "sink must be poisoned after DiskCapExceeded: {retry_err}"
+        );
+        let capped_usage = capped_metrics.snapshot();
+        assert_eq!(capped_usage.live_files, 0);
+        assert_eq!(capped_usage.charged_bytes, 0);
+
+        // 3) Cancellation mid-spill poisons the sink.
+        struct PendingSpillWriter;
+        impl AsyncWrite for PendingSpillWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        #[async_trait]
+        impl ObjectWriterTrait for PendingSpillWriter {
+            async fn tell(&mut self) -> Result<usize> {
+                Ok(0)
+            }
+            async fn shutdown(&mut self) -> Result<WriteResult> {
+                Ok(WriteResult {
+                    size: 0,
+                    e_tag: None,
+                })
+            }
+        }
+        struct DummySpill;
+        #[async_trait]
+        impl Spill for DummySpill {
+            async fn reader(&self) -> Result<Box<dyn ObjectReader>> {
+                unreachable!()
+            }
+        }
+        struct PendingSpillStore;
+        #[async_trait]
+        impl SpillStore for PendingSpillStore {
+            async fn new_spill(&self) -> Result<(Box<dyn ObjectWriterTrait>, Box<dyn Spill>)> {
+                Ok((Box::new(PendingSpillWriter), Box::new(DummySpill)))
+            }
+        }
+
+        let writer = storage
+            .create(&Path::from("structural_spill_cancel.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.initialize_columns(1);
+        sink.column_metadata[0].pages.push(make_page(7));
+        sink.in_memory_page_metadata_bytes = 512;
+        {
+            let mut fut =
+                Box::pin(sink.spill_page_metadata_if_needed_with_limit(&PendingSpillStore, 128));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            // Drop future mid-flight to simulate cancellation after column_metadata was drained.
+        }
+        let err = sink.write_column_metadatas().await.unwrap_err();
+        assert!(
+            err.to_string().contains("cannot continue"),
+            "cancelled spill_page_metadata_if_needed must poison sink: {err}"
+        );
+
+        // 4) Resource-managed sinks (`has_resources() == true`) treat spill_page_metadata_if_needed as no-op.
+        #[derive(Debug)]
+        struct NoopResources;
+        struct NoopPrepared;
+        impl PreparedSpillIo for NoopPrepared {
+            fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+                Ok(Box::new(()))
+            }
+        }
+        impl SpillResources for NoopResources {
+            fn check_open(&self, _stage: &str) -> Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, _stage: &str, _bytes: usize) -> Result<Box<dyn Send + Sync>> {
+                Ok(Box::new(()))
+            }
+            fn prepare_io(&self, _stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+                Ok(Box::new(NoopPrepared))
+            }
+        }
+
+        let writer = storage
+            .create(&Path::from("structural_resources_noop.lance"))
+            .await
+            .unwrap();
+        let mut sink = super::StructuralFileSink::new(writer);
+        sink.set_resources(Arc::new(NoopResources), None);
+        sink.initialize_columns(1);
+        sink.column_metadata[0].pages.push(make_page(42));
+        sink.in_memory_page_metadata_bytes = 512;
+        let noop_store = LocalSpillStore::new().unwrap();
+        let noop_metrics = noop_store.metrics();
+        sink.spill_page_metadata_if_needed_with_limit(&noop_store, 1)
+            .await
+            .unwrap();
+        assert_eq!(noop_metrics.snapshot().files_created, 0);
+        assert_eq!(sink.column_metadata[0].pages.len(), 1);
     }
 }

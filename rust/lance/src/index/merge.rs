@@ -25,8 +25,7 @@ use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::vector::distributed::index_merger::{
     SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
-    read_segment_content_digest, read_segment_content_digest_with_filter,
-    read_segment_ivf_centroids,
+    read_segment_content_digest_with_filter_and_spill_store, read_segment_ivf_centroids,
 };
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Storage;
@@ -640,15 +639,22 @@ async fn validate_merge_output_files(
     // physical addresses, stable row ids, pre-remap addresses, and code layouts
     // all validate without decoding semantics. The IVF partition is part of the
     // identity, so a row moved between partitions cannot pass.
-    let output_content = read_segment_content_digest(storage.as_ref(), &dir)
-        .await
-        .map_err(|err| {
-            Error::invalid_input(format!(
-                "index merge output {} of task {} has unreadable payload provenance \
-                 ({}); re-run the task",
-                result.output.uuid, result.task_id, err
-            ))
-        })?;
+    let spill_store = Some(dataset.session().shared_spill_store());
+    let output_content = read_segment_content_digest_with_filter_and_spill_store(
+        storage.as_ref(),
+        &dir,
+        None,
+        spill_store.clone(),
+    )
+    .await
+    .map_err(|err| match err {
+        err @ Error::DiskCapExceeded { .. } => err,
+        err => Error::invalid_input(format!(
+            "index merge output {} of task {} has unreadable payload provenance \
+             ({}); re-run the task",
+            result.output.uuid, result.task_id, err
+        )),
+    })?;
     let source_dirs = resolve_vector_source_dirs(dataset, source_segments).await?;
     let source_filters = vector_merge_row_filters(dataset, source_segments).await?;
     let mut expected_content = SegmentContentDigest::default();
@@ -678,18 +684,20 @@ async fn validate_merge_output_files(
                 )));
             }
         }
-        let source_content = read_segment_content_digest_with_filter(
+        let source_content = read_segment_content_digest_with_filter_and_spill_store(
             storage.as_ref(),
             source_dir,
             source_filters.as_ref().map(|filters| &filters[index]),
+            spill_store.clone(),
         )
         .await
-        .map_err(|err| {
-            Error::invalid_input(format!(
+        .map_err(|err| match err {
+            err @ Error::DiskCapExceeded { .. } => err,
+            err => Error::invalid_input(format!(
                 "source segment {} of task {} has unreadable payload provenance \
                      ({}); re-plan the merge",
                 segment.uuid, result.task_id, err
-            ))
+            )),
         })?;
         ensure_segment_quantizer_models_match(storage.as_ref(), &dir, source_dir)
             .await

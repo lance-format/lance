@@ -4,8 +4,6 @@
 //! Bounded-memory streaming and spill partition writers shared by distributed
 //! vector index merging and fresh/remap IVF partition writes.
 
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use arrow::buffer::ScalarBuffer;
@@ -15,9 +13,13 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{UInt8Type, UInt64Type};
 use arrow_array::{Array, FixedSizeListArray, RecordBatch, UInt8Array, UInt64Array};
 use arrow_schema::Schema as ArrowSchema;
+use futures::{Stream, StreamExt};
 use lance_arrow::{DataTypeExt, FixedSizeListArrayExt, RecordBatchExt};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::writer::FileWriter;
+use lance_io::spill::{LocalSpillStore, Spill, SpillStore};
+use lance_io::traits::{Reader as SpillReader, Writer as SpillWriter};
+use tokio::io::AsyncWriteExt;
 
 use crate::vector::PQ_CODE_COLUMN;
 use crate::vector::bq::storage::{
@@ -883,14 +885,100 @@ struct SpilledPqChunk {
 /// flat column-major `[code_byte_width, total_rows]` byte stream in
 /// `write_batch_rows` chunks.
 ///
+const ROW_ID_SPILL_BUF_BYTES: usize = 256 * 1024;
+
+/// Buffered sequential reader over a [`SpillReader`], reading in 256 KiB chunks
+/// (staying under `LocalSpillStore`'s 512 KiB `RWF_NOWAIT` threshold).
+struct BufferedSpillSeqReader {
+    reader: Box<dyn SpillReader>,
+    file_len: u64,
+    file_pos: u64,
+    buf: bytes::Bytes,
+    buf_pos: usize,
+}
+
+impl BufferedSpillSeqReader {
+    fn new(reader: Box<dyn SpillReader>, file_len: u64) -> Self {
+        Self {
+            reader,
+            file_len,
+            file_pos: 0,
+            buf: bytes::Bytes::new(),
+            buf_pos: 0,
+        }
+    }
+
+    async fn read_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        while !dst.is_empty() {
+            if self.buf_pos < self.buf.len() {
+                let avail = self.buf.len() - self.buf_pos;
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
+                self.buf_pos += take;
+                dst = &mut dst[take..];
+                continue;
+            }
+            if self.file_pos >= self.file_len {
+                return Err(Error::io(format!(
+                    "short read from PQ row-id spill: expected {} more bytes at offset {}",
+                    dst.len(),
+                    self.file_pos
+                )));
+            }
+            let remaining = self.file_len - self.file_pos;
+            let fetch_len = remaining.min(ROW_ID_SPILL_BUF_BYTES as u64);
+            let range_end = self.file_pos + fetch_len;
+            let chunk = self
+                .reader
+                .get_range_u64(self.file_pos..range_end)
+                .await
+                .map_err(|e| Error::io_source(Box::new(e)))?;
+            if chunk.len() as u64 != fetch_len {
+                return Err(Error::io(format!(
+                    "short read from PQ row-id spill: expected {fetch_len} bytes, got {}",
+                    chunk.len()
+                )));
+            }
+            self.file_pos = range_end;
+            self.buf = chunk;
+            self.buf_pos = 0;
+        }
+        Ok(())
+    }
+}
+
+fn decode_spilled_row_ids(
+    row_id_bytes: &[u8],
+    batch_rows: usize,
+    has_row_id_nulls: bool,
+) -> Arc<UInt64Array> {
+    let mut row_ids = Vec::with_capacity(batch_rows);
+    let mut row_id_nulls = has_row_id_nulls.then(|| NullBufferBuilder::new(batch_rows));
+    for chunk in row_id_bytes.as_chunks::<ROW_ID_SPILL_RECORD_BYTES>().0 {
+        if let Some(nulls) = row_id_nulls.as_mut() {
+            nulls.append(chunk[0] != 0);
+        }
+        let id_bytes: [u8; 8] = chunk[1..].try_into().expect("8-byte row_id slice");
+        row_ids.push(u64::from_le_bytes(id_bytes));
+    }
+    Arc::new(UInt64Array::new(
+        ScalarBuffer::from(row_ids),
+        row_id_nulls.and_then(|mut b| b.finish()),
+    ))
+}
+
 /// Output bytes on disk are bit-for-bit identical to full-partition
-/// `concat_batches` + `transpose`, using O(1) file descriptors (2) and
-/// O(`max_chunk_bytes`) memory, with automatic RAII cleanup via `TempDir`.
+/// `concat_batches` + `transpose`, using O(1) spill handles (2) and
+/// O(`max_chunk_bytes`) memory, with automatic RAII cleanup via `SpillStore`.
 #[doc(hidden)]
 pub struct SpillPqPartitionTransposer {
-    temp_dir: tempfile::TempDir,
-    row_ids_writer: Option<BufWriter<File>>,
-    pq_codes_file: File,
+    spill_store: Arc<dyn SpillStore>,
+    row_ids_writer: Option<Box<dyn SpillWriter>>,
+    row_ids_spill: Option<Box<dyn Spill>>,
+    row_ids_buf: Vec<u8>,
+    row_ids_bytes_written: u64,
+    pq_codes_writer: Option<Box<dyn SpillWriter>>,
+    pq_codes_spill: Option<Box<dyn Spill>>,
     code_byte_width: Option<usize>,
     out_schema: Option<Arc<ArrowSchema>>,
     chunk_buffer: Vec<u8>,
@@ -902,26 +990,28 @@ pub struct SpillPqPartitionTransposer {
     has_row_id_nulls: bool,
     write_batch_rows: usize,
     colocate_partition_pages: bool,
+    finalized: bool,
 }
 
 impl SpillPqPartitionTransposer {
     pub fn try_new(max_chunk_bytes: usize, write_batch_rows: usize) -> Result<Self> {
-        let temp_dir = tempfile::Builder::new()
-            .prefix("lance-pq-merge-spill-")
-            .tempdir()?;
-        let row_ids_path = temp_dir.path().join("row_ids.spill");
-        let pq_codes_path = temp_dir.path().join("pq_codes.spill");
-        let row_ids_file = File::create(&row_ids_path)?;
-        let pq_codes_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&pq_codes_path)?;
+        let store: Arc<dyn SpillStore> = Arc::new(LocalSpillStore::new()?);
+        Self::try_new_with_spill_store(max_chunk_bytes, write_batch_rows, store)
+    }
+
+    pub fn try_new_with_spill_store(
+        max_chunk_bytes: usize,
+        write_batch_rows: usize,
+        spill_store: Arc<dyn SpillStore>,
+    ) -> Result<Self> {
         Ok(Self {
-            temp_dir,
-            row_ids_writer: Some(BufWriter::with_capacity(256 * 1024, row_ids_file)),
-            pq_codes_file,
+            spill_store,
+            row_ids_writer: None,
+            row_ids_spill: None,
+            row_ids_buf: Vec::new(),
+            row_ids_bytes_written: 0,
+            pq_codes_writer: None,
+            pq_codes_spill: None,
             code_byte_width: None,
             out_schema: None,
             chunk_buffer: Vec::new(),
@@ -933,6 +1023,7 @@ impl SpillPqPartitionTransposer {
             has_row_id_nulls: false,
             write_batch_rows: write_batch_rows.max(1),
             colocate_partition_pages: false,
+            finalized: false,
         })
     }
 
@@ -944,18 +1035,48 @@ impl SpillPqPartitionTransposer {
         self
     }
 
-    /// Directory holding the spill files (exposed for diagnostics and tests).
-    #[cfg(test)]
-    pub(crate) fn spill_dir(&self) -> &std::path::Path {
-        self.temp_dir.path()
-    }
-
     #[cfg(test)]
     pub(crate) fn spilled_chunk_count(&self) -> usize {
         self.spilled_chunks.len()
     }
 
-    pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    async fn ensure_spills(&mut self) -> Result<()> {
+        if self.row_ids_writer.is_none() {
+            let (writer, spill) = self.spill_store.new_spill().await?;
+            self.row_ids_writer = Some(writer);
+            self.row_ids_spill = Some(spill);
+        }
+        if self.pq_codes_writer.is_none() {
+            let (writer, spill) = self.spill_store.new_spill().await?;
+            self.pq_codes_writer = Some(writer);
+            self.pq_codes_spill = Some(spill);
+        }
+        Ok(())
+    }
+
+    async fn flush_row_ids_buf(&mut self) -> Result<()> {
+        if self.row_ids_buf.is_empty() {
+            return Ok(());
+        }
+        let writer = self
+            .row_ids_writer
+            .as_mut()
+            .ok_or_else(|| Error::internal("SpillPqPartitionTransposer row_ids writer missing"))?;
+        writer.write_all(&self.row_ids_buf).await?;
+        self.row_ids_bytes_written = self
+            .row_ids_bytes_written
+            .checked_add(self.row_ids_buf.len() as u64)
+            .ok_or_else(|| Error::index("PQ row-id spill offset overflow".to_string()))?;
+        self.row_ids_buf.clear();
+        Ok(())
+    }
+
+    pub async fn push_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.finalized {
+            return Err(Error::internal(
+                "SpillPqPartitionTransposer already finalized",
+            ));
+        }
         let num_rows = batch.num_rows();
         if num_rows == 0 {
             return Ok(());
@@ -1003,10 +1124,9 @@ impl SpillPqPartitionTransposer {
             Some(_) => {}
         }
 
-        let row_ids_writer = self
-            .row_ids_writer
-            .as_mut()
-            .ok_or_else(|| Error::internal("SpillPqPartitionTransposer already finalized"))?;
+        let src = fsl_u8_values_slice(pq_fsl)?;
+        self.ensure_spills().await?;
+
         let batch_has_nulls = ids.null_count() > 0;
         if batch_has_nulls {
             self.has_row_id_nulls = true;
@@ -1015,10 +1135,12 @@ impl SpillPqPartitionTransposer {
             let mut record = [0u8; ROW_ID_SPILL_RECORD_BYTES];
             record[0] = u8::from(!batch_has_nulls || ids.is_valid(i));
             record[1..].copy_from_slice(&row_id.to_le_bytes());
-            row_ids_writer.write_all(&record)?;
+            self.row_ids_buf.extend_from_slice(&record);
+            if self.row_ids_buf.len() >= ROW_ID_SPILL_BUF_BYTES {
+                self.flush_row_ids_buf().await?;
+            }
         }
 
-        let src = fsl_u8_values_slice(pq_fsl)?;
         let max_rows_per_chunk = (self.max_chunk_bytes / width).max(1);
 
         let mut offset_rows = 0usize;
@@ -1037,13 +1159,13 @@ impl SpillPqPartitionTransposer {
             offset_rows += take;
 
             if self.chunk_rows >= max_rows_per_chunk {
-                self.flush_chunk()?;
+                self.flush_chunk().await?;
             }
         }
         Ok(())
     }
 
-    fn flush_chunk(&mut self) -> Result<()> {
+    async fn flush_chunk(&mut self) -> Result<()> {
         if self.chunk_rows == 0 {
             return Ok(());
         }
@@ -1062,7 +1184,11 @@ impl SpillPqPartitionTransposer {
                 transposed[sub * chunk_rows + r] = byte;
             }
         }
-        self.pq_codes_file.write_all(&transposed)?;
+        let writer = self
+            .pq_codes_writer
+            .as_mut()
+            .ok_or_else(|| Error::internal("SpillPqPartitionTransposer pq_codes writer missing"))?;
+        writer.write_all(&transposed).await?;
         self.spilled_chunks.push(SpilledPqChunk {
             file_offset: self.next_spill_offset,
             start_row,
@@ -1077,8 +1203,8 @@ impl SpillPqPartitionTransposer {
         Ok(())
     }
 
-    fn read_transposed_range(
-        pq_codes_file: &mut File,
+    async fn read_transposed_range(
+        pq_codes_reader: &dyn SpillReader,
         spilled_chunks: &[SpilledPqChunk],
         total_rows: usize,
         flat_byte_start: usize,
@@ -1100,8 +1226,18 @@ impl SpillPqPartitionTransposer {
                 let local_start = cur_row - chunk.start_row;
                 let local_len = (chunk.num_rows - local_start).min(end_row - cur_row);
                 let file_pos = chunk.file_offset + (sub * chunk.num_rows + local_start) as u64;
-                pq_codes_file.seek(SeekFrom::Start(file_pos))?;
-                pq_codes_file.read_exact(&mut out[written..written + local_len])?;
+                let range_end = file_pos + local_len as u64;
+                let bytes = pq_codes_reader
+                    .get_range_u64(file_pos..range_end)
+                    .await
+                    .map_err(|e| Error::io_source(Box::new(e)))?;
+                if bytes.len() != local_len {
+                    return Err(Error::io(format!(
+                        "short read from PQ code spill: expected {local_len} bytes, got {}",
+                        bytes.len()
+                    )));
+                }
+                out[written..written + local_len].copy_from_slice(&bytes);
                 written += local_len;
                 cur_row += local_len;
                 chunk_idx += 1;
@@ -1114,18 +1250,28 @@ impl SpillPqPartitionTransposer {
     /// Finalize spilling, stream bit-for-bit transposed batches into `writer`,
     /// and return the exact total number of written rows.
     pub async fn finish(mut self, writer: &mut FileWriter) -> Result<usize> {
+        self.finalized = true;
         if self.total_rows == 0 {
             return Ok(0);
         }
-        self.flush_chunk()?;
-        // Release chunk buffer before Pass 2 allocations.
+        self.flush_chunk().await?;
+        self.flush_row_ids_buf().await?;
+
+        // Release Pass-1 buffers before Pass-2 allocations.
         self.chunk_buffer = Vec::new();
         self.chunk_buffer.shrink_to_fit();
+        self.row_ids_buf = Vec::new();
+        self.row_ids_buf.shrink_to_fit();
 
+        // Shut down and drop writers BEFORE opening readers (Spill write-before-read).
         if let Some(mut row_ids_writer) = self.row_ids_writer.take() {
-            row_ids_writer.flush()?;
+            SpillWriter::shutdown(row_ids_writer.as_mut()).await?;
+            drop(row_ids_writer);
         }
-        self.pq_codes_file.flush()?;
+        if let Some(mut pq_codes_writer) = self.pq_codes_writer.take() {
+            SpillWriter::shutdown(pq_codes_writer.as_mut()).await?;
+            drop(pq_codes_writer);
+        }
 
         let width = self
             .code_byte_width
@@ -1143,8 +1289,20 @@ impl SpillPqPartitionTransposer {
             out_schema
         };
         let total_rows = self.total_rows;
-        let row_ids_path = self.temp_dir.path().join("row_ids.spill");
-        let mut row_ids_reader = BufReader::with_capacity(256 * 1024, File::open(&row_ids_path)?);
+
+        let row_ids_spill = self
+            .row_ids_spill
+            .as_ref()
+            .ok_or_else(|| Error::internal("SpillPqPartitionTransposer row_ids spill missing"))?;
+        let pq_codes_spill = self
+            .pq_codes_spill
+            .as_ref()
+            .ok_or_else(|| Error::internal("SpillPqPartitionTransposer pq_codes spill missing"))?;
+
+        // Open both readers once before the Pass-2 loop.
+        let mut row_ids_reader =
+            BufferedSpillSeqReader::new(row_ids_spill.reader().await?, self.row_ids_bytes_written);
+        let pq_codes_reader = pq_codes_spill.reader().await?;
 
         let mut remaining_rows = total_rows;
         let mut flat_byte_pos = 0usize;
@@ -1154,35 +1312,23 @@ impl SpillPqPartitionTransposer {
             let batch_rows = self.write_batch_rows.min(remaining_rows);
             let is_final_batch = batch_rows == remaining_rows;
             row_id_bytes.resize(batch_rows * ROW_ID_SPILL_RECORD_BYTES, 0);
-            row_ids_reader.read_exact(&mut row_id_bytes)?;
-            let mut row_ids = Vec::with_capacity(batch_rows);
-            let mut row_id_nulls = self
-                .has_row_id_nulls
-                .then(|| NullBufferBuilder::new(batch_rows));
-            for chunk in row_id_bytes.as_chunks::<ROW_ID_SPILL_RECORD_BYTES>().0 {
-                if let Some(nulls) = row_id_nulls.as_mut() {
-                    nulls.append(chunk[0] != 0);
-                }
-                let id_bytes: [u8; 8] = chunk[1..].try_into().expect("8-byte row_id slice");
-                row_ids.push(u64::from_le_bytes(id_bytes));
-            }
+            row_ids_reader.read_exact(&mut row_id_bytes).await?;
+            let row_ids_arr =
+                decode_spilled_row_ids(&row_id_bytes, batch_rows, self.has_row_id_nulls);
 
             let out_bytes_len = batch_rows
                 .checked_mul(width)
                 .ok_or_else(|| Error::index("PQ spill output batch size overflow".to_string()))?;
             let mut out_codes = vec![0u8; out_bytes_len];
             Self::read_transposed_range(
-                &mut self.pq_codes_file,
+                pq_codes_reader.as_ref(),
                 &self.spilled_chunks,
                 total_rows,
                 flat_byte_pos,
                 &mut out_codes,
-            )?;
+            )
+            .await?;
 
-            let row_ids_arr = Arc::new(UInt64Array::new(
-                ScalarBuffer::from(row_ids),
-                row_id_nulls.and_then(|mut b| b.finish()),
-            ));
             let codes_fsl = Arc::new(FixedSizeListArray::try_new_from_values(
                 UInt8Array::from(out_codes),
                 width as i32,
@@ -1198,6 +1344,301 @@ impl SpillPqPartitionTransposer {
         }
 
         Ok(total_rows)
+    }
+}
+
+/// Bounded-memory two-pass inverse transposition of a column-major (`transposed=true`)
+/// PQ partition through `SpillStore`.
+///
+/// Pass 1 (`from_stream`) streams the source partition batches into two temporary
+/// spills (`row_ids` and raw column-major `pq_codes`). Pass 2 (`next_block`)
+/// reconstructs row-major blocks of at most `max_chunk_bytes` bytes, optionally
+/// filtering each block by `row_filter` (skipping `pq_codes` reads for fully
+/// filtered-out blocks). Both spills are dropped and reclaimed when this struct
+/// is dropped.
+#[doc(hidden)]
+pub struct SpillPqPartitionUntransposer {
+    row_ids_reader: Option<BufferedSpillSeqReader>,
+    pq_codes_reader: Option<Box<dyn SpillReader>>,
+    _row_ids_spill: Option<Box<dyn Spill>>,
+    _pq_codes_spill: Option<Box<dyn Spill>>,
+    out_schema: Option<Arc<ArrowSchema>>,
+    code_byte_width: usize,
+    total_rows: usize,
+    has_row_id_nulls: bool,
+    block_rows: usize,
+    row_start: usize,
+    row_id_bytes: Vec<u8>,
+}
+
+impl SpillPqPartitionUntransposer {
+    pub async fn from_stream<S>(
+        mut stream: S,
+        spill_store: Arc<dyn SpillStore>,
+        max_chunk_bytes: usize,
+    ) -> Result<Self>
+    where
+        S: Stream<Item = Result<RecordBatch>> + Unpin,
+    {
+        let mut row_ids_writer: Option<Box<dyn SpillWriter>> = None;
+        let mut row_ids_spill: Option<Box<dyn Spill>> = None;
+        let mut pq_codes_writer: Option<Box<dyn SpillWriter>> = None;
+        let mut pq_codes_spill: Option<Box<dyn Spill>> = None;
+
+        let mut row_ids_buf = Vec::new();
+        let mut row_ids_bytes_written: u64 = 0;
+        let mut pq_codes_bytes_written: u64 = 0;
+        let mut code_byte_width: Option<usize> = None;
+        let mut out_schema: Option<Arc<ArrowSchema>> = None;
+        let mut total_rows: usize = 0;
+        let mut has_row_id_nulls = false;
+
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            let num_rows = batch.num_rows();
+            if num_rows == 0 {
+                continue;
+            }
+            let (row_id_field, ids) = pq_identity_column(&batch)?;
+            let pq_col = batch.column_by_name(PQ_CODE_COLUMN).ok_or_else(|| {
+                Error::index(format!(
+                    "PQ column {PQ_CODE_COLUMN} missing in transposed shard"
+                ))
+            })?;
+            let pq_fsl = pq_col.as_fixed_size_list_opt().ok_or_else(|| {
+                Error::index(format!(
+                    "PQ column {PQ_CODE_COLUMN} is not a FixedSizeList in transposed shard, got {}",
+                    pq_col.data_type()
+                ))
+            })?;
+            let width = usize::try_from(pq_fsl.value_length()).map_err(|_| {
+                Error::index(format!(
+                    "Invalid PQ code byte width in transposed shard: {}",
+                    pq_fsl.value_length()
+                ))
+            })?;
+            if width == 0 {
+                return Err(Error::index(
+                    "PQ code byte width must be greater than zero".to_string(),
+                ));
+            }
+            match code_byte_width {
+                Some(expected) if expected != width => {
+                    return Err(Error::index(format!(
+                        "PQ code byte width mismatch in transposed shard: expected {expected}, got {width}"
+                    )));
+                }
+                None => {
+                    code_byte_width = Some(width);
+                    let pq_field = batch
+                        .schema()
+                        .field_with_name(PQ_CODE_COLUMN)
+                        .map_err(|_| Error::index(format!("Column {PQ_CODE_COLUMN} missing")))?
+                        .clone();
+                    out_schema = Some(Arc::new(ArrowSchema::new(vec![
+                        row_id_field.as_ref().clone(),
+                        pq_field,
+                    ])));
+                }
+                Some(_) => {}
+            }
+
+            let src = fsl_u8_values_slice(pq_fsl)?;
+            if row_ids_writer.is_none() {
+                let (w, s) = spill_store.new_spill().await?;
+                row_ids_writer = Some(w);
+                row_ids_spill = Some(s);
+            }
+            if pq_codes_writer.is_none() {
+                let (w, s) = spill_store.new_spill().await?;
+                pq_codes_writer = Some(w);
+                pq_codes_spill = Some(s);
+            }
+
+            let batch_has_nulls = ids.null_count() > 0;
+            if batch_has_nulls {
+                has_row_id_nulls = true;
+            }
+            for (i, &row_id) in ids.values().iter().enumerate() {
+                let mut record = [0u8; ROW_ID_SPILL_RECORD_BYTES];
+                record[0] = u8::from(!batch_has_nulls || ids.is_valid(i));
+                record[1..].copy_from_slice(&row_id.to_le_bytes());
+                row_ids_buf.extend_from_slice(&record);
+                if row_ids_buf.len() >= ROW_ID_SPILL_BUF_BYTES {
+                    let w = row_ids_writer.as_mut().expect("row_ids writer initialized");
+                    w.write_all(&row_ids_buf).await?;
+                    row_ids_bytes_written = row_ids_bytes_written
+                        .checked_add(row_ids_buf.len() as u64)
+                        .ok_or_else(|| {
+                            Error::index("PQ row-id spill offset overflow".to_string())
+                        })?;
+                    row_ids_buf.clear();
+                }
+            }
+
+            let pq_w = pq_codes_writer
+                .as_mut()
+                .expect("pq_codes writer initialized");
+            pq_w.write_all(src).await?;
+            pq_codes_bytes_written = pq_codes_bytes_written
+                .checked_add(src.len() as u64)
+                .ok_or_else(|| Error::index("PQ code spill offset overflow".to_string()))?;
+            total_rows = total_rows
+                .checked_add(num_rows)
+                .ok_or_else(|| Error::index("PQ partition row count overflow".to_string()))?;
+        }
+
+        if total_rows == 0 {
+            return Ok(Self {
+                row_ids_reader: None,
+                pq_codes_reader: None,
+                _row_ids_spill: None,
+                _pq_codes_spill: None,
+                out_schema: None,
+                code_byte_width: 0,
+                total_rows: 0,
+                has_row_id_nulls: false,
+                block_rows: 1,
+                row_start: 0,
+                row_id_bytes: Vec::new(),
+            });
+        }
+
+        if !row_ids_buf.is_empty() {
+            let w = row_ids_writer.as_mut().expect("row_ids writer initialized");
+            w.write_all(&row_ids_buf).await?;
+            row_ids_bytes_written = row_ids_bytes_written
+                .checked_add(row_ids_buf.len() as u64)
+                .ok_or_else(|| Error::index("PQ row-id spill offset overflow".to_string()))?;
+        }
+        row_ids_buf = Vec::new();
+        row_ids_buf.shrink_to_fit();
+
+        // Shut down and drop both writers BEFORE opening readers.
+        if let Some(mut w) = row_ids_writer.take() {
+            SpillWriter::shutdown(w.as_mut()).await?;
+            drop(w);
+        }
+        if let Some(mut w) = pq_codes_writer.take() {
+            SpillWriter::shutdown(w.as_mut()).await?;
+            drop(w);
+        }
+
+        let width = code_byte_width
+            .ok_or_else(|| Error::internal("Missing PQ code width during untranspose"))?;
+        let expected_code_bytes = (total_rows as u64)
+            .checked_mul(width as u64)
+            .ok_or_else(|| Error::index("PQ untranspose byte count overflow".to_string()))?;
+        if pq_codes_bytes_written != expected_code_bytes {
+            return Err(Error::io(format!(
+                "transposed PQ spill size mismatch: expected {expected_code_bytes} bytes, got {pq_codes_bytes_written}"
+            )));
+        }
+
+        let out_schema =
+            out_schema.ok_or_else(|| Error::internal("Missing PQ schema during untranspose"))?;
+        let out_schema = if has_row_id_nulls && !out_schema.field(0).is_nullable() {
+            Arc::new(ArrowSchema::new(vec![
+                out_schema.field(0).clone().with_nullable(true),
+                out_schema.field(1).clone(),
+            ]))
+        } else {
+            out_schema
+        };
+
+        let row_ids_spill =
+            row_ids_spill.expect("row_ids spill initialized for non-empty partition");
+        let pq_codes_spill =
+            pq_codes_spill.expect("pq_codes spill initialized for non-empty partition");
+        let row_ids_reader =
+            BufferedSpillSeqReader::new(row_ids_spill.reader().await?, row_ids_bytes_written);
+        let pq_codes_reader = pq_codes_spill.reader().await?;
+        let block_rows = (max_chunk_bytes.max(1) / width).max(1);
+
+        Ok(Self {
+            row_ids_reader: Some(row_ids_reader),
+            pq_codes_reader: Some(pq_codes_reader),
+            _row_ids_spill: Some(row_ids_spill),
+            _pq_codes_spill: Some(pq_codes_spill),
+            out_schema: Some(out_schema),
+            code_byte_width: width,
+            total_rows,
+            has_row_id_nulls,
+            block_rows,
+            row_start: 0,
+            row_id_bytes: Vec::new(),
+        })
+    }
+
+    pub async fn next_block(
+        &mut self,
+        row_filter: Option<&crate::scalar::OldIndexDataFilter>,
+    ) -> Result<Option<RecordBatch>> {
+        while self.row_start < self.total_rows {
+            let cur_rows = (self.total_rows - self.row_start).min(self.block_rows);
+            let row_ids_reader = self
+                .row_ids_reader
+                .as_mut()
+                .ok_or_else(|| Error::internal("untransposer row_ids reader missing"))?;
+            self.row_id_bytes
+                .resize(cur_rows * ROW_ID_SPILL_RECORD_BYTES, 0);
+            row_ids_reader.read_exact(&mut self.row_id_bytes).await?;
+            let row_ids_arr =
+                decode_spilled_row_ids(&self.row_id_bytes, cur_rows, self.has_row_id_nulls);
+
+            let keep = row_filter.map(|filter| filter.filter_row_ids(row_ids_arr.as_ref()));
+            if keep.as_ref().is_some_and(|k| k.true_count() == 0) {
+                self.row_start += cur_rows;
+                continue;
+            }
+
+            let pq_codes_reader = self
+                .pq_codes_reader
+                .as_ref()
+                .ok_or_else(|| Error::internal("untransposer pq_codes reader missing"))?;
+            let width = self.code_byte_width;
+            let mut row_major = vec![0u8; cur_rows * width];
+            for sub in 0..width {
+                let src_start = (sub as u64)
+                    .checked_mul(self.total_rows as u64)
+                    .and_then(|v| v.checked_add(self.row_start as u64))
+                    .ok_or_else(|| Error::index("PQ untranspose offset overflow".to_string()))?;
+                let src_end = src_start + cur_rows as u64;
+                let col_bytes = pq_codes_reader
+                    .get_range_u64(src_start..src_end)
+                    .await
+                    .map_err(|e| Error::io_source(Box::new(e)))?;
+                if col_bytes.len() != cur_rows {
+                    return Err(Error::io(format!(
+                        "short read from transposed PQ spill: expected {cur_rows} bytes, got {}",
+                        col_bytes.len()
+                    )));
+                }
+                for (r, &byte) in col_bytes.iter().enumerate() {
+                    row_major[r * width + sub] = byte;
+                }
+            }
+
+            let codes_fsl = Arc::new(FixedSizeListArray::try_new_from_values(
+                UInt8Array::from(row_major),
+                width as i32,
+            )?);
+            let out_schema = self
+                .out_schema
+                .as_ref()
+                .ok_or_else(|| Error::internal("untransposer schema missing"))?;
+            let batch = RecordBatch::try_new(out_schema.clone(), vec![row_ids_arr, codes_fsl])?;
+            self.row_start += cur_rows;
+            let batch = if let Some(keep) = keep {
+                arrow::compute::filter_record_batch(&batch, &keep)?
+            } else {
+                batch
+            };
+            if batch.num_rows() > 0 {
+                return Ok(Some(batch));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1651,16 +2092,20 @@ mod tests {
 
             // Spill transposer with tiny chunk bytes (256 B) to force >= 6 spilled chunks
             // and uneven write_batch_rows (23) + sliced non-zero-offset inputs.
-            let mut transposer = SpillPqPartitionTransposer::try_new(256, 23).unwrap();
-            let spill_dir_path = transposer.spill_dir().to_path_buf();
-            assert!(spill_dir_path.exists());
+            let spill_store = Arc::new(LocalSpillStore::new().unwrap());
+            let mut transposer =
+                SpillPqPartitionTransposer::try_new_with_spill_store(256, 23, spill_store.clone())
+                    .unwrap();
 
             let splits = [11usize, 37, 5, 41, 29, 17];
             let mut offset = 0usize;
             let mut idx = 0usize;
             while offset < total_rows {
                 let len = splits[idx % splits.len()].min(total_rows - offset);
-                transposer.push_batch(&full.slice(offset, len)).unwrap();
+                transposer
+                    .push_batch(&full.slice(offset, len))
+                    .await
+                    .unwrap();
                 offset += len;
                 idx += 1;
             }
@@ -1682,10 +2127,15 @@ mod tests {
             assert_eq!(written, total_rows);
             writer.finish().await.unwrap();
 
-            // Verify RAII TempDir cleanup after finish drops transposer.
-            assert!(
-                !spill_dir_path.exists(),
-                "spill TempDir should be removed on finish"
+            // Verify RAII SpillStore cleanup after finish drops transposer.
+            let usage = spill_store.metrics().snapshot();
+            assert_eq!(usage.files_created, 2, "{tag}: expected 2 spill files");
+            assert!(usage.bytes_written > 0);
+            assert!(usage.bytes_read > 0);
+            assert_eq!(usage.live_files, 0, "{tag}: spill files must be reclaimed");
+            assert_eq!(
+                usage.charged_bytes, 0,
+                "{tag}: charged quota must be reclaimed"
             );
 
             let actual = read_all_batches(&store, &path).await;
@@ -2044,9 +2494,9 @@ mod tests {
         )
         .unwrap();
         let mut transposer = SpillPqPartitionTransposer::try_new(24, 3).unwrap();
-        transposer.push_batch(&b1).unwrap();
-        transposer.push_batch(&b2).unwrap();
-        transposer.push_batch(&b3).unwrap();
+        transposer.push_batch(&b1).await.unwrap();
+        transposer.push_batch(&b2).await.unwrap();
+        transposer.push_batch(&b3).await.unwrap();
         assert_eq!(
             transposer.finish(&mut fw_spill).await.unwrap(),
             expected_vals.len()
@@ -2077,5 +2527,205 @@ mod tests {
                 .as_primitive::<UInt8Type>();
             assert_eq!(codes.values(), ref_codes.values(), "{label}: PQ codes");
         }
+    }
+
+    #[tokio::test]
+    async fn test_spill_pq_transposer_zero_rows_and_disk_cap_cleanup() {
+        let storage = Arc::new(Storage::memory());
+        let pq_width = 4usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, true),
+            Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    pq_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+
+        // 1) Zero rows -> 0 spill files allocated.
+        let store = Arc::new(LocalSpillStore::new().unwrap());
+        let metrics = store.metrics();
+        let mut fw = versions::create_writer(
+            ConcreteFileVersion::V2_1,
+            storage
+                .create(&Path::from("zero_rows_pq.lance"))
+                .await
+                .unwrap(),
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        let transposer =
+            SpillPqPartitionTransposer::try_new_with_spill_store(64, 8, store).unwrap();
+        assert_eq!(transposer.finish(&mut fw).await.unwrap(), 0);
+        assert_eq!(metrics.snapshot().files_created, 0);
+        assert_eq!(metrics.snapshot().live_files, 0);
+
+        // 2) Zero-byte disk cap -> DiskCapExceeded on chunk flush + 0 live files / 0 charged bytes.
+        let capped = Arc::new(LocalSpillStore::with_cap(0).unwrap());
+        let capped_metrics = capped.metrics();
+        let mut transposer =
+            SpillPqPartitionTransposer::try_new_with_spill_store(64, 8, capped).unwrap();
+        // 20 rows * 4 bytes = 80 bytes > 64-byte chunk budget -> flushes PQ chunk during push_batch.
+        let row_ids = Arc::new(UInt64Array::from_iter_values(0..20u64));
+        let codes = Arc::new(
+            FixedSizeListArray::try_new_from_values(
+                UInt8Array::from((0..80u8).collect::<Vec<_>>()),
+                pq_width as i32,
+            )
+            .unwrap(),
+        );
+        let batch = RecordBatch::try_new(schema, vec![row_ids, codes]).unwrap();
+        let err = transposer.push_batch(&batch).await.unwrap_err();
+        assert!(
+            matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }),
+            "expected DiskCapExceeded, got: {err:?}"
+        );
+        drop(transposer);
+        assert_eq!(capped_metrics.snapshot().live_files, 0);
+        assert_eq!(capped_metrics.snapshot().charged_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn test_spill_pq_untransposer_parity_filter_and_disk_cap() {
+        let pq_width = 5usize;
+        let total_rows = 47usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, true),
+            Field::new(
+                PQ_CODE_COLUMN,
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    pq_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let row_ids_vec: Vec<Option<u64>> = (0..total_rows)
+            .map(|i| {
+                if i == 7 || i == 31 {
+                    None
+                } else {
+                    Some(1000 + i as u64)
+                }
+            })
+            .collect();
+        let row_major_codes: Vec<u8> = (0..total_rows * pq_width)
+            .map(|i| ((i * 19 + 3) % 251) as u8)
+            .collect();
+        let row_major = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt64Array::from(row_ids_vec.clone())),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(
+                        UInt8Array::from(row_major_codes.clone()),
+                        pq_width as i32,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        // Column-major transpose of PQ codes: byte [subvec * total_rows + row] = row_major[row * pq_width + subvec].
+        let mut transposed_codes = vec![0u8; total_rows * pq_width];
+        for r in 0..total_rows {
+            for sv in 0..pq_width {
+                transposed_codes[sv * total_rows + r] = row_major_codes[r * pq_width + sv];
+            }
+        }
+        let transposed = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt64Array::from(row_ids_vec.clone())),
+                Arc::new(
+                    FixedSizeListArray::try_new_from_values(
+                        UInt8Array::from(transposed_codes),
+                        pq_width as i32,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let oracle = row_major;
+
+        // Slice transposed batch into uneven chunks so subvector boundaries straddle batches.
+        let chunk_sizes = [3usize, 11, 5, 13, 8, 7];
+        assert_eq!(chunk_sizes.iter().sum::<usize>(), total_rows);
+        let mut chunks = Vec::new();
+        let mut offset = 0usize;
+        for sz in chunk_sizes {
+            chunks.push(transposed.slice(offset, sz));
+            offset += sz;
+        }
+
+        // Filter drops an entire block (rows 10..20) AND noncontiguous individual rows.
+        let keep_ids = lance_select::RowAddrTreeMap::from_iter(
+            (0..total_rows)
+                .filter(|&i| !(10..20).contains(&i) && i % 3 != 1)
+                .filter_map(|i| row_ids_vec[i]),
+        );
+        let filter = crate::scalar::OldIndexDataFilter::RowIds(keep_ids);
+
+        let store = Arc::new(LocalSpillStore::new().unwrap());
+        let metrics = store.metrics();
+        // Force small block size (40 bytes / 5 = 8 rows per block) so multiple blocks & skipped blocks run.
+        let stream = Box::pin(futures::stream::iter(chunks.iter().cloned().map(Ok)));
+        let mut untransposer = SpillPqPartitionUntransposer::from_stream(stream, store, 40)
+            .await
+            .unwrap();
+        assert_eq!(metrics.snapshot().files_created, 2);
+
+        let mut actual_ids = Vec::new();
+        let mut actual_codes = Vec::new();
+        while let Some(block) = untransposer.next_block(Some(&filter)).await.unwrap() {
+            let ids = block[ROW_ID].as_primitive::<UInt64Type>();
+            let codes = block[PQ_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>();
+            for r in 0..block.num_rows() {
+                actual_ids.push(if ids.is_null(r) {
+                    None
+                } else {
+                    Some(ids.value(r))
+                });
+                actual_codes.extend_from_slice(&codes.values()[r * pq_width..(r + 1) * pq_width]);
+            }
+        }
+        drop(untransposer);
+        assert_eq!(metrics.snapshot().live_files, 0);
+        assert_eq!(metrics.snapshot().charged_bytes, 0);
+
+        // Compare against in-memory filter on row-major oracle.
+        let oracle_ids = oracle[ROW_ID].as_primitive::<UInt64Type>();
+        let keep_mask = filter.filter_row_ids(oracle_ids);
+        let mut expected_ids = Vec::new();
+        let mut expected_codes = Vec::new();
+        for r in 0..total_rows {
+            if keep_mask.value(r) {
+                expected_ids.push(row_ids_vec[r]);
+                expected_codes
+                    .extend_from_slice(&row_major_codes[r * pq_width..(r + 1) * pq_width]);
+            }
+        }
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(actual_codes, expected_codes);
+
+        // DiskCapExceeded on untransposer stream ingestion cleans up immediately.
+        let capped = Arc::new(LocalSpillStore::with_cap(0).unwrap());
+        let capped_metrics = capped.metrics();
+        let stream = Box::pin(futures::stream::iter(chunks.into_iter().map(Ok)));
+        let Err(err) = SpillPqPartitionUntransposer::from_stream(stream, capped, 40).await else {
+            panic!("expected DiskCapExceeded");
+        };
+        assert!(matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }));
+        assert_eq!(capped_metrics.snapshot().live_files, 0);
+        assert_eq!(capped_metrics.snapshot().charged_bytes, 0);
     }
 }

@@ -1270,3 +1270,105 @@ async fn test_commit_rejects_changed_storage_metadata_rq_rotation() {
         "an output with changed storage_metadata rotation signs must be rejected: {outcome:?}"
     );
 }
+
+#[tokio::test]
+async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() {
+    use lance_io::spill::LocalSpillStore;
+
+    const INDEX_NAME: &str = "vector_pq_spill_idx";
+    let test_dir = TempStrDir::default();
+    let spill_parent = tempfile::tempdir().unwrap();
+    let spill_store = Arc::new(
+        LocalSpillStore::new()
+            .unwrap()
+            .with_parent_dir(spill_parent.path()),
+    );
+    let metrics = spill_store.metrics();
+
+    let (schema, batches) = make_two_fragment_batches();
+    let session = Arc::new(Session::default().with_spill_store(spill_store));
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let mut dataset = Dataset::write(
+        reader,
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: TWO_FRAG_ROWS_PER_FILE,
+            session: Some(session.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let params = shared_model_params(&dataset, IndexType::IvfPq).await;
+    let fragment_groups = dataset
+        .get_fragments()
+        .iter()
+        .map(|f| vec![f.id() as u32])
+        .collect::<Vec<_>>();
+    let shards =
+        build_segments_for_fragment_groups(&mut dataset, fragment_groups, &params, INDEX_NAME)
+            .await;
+    dataset
+        .commit_existing_index_segments(INDEX_NAME, "vector", shards)
+        .await
+        .unwrap();
+
+    // Round 1: merge row-major shards into two transposed PQ segments.
+    let plan1 = dataset
+        .plan_index_segment_merge(INDEX_NAME, 2, None)
+        .await
+        .unwrap();
+    let mut results1 = Vec::new();
+    for task in &plan1.tasks {
+        results1.push(
+            dataset
+                .execute_index_merge_task(&plan1, task.task_id)
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_index_merge_results(&plan1, results1)
+        .await
+        .unwrap();
+    let round1_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+    assert_eq!(round1_indices.len(), 2);
+    for idx in &round1_indices {
+        assert!(read_pq_segment_transposed(&dataset, &idx.uuid).await);
+    }
+
+    // Delete noncontiguous rows before Round 2 so the second merge filters rows from
+    // already-transposed PQ segments and validates provenance at commit time.
+    dataset.delete("id % 5 = 0").await.unwrap();
+
+    let plan2 = dataset
+        .plan_index_segment_merge(INDEX_NAME, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(plan2.tasks.len(), 1);
+    let result2 = dataset.execute_index_merge_task(&plan2, 0).await.unwrap();
+    dataset
+        .commit_index_merge_results(&plan2, vec![result2])
+        .await
+        .unwrap();
+
+    let final_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
+    assert_eq!(final_indices.len(), 1);
+    assert!(read_pq_segment_transposed(&dataset, &final_indices[0].uuid).await);
+    assert_merged_index_recall(&dataset, "vector", 0.15).await;
+
+    let usage = metrics.snapshot();
+    assert!(
+        usage.files_created > 0,
+        "expected session spill activity: {usage:?}"
+    );
+    assert_eq!(
+        usage.live_files, 0,
+        "all spills must be reclaimed: {usage:?}"
+    );
+    assert_eq!(
+        usage.charged_bytes, 0,
+        "charged bytes must return to 0: {usage:?}"
+    );
+}

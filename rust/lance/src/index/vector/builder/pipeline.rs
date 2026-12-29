@@ -791,6 +791,10 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                     storage_schema: Arc::new(arrow_schema::Schema::new(storage_fields)),
                     frag_reuse_index: options.frag_reuse_index.clone(),
                     memory_budget_bytes: limits.decoded_budget_bytes,
+                    spill_store: options
+                        .dataset
+                        .as_ref()
+                        .map(|dataset| dataset.session().shared_spill_store()),
                 };
                 Some(Arc::new(move |reader, partition_id| {
                     streaming::make_fresh_flat_stream_writer(

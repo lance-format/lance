@@ -9,9 +9,9 @@ use crate::vector::shared::partition_merger::{
 };
 use crate::vector::shared::partition_writer::{
     DEFAULT_MERGE_READ_BATCH_ROWS, PackedRqStreamUnpacker, RQ_PACK_BLOCK_ROWS,
-    SpillPqPartitionTransposer, StreamingRqPartitionWriter, byte_bounded_batch_rows,
-    estimate_schema_row_bytes, merge_chunk_target_bytes, merge_window_byte_budget_for_limit,
-    pq_spill_chunk_bytes, write_pq_batches_in_memory,
+    SpillPqPartitionTransposer, SpillPqPartitionUntransposer, StreamingRqPartitionWriter,
+    byte_bounded_batch_rows, estimate_schema_row_bytes, merge_chunk_target_bytes,
+    merge_window_byte_budget_for_limit, pq_spill_chunk_bytes, write_pq_batches_in_memory,
 };
 use arrow::datatypes::Float32Type;
 use arrow_array::cast::AsArray;
@@ -55,6 +55,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::{FileWriter as V2Writer, FileWriter, FileWriterOptions};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::spill::{LocalSpillStore, SpillStore};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::DistanceType;
 use prost::Message;
@@ -953,6 +954,32 @@ pub async fn read_segment_content_digest_with_filter(
     segment_dir: &lance_io::storage::Path,
     row_filter: Option<&OldIndexDataFilter>,
 ) -> Result<SegmentContentDigest> {
+    read_segment_content_digest_with_filter_and_spill_store(storage, segment_dir, row_filter, None)
+        .await
+}
+
+/// Digest a segment's logical payload, optionally dropping rows that a merge
+/// would filter out and routing oversized transposed-PQ inverse-transpose
+/// scratch through `spill_store`.
+#[doc(hidden)]
+pub async fn read_segment_content_digest_with_filter_and_spill_store(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+    row_filter: Option<&OldIndexDataFilter>,
+    spill_store: Option<Arc<dyn SpillStore>>,
+) -> Result<SegmentContentDigest> {
+    let chunk_bytes = MergeMemoryConfig::from_env_and_cgroup().pq_spill_chunk_bytes;
+    read_segment_content_digest_inner(storage, segment_dir, row_filter, spill_store, chunk_bytes)
+        .await
+}
+
+async fn read_segment_content_digest_inner(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+    row_filter: Option<&OldIndexDataFilter>,
+    spill_store: Option<Arc<dyn SpillStore>>,
+    pq_spill_chunk_bytes: usize,
+) -> Result<SegmentContentDigest> {
     let reader = open_aux_reader(storage, segment_dir).await?;
     let file_schema = reader.schema().clone();
     let identity_column = crate::vector::storage::file_identity_column(&file_schema);
@@ -1039,71 +1066,142 @@ pub async fn read_segment_content_digest_with_filter(
         ranges
     };
 
+    let pq_spill_width = if untranspose_pq && !unpack_rq && file_schema.fields.len() == 2 {
+        file_schema
+            .fields
+            .iter()
+            .find(|f| f.name == PQ_CODE_COLUMN)
+            .and_then(|f| match f.data_type() {
+                DataType::FixedSizeList(child, len)
+                    if matches!(child.data_type(), DataType::UInt8) && len > 0 =>
+                {
+                    Some(len as usize)
+                }
+                _ => None,
+            })
+    } else {
+        None
+    };
+
+    let digest_batch = |digest: &mut SegmentContentDigest,
+                        partition: u32,
+                        batch: &RecordBatch,
+                        pre_filtered: bool|
+     -> Result<()> {
+        let row_ids = batch
+            .column(row_id_index)
+            .as_primitive_opt::<UInt64Type>()
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "segment {segment_dir} stores a non u64 {identity_column} column ({})",
+                    batch.column(row_id_index).data_type()
+                ))
+            })?;
+        let payload = batch.project(&payload_indices)?;
+        let rows = converter
+            .convert_columns(payload.columns())
+            .map_err(|err| Error::index(format!("cannot serialize payload rows: {err}")))?;
+        let keep = if pre_filtered {
+            None
+        } else {
+            row_filter.map(|filter| filter.filter_row_ids(row_ids))
+        };
+        for (index, row_id) in row_ids.values().iter().enumerate() {
+            if let Some(keep) = &keep
+                && !keep.value(index)
+            {
+                continue;
+            }
+            digest.insert(partition, *row_id, rows.row(index).as_ref());
+        }
+        Ok(())
+    };
+
     let mut digest = SegmentContentDigest::default();
     for (partition, start, end) in partition_ranges {
-        {
-            let params = match end {
-                Some(end) => lance_io::ReadBatchParams::Range(start..end),
-                None => lance_io::ReadBatchParams::RangeFull,
-            };
-            let mut stream = reader
-                .read_stream_projected(
-                    params,
-                    CONTENT_READ_BATCH_SIZE,
-                    4,
-                    projection.clone(),
-                    lance_encoding::decoder::FilterExpression::no_filter(),
-                )
-                .await?;
-            // The layout is per partition, so collect this partition's stream
-            // batches before inverting it. Memory stays bounded by one
-            // partition, never by the whole segment.
-            let mut partition_batches = Vec::new();
+        let params = match end {
+            Some(end) => lance_io::ReadBatchParams::Range(start..end),
+            None => lance_io::ReadBatchParams::RangeFull,
+        };
+        let mut stream = reader
+            .read_stream_projected(
+                params,
+                CONTENT_READ_BATCH_SIZE,
+                4,
+                projection.clone(),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+
+        if !unpack_rq && !untranspose_pq {
+            // Row-major layouts need no per-partition restoration; stream directly
+            // without collecting the whole partition into memory.
             while let Some(batch) = stream.next().await {
-                partition_batches.push(batch?);
+                let batch = batch?;
+                digest_batch(&mut digest, partition, &batch, false)?;
             }
-            let mut per_partition = [partition_batches];
-            if unpack_rq || untranspose_pq {
-                crate::vector::distributed::layout::restore_partition_layout(
-                    &mut per_partition,
-                    |batch| {
-                        let batch = if unpack_rq {
-                            crate::vector::distributed::layout::unpack_rq_partition(batch)?
-                        } else {
-                            batch
-                        };
-                        if untranspose_pq {
-                            crate::vector::distributed::layout::untranspose_pq_partition(batch)
-                        } else {
-                            Ok(batch)
-                        }
-                    },
-                )?;
-            }
-            for batch in per_partition.into_iter().flatten() {
+            continue;
+        }
+
+        let partition_rows = end.map(|e| e.saturating_sub(start));
+        let use_bounded_pq_untranspose = pq_spill_width.is_some_and(|width| {
+            partition_rows.is_some_and(|rows| rows.saturating_mul(width) > pq_spill_chunk_bytes)
+        });
+
+        if use_bounded_pq_untranspose {
+            let store = match &spill_store {
+                Some(store) => store.clone(),
+                None => Arc::new(LocalSpillStore::new()?),
+            };
+            let mut untransposer =
+                SpillPqPartitionUntransposer::from_stream(stream, store, pq_spill_chunk_bytes)
+                    .await?;
+            while let Some(batch) = untransposer.next_block(row_filter).await? {
+                // `SpillPqPartitionUntransposer` emits `[identity_col, PQ_CODE_COLUMN]`,
+                // so locate columns by name instead of physical file ordinal.
                 let row_ids = batch
-                    .column(row_id_index)
+                    .column(0)
                     .as_primitive_opt::<UInt64Type>()
                     .ok_or_else(|| {
                         Error::index(format!(
                             "segment {segment_dir} stores a non u64 {identity_column} column ({})",
-                            batch.column(row_id_index).data_type()
+                            batch.column(0).data_type()
                         ))
                     })?;
-                let payload = batch.project(&payload_indices)?;
                 let rows = converter
-                    .convert_columns(payload.columns())
+                    .convert_columns(&[batch.column(1).clone()])
                     .map_err(|err| Error::index(format!("cannot serialize payload rows: {err}")))?;
-                let keep = row_filter.map(|filter| filter.filter_row_ids(row_ids));
                 for (index, row_id) in row_ids.values().iter().enumerate() {
-                    if let Some(keep) = &keep
-                        && !keep.value(index)
-                    {
-                        continue;
-                    }
                     digest.insert(partition, *row_id, rows.row(index).as_ref());
                 }
             }
+            continue;
+        }
+
+        // Small partition (fits within chunk budget) or packed RQ: restore layout
+        // in memory.
+        let mut partition_batches = Vec::new();
+        while let Some(batch) = stream.next().await {
+            partition_batches.push(batch?);
+        }
+        let mut per_partition = [partition_batches];
+        crate::vector::distributed::layout::restore_partition_layout(
+            &mut per_partition,
+            |batch| {
+                let batch = if unpack_rq {
+                    crate::vector::distributed::layout::unpack_rq_partition(batch)?
+                } else {
+                    batch
+                };
+                if untranspose_pq {
+                    crate::vector::distributed::layout::untranspose_pq_partition(batch)
+                } else {
+                    Ok(batch)
+                }
+            },
+        )?;
+        for batch in per_partition.into_iter().flatten() {
+            digest_batch(&mut digest, partition, &batch, false)?;
         }
     }
     Ok(digest)
@@ -2082,6 +2180,45 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     .await
 }
 
+/// Merge auxiliary files with optional row filters and an explicit session
+/// `SpillStore` for oversized partition spill scratch.
+#[doc(hidden)]
+pub async fn merge_partial_vector_auxiliary_files_with_spill_store(
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
+    row_filters: Option<&[OldIndexDataFilter]>,
+    progress: Arc<dyn IndexBuildProgress>,
+    spill_store: Option<Arc<dyn SpillStore>>,
+) -> Result<lance_table::format::IndexFile> {
+    let stage = if row_filters.is_some() {
+        "filtered vector auxiliary merge"
+    } else {
+        "vector auxiliary merge"
+    };
+    crate::resources::admission::check_unscoped_index_build(stage)?;
+    if let Some(filters) = row_filters
+        && aux_paths.len() != filters.len()
+    {
+        return Err(Error::invalid_input(format!(
+            "Expected one row filter per auxiliary file, got {} files and {} filters",
+            aux_paths.len(),
+            filters.len()
+        )));
+    }
+    merge_partial_vector_auxiliary_files_with_config_and_spill_store(
+        storage,
+        aux_paths,
+        target_dir,
+        row_filters,
+        progress,
+        supports_non_transformed_read_ahead(storage),
+        MergeMemoryConfig::from_env_and_cgroup(),
+        spill_store,
+    )
+    .await
+}
+
 async fn merge_partial_vector_auxiliary_files_inner(
     storage: &lance_io::storage::Storage,
     aux_paths: &[lance_io::storage::Path],
@@ -2090,7 +2227,7 @@ async fn merge_partial_vector_auxiliary_files_inner(
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_with_config(
+    merge_partial_vector_auxiliary_files_with_config_and_spill_store(
         storage,
         aux_paths,
         target_dir,
@@ -2098,10 +2235,12 @@ async fn merge_partial_vector_auxiliary_files_inner(
         progress,
         allow_read_ahead,
         MergeMemoryConfig::from_env_and_cgroup(),
+        None,
     )
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn merge_partial_vector_auxiliary_files_with_config(
     storage: &lance_io::storage::Storage,
     aux_paths: &[lance_io::storage::Path],
@@ -2110,6 +2249,30 @@ async fn merge_partial_vector_auxiliary_files_with_config(
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
     memory_config: MergeMemoryConfig,
+) -> Result<lance_table::format::IndexFile> {
+    merge_partial_vector_auxiliary_files_with_config_and_spill_store(
+        storage,
+        aux_paths,
+        target_dir,
+        row_filters,
+        progress,
+        allow_read_ahead,
+        memory_config,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_partial_vector_auxiliary_files_with_config_and_spill_store(
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
+    row_filters: Option<&[OldIndexDataFilter]>,
+    progress: Arc<dyn IndexBuildProgress>,
+    allow_read_ahead: bool,
+    memory_config: MergeMemoryConfig,
+    spill_store: Option<Arc<dyn SpillStore>>,
 ) -> Result<lance_table::format::IndexFile> {
     if aux_paths.is_empty() {
         return Err(Error::index(
@@ -2883,9 +3046,14 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                         (partition_id, written)
                     }
                     PartitionWork::StreamDirect { partition_id } => {
-                        let mut transposer = SpillPqPartitionTransposer::try_new(
+                        let partition_spill_store: Arc<dyn SpillStore> = match &spill_store {
+                            Some(store) => store.clone(),
+                            None => Arc::new(LocalSpillStore::new()?),
+                        };
+                        let mut transposer = SpillPqPartitionTransposer::try_new_with_spill_store(
                             memory_config.pq_spill_chunk_bytes,
                             read_batch_rows as usize,
+                            partition_spill_store.clone(),
                         )?;
                         for shard in shard_infos.iter() {
                             let source_len = shard.lengths[partition_id] as usize;
@@ -2903,24 +3071,20 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                                 )
                                 .await?;
                             if shard.untranspose_pq_codes {
-                                // A transposed partition is one column-major
-                                // matrix, so it can only be inverted as a whole.
-                                let mut batches = Vec::new();
-                                while let Some(batch) = stream.next().await {
-                                    batches.push(batch?);
-                                }
-                                if let Some(first) = batches.first() {
-                                    let mut batch = arrow::compute::concat_batches(
-                                        first.schema_ref(),
-                                        batches.iter(),
-                                    )?;
-                                    batch = super::layout::untranspose_pq_partition(batch)?;
-                                    if let Some(filter) = shard.row_filter.as_deref() {
-                                        batch = filter_batch_to_owned_rows(&batch, filter)?;
-                                    }
-                                    if batch.num_rows() > 0 {
-                                        transposer.push_batch(&batch)?;
-                                    }
+                                // Invert the column-major source partition in
+                                // bounded O(pq_spill_chunk_bytes) memory through
+                                // the shared SpillStore; shard scratch is dropped
+                                // immediately once this shard completes.
+                                let mut untransposer = SpillPqPartitionUntransposer::from_stream(
+                                    stream,
+                                    partition_spill_store.clone(),
+                                    memory_config.pq_spill_chunk_bytes,
+                                )
+                                .await?;
+                                while let Some(batch) =
+                                    untransposer.next_block(shard.row_filter.as_deref()).await?
+                                {
+                                    transposer.push_batch(&batch).await?;
                                 }
                             } else {
                                 while let Some(batch) = stream.next().await {
@@ -2929,7 +3093,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                                         batch = filter_batch_to_owned_rows(&batch, filter)?;
                                     }
                                     if batch.num_rows() > 0 {
-                                        transposer.push_batch(&batch)?;
+                                        transposer.push_batch(&batch).await?;
                                     }
                                 }
                             }
@@ -5822,5 +5986,270 @@ mod tests {
                 .to_vec(),
             expected_vecs
         );
+    }
+
+    /// Gate-1 sharpest failure test: merge multi-shard already-transposed (`transposed=true`)
+    /// PQ auxiliary files whose largest partition exceeds `pq_spill_chunk_bytes`, with
+    /// noncontiguous row ownership filtering, then validate BOTH source and merged output
+    /// digests through bounded SpillStore inverse-transpose (plus DiskCapExceeded + cleanup).
+    #[tokio::test]
+    async fn test_merge_oversized_transposed_pq_and_coordinator_digest_spill() {
+        let storage = Storage::memory();
+        let shard_a_dir = Path::from("index/pq_transposed_spill_test/shard_a");
+        let shard_b_dir = Path::from("index/pq_transposed_spill_test/shard_b");
+        let aux_a = shard_a_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let aux_b = shard_b_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+
+        let nbits = 8_u32;
+        let num_sub_vectors = 8_usize;
+        let dimension = 16_usize;
+        let num_centroids = 1_usize << nbits;
+        let total_values = num_centroids * num_sub_vectors * dimension;
+        let codebook = FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter((0..total_values).map(|v| (v % 97) as f32 * 0.1)),
+            dimension as i32,
+        )
+        .unwrap();
+
+        // Write ALREADY-TRANSPOSED (`transposed=true`) shards with skewed partition 1.
+        write_pq_partial_aux(
+            &storage,
+            &aux_a,
+            nbits,
+            num_sub_vectors,
+            dimension,
+            &[13, 95, 7],
+            0,
+            DistanceType::L2,
+            &codebook,
+            true,
+        )
+        .await
+        .unwrap();
+        write_pq_partial_aux(
+            &storage,
+            &aux_b,
+            nbits,
+            num_sub_vectors,
+            dimension,
+            &[11, 83, 6],
+            10_000,
+            DistanceType::L2,
+            &codebook,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Ownership filter removes noncontiguous rows across partition 1 and all of partition 2.
+        let keep_a = lance_select::RowAddrTreeMap::from_iter(
+            (0_u64..108).filter(|id| id % 5 != 2 && !(40..55).contains(id)),
+        );
+        let keep_b = lance_select::RowAddrTreeMap::from_iter(
+            (10_000_u64..10_094).filter(|id| id % 4 != 1 && !(10_030..10_045).contains(id)),
+        );
+        let filters = vec![
+            OldIndexDataFilter::RowIds(keep_a),
+            OldIndexDataFilter::RowIds(keep_b),
+        ];
+
+        // 1) In-memory reference merge (large window budget).
+        let ref_dir = Path::from("index/pq_transposed_spill_test/out_ref");
+        merge_partial_vector_auxiliary_files_with_config(
+            &storage,
+            &[aux_a.clone(), aux_b.clone()],
+            &ref_dir,
+            Some(&filters),
+            crate::progress::noop_progress(),
+            false,
+            MergeMemoryConfig::for_memory_limit(None, 512, Some(2)),
+        )
+        .await
+        .unwrap();
+
+        // 2) Forced StreamDirect + bounded untranspose/re-transpose spill merge via tracked SpillStore.
+        let spill_dir = Path::from("index/pq_transposed_spill_test/out_spill");
+        let worker_store = Arc::new(LocalSpillStore::new().unwrap());
+        let worker_metrics = worker_store.metrics();
+        let spill_cfg = MergeMemoryConfig {
+            partition_window_size: 512,
+            window_byte_budget: 300,
+            chunk_target_bytes: 256,
+            pq_spill_chunk_bytes: 128,
+            prefetch_window_count: 1,
+            max_shard_concurrency: 2,
+            stream_readahead: 1,
+        };
+        merge_partial_vector_auxiliary_files_with_config_and_spill_store(
+            &storage,
+            &[aux_a.clone(), aux_b.clone()],
+            &spill_dir,
+            Some(&filters),
+            crate::progress::noop_progress(),
+            false,
+            spill_cfg,
+            Some(worker_store),
+        )
+        .await
+        .unwrap();
+
+        let worker_usage = worker_metrics.snapshot();
+        assert!(
+            worker_usage.files_created >= 4,
+            "expected untranspose + transpose spills on worker: {worker_usage:?}"
+        );
+        assert_eq!(worker_usage.live_files, 0, "{worker_usage:?}");
+        assert_eq!(worker_usage.charged_bytes, 0, "{worker_usage:?}");
+
+        // Compare decoded PQ bytes, row IDs, validity, and partition lengths against in-memory oracle.
+        let sched = ScanScheduler::new(
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
+        );
+        let open_aux = |dir: Path| {
+            let sched = sched.clone();
+            async move {
+                let path = dir.join(INDEX_AUXILIARY_FILE_NAME);
+                let fh = sched
+                    .open_file(&path, &CachedFileSize::unknown())
+                    .await
+                    .unwrap();
+                V2Reader::try_open(
+                    fh,
+                    None,
+                    Arc::default(),
+                    &lance_core::cache::LanceCache::no_cache(),
+                    V2ReaderOptions::default(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let ref_reader = open_aux(ref_dir).await;
+        let spill_reader = open_aux(spill_dir.clone()).await;
+        assert_eq!(
+            try_read_ivf_proto(&spill_reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .lengths,
+            try_read_ivf_proto(&ref_reader)
+                .await
+                .unwrap()
+                .unwrap()
+                .lengths
+        );
+        let read_all = |reader: V2Reader| async move {
+            let schema: Arc<ArrowSchema> = Arc::new(reader.schema().as_ref().into());
+            let batches: Vec<RecordBatch> = reader
+                .read_stream(
+                    lance_io::ReadBatchParams::RangeFull,
+                    1024,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+                .await;
+            arrow::compute::concat_batches(&schema, batches.iter()).unwrap()
+        };
+        let ref_batch = read_all(ref_reader).await;
+        let spill_batch = read_all(spill_reader).await;
+        assert_eq!(spill_batch.num_rows(), ref_batch.num_rows());
+        assert_eq!(
+            spill_batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+            ref_batch[ROW_ID].as_primitive::<UInt64Type>().values()
+        );
+        assert_eq!(
+            spill_batch[PQ_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values(),
+            ref_batch[PQ_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values()
+        );
+
+        // 3) Coordinator digest validation with small pq_spill_chunk_bytes forces SpillStore
+        //    inverse-transpose on BOTH source shards (filtered) and merged output (unfiltered).
+        let coord_store = Arc::new(LocalSpillStore::new().unwrap());
+        let coord_metrics = coord_store.metrics();
+        let out_digest_spilled = read_segment_content_digest_inner(
+            &storage,
+            &spill_dir,
+            None,
+            Some(coord_store.clone()),
+            128,
+        )
+        .await
+        .unwrap();
+        let out_digest_in_mem =
+            read_segment_content_digest_inner(&storage, &spill_dir, None, None, 1024 * 1024)
+                .await
+                .unwrap();
+        assert_eq!(out_digest_spilled, out_digest_in_mem);
+
+        let mut src_digest = SegmentContentDigest::default();
+        for (dir, filter) in [(&shard_a_dir, &filters[0]), (&shard_b_dir, &filters[1])] {
+            let shard_digest = read_segment_content_digest_inner(
+                &storage,
+                dir,
+                Some(filter),
+                Some(coord_store.clone()),
+                128,
+            )
+            .await
+            .unwrap();
+            src_digest.merge(&shard_digest);
+        }
+        assert_eq!(src_digest, out_digest_spilled);
+        let coord_usage = coord_metrics.snapshot();
+        assert!(
+            coord_usage.files_created >= 4,
+            "expected coordinator digest spill activation: {coord_usage:?}"
+        );
+        assert_eq!(coord_usage.live_files, 0, "{coord_usage:?}");
+        assert_eq!(coord_usage.charged_bytes, 0, "{coord_usage:?}");
+
+        // 4) DiskCapExceeded propagates cleanly on both worker merge and coordinator digest.
+        let capped_worker = Arc::new(LocalSpillStore::with_cap(0).unwrap());
+        let err = merge_partial_vector_auxiliary_files_with_config_and_spill_store(
+            &storage,
+            &[aux_a.clone(), aux_b.clone()],
+            &Path::from("index/pq_transposed_spill_test/out_cap"),
+            Some(&filters),
+            crate::progress::noop_progress(),
+            false,
+            spill_cfg,
+            Some(capped_worker.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }),
+            "expected DiskCapExceeded from worker merge, got: {err:?}"
+        );
+        assert_eq!(capped_worker.metrics().snapshot().live_files, 0);
+
+        let capped_coord = Arc::new(LocalSpillStore::with_cap(0).unwrap());
+        let err = read_segment_content_digest_inner(
+            &storage,
+            &spill_dir,
+            None,
+            Some(capped_coord.clone()),
+            128,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::DiskCapExceeded { cap_bytes: 0, .. }),
+            "expected DiskCapExceeded from coordinator digest, got: {err:?}"
+        );
+        assert_eq!(capped_coord.metrics().snapshot().live_files, 0);
     }
 }

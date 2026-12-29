@@ -10,6 +10,7 @@ use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodedBatch},
 };
+use lance_io::spill::SpillStore;
 use lance_io::storage::Path;
 use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 
@@ -121,6 +122,17 @@ impl Writer {
     pub fn with_page_metadata_spill(mut self, storage: Arc<Storage>, path: Path) -> Self {
         self.sink.with_page_metadata_spill(storage, path);
         self
+    }
+
+    /// Flush buffered page metadata into `spill_store` once in-memory page
+    /// metadata reaches the spill threshold (256 KiB).
+    #[doc(hidden)]
+    pub async fn spill_page_metadata_if_needed(
+        &mut self,
+        spill_store: &dyn SpillStore,
+    ) -> Result<()> {
+        self.flush_pending().await?;
+        self.sink.spill_page_metadata_if_needed(spill_store).await
     }
 
     /// Schedule batches to be written in iteration order.
