@@ -1871,11 +1871,20 @@ async fn test_merge_insert_conflict_with_update_without_filter() {
     );
 }
 
-/// Test that merge_insert with bloom filter fails when committing against
-/// an Append operation. We can't determine if the appended rows conflict
-/// with our inserted rows.
+/// An append can introduce a competing key for an upsert. An update-only
+/// merge can rebase because it only rewrites rows from its original snapshot.
+#[rstest::rstest]
+#[case::upsert(false, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep)]
+#[case::indexed_stable_upsert(true, WhenNotMatched::InsertAll, WhenNotMatchedBySource::Keep)]
+#[case::indexed_stable_update(true, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep)]
+#[case::update(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Keep)]
+#[case::update_and_delete(false, WhenNotMatched::DoNothing, WhenNotMatchedBySource::Delete)]
 #[tokio::test]
-async fn test_merge_insert_conflict_with_append() {
+async fn test_merge_insert_conflict_with_append(
+    #[case] indexed_stable: bool,
+    #[case] unmatched: WhenNotMatched,
+    #[case] by_source: WhenNotMatchedBySource,
+) {
     // Create schema with unenforced primary key on "id" column
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::UInt32, false).with_metadata(std::collections::HashMap::from([
@@ -1886,74 +1895,91 @@ async fn test_merge_insert_conflict_with_append() {
         ])),
         Field::new("value", DataType::UInt32, false),
     ]));
-    let initial = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![0, 1, 2, 3])),
-            Arc::new(UInt32Array::from(vec![0, 0, 0, 0])),
-        ],
-    )
-    .unwrap();
-
-    let dataset = InsertBuilder::new("memory://")
-        .execute(vec![initial])
+    let batch = |ids: Vec<u32>, value: u32| {
+        let values = vec![value; ids.len()];
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(UInt32Array::from(ids)),
+                Arc::new(UInt32Array::from(values)),
+            ],
+        )
+        .unwrap()
+    };
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            enable_stable_row_ids: indexed_stable,
+            ..Default::default()
+        })
+        .execute(vec![batch(vec![0, 1, 2, 3], 0)])
         .await
         .unwrap();
+    if indexed_stable {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
     let dataset = Arc::new(dataset);
 
-    // Create merge insert job based on version 1
-    let batch1 = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![100])),
-            Arc::new(UInt32Array::from(vec![1])),
-        ],
-    )
-    .unwrap();
-
-    let b1 = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
+    let update_only =
+        unmatched == WhenNotMatched::DoNothing && by_source == WhenNotMatchedBySource::Keep;
+    let job = MergeInsertBuilder::try_new(dataset.clone(), vec!["id".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched(unmatched)
+        .when_not_matched_by_source(by_source)
         .conflict_retries(0)
         .try_build()
         .unwrap();
+    if indexed_stable {
+        let plan = job.explain_plan(None, false).await.unwrap();
+        assert!(plan.contains("IndexJoin"), "{plan}");
+    }
 
-    // Append commits first (creates version 2)
-    let append_batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(vec![50])),
-            Arc::new(UInt32Array::from(vec![2])),
-        ],
-    )
-    .unwrap();
-    let append_result = InsertBuilder::new(dataset.clone())
+    // Commit an unrelated append after the merge has taken its snapshot.
+    InsertBuilder::new(dataset)
         .with_params(&WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
         })
-        .execute(vec![append_batch])
-        .await;
-    assert!(append_result.is_ok(), "Append should succeed");
+        .execute(vec![batch(vec![50], 2)])
+        .await
+        .unwrap();
 
-    // Now merge insert tries to commit based on version 1, needs to rebase against version 2
-    let s1 = RecordBatchStreamAdapter::new(
-        schema.clone(),
-        futures::stream::iter(vec![Ok(batch1.clone())]),
-    );
-    let merge_result = b1.execute(Box::pin(s1) as SendableRecordBatchStream).await;
-
-    // Merge insert should fail with retryable conflict because it can't
-    // determine if Append added conflicting keys
-    assert!(
-        matches!(
-            merge_result,
-            Err(crate::Error::TooMuchWriteContention { .. })
-        ),
-        "Expected TooMuchWriteContention (retryable conflict exhausted), got: {:?}",
-        merge_result
-    );
+    // Key 1 matches, while key 100 can only be inserted by the upsert.
+    let result = job.execute_batches(vec![batch(vec![1, 100], 1)]).await;
+    if !update_only {
+        assert!(
+            matches!(&result, Err(Error::TooMuchWriteContention { message, .. }) if message.contains("0 retries")),
+            "{result:?}"
+        );
+    } else {
+        let (merged, stats) = result.unwrap();
+        assert_eq!(stats.num_attempts, 1);
+        assert_eq!(stats.num_updated_rows, 1);
+        assert_eq!(stats.num_inserted_rows, 0);
+        assert_eq!(
+            merged
+                .count_rows(Some("id = 1 AND value = 1".into()))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            merged
+                .count_rows(Some("id = 50 AND value = 2".into()))
+                .await
+                .unwrap(),
+            1
+        );
+    }
 }
 
 // Regression test: after a partial-schema merge_insert invalidates a fragment,

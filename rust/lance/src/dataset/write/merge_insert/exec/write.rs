@@ -960,9 +960,14 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             has_stable_row_ids,
             metrics.clone(),
         );
-        // Inserted keys only reach the transaction when the ON columns are the
-        // primary key, so other merges skip collecting them.
-        if let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema()) {
+        // Even an empty key filter prevents rebasing over an append. Only
+        // inserts and actions on unmatched target rows need that protection.
+        let needs_key_filter = self.params.insert_not_matched
+            || self.params.delete_not_matched_by_source
+                != crate::dataset::WhenNotMatchedBySource::Keep;
+        if needs_key_filter
+            && let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema())
+        {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
         ledger.preserve_row_lineage_below = self
