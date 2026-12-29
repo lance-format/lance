@@ -128,6 +128,35 @@ const MIN_IN_LIST_POSTING_RUN: usize = 8;
 const POSTING_READ_BYTES: u64 = 128 * 1024 * 1024;
 const BITMAP_PROJECTION: &[&str] = &["bitmaps"];
 
+/// Estimate serialized bytes for `rows` from sorted non-overlapping page
+/// `(row_range, buffer_bytes)` metadata. Whole skipped pages contribute their
+/// exact byte size; partial pages scale proportionally by overlapped rows.
+fn estimate_row_range_bytes(
+    pages: &[(std::ops::Range<usize>, u64)],
+    rows: std::ops::Range<usize>,
+) -> u64 {
+    if rows.is_empty() {
+        return 0;
+    }
+    let idx = pages.partition_point(|(page_rows, _)| page_rows.end <= rows.start);
+    let mut total = 0u64;
+    for (page_rows, page_bytes) in &pages[idx..] {
+        if page_rows.start >= rows.end {
+            break;
+        }
+        let overlap = page_rows.end.min(rows.end) - page_rows.start.max(rows.start);
+        let page_len = page_rows.end - page_rows.start;
+        if overlap >= page_len {
+            total = total.saturating_add(*page_bytes);
+        } else if page_len > 0 {
+            let scaled =
+                ((*page_bytes as u128) * (overlap as u128)).div_ceil(page_len as u128) as u64;
+            total = total.saturating_add(scaled);
+        }
+    }
+    total
+}
+
 /// The window of `windows` that holds `row`. Windows are sorted and disjoint.
 fn posting_window(windows: &[BinaryReadWindow], row: usize) -> Option<&BinaryReadWindow> {
     windows
@@ -1175,17 +1204,21 @@ impl BitmapIndex {
 
     /// Batch-load a set of posting offsets (used by `StringContains` and `LikePrefix`).
     ///
-    /// Serves cache hits first, then coalesces sorted misses with small gaps into
-    /// bounded `read_range` calls so high-match predicates on remote storage do not
-    /// amplify into one RPC per distinct key (even when the `bitmaps` column uses
-    /// compressed Lance 2.x encodings).
+    /// Serves cache hits first, then coalesces sorted misses into bounded
+    /// `read_range` spans using page-level byte metadata so high-match predicates
+    /// on remote storage avoid one RPC per distinct key without overreading large
+    /// intervening non-matching postings.
     async fn load_offsets(
         &self,
         mut offsets: Vec<usize>,
         metrics: &dyn MetricsCollector,
     ) -> Result<RowAddrTreeMap> {
         const MAX_BATCHED_POSTING_SPAN: usize = 128;
+        const MAX_BATCHED_SPAN_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_POSTING_GAP: usize = 4;
+        const MAX_GAP_OVERREAD_BYTES: u64 = 16 * 1024;
+        const MAX_SPAN_OVERREAD_BYTES: u64 = 64 * 1024;
+        const MIN_OVERREAD_FLOOR_BYTES: u64 = 512;
         const MAX_BATCHED_CONCURRENCY: usize = 4;
 
         if offsets.is_empty() {
@@ -1240,16 +1273,55 @@ impl BitmapIndex {
             return Ok(result);
         }
 
-        // Group nearby sorted misses into bounded spans so multi-key queries batch
-        // into a small number of `read_range` requests instead of one RPC per key.
+        // Group nearby sorted misses into byte-bounded spans using page metadata.
+        // Contiguous runs (`gap == 0`) always coalesce up to the row/byte cap;
+        // bridging non-empty gaps is allowed only when page metadata shows the
+        // skipped bytes stay within tight absolute and proportional bounds.
         let mut batched_spans: Vec<Vec<usize>> = Vec::new();
         let mut point_misses: Vec<usize> = Vec::new();
-        if misses.len() >= MIN_IN_LIST_POSTING_RUN {
+        let page_lookup_file = if misses.len() >= MIN_IN_LIST_POSTING_RUN {
+            let opened = self.lazy_reader.opened().await?;
+            let page_row_bytes = opened.binary_page_row_bytes("bitmaps");
             let mut cur = vec![misses[0]];
+            let mut cur_matched = page_row_bytes.as_deref().map_or(0, |pages| {
+                estimate_row_range_bytes(pages, misses[0]..misses[0] + 1)
+            });
+            let mut cur_overread = 0u64;
             for &row in &misses[1..] {
                 let prev = *cur.last().unwrap();
                 let start = cur[0];
-                if row - prev <= MAX_POSTING_GAP + 1 && row - start < MAX_BATCHED_POSTING_SPAN {
+                let row_bytes = page_row_bytes
+                    .as_deref()
+                    .map_or(0, |pages| estimate_row_range_bytes(pages, row..row + 1));
+                let can_merge = if row - start >= MAX_BATCHED_POSTING_SPAN {
+                    false
+                } else if row == prev + 1 {
+                    cur_matched
+                        .saturating_add(row_bytes)
+                        .saturating_add(cur_overread)
+                        <= MAX_BATCHED_SPAN_BYTES
+                } else if row - prev <= MAX_POSTING_GAP + 1
+                    && let Some(pages) = page_row_bytes.as_deref()
+                {
+                    let gap_bytes = estimate_row_range_bytes(pages, (prev + 1)..row);
+                    let new_overread = cur_overread.saturating_add(gap_bytes);
+                    let new_matched = cur_matched.saturating_add(row_bytes);
+                    gap_bytes <= MAX_GAP_OVERREAD_BYTES
+                        && new_overread <= MAX_SPAN_OVERREAD_BYTES
+                        && new_overread
+                            <= new_matched.saturating_mul(2).max(MIN_OVERREAD_FLOOR_BYTES)
+                        && new_matched.saturating_add(new_overread) <= MAX_BATCHED_SPAN_BYTES
+                } else {
+                    false
+                };
+                if can_merge {
+                    if row > prev + 1
+                        && let Some(pages) = page_row_bytes.as_deref()
+                    {
+                        cur_overread = cur_overread
+                            .saturating_add(estimate_row_range_bytes(pages, (prev + 1)..row));
+                    }
+                    cur_matched = cur_matched.saturating_add(row_bytes);
                     cur.push(row);
                 } else {
                     if cur.len() >= MIN_IN_LIST_POSTING_RUN {
@@ -1258,6 +1330,8 @@ impl BitmapIndex {
                         point_misses.extend(cur);
                     }
                     cur = vec![row];
+                    cur_matched = row_bytes;
+                    cur_overread = 0;
                 }
             }
             if cur.len() >= MIN_IN_LIST_POSTING_RUN {
@@ -1265,12 +1339,17 @@ impl BitmapIndex {
             } else {
                 point_misses.extend(cur);
             }
+            if !batched_spans.is_empty() {
+                Some(opened.into_reader().clone())
+            } else {
+                None
+            }
         } else {
             point_misses = misses;
-        }
+            None
+        };
 
-        if !batched_spans.is_empty() {
-            let page_lookup_file = self.lazy_reader.get().await?;
+        if let Some(page_lookup_file) = page_lookup_file {
             let span_bitmaps: Vec<RowAddrTreeMap> =
                 stream::iter(batched_spans.into_iter().map(|span_rows| {
                     let reader = page_lookup_file.clone();
@@ -9732,5 +9811,67 @@ mod tests {
         };
         assert_eq!(sub.true_rows(), RowAddrTreeMap::from_iter([0u64, 2, 3]));
         assert_eq!(*sub.null_rows(), RowAddrTreeMap::from_iter([1u64]));
+    }
+
+    #[tokio::test]
+    async fn test_bitmap_sparse_contains_avoids_skewed_overread() {
+        let keys =
+            Arc::new(StringArray::from_iter_values((0..36).map(|i| {
+                format!("{i:02}-{}", if i % 5 == 0 { "hit" } else { "miss" })
+            })));
+        let postings: Vec<_> = (0..36u64)
+            .map(|key| {
+                if key == 1 {
+                    RowAddrTreeMap::from_iter((1..=64u64).flat_map(|fragment| {
+                        (0..4000u64).map(move |row| (fragment << 32) + 36 * row + key)
+                    }))
+                } else {
+                    RowAddrTreeMap::from_iter([key])
+                }
+            })
+            .collect();
+        let (_dir, store) = test_util::full_zip_posting_pages(keys, &postings, 1).await;
+        let index = BitmapIndex::load(store.clone(), None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        index.lazy_reader.get().await.unwrap();
+
+        let before = store.scheduler_stats();
+        for key in (0..36).step_by(5) {
+            index
+                .load_bitmap_at(key, Some(&NoOpMetricsCollector), true)
+                .await
+                .unwrap();
+        }
+        let after_points = store.scheduler_stats();
+
+        let SearchResult::Exact(found) = index
+            .search(
+                &TextQuery::StringContains("hit".into()),
+                &NoOpMetricsCollector,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected exact bitmap search result");
+        };
+        assert_eq!(
+            found.true_rows(),
+            RowAddrTreeMap::from_iter((0..36).step_by(5).map(|i| i as u64))
+        );
+        let after_batch = store.scheduler_stats();
+
+        let point_bytes = after_points.bytes_read - before.bytes_read;
+        let batch_bytes = after_batch.bytes_read - after_points.bytes_read;
+        let point_iops = after_points.iops - before.iops;
+        let batch_iops = after_batch.iops - after_points.iops;
+        assert!(
+            batch_bytes < point_bytes * 10,
+            "selective contains read {batch_bytes} bytes ({batch_iops} iops) vs {point_bytes} bytes ({point_iops} iops) for point reads"
+        );
+        assert!(
+            batch_iops <= point_iops,
+            "selective contains used {batch_iops} iops vs {point_iops} point iops"
+        );
     }
 }

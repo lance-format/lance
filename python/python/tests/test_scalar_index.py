@@ -926,10 +926,29 @@ def test_assigned_bitmap_unknown(tmp_path, sql):
 def test_assigned_bitmap_like_and_parse_error(tmp_path):
     ds = lance.write_dataset(pa.table({"value": ["ab", "cd", None]}), tmp_path)
     ds.create_scalar_index("value", "BITMAP", name="value_idx")
-    result = _assigned_scalar(ds, "value LIKE 'a%'")
-    assert result.requires_residual and not result.evaluated_fragments
-    assert _assigned_oracle(ds, "value LIKE 'a%'") == _assigned_oracle(
-        ds, "value LIKE 'a%'", indexed=True
+    for sql, expected in [
+        ("value LIKE 'a%'", ["ab"]),
+        ("value LIKE '%b%'", ["ab"]),
+        ("contains(value, 'd')", ["cd"]),
+    ]:
+        result = _assigned_scalar(ds, sql)
+        assert result.bounds_are_exact and not result.requires_residual
+        assert result.evaluated_fragments == ds.fragment_ids()
+        addresses = _assigned_addresses(result)
+        assert (
+            addresses
+            == _assigned_oracle(ds, sql)
+            == _assigned_oracle(ds, sql, indexed=True)
+        )
+        rows = ds.take_row_addrs(
+            addresses, columns=["value"], missing_row_policy="error"
+        )
+        assert rows["value"].to_pylist() == expected
+
+    unsupported = _assigned_scalar(ds, "value LIKE 'a_'")
+    assert unsupported.requires_residual and not unsupported.evaluated_fragments
+    assert _assigned_oracle(ds, "value LIKE 'a_'") == _assigned_oracle(
+        ds, "value LIKE 'a_'", indexed=True
     )
     with pytest.raises((ValueError, OSError)):
         _assigned_scalar(ds, "value IN ()")

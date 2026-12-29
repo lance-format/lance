@@ -2494,6 +2494,26 @@ impl OpenedIndexFile {
             .collect()
     }
 
+    /// Return `(row_range, total_buffer_bytes)` for each page of a Binary column.
+    ///
+    /// Used for byte-aware posting span selection without requiring uncompressed
+    /// plain-binary encodings. Returns `None` for legacy readers or missing columns.
+    pub(super) fn binary_page_row_bytes(&self, column: &str) -> Option<Vec<(Range<usize>, u64)>> {
+        let pages = self.binary_pages(column)?;
+        let mut out = Vec::with_capacity(pages.len());
+        let mut first_row = 0usize;
+        for page in pages {
+            let end_row = first_row.saturating_add(page.num_rows as usize);
+            let bytes = page
+                .buffer_offsets_and_sizes
+                .iter()
+                .fold(0u64, |acc, &(_, size)| acc.saturating_add(size));
+            out.push((first_row..end_row, bytes));
+            first_row = end_row;
+        }
+        Some(out)
+    }
+
     fn binary_pages(&self, column: &str) -> Option<&[PageInfo]> {
         let Self::Current(reader) = self else {
             return None;
