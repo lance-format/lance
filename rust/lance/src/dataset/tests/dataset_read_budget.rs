@@ -5609,7 +5609,7 @@ async fn write_blob_v2_dataset_sized(
             let mut builder = crate::blob::BlobArrayBuilder::new(rows_per_fragment);
             for r in 0..rows_per_fragment {
                 let fill = ((base + r) % 251) as u8;
-                builder.push_bytes(&vec![fill; payload_bytes]).unwrap();
+                builder.push_bytes(vec![fill; payload_bytes]).unwrap();
             }
             RecordBatch::try_new(schema.clone(), vec![ids, builder.finish().unwrap()]).unwrap()
         })
