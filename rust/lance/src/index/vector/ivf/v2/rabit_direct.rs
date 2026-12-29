@@ -470,6 +470,7 @@ fn try_load_direct_part_immediate(
     partition_id: usize,
     dist_q_c: f32,
     sign_only: bool,
+    allow_full: bool,
 ) -> Option<LoadedDirectPart> {
     let row_range = index.storage.partition_row_range(partition_id);
     if index.caches_partition_codes() {
@@ -486,7 +487,9 @@ fn try_load_direct_part_immediate(
         let key = PartitionCodesKey {
             partition: partition_id,
         };
-        let codes = if let Some(full_codes) = index.raw_cache.try_get_immediate_with_key(&key) {
+        let codes = if allow_full
+            && let Some(full_codes) = index.raw_cache.try_get_immediate_with_key(&key)
+        {
             CodeSource::Partition(full_codes)
         } else if sign_only {
             let plane_key = index.storage.plane_key(partition_id, 0);
@@ -509,24 +512,26 @@ fn try_load_direct_part_immediate(
         ));
     }
 
-    let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
-    if let Some(entry) = index.index_cache.try_get_immediate_with_key(&full_key)
-        && let Ok(batch) = full_partition_batch(&entry)
-    {
-        let num_rows = batch.num_rows();
-        return Some(LoadedDirectPart::new(
-            index,
-            partition_id,
-            dist_q_c,
-            row_range,
-            num_rows,
-            CodeSource::FullPartition {
-                _entry: entry,
-                batch,
-            },
-            None,
-            None,
-        ));
+    if allow_full {
+        let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
+        if let Some(entry) = index.index_cache.try_get_immediate_with_key(&full_key)
+            && let Ok(batch) = full_partition_batch(&entry)
+        {
+            let num_rows = batch.num_rows();
+            return Some(LoadedDirectPart::new(
+                index,
+                partition_id,
+                dist_q_c,
+                row_range,
+                num_rows,
+                CodeSource::FullPartition {
+                    _entry: entry,
+                    batch,
+                },
+                None,
+                None,
+            ));
+        }
     }
 
     if !sign_only {
@@ -675,7 +680,9 @@ async fn probe_chunk_part(
 
     let meta = index.storage.metadata();
     let caches_partition_codes = index.caches_partition_codes();
-    if let Some(hit) = try_load_direct_part_immediate(index, part_id, dist_q_c, sign_only) {
+    if let Some(hit) =
+        try_load_direct_part_immediate(index, part_id, dist_q_c, sign_only, !full_would_overflow)
+    {
         let held_bytes = loaded_part_held_bytes(&hit, meta, caches_partition_codes);
         if chunk_non_empty && acc_bytes.saturating_add(held_bytes) > chunk_bytes {
             return Ok(ChunkProbe::ChunkFull);
@@ -930,7 +937,9 @@ pub(super) async fn search_rabit_direct(
         ))));
     }
 
-    // Fall back to the generic path when full partitions cannot fit in the active cache.
+    // Fall back to the generic streaming path when full partitions cannot fit in the
+    // active cache (including cache-disabled `cap == 0`, where generic streaming overlaps
+    // remote I/O with scoring instead of stalling on synchronous chunk fetch-then-score barriers).
     let estimated_aux_bytes = index.storage.reader().metadata().num_data_bytes as usize;
     let active_normal_cache = if index.caches_partition_codes() {
         &index.raw_cache
@@ -941,7 +950,7 @@ pub(super) async fn search_rabit_direct(
         && index.storage.supports_candidate_reads()
         && active_normal_cache
             .capacity_bytes()
-            .is_some_and(|cap| cap > 0 && estimated_aux_bytes > cap);
+            .is_some_and(|cap| cap == 0 || estimated_aux_bytes > cap);
     if cache_constrained {
         return Ok(None);
     }
@@ -972,7 +981,70 @@ pub(super) async fn search_rabit_direct(
             heap_capacity.min(MAX_INITIAL_HEAP_CAPACITY),
         );
 
-        let mut cursor = 0usize;
+        // Single-wave all-warm fast path: when the active cache has ample headroom
+        // (`cap / 2 > chunk_bytes`) and every probed partition is already RAM-resident
+        // within `cap / 2`, score all probes in one parallel wave (zero cold loads,
+        // zero new memory, avoiding repeated `spawn_cpu` chunk barriers on high-dim warm queries).
+        let active_cache = if caches_partition_codes || sign_only {
+            &index.raw_cache
+        } else {
+            &index.index_cache
+        };
+        let all_warm_budget = active_cache
+            .capacity_bytes()
+            .filter(|&cap| cap > 0)
+            .map(|cap| cap / 2)
+            .filter(|&wb| wb > chunk_bytes);
+        let mut scored_all_warm = false;
+        if let Some(warm_budget) = all_warm_budget {
+            let mut warm_parts = Vec::with_capacity(non_empty.len());
+            let mut warm_bytes = 0usize;
+            for &(part_id, dist_q_c) in &non_empty {
+                let est_full = index
+                    .storage
+                    .partition_size(part_id)
+                    .saturating_mul(full_row_bytes);
+                let allow_full = warm_bytes.saturating_add(est_full) <= warm_budget;
+                if !allow_full && !sign_only {
+                    break;
+                }
+                let Some(hit) = try_load_direct_part_immediate(
+                    &index, part_id, dist_q_c, sign_only, allow_full,
+                ) else {
+                    break;
+                };
+                let held_bytes = loaded_part_held_bytes(&hit, meta, caches_partition_codes);
+                if warm_bytes.saturating_add(held_bytes) > warm_budget {
+                    break;
+                }
+                warm_bytes = warm_bytes.saturating_add(held_bytes);
+                warm_parts.push(hit);
+            }
+            if warm_parts.len() == non_empty.len() {
+                for _ in 0..warm_parts.len() {
+                    metrics.record_index_cache_hit();
+                }
+                heap = score_direct_parts(
+                    &index,
+                    &raw_query,
+                    warm_parts,
+                    heap,
+                    heap_capacity,
+                    query.lower_bound,
+                    query.upper_bound,
+                    approx_mode,
+                    need_ex,
+                    max_scoring_tasks,
+                    &mask,
+                    &resident_handle,
+                    &metrics,
+                )
+                .await?;
+                scored_all_warm = true;
+            }
+        }
+
+        let mut cursor = if scored_all_warm { non_empty.len() } else { 0 };
         while cursor < non_empty.len() {
             // Probe RAM-resident hits within each chunk and drop all partition
             // `Arc`s after scoring that chunk so peak held memory stays strictly
@@ -4175,7 +4247,10 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Cache disabled (`index_cache_size == 0`): stays in `rabit_direct` for all modes.
+        // 1. Cache disabled (`index_cache_size == 0`) and constrained cache
+        //    (`0 < cap < aux_bytes`): single Normal falls back (`direct == 0`) so
+        //    generic streaming overlaps remote I/O with scoring, while Fast, Accurate,
+        //    and batch stay in `rabit_direct` (`direct == 1`).
         let ds_disabled = DatasetBuilder::from_uri(dir.as_str())
             .with_session(Arc::new(
                 Session::new(0, 4 << 20, Arc::default())
@@ -4189,8 +4264,6 @@ mod tests {
             .await
             .unwrap();
 
-        // 2. Constrained cache (`0 < cap < aux_bytes`): single Normal falls back (`direct == 0`),
-        //    while Fast, Accurate, and batch stay in `rabit_direct` (`direct == 1`).
         let ds_constrained = DatasetBuilder::from_uri(dir.as_str())
             .with_session(Arc::new(
                 Session::new(1024, 4 << 20, Arc::default())
@@ -4238,7 +4311,11 @@ mod tests {
                 .unwrap();
 
             for (label, idx_test, expected_single_direct) in [
-                ("disabled", idx_disabled.clone(), 1usize),
+                (
+                    "disabled",
+                    idx_disabled.clone(),
+                    usize::from(mode != ApproxMode::Normal),
+                ),
                 (
                     "constrained",
                     idx_constrained.clone(),
