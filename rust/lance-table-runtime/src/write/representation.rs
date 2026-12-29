@@ -10,6 +10,10 @@
 //! the table's representation before anything else sees them, so the table
 //! schema, the existing files and what reads return stay unchanged.
 //!
+//! List item and map entries names also vary between Arrow producers. Align
+//! those single-child fields with the table, including inside nested types;
+//! struct members continue to match by name.
+//!
 //! Only conversions within one family are made: the string types (`Utf8`,
 //! `LargeUtf8`, `Utf8View`), the binary types (`Binary`, `LargeBinary`,
 //! `BinaryView`), and dictionaries whose values are of the same family. A
@@ -143,10 +147,10 @@ fn target_field(
             DataType::Struct(children.into())
         }
         (DataType::List(input_item), DataType::List(table_item)) => DataType::List(Arc::new(
-            target_field(input_item, table_item, convert_dictionaries, encode_json)?,
+            target_container_child(input_item, table_item, convert_dictionaries, encode_json)?,
         )),
         (DataType::LargeList(input_item), DataType::LargeList(table_item)) => {
-            DataType::LargeList(Arc::new(target_field(
+            DataType::LargeList(Arc::new(target_container_child(
                 input_item,
                 table_item,
                 convert_dictionaries,
@@ -157,7 +161,7 @@ fn target_field(
             DataType::FixedSizeList(input_item, input_size),
             DataType::FixedSizeList(table_item, table_size),
         ) if input_size == table_size => DataType::FixedSizeList(
-            Arc::new(target_field(
+            Arc::new(target_container_child(
                 input_item,
                 table_item,
                 convert_dictionaries,
@@ -166,7 +170,7 @@ fn target_field(
             *input_size,
         ),
         (DataType::Map(input_entries, sorted), DataType::Map(table_entries, _)) => DataType::Map(
-            Arc::new(target_field(
+            Arc::new(target_container_child(
                 input_entries,
                 table_entries,
                 convert_dictionaries,
@@ -187,8 +191,29 @@ fn target_field(
     Some(input.clone().with_data_type(data_type))
 }
 
-/// Converts the string and binary columns of a write to an existing table into
-/// the representations the table stores.
+/// Lists and maps identify their sole child by position. Keep its input
+/// metadata and nullability while adopting the table's name and recursively
+/// adapting its representation.
+fn target_container_child(
+    input: &ArrowField,
+    table: &ArrowField,
+    convert_dictionaries: bool,
+    encode_json: bool,
+) -> Option<ArrowField> {
+    let converted = target_field(input, table, convert_dictionaries, encode_json);
+    if input.name() != table.name() {
+        Some(
+            converted
+                .unwrap_or_else(|| input.clone())
+                .with_name(table.name()),
+        )
+    } else {
+        converted
+    }
+}
+
+/// Converts equivalent Arrow representations and list/map child names in a
+/// write to those the existing table stores.
 #[derive(Debug, Clone)]
 pub struct TableRepresentation {
     schema: SchemaRef,
@@ -586,5 +611,95 @@ fn sum_valid(nulls: Option<&NullBuffer>, lengths: impl Iterator<Item = usize>) -
             .filter_map(|(length, is_valid)| is_valid.then_some(length))
             .sum(),
         None => lengths.sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int32Array, ListArray};
+    use arrow_buffer::OffsetBuffer;
+    use lance_core::datatypes::SchemaCompareOptions;
+    use rstest::rstest;
+
+    #[test]
+    fn renames_list_item_without_copying_values() {
+        let item = Arc::new(
+            ArrowField::new("element", DataType::Int32, true).with_metadata(HashMap::from([(
+                "source".to_string(),
+                "retained".to_string(),
+            )])),
+        );
+        let list = ListArray::new(
+            item.clone(),
+            OffsetBuffer::new(vec![0, 1, 1, 2].into()),
+            Arc::new(Int32Array::from(vec![Some(7), None])),
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .slice(1, 2);
+        let input =
+            RecordBatch::try_from_iter([("values", Arc::new(list.clone()) as ArrayRef)]).unwrap();
+        let table = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "values",
+            DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))),
+            true,
+        )]))
+        .unwrap();
+        let plan =
+            TableRepresentation::try_new(input.schema_ref(), &table, ConcreteFileVersion::V2_3)
+                .unwrap();
+        let output = plan.convert_batch(&input).unwrap();
+        let actual = output["values"].as_list::<i32>();
+        assert_eq!(
+            actual.data_type(),
+            &DataType::List(Arc::new(item.as_ref().clone().with_name("item")))
+        );
+        assert!(Arc::ptr_eq(actual.values(), list.values()));
+        assert_eq!(
+            actual.value_offsets().as_ptr(),
+            list.value_offsets().as_ptr()
+        );
+        assert_eq!(actual.nulls(), list.nulls());
+        assert_eq!(actual.len(), list.len());
+    }
+
+    #[rstest]
+    #[case::struct_member("other", DataType::Int32, 1, "unexpected=[values.item.other]")]
+    #[case::item_type("value", DataType::Int64, 1, "should have type int32")]
+    #[case::list_size("value", DataType::Int32, 2, "fixed_size_list:struct:1")]
+    fn container_names_preserve_schema_validation(
+        #[case] member_name: &str,
+        #[case] member_type: DataType,
+        #[case] size: i32,
+        #[case] expected_error: &str,
+    ) {
+        let schema = |item_name, member_name, member_type, size| {
+            ArrowSchema::new(vec![ArrowField::new(
+                "values",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new(
+                        item_name,
+                        DataType::Struct(
+                            vec![ArrowField::new(member_name, member_type, true)].into(),
+                        ),
+                        true,
+                    )),
+                    size,
+                ),
+                true,
+            )])
+        };
+        let table = Schema::try_from(&schema("item", "value", DataType::Int32, 1)).unwrap();
+        let input = schema("element", member_name, member_type, size);
+        let converted = TableRepresentation::try_new(&input, &table, ConcreteFileVersion::V2_3);
+        let actual = converted
+            .as_ref()
+            .map_or(&input, |plan| plan.schema().as_ref());
+        let error = Schema::try_from(actual)
+            .unwrap()
+            .check_compatible(&table, &SchemaCompareOptions::default())
+            .unwrap_err();
+        assert!(matches!(error, Error::SchemaMismatch { .. }), "{error}");
+        assert!(error.to_string().contains(expected_error), "{error}");
     }
 }

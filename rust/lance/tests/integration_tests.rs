@@ -6,15 +6,23 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, cast::AsArray,
-    record_batch, types::Int32Type,
+    Array, ArrayRef, FixedSizeListArray, Int32Array, LargeListArray, ListArray, MapArray,
+    RecordBatch, RecordBatchIterator, StructArray, cast::AsArray, record_batch, types::Int32Type,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field as ArrowField, Fields as ArrowFields, Schema as ArrowSchema};
+use arrow_select::concat::concat_batches;
 use lance::{
     Dataset, Error, Result,
-    dataset::{BatchUDF, NewColumnTransform, WriteParams},
+    dataset::{
+        BatchUDF, InsertBuilder, NewColumnTransform, WriteMode, WriteParams,
+        scanner::ColumnOrdering,
+        write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched},
+    },
+    index::DatasetIndexExt,
 };
 use lance_file::version::LanceFileVersion;
+use lance_index::{IndexType, scalar::ScalarIndexParams};
 
 mod batch_vector_concurrent_opens;
 mod cleanup_fri_distributed_concurrency;
@@ -111,4 +119,181 @@ async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {
     );
     assert_eq!(dataset.version().version, version);
     Ok(())
+}
+
+fn batch_with_container_field_names(item_name: &str, start_id: i32) -> RecordBatch {
+    let values: ArrayRef = Arc::new(Int32Array::from(vec![Some(10), None, Some(30)]));
+    let item = Arc::new(ArrowField::new(item_name, DataType::Int32, true));
+    let offsets = OffsetBuffer::new(vec![0, 1, 1, 1, 3].into());
+    let nulls = Some(arrow_buffer::NullBuffer::from(vec![
+        true, true, false, true,
+    ]));
+    let list: ArrayRef = Arc::new(ListArray::new(
+        item.clone(),
+        offsets.clone(),
+        values.clone(),
+        nulls.clone(),
+    ));
+    let large: ArrayRef = Arc::new(LargeListArray::new(
+        item,
+        OffsetBuffer::new(vec![0i64, 1, 1, 1, 3].into()),
+        values.clone(),
+        nulls.clone(),
+    ));
+    let nested: ArrayRef = Arc::new(StructArray::new(
+        vec![ArrowField::new("tags", list.data_type().clone(), true)].into(),
+        vec![list.clone()],
+        nulls.clone(),
+    ));
+    let lists: ArrayRef = Arc::new(ListArray::new(
+        Arc::new(ArrowField::new(item_name, list.data_type().clone(), true)),
+        OffsetBuffer::new(vec![0, 1, 2, 3, 4].into()),
+        list.clone(),
+        None,
+    ));
+    let structs = StructArray::new(
+        vec![ArrowField::new("value", DataType::Int32, true)].into(),
+        vec![Arc::new(Int32Array::from(vec![
+            Some(10),
+            None,
+            Some(30),
+            Some(40),
+        ]))],
+        None,
+    );
+    let fixed: ArrayRef = Arc::new(FixedSizeListArray::new(
+        Arc::new(ArrowField::new(
+            item_name,
+            structs.data_type().clone(),
+            true,
+        )),
+        1,
+        Arc::new(structs),
+        nulls.clone(),
+    ));
+    let entries = StructArray::new(
+        vec![
+            ArrowField::new("key", DataType::Int32, false),
+            ArrowField::new("value", DataType::Int32, true),
+        ]
+        .into(),
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3])), values],
+        None,
+    );
+    let map: ArrayRef = Arc::new(MapArray::new(
+        Arc::new(ArrowField::new(
+            item_name,
+            entries.data_type().clone(),
+            false,
+        )),
+        offsets,
+        entries,
+        nulls,
+        false,
+    ));
+    RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(start_id..start_id + 4)) as ArrayRef,
+        ),
+        ("list", list),
+        ("large", large),
+        ("nested", nested),
+        ("lists", lists),
+        ("fixed", fixed),
+        ("map", map),
+    ])
+    .unwrap()
+}
+
+#[rstest::rstest]
+#[case::append(false, false)]
+#[case::merge(true, false)]
+#[case::indexed_merge(true, true)]
+#[tokio::test]
+async fn test_write_with_different_container_field_names(
+    #[case] is_merge: bool,
+    #[case] is_indexed: bool,
+    #[values(("item", "element"), ("element", "item"), ("item", "l"))] names: (&str, &str),
+) {
+    let (target_name, source_name) = names;
+    let target = batch_with_container_field_names(target_name, 0);
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        })
+        .execute(vec![target.clone()])
+        .await
+        .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    let stored_schema = dataset.schema().clone();
+    if is_indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let source = batch_with_container_field_names(source_name, 2);
+    let reader = RecordBatchIterator::new(
+        [Ok(source.slice(0, 2)), Ok(source.slice(2, 2))],
+        source.schema(),
+    );
+    let dataset = if is_merge {
+        let (merged, stats) =
+            MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+                .unwrap()
+                .when_matched(WhenMatched::UpdateAll)
+                .when_not_matched(WhenNotMatched::InsertAll)
+                .try_build()
+                .unwrap()
+                .execute_reader(reader)
+                .await
+                .unwrap();
+        assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (2, 2));
+        merged
+    } else {
+        Arc::new(
+            InsertBuilder::new(Arc::new(dataset))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                })
+                .execute_stream(reader)
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eq!(dataset.schema().fields, stored_schema.fields);
+    let expected = concat_batches(
+        &target.schema(),
+        &[
+            target.slice(0, if is_merge { 2 } else { 4 }),
+            batch_with_container_field_names(target_name, 2),
+        ],
+    )
+    .unwrap();
+    let result = if is_merge {
+        dataset
+            .scan()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+                "id".to_string(),
+            )]))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap()
+    } else {
+        dataset
+            .take(&(0..8).collect::<Vec<_>>(), stored_schema)
+            .await
+            .unwrap()
+    };
+    assert_eq!(result, expected);
 }
