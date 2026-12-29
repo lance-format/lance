@@ -1137,7 +1137,8 @@ pub mod tests {
             .index_segment_builder(&["vec"], IndexType::IvfFlat, &params)
             .progress(progress.clone())
             .execute()
-            .await;
+            .await
+            .map(|_| ());
         assert!(
             progress.recorded_events().is_empty(),
             "an incompatible segment build must be rejected before training starts"
@@ -1684,6 +1685,36 @@ pub mod tests {
                 .iter()
                 .all(|index| index.results_are_row_addrs())
         );
+        let query = Float32Array::from(vec![0.5; 4]);
+        let nearest = |dataset: Dataset, use_index: bool| {
+            let query = query.clone();
+            async move {
+                let mut scanner = dataset.scan();
+                scanner
+                    .nearest("vec", &query, 60)
+                    .unwrap()
+                    .use_index(use_index)
+                    .with_row_id();
+                if use_index {
+                    scanner.fast_search();
+                }
+                let batch = scanner.try_into_batch().await.unwrap();
+                let i = batch["i"].as_any().downcast_ref::<Int32Array>().unwrap();
+                let row_id = batch[lance_core::ROW_ID]
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .unwrap();
+                i.values()
+                    .iter()
+                    .copied()
+                    .zip(row_id.values().iter().copied())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let flat = nearest(dataset.clone(), false).await;
+        assert_eq!(flat.len(), 56);
+        assert!(flat.iter().any(|(i, _)| *i >= 1000), "{flat:?}");
+        assert_eq!(nearest(dataset.clone(), true).await, flat);
 
         // Counterexample 2: without a pending FRI, `retrain=True` with the
         // config key off is not rejected.
