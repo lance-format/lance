@@ -15,12 +15,31 @@ def test_construct_from_list():
     assert set(b) == {1, 2, 4}
 
 
-def test_construct_from_range():
-    b = Bitmap(range(1000))
-    assert len(b) == 1000
-    assert 0 in b
-    assert 999 in b
-    assert 1000 not in b
+@pytest.mark.parametrize(
+    "values",
+    [
+        range(1000),
+        range(65_534, 65_539),
+        range(2**32 - 3, 2**32),
+        range(7, 4),
+        range(2**64, 2**64),
+        range(2, 14, 3),
+        range(13, 4, -2),
+    ],
+    ids=[
+        "contiguous",
+        "containers",
+        "max_u32",
+        "empty",
+        "large_empty",
+        "stride",
+        "descending",
+    ],
+)
+def test_construct_from_range(values):
+    bitmap = Bitmap(values)
+    assert len(bitmap) == len(values)
+    assert list(bitmap) == sorted(values)
 
 
 def test_construct_empty():
@@ -112,6 +131,8 @@ def test_construct_rejects_out_of_range_values(value):
     # OverflowError from the u32 conversion.
     with pytest.raises(ValueError, match=str(value)):
         Bitmap([value])
+    with pytest.raises(ValueError, match=str(value)):
+        Bitmap(range(value - 1 if value > 0 else value, value + 1))
 
 
 def test_construct_accepts_max_value():
