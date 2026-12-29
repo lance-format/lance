@@ -49,7 +49,8 @@ To recover, upgrade the writers, then rebuild the index with its original option
   to earlier `frostem` `1.20260804.x` releases (including Lance 11+ downstream
   lockfiles), `1.20260821.8` updated French elision handling (`z'` is now stripped
   during stemming, so `z'animaux` stems to `animal` instead of retaining `z'`) and
-  the Tamil stemmer. English and the other 16 supported languages are unchanged.
+  the Tamil stemmer. The remaining 16 supported languages, including English, are
+  unchanged.
   Modern Lance 11+ full-text indices already record `posting_format_version` and are
   intentionally outside the pre-11.0.0 automatic rebuild boundary, so
   `optimize_indices()` keeps their existing postings. If you have a Lance 11+
