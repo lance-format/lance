@@ -1402,7 +1402,7 @@ fn reject_conditional_on_microsecond_time(
     schema: &DFSchema,
 ) -> datafusion_common::Result<()> {
     if filter.exists(|expr| Ok(matches!(expr, Expr::Case(_))))?
-        && filter.exists(|expr| Ok(holds_microsecond_time(&expr.get_type(schema)?)))?
+        && reads_microsecond_time(filter, schema)?
     {
         return not_impl_err!(
             "PyArrow if_else and case_when filters with time64[us] values are not supported: \
@@ -1411,6 +1411,24 @@ fn reject_conditional_on_microsecond_time(
         );
     }
     Ok(())
+}
+
+fn reads_microsecond_time(filter: &Expr, schema: &DFSchema) -> datafusion_common::Result<bool> {
+    let mut found = false;
+    filter.apply(|expr| {
+        if holds_microsecond_time(&expr.get_type(schema)?) {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        // Selecting a struct field does not read its siblings, so leave out the parent struct.
+        // A computed parent can read a time value itself, so it is still visited.
+        Ok(if stored_type(expr, schema.as_arrow()).is_some() {
+            TreeNodeRecursion::Jump
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
 }
 
 fn holds_microsecond_time(data_type: &DataType) -> bool {

@@ -886,6 +886,24 @@ def test_pyarrow_filter_rejects_conditional_on_time(
     assert ds.count_rows(filter=condition) == 1
 
 
+@pytest.mark.parametrize("path", [("s", "n"), ("s", "inner", "n")])
+def test_pyarrow_conditional_beside_time_in_struct(tmp_path: Path, path: tuple):
+    """A time field does not affect a conditional on another field of its struct."""
+    rows = [
+        {"n": n, "t": t, "inner": {"n": n, "t": t}}
+        for n, t in [(1, time(8)), (2, time(12)), (None, None)]
+    ]
+    table = pa.table({"id": range(3), "s": rows})
+    ds = lance.write_dataset(table, tmp_path)
+    expr = pc.case_when(pc.make_struct(pc.field(*path) > 1), False, True)
+    expected = table.filter(expr)
+    assert expected["id"].to_pylist() == [0, 2]
+    assert ds.to_table(filter=expr) == expected
+
+    with pytest.raises(Exception, match="if_else and case_when"):
+        ds.to_table(filter=expr & (pc.field(*path[:-1], "t") > time(9)))
+
+
 def test_duckdb_filter_on_time(tmp_path: Path):
     duckdb = pytest.importorskip("duckdb")
 
