@@ -659,22 +659,143 @@ pub(crate) async fn load_fts_training_data(
     }
 }
 
+#[cfg(test)]
+pub(crate) mod legacy_no_batch_test {
+    use super::*;
+    use lance_derive::async_trait;
+    use lance_index::scalar::btree::BTreeIndexPlugin;
+    use lance_index::scalar::expression::ScalarQueryParser;
+    use lance_index::scalar::registry::{BasicTrainer, ScalarIndexPlugin, TrainingRequest};
+    use lance_index::scalar::{CreatedIndex, IndexStore, RowIdRemapper, ScalarIndex};
+    use prost::Name;
+
+    /// Test-only scalar index details whose plugin intentionally does not
+    /// implement `BatchRowIdRemapper` (`supports_batch_row_id_remapping() == false`).
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct LegacyNoBatchTestIndexDetails {}
+
+    impl Name for LegacyNoBatchTestIndexDetails {
+        const NAME: &'static str = "LegacyNoBatchTestIndexDetails";
+        const PACKAGE: &'static str = "lance.test";
+    }
+
+    #[derive(Debug, Default)]
+    pub struct LegacyNoBatchTestPlugin;
+
+    #[async_trait]
+    impl BasicTrainer for LegacyNoBatchTestPlugin {
+        fn new_training_request(
+            &self,
+            params: &str,
+            field: &arrow_schema::Field,
+        ) -> Result<Box<dyn TrainingRequest>> {
+            BTreeIndexPlugin.new_training_request(params, field)
+        }
+
+        async fn train_index(
+            &self,
+            data: SendableRecordBatchStream,
+            index_store: &dyn IndexStore,
+            request: Box<dyn TrainingRequest>,
+            fragment_ids: Option<Vec<u32>>,
+            progress: Arc<dyn IndexBuildProgress>,
+        ) -> Result<CreatedIndex> {
+            let created = BTreeIndexPlugin
+                .train_index(data, index_store, request, fragment_ids, progress)
+                .await?;
+            Ok(CreatedIndex {
+                index_details: prost_types::Any::from_msg(&LegacyNoBatchTestIndexDetails {})?,
+                index_version: 0,
+                files: created.files,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ScalarIndexPlugin for LegacyNoBatchTestPlugin {
+        fn name(&self) -> &str {
+            "LegacyNoBatchTest"
+        }
+
+        fn basic_trainer(&self) -> Option<&dyn BasicTrainer> {
+            Some(self)
+        }
+
+        fn provides_exact_answer(&self) -> bool {
+            true
+        }
+
+        fn version(&self) -> u32 {
+            0
+        }
+
+        fn current_minor_version(
+            &self,
+            _index_version: u32,
+            _index_details: &prost_types::Any,
+        ) -> Option<u32> {
+            Some(0)
+        }
+
+        fn supports_batch_row_id_remapping(&self) -> bool {
+            false
+        }
+
+        fn supports_staged_v0_translation(&self) -> bool {
+            false
+        }
+
+        fn new_query_parser(
+            &self,
+            index_name: String,
+            _index_details: &prost_types::Any,
+        ) -> Option<Box<dyn ScalarQueryParser>> {
+            let btree_details = prost_types::Any::from_msg(&BTreeIndexDetails::default()).ok()?;
+            BTreeIndexPlugin.new_query_parser(index_name, &btree_details)
+        }
+
+        async fn load_index(
+            &self,
+            index_store: Arc<dyn IndexStore>,
+            _index_details: &prost_types::Any,
+            _index_version: u32,
+            frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+            cache: &LanceCache,
+        ) -> Result<Arc<dyn ScalarIndex>> {
+            let btree_details = prost_types::Any::from_msg(&BTreeIndexDetails::default())?;
+            BTreeIndexPlugin
+                .load_index(index_store, &btree_details, 0, frag_reuse_index, cache)
+                .await
+        }
+
+        fn details_as_json(&self, _details: &prost_types::Any) -> Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    pub fn is_legacy_no_batch_test_details_type(type_url: &str) -> bool {
+        let name = type_url.rsplit_once('/').map_or(type_url, |(_, name)| name);
+        name.eq_ignore_ascii_case(&LegacyNoBatchTestIndexDetails::full_name())
+    }
+}
+
 // The R-tree plugin is added here because `register_scalar_index_plugin` only works before the
 // first default registry is built, and code outside `lance` can build one at any time.
 pub(crate) static SCALAR_INDEX_PLUGIN_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
     LazyLock::new(|| {
         lance_index::registry::ensure_table_details_capabilities_registered();
-        #[cfg(feature = "geo")]
-        {
-            IndexPluginRegistry::with_default_plugins_and(|registry| {
-                registry.add_plugin::<
-                    lance_index::pb::RTreeIndexDetails,
-                    lance_geo::rtree::RTreeIndexPlugin,
-                >();
-            })
-        }
-        #[cfg(not(feature = "geo"))]
-        IndexPluginRegistry::with_default_plugins()
+        IndexPluginRegistry::with_default_plugins_and(|registry| {
+            #[cfg(feature = "geo")]
+            registry.add_plugin::<
+                lance_index::pb::RTreeIndexDetails,
+                lance_geo::rtree::RTreeIndexPlugin,
+            >();
+            #[cfg(test)]
+            registry.add_plugin::<
+                legacy_no_batch_test::LegacyNoBatchTestIndexDetails,
+                legacy_no_batch_test::LegacyNoBatchTestPlugin,
+            >();
+        })
     });
 
 /// Registered scalar aliases share one identity. Details outside the scalar
@@ -1235,14 +1356,57 @@ struct PreparedScalarOpen {
     batch_remapping: Option<Arc<dyn lance_index::scalar::BatchRowIdRemapper>>,
 }
 
+fn declared_version_cache_namespace(index: &IndexMetadata) -> Option<String> {
+    use prost::Message as _;
+    let details = index.index_details.as_deref()?;
+    match lance_table::format::IndexDetailsType::from_url(&details.type_url)? {
+        lance_table::format::IndexDetailsType::MinHashLsh => {
+            Some(format!("minhash-v{}", index.index_version))
+        }
+        lance_table::format::IndexDetailsType::Json => {
+            let target_tag =
+                match lance_index::pb::JsonIndexDetails::decode(details.value.as_slice()) {
+                    Ok(json) => match json.target_details.as_ref() {
+                        Some(target) => format!("t{}", json.effective_target_version(target)),
+                        None => "missing".to_string(),
+                    },
+                    Err(_) => "corrupt".to_string(),
+                };
+            Some(format!("json-v{}-{target_tag}", index.index_version))
+        }
+        _ => None,
+    }
+}
+
+fn opened_index_expected_row_addr_domain(index: &IndexMetadata) -> Option<bool> {
+    use prost::Message as _;
+    let details = index.index_details.as_deref()?;
+    match lance_table::format::IndexDetailsType::from_url(&details.type_url)? {
+        lance_table::format::IndexDetailsType::MinHashLsh => Some(index.results_are_row_addrs()),
+        lance_table::format::IndexDetailsType::Json => {
+            let json = lance_index::pb::JsonIndexDetails::decode(details.value.as_slice()).ok()?;
+            let target = json.target_details.as_ref()?;
+            let target_version = json.effective_target_version(target);
+            Some(lance_table::format::index_details_are_row_addrs(
+                target,
+                target_version as i32,
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn scalar_index_cache(
     dataset: &Dataset,
     index: &IndexMetadata,
     resolved: &Option<(Uuid, ResolvedRemapping)>,
 ) -> LanceCache {
     let cache_id = super::frag_reuse::fri_cache_id(resolved);
-    let index_cache =
+    let mut index_cache =
         super::frag_reuse::scoped_index_cache(dataset, resolved).for_index(&index.uuid, cache_id);
+    if let Some(version_namespace) = declared_version_cache_namespace(index) {
+        index_cache = index_cache.with_key_prefix(&version_namespace);
+    }
     if let Some(namespace) = super::local_fragment_aliases::alias_cache_namespace(index) {
         return index_cache.with_key_prefix(&namespace);
     }
@@ -1412,20 +1576,24 @@ fn prepare_scalar_open_state(
             None => (None, None),
         };
     if !index.local_fragment_aliases.is_empty() {
-        if index.index_details.is_none() {
+        let Some(details) = index.index_details.as_deref() else {
             return Err(Error::not_supported(format!(
                 "Index segment {} stores provisional fragment ids and has no index details",
                 index.uuid
             )));
-        }
-        if !plugin.supports_batch_row_id_remapping() {
+        };
+        if !super::frag_reuse_with_stable_row_ids::scalar_details_support_batch_remapping(
+            details, plugin,
+        ) {
             return Err(Error::not_supported(format!(
                 "Index segment {} stores provisional fragment ids, which {} indices do not support",
                 index.uuid,
                 plugin.name()
             )));
         }
-        if dataset.manifest.uses_stable_row_ids() && !index.results_are_row_addrs() {
+        if dataset.manifest.uses_stable_row_ids()
+            && !super::frag_reuse_with_stable_row_ids::index_effective_results_are_row_addrs(index)
+        {
             return Err(Error::not_supported(format!(
                 "Index segment {} stores logical row ids, and provisional fragment ids cannot retarget those",
                 index.uuid
@@ -1781,6 +1949,19 @@ where
         && let Some(opened) = try_warm_cached_scalar_index(dataset, index, &index_cache).await?
         && !list_element::has_other_key_names(opened.as_ref(), &index_details)
     {
+        if let Some(expected_row_addr) = opened_index_expected_row_addr_domain(index)
+            && opened.results_are_row_addresses() != expected_row_addr
+        {
+            return Err(Error::corrupt_file_named(
+                &format!("_indices/{}", index.uuid),
+                format!(
+                    "cached index segment {} reports results_are_row_addresses={} but metadata declares {}",
+                    index.uuid,
+                    opened.results_are_row_addresses(),
+                    expected_row_addr,
+                ),
+            ));
+        }
         return Ok((opened, None));
     }
 

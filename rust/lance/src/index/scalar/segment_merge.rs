@@ -207,7 +207,7 @@ pub(in crate::index) async fn open_dyn_source(
     segment: &IndexMetadata,
     plan: Option<&SegmentRemappingPlan>,
 ) -> Result<Arc<dyn ScalarIndex>> {
-    super::open_scalar_index_with_plan(
+    let opened = super::open_scalar_index_with_plan(
         dataset,
         field_path,
         segment,
@@ -215,7 +215,21 @@ pub(in crate::index) async fn open_dyn_source(
         OpenPurpose::Maintenance,
         &NoOpMetricsCollector,
     )
-    .await
+    .await?;
+    if dataset.manifest.uses_stable_row_ids()
+        && segment.results_are_row_addrs()
+        && !opened.results_are_row_addresses()
+    {
+        return Err(Error::corrupt_file_named(
+            &format!("_indices/{}", segment.uuid),
+            format!(
+                "merge_existing_index_segments: opened segment {} does not store row addresses on \
+                 a dataset with stable row IDs",
+                segment.uuid
+            ),
+        ));
+    }
+    Ok(opened)
 }
 
 /// Open every source segment of a merge, without assuming a concrete type.

@@ -18,6 +18,8 @@ use arrow_schema::{DataType, Field, Fields, Schema};
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::IndexParams;
 use lance_index::IndexType;
+use lance_index::scalar::json::JsonIndexParameters;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
 };
@@ -42,6 +44,7 @@ pub(super) enum Query {
         target: f32,
         k: usize,
     },
+    MinHash(&'static str),
 }
 
 impl Query {
@@ -68,6 +71,10 @@ impl Query {
                 by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
                 by_distance.into_iter().take(k).map(|(_, i)| i).collect()
             }
+            Self::MinHash(cluster_doc) => rows
+                .filter(|row| row.doc == cluster_doc)
+                .map(|row| row.i)
+                .collect(),
         }
     }
 
@@ -87,6 +94,11 @@ impl Query {
                 scanner
                     .nearest("vec", &Float32Array::from(vector), k)?
                     .minimum_nprobes(IVF_PARTITIONS);
+            }
+            Self::MinHash(cluster_doc) => {
+                scanner
+                    .minhash_search(MinHashQuery::new(cluster_doc, "doc"))?
+                    .limit(Some(200), None)?;
             }
         }
         scanner.project(&["i"])?;
@@ -134,6 +146,9 @@ fn any_element(
 /// NULL, with either field NULL.
 type Detection = Option<(Option<String>, Option<i32>)>;
 
+const MINHASH_CLUSTER_1: &str = "c1w0 c1w1 c1w2 c1w3 c1w4 c1w5 c1w6 c1w7 c1w8 c1w9";
+const MINHASH_UPDATED: &str = "upw0 upw1 upw2 upw3 upw4 upw5 upw6 upw7 upw8 upw9";
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum IndexKind {
     BTree,
@@ -143,6 +158,14 @@ pub(super) enum IndexKind {
     LabelList,
     ListElement,
     NGram,
+    Fm,
+    MinHashLsh,
+    JsonBTree,
+    JsonBitmap,
+    JsonZoneMap,
+    JsonBloomFilter,
+    JsonNGram,
+    JsonFm,
     Inverted,
     IvfFlat,
 }
@@ -153,7 +176,14 @@ impl IndexKind {
             Self::BTree | Self::Bitmap | Self::ZoneMap | Self::BloomFilter => "v",
             Self::LabelList => "tags",
             Self::ListElement => "detections",
-            Self::NGram | Self::Inverted => "text",
+            Self::NGram | Self::Fm | Self::Inverted => "text",
+            Self::MinHashLsh => "doc",
+            Self::JsonBTree
+            | Self::JsonBitmap
+            | Self::JsonZoneMap
+            | Self::JsonBloomFilter
+            | Self::JsonNGram
+            | Self::JsonFm => "json",
             Self::IvfFlat => "vec",
         }
     }
@@ -197,11 +227,38 @@ impl IndexKind {
                     any_element(row, |label, _| label.map(|l| l == "updated")) == Some(true)
                 }),
             ],
-            Self::NGram => vec![
+            Self::NGram | Self::Fm => vec![
                 Query::Filter("contains(text, 'w1')", |row| row.text.contains("w1")),
                 Query::Filter("contains(text, 'updated')", |row| {
                     row.text.contains("updated")
                 }),
+            ],
+            Self::MinHashLsh => vec![
+                Query::MinHash(MINHASH_CLUSTER_1),
+                Query::MinHash(MINHASH_UPDATED),
+            ],
+            Self::JsonBTree | Self::JsonBitmap | Self::JsonZoneMap => vec![
+                Query::Filter("json_get_int(json, 'v') = 13", |row| row.v == 13),
+                Query::Filter(
+                    "json_get_int(json, 'v') >= 6 AND json_get_int(json, 'v') < 20",
+                    |row| (6..20).contains(&row.v),
+                ),
+                Query::Filter("json_get_int(json, 'v') >= 1000", |row| row.v >= UPDATED),
+            ],
+            Self::JsonBloomFilter => vec![
+                Query::Filter("json_get_int(json, 'v') = 13", |row| row.v == 13),
+                Query::Filter("json_get_int(json, 'v') IN (3, 13, 1013)", |row| {
+                    [3, 13, 1013].contains(&row.v)
+                }),
+            ],
+            Self::JsonNGram | Self::JsonFm => vec![
+                Query::Filter("contains(json_get_string(json, 'text'), 'w1')", |row| {
+                    row.text.contains("w1")
+                }),
+                Query::Filter(
+                    "contains(json_get_string(json, 'text'), 'updated')",
+                    |row| row.text.contains("updated"),
+                ),
             ],
             Self::Inverted => vec![Query::FullText("w1"), Query::FullText("updated")],
             Self::IvfFlat => vec![
@@ -221,8 +278,16 @@ impl IndexKind {
             Self::ZoneMap => IndexType::ZoneMap,
             Self::BloomFilter => IndexType::BloomFilter,
             Self::LabelList => IndexType::LabelList,
-            Self::ListElement => IndexType::Scalar,
+            Self::ListElement
+            | Self::JsonBTree
+            | Self::JsonBitmap
+            | Self::JsonZoneMap
+            | Self::JsonBloomFilter
+            | Self::JsonNGram
+            | Self::JsonFm => IndexType::Scalar,
             Self::NGram => IndexType::NGram,
+            Self::Fm => IndexType::Fm,
+            Self::MinHashLsh => IndexType::MinHashLsh,
             Self::Inverted => IndexType::Inverted,
             Self::IvfFlat => IndexType::Vector,
         }
@@ -240,12 +305,67 @@ impl IndexKind {
                         .with_params(&serde_json::json!({"keys": ["label", "score"]})),
                 );
             }
+            Self::MinHashLsh => {
+                return Box::new(
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+                        .with_params(&serde_json::json!({"num_hashes": 32, "num_bands": 8})),
+                );
+            }
+            Self::JsonBTree => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "v",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+                )
+                .into();
+                return Box::new(p);
+            }
+            Self::JsonBitmap => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "v",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                )
+                .into();
+                return Box::new(p);
+            }
+            Self::JsonZoneMap => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "v",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+                )
+                .into();
+                return Box::new(p);
+            }
+            Self::JsonBloomFilter => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "v",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter),
+                )
+                .into();
+                return Box::new(p);
+            }
+            Self::JsonNGram => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "text",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+                )
+                .into();
+                return Box::new(p);
+            }
+            Self::JsonFm => {
+                let p: ScalarIndexParams = JsonIndexParameters::new(
+                    "text",
+                    ScalarIndexParams::for_builtin(BuiltinIndexType::Fm),
+                )
+                .into();
+                return Box::new(p);
+            }
             Self::BTree => BuiltinIndexType::BTree,
             Self::Bitmap => BuiltinIndexType::Bitmap,
             Self::ZoneMap => BuiltinIndexType::ZoneMap,
             Self::BloomFilter => BuiltinIndexType::BloomFilter,
             Self::LabelList => BuiltinIndexType::LabelList,
             Self::NGram => BuiltinIndexType::NGram,
+            Self::Fm => BuiltinIndexType::Fm,
         };
         Box::new(ScalarIndexParams::for_builtin(builtin))
     }
@@ -261,6 +381,7 @@ pub(super) struct Row {
     /// The single element of the `tags` list.
     pub(super) tag: String,
     pub(super) text: String,
+    pub(super) doc: String,
     pub(super) vec: Vec<f32>,
     /// `None` is a NULL list.
     pub(super) detections: Option<Vec<Detection>>,
@@ -268,11 +389,13 @@ pub(super) struct Row {
 
 impl Row {
     pub(super) fn written(i: i32) -> Self {
+        let c = i % 4;
         Self {
             i,
             v: i,
-            tag: format!("t{}", i % 4),
+            tag: format!("t{c}"),
             text: format!("w{} x{}", i % 7, i % 3),
+            doc: format!("c{c}w0 c{c}w1 c{c}w2 c{c}w3 c{c}w4 c{c}w5 c{c}w6 c{c}w7 c{c}w8 c{c}w9"),
             vec: vec![i as f32, 0.0, 0.0, 0.0],
             detections: Self::written_detections(i),
         }
@@ -312,6 +435,7 @@ impl Row {
             v: UPDATED + i,
             tag: "updated".to_string(),
             text: format!("updated x{}", i % 3),
+            doc: MINHASH_UPDATED.to_string(),
             // An updated vector moves next to the query target, so it
             // changes which rows are nearest.
             vec: vec![10.3 + 0.01 * i as f32, 0.0, 0.0, 0.0],
@@ -332,11 +456,18 @@ impl Row {
             DataType::Struct(detection_fields.clone()),
             true,
         ));
+        let mut json_meta = std::collections::HashMap::new();
+        json_meta.insert(
+            lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+            lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+        );
         let schema = Arc::new(Schema::new(vec![
             Field::new("i", DataType::Int32, false),
             Field::new("pad", DataType::Int32, false),
             Field::new("v", DataType::Int32, false),
             Field::new("text", DataType::Utf8, false),
+            Field::new("doc", DataType::Utf8, false),
+            Field::new("json", DataType::Utf8, false).with_metadata(json_meta),
             Field::new(
                 "tags",
                 DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
@@ -350,6 +481,10 @@ impl Row {
             Field::new("detections", DataType::List(detection.clone()), true),
         ]));
         let ids = Int32Array::from_iter_values(rows.iter().map(|row| row.i));
+        let jsons: Vec<String> = rows
+            .iter()
+            .map(|row| format!(r#"{{"v": {}, "text": "{}"}}"#, row.v, row.text))
+            .collect();
         let mut tags = ListBuilder::new(StringBuilder::new());
         for row in &rows {
             tags.values().append_value(&row.tag);
@@ -392,6 +527,10 @@ impl Row {
                 Arc::new(StringArray::from_iter_values(
                     rows.iter().map(|row| row.text.as_str()),
                 )),
+                Arc::new(StringArray::from_iter_values(
+                    rows.iter().map(|row| row.doc.as_str()),
+                )),
+                Arc::new(StringArray::from(jsons)),
                 Arc::new(tags.finish()),
                 Arc::new(FixedSizeListArray::try_new_from_values(vectors, DIM).unwrap()),
                 Arc::new(detections),
@@ -404,6 +543,7 @@ impl Row {
         let ids = batch["i"].as_primitive::<Int32Type>();
         let values = batch["v"].as_primitive::<Int32Type>();
         let texts = batch["text"].as_string::<i32>();
+        let docs = batch["doc"].as_string::<i32>();
         let tags = batch["tags"].as_list::<i32>();
         let vectors = batch["vec"].as_fixed_size_list();
         let detections = batch["detections"].as_list::<i32>();
@@ -413,6 +553,7 @@ impl Row {
                 v: values.value(row),
                 tag: tags.value(row).as_string::<i32>().value(0).to_string(),
                 text: texts.value(row).to_string(),
+                doc: docs.value(row).to_string(),
                 vec: vectors
                     .value(row)
                     .as_primitive::<Float32Type>()

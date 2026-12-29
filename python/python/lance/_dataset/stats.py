@@ -120,8 +120,9 @@ class LanceStats:
                 Without stable row IDs, row IDs and addresses coincide, so
                 ignore this flag. With stable row IDs, deferred compaction
                 requires True for every segment. Each index must also apply
-                the fragment reuse index. JSON, FM and MinHash LSH indices
-                block deferred compaction even when the flag is True.
+                the fragment reuse index (supported by current built-in scalar
+                indices, including FM, MinHash LSH, and JSON over compatible
+                address-domain targets).
             ``minor_version``, ``current_minor_version``, ``behind``
                 The minor version of the layout the segment was written in,
                 the minor version the index type writes now, and whether the

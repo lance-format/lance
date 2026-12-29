@@ -396,11 +396,26 @@ pub(crate) async fn remap_index_with_budget(
                                 .await?
                         }
                     }
-                    // BitmapIndex::remap_index_map (also used by LabelList) reads
-                    // postings via `load_bitmap` / `null_map`, which already apply
-                    // the remapper installed at open (including local_fragment_aliases).
-                    // Wrapping `row_id_map` again would apply aliases twice.
-                    IndexType::Bitmap | IndexType::LabelList => {
+                    // BitmapIndex::remap_index_map (also used by LabelList),
+                    // FMIndexScalarIndex::remap_partition (via row_addresses),
+                    // and MinHashLshIndex::remap_with (via RowIdTransform::apply)
+                    // all read rows through the remapper installed at open
+                    // (including local_fragment_aliases). Unwrap JsonIndex so
+                    // JSON-wrapped targets get the same single-application rule.
+                    _ if matches!(
+                        scalar_index
+                            .as_any()
+                            .downcast_ref::<lance_index::scalar::json::JsonIndex>()
+                            .map_or_else(
+                                || scalar_index.index_type(),
+                                |json| json.target_index().index_type(),
+                            ),
+                        IndexType::Bitmap
+                            | IndexType::LabelList
+                            | IndexType::Fm
+                            | IndexType::MinHashLsh
+                    ) =>
+                    {
                         scalar_index.remap_streaming(row_id_map, &new_store).await?
                     }
                     _ => {

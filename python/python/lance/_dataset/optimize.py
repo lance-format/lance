@@ -145,10 +145,11 @@ class DatasetOptimizer:
             stores row addresses and applies the fragment reuse index. The
             ``results_are_row_addrs`` flag in the ``segment_formats`` of
             ``dataset.stats.index_stats(name)`` checks only the first requirement.
-            JSON (even over BTree), FM and MinHash LSH indices block deferred
-            remapping even when this flag is True. Rebuilding the same index
-            type does not help. Vector indices store stable row IDs by default
-            on these datasets.
+            Current built-in scalar indices (including FM, MinHash LSH, and JSON
+            indices over a compatible address-domain scalar target) satisfy both
+            when built in the row-address domain. Older row-ID-domain segments
+            can be rebuilt with ``create_scalar_index(..., replace=True)``, while
+            vector indices store stable row IDs by default on these datasets.
 
             If either requirement fails, the error lists the blocking indices.
             Set ``defer_index_remap=False`` for eager compaction only if there

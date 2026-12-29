@@ -186,6 +186,10 @@ pub(crate) fn index_details_have_reader(type_url: &str) -> bool {
     if IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::RTree) {
         return true;
     }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
+        return true;
+    }
     false
 }
 
@@ -302,6 +306,10 @@ fn details_index_version(type_url: &str) -> Option<u32> {
     #[cfg(feature = "geo")]
     if plugin_name == "rtree" {
         return Some(lance_geo::rtree::RTREE_ROW_ADDR_DOMAIN_VERSION);
+    }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
+        return Some(0);
     }
     version
 }
