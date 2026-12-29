@@ -3374,3 +3374,126 @@ async fn test_non_manifest_explicit_fragments_and_static_pruning_with_index_chil
         "matching fragment 3 must actually read its DV file (proving DV probe is active)"
     );
 }
+
+/// Test 14: Directly replacing or clearing public `FilteredReadOptions::{full_filter,
+/// refine_filter}` fields after static filter pushdown must invalidate stale static
+/// fragment-pruning metadata so rows are never silently discarded.
+#[tokio::test]
+async fn test_direct_filter_field_mutation_invalidates_pushed_static_prune() {
+    let dir = TempStrDir::default();
+    let ds = write_multi_fragment_fact(dir.as_str(), 2, 50, true).await;
+    let dataset = Arc::new(ds);
+    let ctx = SessionContext::new();
+
+    // Fragment 0 has k=0..49, fragment 1 has k=50..99 with ZoneMap on k.
+    let base_read = Arc::new(
+        FilteredReadExec::try_new(
+            dataset.clone(),
+            FilteredReadOptions::new(dataset.full_projection()),
+            None,
+        )
+        .unwrap(),
+    );
+
+    // 1. Push static `k >= 50`.
+    let k_ge_50: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("k", 0)),
+        Operator::GtEq,
+        lit(ScalarValue::Int32(Some(50))),
+    ));
+    let pushed_plan = base_read
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: k_ge_50,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let pushed_read = pushed_plan.downcast_ref::<FilteredReadExec>().unwrap();
+    assert!(
+        pushed_read
+            .options()
+            .active_pushed_static_filter_expr()
+            .is_some()
+    );
+
+    // 2. Direct replacement of `full_filter` with `k < 50`: stale `k >= 50` MUST NOT prune frag 0.
+    let mut replaced_opts = pushed_read.options().clone();
+    replaced_opts.full_filter = Some(logical_col("k").lt(logical_lit(50i32)));
+    assert!(
+        replaced_opts.active_pushed_static_filter_expr().is_none(),
+        "direct full_filter replacement must invalidate bound pushed static pruning state"
+    );
+    let replaced_read =
+        Arc::new(FilteredReadExec::try_new(dataset.clone(), replaced_opts, None).unwrap());
+    let replaced_batches = collect(replaced_read.clone(), ctx.task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        sorted_i32_col(&replaced_batches, 0),
+        (0..50).collect::<Vec<_>>(),
+        "direct replacement of full_filter to k < 50 must return all 50 rows from fragment 0"
+    );
+
+    // 3. Direct clearing of `full_filter` to `None`: stale `k >= 50` MUST NOT prune frag 0.
+    let mut cleared_opts = pushed_read.options().clone();
+    cleared_opts.full_filter = None;
+    assert!(
+        cleared_opts.active_pushed_static_filter_expr().is_none(),
+        "direct full_filter clearing must invalidate bound pushed static pruning state"
+    );
+    let cleared_read =
+        Arc::new(FilteredReadExec::try_new(dataset.clone(), cleared_opts, None).unwrap());
+    let cleared_batches = collect(cleared_read, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&cleared_batches, 0),
+        (0..100).collect::<Vec<_>>(),
+        "direct clearing of full_filter must return all 100 rows across both fragments"
+    );
+
+    // 4. Subsequent static pushdown after direct replacement must drop stale `k >= 50`
+    // and bind only the newly pushed `k >= 10`.
+    let k_ge_10: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("k", 0)),
+        Operator::GtEq,
+        lit(ScalarValue::Int32(Some(10))),
+    ));
+    let repushed_plan = replaced_read
+        .handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter: k_ge_10,
+                    child_results: vec![],
+                }],
+                self_filters: vec![],
+            },
+            &ConfigOptions::default(),
+        )
+        .unwrap()
+        .updated_node
+        .unwrap();
+    let repushed_batches = collect(repushed_plan, ctx.task_ctx()).await.unwrap();
+    assert_eq!(
+        sorted_i32_col(&repushed_batches, 0),
+        (10..50).collect::<Vec<_>>(),
+        "re-pushing static filter after direct replacement must drop stale k >= 50 and return 10..49"
+    );
+
+    // 5. Direct mutation of `refine_filter` also invalidates bound static pruning state.
+    let mut refine_mutated_opts = pushed_read.options().clone();
+    refine_mutated_opts.refine_filter = Some(logical_col("k").lt(logical_lit(50i32)));
+    assert!(
+        refine_mutated_opts
+            .active_pushed_static_filter_expr()
+            .is_none(),
+        "direct refine_filter mutation must invalidate bound pushed static pruning state"
+    );
+}

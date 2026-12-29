@@ -156,6 +156,13 @@ pub(super) fn projected_column_names(projection: &Projection) -> Vec<String> {
     names
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct PushedStaticPruneState {
+    bound_full_filter: Option<Expr>,
+    bound_refine_filter: Option<Expr>,
+    predicates: Vec<Expr>,
+}
+
 /// Options for a filtered read.
 #[derive(Debug, Clone)]
 pub struct FilteredReadOptions {
@@ -199,10 +206,11 @@ pub struct FilteredReadOptions {
     /// `SortExec` TopK). Evaluated post-projection on the node's output schema and used
     /// for execute-time whole-fragment pruning; never encoded on the protobuf wire.
     pub(super) pushed_dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
-    /// Wire-safe static logical predicates pushed down after planning so execute-time
-    /// fragment pruning evaluates ONLY the newly pushed guarded conjuncts (never
-    /// re-running Lance's `signed_zero` rewrite over pre-existing `full_filter` predicates).
-    pub(super) pushed_static_filters: Vec<Expr>,
+    /// Wire-safe static logical predicates pushed down after planning, bound to the
+    /// exact `(full_filter, refine_filter)` pair active when merged so direct field
+    /// replacement or clearing on a cloned `FilteredReadOptions` invalidates stale
+    /// pruning predicates.
+    pub(super) pushed_static_prune: Option<PushedStaticPruneState>,
     /// Scanner scalar-index policy threaded into execute-time fragment pruning.
     pub(crate) use_scalar_index: bool,
     /// Scanner ignored scalar index names threaded into execute-time fragment pruning.
@@ -302,7 +310,7 @@ impl FilteredReadOptions {
             full_filter: None,
             physical_filters: Vec::new(),
             pushed_dynamic_filters: Vec::new(),
-            pushed_static_filters: Vec::new(),
+            pushed_static_prune: None,
             use_scalar_index: true,
             ignored_scalar_index_names: Arc::new(HashSet::new()),
             io_buffer_size_bytes: None,
@@ -525,7 +533,7 @@ impl FilteredReadOptions {
             ));
         }
         self.physical_filters.clear();
-        self.pushed_static_filters.clear();
+        self.pushed_static_prune = None;
         self.refine_filter = refine_filter;
         self.full_filter = full_filter;
         Ok(self)
@@ -536,7 +544,7 @@ impl FilteredReadOptions {
         // This infallible setter does not validate the refine/full pairing, so
         // statistics must check for refine filters even without a full filter.
         self.physical_filters.clear();
-        self.pushed_static_filters.clear();
+        self.pushed_static_prune = None;
         self.refine_filter = filter_plan.refine_expr;
         self.full_filter = filter_plan.full_expr;
         self
@@ -554,6 +562,15 @@ impl FilteredReadOptions {
         let old_full = self.full_filter.take();
         let old_refine = self.refine_filter.take();
         let old_physical_filters = std::mem::take(&mut self.physical_filters);
+        let mut predicates = match self.pushed_static_prune.take() {
+            Some(state)
+                if state.bound_full_filter == old_full
+                    && state.bound_refine_filter == old_refine =>
+            {
+                state.predicates
+            }
+            _ => Vec::new(),
+        };
 
         let find_old_phys = |expr: &Expr| -> Option<Arc<dyn PhysicalExpr>> {
             old_physical_filters
@@ -615,8 +632,26 @@ impl FilteredReadOptions {
         self.full_filter = Some(new_full);
         self.refine_filter = new_refine;
         self.physical_filters = new_physical_filters;
-        self.pushed_static_filters.push(pushed_logical);
+        predicates.push(pushed_logical);
+        self.pushed_static_prune = Some(PushedStaticPruneState {
+            bound_full_filter: self.full_filter.clone(),
+            bound_refine_filter: self.refine_filter.clone(),
+            predicates,
+        });
         Ok(())
+    }
+
+    /// Return the conjunction of pushed static predicates only when they remain
+    /// bound to the current `(full_filter, refine_filter)` pair.
+    pub(super) fn active_pushed_static_filter_expr(&self) -> Option<Expr> {
+        let state = self.pushed_static_prune.as_ref()?;
+        if state.bound_full_filter == self.full_filter
+            && state.bound_refine_filter == self.refine_filter
+        {
+            state.predicates.iter().cloned().reduce(Expr::and)
+        } else {
+            None
+        }
     }
 
     /// Plan configured filters with the supplied DataFusion session.

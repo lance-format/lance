@@ -1243,11 +1243,7 @@ impl FilteredReadExec {
                         }
                     }
 
-                    if let Some(pushed_static_expr) = options
-                        .pushed_static_filters
-                        .iter()
-                        .cloned()
-                        .reduce(Expr::and)
+                    if let Some(pushed_static_expr) = options.active_pushed_static_filter_expr()
                         && !initial_candidates
                             .as_ref()
                             .is_some_and(RoaringBitmap::is_empty)
