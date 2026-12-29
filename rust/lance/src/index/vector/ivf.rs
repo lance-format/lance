@@ -2957,7 +2957,6 @@ async fn merge_segments_inner(
         .unwrap_or(merged_segment.dataset_version);
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
-    reset_final_segment_dir(storage, &final_dir).await?;
     let files = merge_segments_to_dir(
         storage,
         indices_dir,
@@ -2969,11 +2968,8 @@ async fn merge_segments_inner(
         progress,
     )
     .await;
-    // Only the new output belongs to this attempt. Keep the sources for retries.
-    if files.is_err()
-        && let Err(error) = reset_final_segment_dir(storage, &final_dir).await
-    {
-        warn!("Failed to remove incomplete IVF segment '{final_dir}': {error}");
+    if files.is_err() {
+        remove_incomplete_segment(storage, final_dir).await;
     }
     let files = files?;
     merged_segment = TableIndexMetadata {
@@ -3062,9 +3058,13 @@ async fn pack_row_major_rq_shard(
         keep_fragments,
         None,
     )
-    .await?;
+    .await;
+    if files.is_err() {
+        let dir = dataset.indices_dir().join(uuid.to_string());
+        remove_incomplete_segment(&dataset.table_state.storage, dir).await;
+    }
+    segment.files = Some(files?);
     segment.uuid = uuid;
-    segment.files = Some(files);
     segment.created_at = Some(chrono::Utc::now());
     Ok(segment)
 }
@@ -3146,14 +3146,12 @@ fn infer_source_index_version(group: &[TableIndexMetadata]) -> Result<i32> {
     Ok(first)
 }
 
-/// Remove the merge destination if it exists.
-async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<()> {
-    match storage.remove_dir_all(final_dir.clone()).await {
-        Ok(()) => {}
-        Err(lance_io::storage::Error::NotFound { .. }) => {}
-        Err(err) => return Err(err.into()),
+// Keep the source segments available for retries.
+async fn remove_incomplete_segment(storage: &Storage, dir: Path) {
+    match storage.remove_dir_all(dir.clone()).await {
+        Ok(()) | Err(lance_io::storage::Error::NotFound { .. }) => {}
+        Err(error) => warn!("Failed to remove incomplete IVF segment '{dir}': {error}"),
     }
-    Ok(())
 }
 
 async fn write_root_vector_index_from_auxiliary(

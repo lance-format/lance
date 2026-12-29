@@ -5379,6 +5379,17 @@ async fn test_merge_existing_hnsw_segments_rebuilds_graph(
     assert!(result.num_rows() > 0);
 }
 
+async fn index_files(dataset: &Dataset) -> HashSet<(lance_io::storage::Path, u64)> {
+    dataset
+        .table_state
+        .storage
+        .list(Some(&dataset.indices_dir()))
+        .map_ok(|file| (file.location, file.size))
+        .try_collect()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
     let test_dir = TempStrDir::default();
@@ -5417,15 +5428,7 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
         .await
         .unwrap();
 
-    let index_files = || {
-        dataset
-            .table_state
-            .storage
-            .list(Some(&dataset.indices_dir()))
-            .map_ok(|file| (file.location, file.size))
-            .try_collect::<HashSet<_>>()
-    };
-    let source_files = index_files().await.unwrap();
+    let source_files = index_files(&dataset).await;
     let error = dataset
         .merge_existing_index_segments(vec![first_segment, second_segment])
         .await
@@ -5438,7 +5441,7 @@ async fn test_merge_existing_hnsw_segments_rejects_mismatched_build_params() {
         "{error}"
     );
     // The mismatch is detected after the merged auxiliary file has been written.
-    assert_eq!(index_files().await.unwrap(), source_files);
+    assert_eq!(index_files(&dataset).await, source_files);
 }
 
 #[tokio::test]
