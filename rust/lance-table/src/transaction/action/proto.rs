@@ -183,6 +183,9 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
+                    Some(pb_actions::action::Action::ReplaceOverlays(_)) => Err(Error::not_supported(
+                        "ReplaceOverlays actions are not supported by this version of Lance",
+                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -204,6 +207,7 @@ mod tests {
     use super::*;
     use crate::format::key_existence::{FilterType, KeyExistenceFilter};
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use crate::format::pb_actions::replace_overlays::Source;
     use crate::format::{BasePath, DataFile, DeletionFile, DeletionFileType, IndexFile, RowIdMeta};
     use crate::rowids::version::RowDatasetVersionMeta;
     use crate::system_index::mem_wal::CompactedSsTable;
@@ -563,6 +567,54 @@ mod tests {
             "{name}: {error:?}"
         );
         assert!(error.to_string().contains("committed or local"), "{error}");
+    }
+
+    #[test]
+    fn test_replace_overlays_is_rejected_until_implemented() {
+        let replacement = DataOverlayFile {
+            data_file: DataFile {
+                fields: Arc::from([0]),
+                column_indices: Arc::from([0]),
+                ..sample_data_file()
+            },
+            coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([1, 4])),
+            committed_version: 11,
+        };
+        let replace = pb_actions::ReplaceOverlays {
+            fragment_id: 6,
+            start: 1,
+            sources: vec![
+                Source {
+                    path: "first.lance".into(),
+                    base_id: None,
+                    committed_version: 9,
+                },
+                Source {
+                    path: "second.lance".into(),
+                    base_id: Some(0),
+                    committed_version: 11,
+                },
+            ],
+            replacement: Some((&replacement).into()),
+        };
+        let action = pb_actions::Action {
+            action: Some(pb_actions::action::Action::ReplaceOverlays(replace)),
+        };
+        let bytes = action.encode_to_vec();
+        let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+        assert_eq!(tag, 30);
+        let message = pb_actions::CompositeOperation {
+            steps: vec![pb_actions::UserStep {
+                description: "compact overlays".into(),
+                actions: vec![action],
+            }],
+        };
+        let decoded =
+            pb_actions::CompositeOperation::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, message);
+        let error = CompositeOperation::try_from(decoded).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("ReplaceOverlays"), "{error}");
     }
 
     #[test]
