@@ -1178,7 +1178,7 @@ pub async fn validate_committed_vector_segments(
     Ok(())
 }
 
-pub(crate) fn index_type_from_file_metadata(metadata: &IndexMetadata) -> Result<IndexType> {
+pub fn index_type_from_file_metadata(metadata: &IndexMetadata) -> Result<IndexType> {
     Ok(VectorQueryContract::from_file_metadata(metadata)?.index_type)
 }
 

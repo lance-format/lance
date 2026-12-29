@@ -153,10 +153,25 @@ fn direct_chunk_byte_budget(index: &RabitIndex, sign_only: bool) -> usize {
     let cache_budget = active_cache
         .capacity_bytes()
         .filter(|&cap| cap > 0)
-        .map(|cap| (cap / 2).max(4 * 1024 * 1024));
+        .map(|cap| (cap / 2).max(1));
     cache_budget
         .map(|b| b.min(*GLOBAL_TOPK_CHUNK_BYTES))
         .unwrap_or(*GLOBAL_TOPK_CHUNK_BYTES)
+}
+
+fn loaded_part_held_bytes(
+    part: &LoadedDirectPart,
+    meta: &RabitQuantizationMetadata,
+    caches_partition_codes: bool,
+) -> usize {
+    let part_sign_only = matches!(
+        part.codes,
+        CodeSource::SignPlane(_) | CodeSource::FullSignPlane(_)
+    );
+    let row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, part_sign_only);
+    part.num_rows
+        .max(part.row_range.len())
+        .saturating_mul(row_bytes)
 }
 
 fn full_partition_batch(entry: &PartitionEntry<FlatIndex, RabitQuantizer>) -> Result<RecordBatch> {
@@ -203,9 +218,52 @@ struct LoadedDirectPart {
     translated_row_ids: Option<Arc<TranslatedRowAddresses>>,
     /// The charge for entries no cache keeps, held until they are scanned.
     _read_reservation: Option<Reservation>,
+    #[cfg(test)]
+    _live_guard: Option<tests::LivePartGuard>,
 }
 
 impl LoadedDirectPart {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        index: &RabitIndex,
+        partition_id: usize,
+        dist_q_c: f32,
+        row_range: Range<usize>,
+        num_rows: usize,
+        codes: CodeSource,
+        translated_row_ids: Option<Arc<TranslatedRowAddresses>>,
+        read_reservation: Option<Reservation>,
+    ) -> Self {
+        #[cfg(test)]
+        let live_guard = {
+            let part_sign_only = matches!(
+                codes,
+                CodeSource::SignPlane(_) | CodeSource::FullSignPlane(_)
+            );
+            let row_bytes = estimated_loaded_row_bytes(
+                index.storage.metadata(),
+                index.caches_partition_codes(),
+                part_sign_only,
+            );
+            let held_bytes = num_rows.max(row_range.len()).saturating_mul(row_bytes);
+            tests::LivePartGuard::enter(held_bytes)
+        };
+        #[cfg(not(test))]
+        let _ = index;
+
+        Self {
+            partition_id,
+            dist_q_c,
+            row_range,
+            num_rows,
+            codes,
+            translated_row_ids,
+            _read_reservation: read_reservation,
+            #[cfg(test)]
+            _live_guard: live_guard,
+        }
+    }
+
     fn has_tombstones(&self) -> bool {
         match &self.codes {
             CodeSource::FullPartition { .. } => false,
@@ -439,15 +497,16 @@ fn try_load_direct_part_immediate(
         };
 
         let num_rows = row_range.len();
-        return Some(LoadedDirectPart {
+        return Some(LoadedDirectPart::new(
+            index,
             partition_id,
             dist_q_c,
             row_range,
             num_rows,
             codes,
             translated_row_ids,
-            _read_reservation: None,
-        });
+            None,
+        ));
     }
 
     let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
@@ -456,18 +515,19 @@ fn try_load_direct_part_immediate(
     {
         metrics.record_index_cache_hit();
         let num_rows = batch.num_rows();
-        return Some(LoadedDirectPart {
+        return Some(LoadedDirectPart::new(
+            index,
             partition_id,
             dist_q_c,
             row_range,
             num_rows,
-            codes: CodeSource::FullPartition {
+            CodeSource::FullPartition {
                 _entry: entry,
                 batch,
             },
-            translated_row_ids: None,
-            _read_reservation: None,
-        });
+            None,
+            None,
+        ));
     }
 
     if !sign_only {
@@ -487,15 +547,16 @@ fn try_load_direct_part_immediate(
     let plane = index.raw_cache.try_get_immediate_with_key(&plane_key)?;
     metrics.record_index_cache_hit();
     let num_rows = plane.0.num_rows();
-    Some(LoadedDirectPart {
+    Some(LoadedDirectPart::new(
+        index,
         partition_id,
         dist_q_c,
         row_range,
         num_rows,
-        codes: CodeSource::FullSignPlane(plane),
+        CodeSource::FullSignPlane(plane),
         translated_row_ids,
-        _read_reservation: None,
-    })
+        None,
+    ))
 }
 
 async fn load_direct_part(
@@ -508,7 +569,6 @@ async fn load_direct_part(
 ) -> Result<LoadedDirectPart> {
     let _stage_timer = IndexTimer::new(metrics, IndexTiming::PartitionLoad);
     let row_range = index.storage.partition_row_range(partition_id);
-    let io_stats = metrics.io_stats();
 
     if index.caches_partition_codes() {
         let resident = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
@@ -522,28 +582,9 @@ async fn load_direct_part(
                 metrics.record_index_cache_hit();
                 (CodeSource::Partition(full_codes), None)
             } else {
-                let plane_key = index.storage.plane_key(partition_id, 0);
-                let was_cached = index.raw_cache.peek_resident_with_key(&plane_key).await;
-                let reservation = index.reserve_planes(partition_id, &[0], metrics).await;
-                let plane = index
-                    .storage
-                    .load_plane_entry(partition_id, 0, &index.raw_cache, io_stats)
+                let (plane, reservation) = index
+                    .load_sign_plane_with_reservation(partition_id, metrics)
                     .await?;
-                if was_cached {
-                    metrics.record_index_cache_hit();
-                } else {
-                    metrics.record_index_cache_miss();
-                    info!(
-                        target: TRACE_IO_EVENTS,
-                        r#type = IO_TYPE_LOAD_VECTOR_PART,
-                        index_type = "ivf",
-                        part_id = partition_id
-                    );
-                    metrics.record_part_load();
-                }
-                let reservation = index
-                    .unless_planes_resident(partition_id, &[0], reservation)
-                    .await;
                 (CodeSource::SignPlane(plane), reservation)
             }
         } else {
@@ -579,15 +620,16 @@ async fn load_direct_part(
         };
 
         let num_rows = row_range.len();
-        return Ok(LoadedDirectPart {
+        return Ok(LoadedDirectPart::new(
+            index,
             partition_id,
             dist_q_c,
             row_range,
             num_rows,
             codes,
             translated_row_ids,
-            _read_reservation: reservation,
-        });
+            reservation,
+        ));
     }
 
     if sign_only {
@@ -599,42 +641,24 @@ async fn load_direct_part(
             metrics.record_index_cache_hit();
             let batch = full_partition_batch(&entry)?;
             let num_rows = batch.num_rows();
-            return Ok(LoadedDirectPart {
+            return Ok(LoadedDirectPart::new(
+                index,
                 partition_id,
                 dist_q_c,
                 row_range,
                 num_rows,
-                codes: CodeSource::FullPartition {
+                CodeSource::FullPartition {
                     _entry: entry,
                     batch,
                 },
-                translated_row_ids: None,
-                _read_reservation: None,
-            });
+                None,
+                None,
+            ));
         }
 
-        let plane_key = index.storage.plane_key(partition_id, 0);
-        let was_cached = index.raw_cache.peek_resident_with_key(&plane_key).await;
-        let reservation = index.reserve_planes(partition_id, &[0], metrics).await;
-        let plane = index
-            .storage
-            .load_plane_entry(partition_id, 0, &index.raw_cache, io_stats)
+        let (plane, reservation) = index
+            .load_sign_plane_with_reservation(partition_id, metrics)
             .await?;
-        if was_cached {
-            metrics.record_index_cache_hit();
-        } else {
-            metrics.record_index_cache_miss();
-            info!(
-                target: TRACE_IO_EVENTS,
-                r#type = IO_TYPE_LOAD_VECTOR_PART,
-                index_type = "ivf",
-                part_id = partition_id
-            );
-            metrics.record_part_load();
-        }
-        let reservation = index
-            .unless_planes_resident(partition_id, &[0], reservation)
-            .await;
 
         let translated_row_ids = if index.storage.is_remapped() {
             let raw_row_ids = plane
@@ -650,15 +674,16 @@ async fn load_direct_part(
             None
         };
         let num_rows = plane.0.num_rows();
-        return Ok(LoadedDirectPart {
+        return Ok(LoadedDirectPart::new(
+            index,
             partition_id,
             dist_q_c,
             row_range,
             num_rows,
-            codes: CodeSource::FullSignPlane(plane),
+            CodeSource::FullSignPlane(plane),
             translated_row_ids,
-            _read_reservation: reservation,
-        });
+            reservation,
+        ));
     }
 
     let (entry, reservation) = index
@@ -666,18 +691,19 @@ async fn load_direct_part(
         .await?;
     let batch = full_partition_batch(&entry)?;
     let num_rows = batch.num_rows();
-    Ok(LoadedDirectPart {
+    Ok(LoadedDirectPart::new(
+        index,
         partition_id,
         dist_q_c,
         row_range,
         num_rows,
-        codes: CodeSource::FullPartition {
+        CodeSource::FullPartition {
             _entry: entry,
             batch,
         },
-        translated_row_ids: None,
-        _read_reservation: reservation,
-    })
+        None,
+        reservation,
+    ))
 }
 
 /// Direct zero-copy search for native `IVF_RQ` (`IVFIndex<FlatIndex, RabitQuantizer>`).
@@ -739,7 +765,7 @@ pub(super) async fn search_rabit_direct(
             let part_id = partitions.value(idx) as usize;
             if part_id >= num_partitions {
                 return Err(Error::index(format!(
-                    "partition id {part_id} out of bounds for {num_partitions} partitions"
+                    "partition id {part_id} out of range of {num_partitions} partitions"
                 )));
             }
         }
@@ -769,7 +795,7 @@ pub(super) async fn search_rabit_direct(
         let part_id = partitions.value(idx) as usize;
         if part_id >= num_partitions {
             return Err(Error::index(format!(
-                "partition id {part_id} out of bounds for {num_partitions} partitions"
+                "partition id {part_id} out of range of {num_partitions} partitions"
             )));
         }
         if index.storage.partition_size(part_id) > 0 {
@@ -815,31 +841,102 @@ pub(super) async fn search_rabit_direct(
         let sign_only = query.approx_mode == ApproxMode::Fast;
         let need_ex = !sign_only;
         let approx_mode = query.approx_mode;
-
-        // Fast synchronous cache probe: if all probed partitions are already
-        // resident in memory, skip `GLOBAL_TOPK_CHUNK_BYTES` barriers and
-        // `FuturesOrdered` async scheduling completely.
-        let mut cached_slots: Vec<Option<LoadedDirectPart>> = Vec::with_capacity(non_empty.len());
-        let mut all_cached = true;
-        for &(part_id, dist_q_c) in &non_empty {
-            let hit = try_load_direct_part_immediate(
-                &index,
-                part_id,
-                dist_q_c,
-                sign_only,
-                metrics.as_ref(),
-            );
-            if hit.is_none() {
-                all_cached = false;
-            }
-            cached_slots.push(hit);
-        }
+        let meta = index.storage.metadata();
+        let caches_partition_codes = index.caches_partition_codes();
+        let miss_row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, sign_only);
+        let chunk_bytes = direct_chunk_byte_budget(&index, sign_only);
+        let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
 
         let mut heap = BinaryHeap::<OrderedNode<u64>>::with_capacity(
             heap_capacity.min(MAX_INITIAL_HEAP_CAPACITY),
         );
-        if all_cached {
-            let loaded_parts: Vec<LoadedDirectPart> = cached_slots.into_iter().flatten().collect();
+
+        let mut cursor = 0usize;
+        while cursor < non_empty.len() {
+            // Probe synchronously within each chunk and drop all partition `Arc`s
+            // after scoring that chunk so peak held memory stays bounded by the
+            // chunk budget rather than growing with `nprobes`.
+            let mut chunk_slots: Vec<Option<LoadedDirectPart>> = Vec::new();
+            let mut miss_positions: Vec<(usize, (usize, f32))> = Vec::new();
+            let mut acc_bytes = 0usize;
+
+            while cursor < non_empty.len() && chunk_slots.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS {
+                let (part_id, dist_q_c) = non_empty[cursor];
+                let min_part_bytes = index
+                    .storage
+                    .partition_size(part_id)
+                    .saturating_mul(miss_row_bytes);
+                if !chunk_slots.is_empty()
+                    && (acc_bytes >= chunk_bytes
+                        || acc_bytes.saturating_add(min_part_bytes) > chunk_bytes)
+                {
+                    break;
+                }
+
+                let offset = chunk_slots.len();
+                if let Some(hit) = try_load_direct_part_immediate(
+                    &index,
+                    part_id,
+                    dist_q_c,
+                    sign_only,
+                    metrics.as_ref(),
+                ) {
+                    acc_bytes = acc_bytes.saturating_add(loaded_part_held_bytes(
+                        &hit,
+                        meta,
+                        caches_partition_codes,
+                    ));
+                    chunk_slots.push(Some(hit));
+                } else {
+                    acc_bytes = acc_bytes.saturating_add(min_part_bytes);
+                    miss_positions.push((offset, (part_id, dist_q_c)));
+                    chunk_slots.push(None);
+                }
+                cursor += 1;
+            }
+
+            if miss_positions.len() == 1 {
+                let resident = resident_handle.loaded_store();
+                let (offset, (part_id, dist_q_c)) = miss_positions[0];
+                let loaded = load_direct_part(
+                    &index,
+                    part_id,
+                    dist_q_c,
+                    sign_only,
+                    resident,
+                    metrics.as_ref(),
+                )
+                .await?;
+                chunk_slots[offset] = Some(loaded);
+            } else if !miss_positions.is_empty() {
+                let fetched = stream::iter(miss_positions)
+                    .map(|(offset, (part_id, dist_q_c))| {
+                        let idx = index.clone();
+                        let res = resident_handle.clone();
+                        let met = metrics.clone();
+                        async move {
+                            let loaded = load_direct_part(
+                                &idx,
+                                part_id,
+                                dist_q_c,
+                                sign_only,
+                                res.loaded_store(),
+                                met.as_ref(),
+                            )
+                            .await?;
+                            Ok::<_, Error>((offset, loaded))
+                        }
+                    })
+                    .buffered(prepare_parallelism)
+                    .collect::<Vec<_>>()
+                    .await;
+                for item in fetched {
+                    let (offset, loaded) = item?;
+                    chunk_slots[offset] = Some(loaded);
+                }
+            }
+
+            let loaded_parts: Vec<LoadedDirectPart> = chunk_slots.into_iter().flatten().collect();
             heap = score_direct_parts(
                 &index,
                 &raw_query,
@@ -856,99 +953,6 @@ pub(super) async fn search_rabit_direct(
                 &metrics,
             )
             .await?;
-        } else {
-            let meta = index.storage.metadata();
-            let bytes_per_row =
-                estimated_loaded_row_bytes(meta, index.caches_partition_codes(), sign_only);
-            let chunk_bytes = direct_chunk_byte_budget(&index, sign_only);
-            let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
-
-            let mut cursor = 0usize;
-            while cursor < non_empty.len() {
-                let mut chunk_end = cursor;
-                let mut acc_bytes = 0usize;
-                while chunk_end < non_empty.len()
-                    && (chunk_end - cursor) < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS
-                    && (chunk_end == cursor || acc_bytes < chunk_bytes)
-                {
-                    let part_rows = index.storage.partition_size(non_empty[chunk_end].0);
-                    acc_bytes = acc_bytes.saturating_add(part_rows.saturating_mul(bytes_per_row));
-                    chunk_end += 1;
-                }
-                let slice_len = chunk_end - cursor;
-                let mut miss_positions = Vec::new();
-                for offset in 0..slice_len {
-                    if cached_slots[cursor + offset].is_none() {
-                        miss_positions.push((offset, non_empty[cursor + offset]));
-                    }
-                }
-                if miss_positions.len() <= 1 {
-                    let resident = resident_handle.loaded_store();
-                    for (offset, (part_id, dist_q_c)) in miss_positions {
-                        let loaded = load_direct_part(
-                            &index,
-                            part_id,
-                            dist_q_c,
-                            sign_only,
-                            resident,
-                            metrics.as_ref(),
-                        )
-                        .await?;
-                        cached_slots[cursor + offset] = Some(loaded);
-                    }
-                } else {
-                    let fetched = stream::iter(miss_positions)
-                        .map(|(offset, (part_id, dist_q_c))| {
-                            let idx = index.clone();
-                            let res = resident_handle.clone();
-                            let met = metrics.clone();
-                            async move {
-                                let loaded = load_direct_part(
-                                    &idx,
-                                    part_id,
-                                    dist_q_c,
-                                    sign_only,
-                                    res.loaded_store(),
-                                    met.as_ref(),
-                                )
-                                .await?;
-                                Ok::<_, Error>((offset, loaded))
-                            }
-                        })
-                        .buffered(prepare_parallelism)
-                        .collect::<Vec<_>>()
-                        .await;
-                    for item in fetched {
-                        let (offset, loaded) = item?;
-                        cached_slots[cursor + offset] = Some(loaded);
-                    }
-                }
-
-                let mut loaded_parts = Vec::with_capacity(slice_len);
-                for slot in &mut cached_slots[cursor..chunk_end] {
-                    if let Some(part) = slot.take() {
-                        loaded_parts.push(part);
-                    }
-                }
-                cursor = chunk_end;
-
-                heap = score_direct_parts(
-                    &index,
-                    &raw_query,
-                    loaded_parts,
-                    heap,
-                    heap_capacity,
-                    query.lower_bound,
-                    query.upper_bound,
-                    approx_mode,
-                    need_ex,
-                    max_scoring_tasks,
-                    &mask,
-                    &resident_handle,
-                    &metrics,
-                )
-                .await?;
-            }
         }
         heap
     };
@@ -1284,7 +1288,7 @@ pub(super) async fn search_rabit_direct_batch(
                 let part_id = parts.value(idx) as usize;
                 if part_id >= num_partitions {
                     return Err(Error::index(format!(
-                        "partition id {part_id} out of bounds for {num_partitions} partitions"
+                        "partition id {part_id} out of range of {num_partitions} partitions"
                     )));
                 }
             }
@@ -1324,7 +1328,7 @@ pub(super) async fn search_rabit_direct_batch(
             let pid = p as usize;
             if pid >= num_partitions {
                 return Err(Error::index(format!(
-                    "partition id {pid} out of bounds for {num_partitions} partitions"
+                    "partition id {pid} out of range of {num_partitions} partitions"
                 )));
             }
             if index.storage.partition_size(pid) > 0 {
@@ -1351,7 +1355,8 @@ pub(super) async fn search_rabit_direct_batch(
     sorted_assignments.sort_unstable_by_key(|(pid, _)| *pid);
 
     let meta = index.storage.metadata();
-    let row_bytes = estimated_loaded_row_bytes(meta, index.caches_partition_codes(), sign_only);
+    let caches_partition_codes = index.caches_partition_codes();
+    let row_bytes = estimated_loaded_row_bytes(meta, caches_partition_codes, sign_only);
     let chunk_byte_budget = direct_chunk_byte_budget(&index, sign_only);
 
     let _active_guard = ActiveSearchGuard::enter();
@@ -1370,34 +1375,42 @@ pub(super) async fn search_rabit_direct_batch(
 
     let mut cursor = 0usize;
     while cursor < sorted_assignments.len() {
+        // Probe synchronously while building each chunk and charge warm
+        // `FullPartition` hits their actual full-entry held bytes even in `Fast` mode.
+        let mut loaded_map: HashMap<usize, LoadedDirectPart> = HashMap::new();
+        let mut misses: Vec<usize> = Vec::new();
         let mut chunk_bytes = 0usize;
         let mut chunk_end = cursor;
-        while chunk_end < sorted_assignments.len() {
+        while chunk_end < sorted_assignments.len()
+            && (chunk_end - cursor) < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS
+        {
             let pid = sorted_assignments[chunk_end].0;
-            let est = index.storage.partition_size(pid).saturating_mul(row_bytes);
-            if chunk_end > cursor && chunk_bytes.saturating_add(est) > chunk_byte_budget {
+            let min_est = index.storage.partition_size(pid).saturating_mul(row_bytes);
+            if chunk_end > cursor
+                && (chunk_bytes >= chunk_byte_budget
+                    || chunk_bytes.saturating_add(min_est) > chunk_byte_budget)
+            {
                 break;
             }
-            chunk_bytes = chunk_bytes.saturating_add(est);
+            if let Some(hit) =
+                try_load_direct_part_immediate(&index, pid, 0.0, sign_only, metrics.as_ref())
+            {
+                chunk_bytes = chunk_bytes.saturating_add(loaded_part_held_bytes(
+                    &hit,
+                    meta,
+                    caches_partition_codes,
+                ));
+                loaded_map.insert(pid, hit);
+            } else {
+                chunk_bytes = chunk_bytes.saturating_add(min_est);
+                misses.push(pid);
+            }
             chunk_end += 1;
         }
 
         let chunk_slice = &sorted_assignments[cursor..chunk_end];
         cursor = chunk_end;
 
-        // Load only this chunk's distinct partitions (sync fast path for warm hits).
-        let mut loaded_map: HashMap<usize, LoadedDirectPart> =
-            HashMap::with_capacity(chunk_slice.len());
-        let mut misses: Vec<usize> = Vec::new();
-        for &(pid, _) in chunk_slice {
-            if let Some(hit) =
-                try_load_direct_part_immediate(&index, pid, 0.0, sign_only, metrics.as_ref())
-            {
-                loaded_map.insert(pid, hit);
-            } else {
-                misses.push(pid);
-            }
-        }
         if !misses.is_empty() {
             let prepare_parallelism = get_num_compute_intensive_cpus().max(1);
             let fetched = stream::iter(misses)
@@ -1597,6 +1610,72 @@ mod tests {
 
     tokio::task_local! {
         static DIRECT_SEARCHES: Cell<usize>;
+        static LIVE_DIRECT_PARTS: Arc<LivePartTracker>;
+    }
+
+    #[derive(Default)]
+    struct LivePartTracker {
+        live_parts: AtomicUsize,
+        peak_parts: AtomicUsize,
+        live_bytes: AtomicUsize,
+        peak_bytes: AtomicUsize,
+    }
+
+    impl LivePartTracker {
+        fn live_parts(&self) -> usize {
+            self.live_parts.load(Ordering::Relaxed)
+        }
+
+        fn peak_parts(&self) -> usize {
+            self.peak_parts.load(Ordering::Relaxed)
+        }
+
+        fn live_bytes(&self) -> usize {
+            self.live_bytes.load(Ordering::Relaxed)
+        }
+
+        fn peak_bytes(&self) -> usize {
+            self.peak_bytes.load(Ordering::Relaxed)
+        }
+    }
+
+    pub(super) struct LivePartGuard {
+        tracker: Arc<LivePartTracker>,
+        held_bytes: usize,
+    }
+
+    impl LivePartGuard {
+        pub(super) fn enter(held_bytes: usize) -> Option<Self> {
+            let tracker = LIVE_DIRECT_PARTS.try_with(Arc::clone).ok()?;
+            let parts = tracker.live_parts.fetch_add(1, Ordering::Relaxed) + 1;
+            tracker.peak_parts.fetch_max(parts, Ordering::Relaxed);
+            let bytes = tracker
+                .live_bytes
+                .fetch_add(held_bytes, Ordering::Relaxed)
+                .saturating_add(held_bytes);
+            tracker.peak_bytes.fetch_max(bytes, Ordering::Relaxed);
+            Some(Self {
+                tracker,
+                held_bytes,
+            })
+        }
+    }
+
+    impl Drop for LivePartGuard {
+        fn drop(&mut self) {
+            self.tracker.live_parts.fetch_sub(1, Ordering::Relaxed);
+            self.tracker
+                .live_bytes
+                .fetch_sub(self.held_bytes, Ordering::Relaxed);
+        }
+    }
+
+    async fn track_live_direct_parts<T>(
+        search: impl Future<Output = T>,
+    ) -> (T, Arc<LivePartTracker>) {
+        let tracker = Arc::new(LivePartTracker::default());
+        let out = LIVE_DIRECT_PARTS.scope(tracker.clone(), search).await;
+        (out, tracker)
     }
 
     pub(super) fn record_direct_search() {
@@ -2073,6 +2152,31 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct BudgetSamples {
+        before_reads: Vec<u64>,
+        at_scoring_end: Vec<u64>,
+    }
+
+    #[derive(Debug)]
+    struct DirectBudgetRecorder {
+        budget: Arc<lance_io::read_budget::ReadMemoryBudget>,
+        samples: std::sync::Mutex<BudgetSamples>,
+    }
+
+    impl lance_core::utils::io_stats::IoStatsRecorder for DirectBudgetRecorder {
+        fn record_request(&self, _: &[Range<u64>]) {}
+
+        fn records_read_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn record_read_started(&self, _: std::time::Duration) {
+            let reserved = self.budget.reserved_bytes();
+            self.samples.lock().unwrap().before_reads.push(reserved);
+        }
+    }
+
     #[derive(Default)]
     struct CountingMetrics {
         comparisons: AtomicUsize,
@@ -2080,6 +2184,8 @@ mod tests {
         cache_misses: AtomicUsize,
         parts_loaded: AtomicUsize,
         budget: Option<lance_io::read_budget::BudgetReader>,
+        recorder: Option<Arc<DirectBudgetRecorder>>,
+        io: Option<lance_io::scheduler::IoStats>,
     }
 
     impl MetricsCollector for CountingMetrics {
@@ -2097,10 +2203,67 @@ mod tests {
         fn record_index_cache_miss(&self) {
             self.cache_misses.fetch_add(1, Ordering::Relaxed);
         }
+        fn record_timing(&self, stage: IndexTiming, _: std::time::Duration) {
+            if matches!(stage, IndexTiming::Search)
+                && let Some(recorder) = &self.recorder
+            {
+                let reserved = recorder.budget.reserved_bytes();
+                recorder
+                    .samples
+                    .lock()
+                    .unwrap()
+                    .at_scoring_end
+                    .push(reserved);
+            }
+        }
+        fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+            self.io.clone()
+        }
         fn read_budget(&self) -> Option<lance_io::read_budget::BudgetReader> {
             self.budget.as_ref().map(|b| b.sibling())
         }
     }
+
+    fn auxiliary_column_reads(
+        index: &RabitIndex,
+        requests: &[lance_io::utils::tracking_store::IoRequestRecord],
+        column: &str,
+    ) -> Vec<(u64, u64)> {
+        let reader = index.storage.reader();
+        let metadata = reader.metadata();
+        let projection = lance_file::versions::reader_projection_from_column_names(
+            metadata.version,
+            reader.schema(),
+            &[column],
+        )
+        .unwrap();
+        let mut reads = Vec::new();
+        for column in projection.column_indices {
+            for page in metadata.column_infos[column as usize].page_infos.iter() {
+                for &(start, len) in page.buffer_offsets_and_sizes.iter() {
+                    for request in requests.iter().filter(|request| {
+                        request.path.filename() == Some(lance_index::INDEX_AUXILIARY_FILE_NAME)
+                    }) {
+                        let Some(range) = &request.range else {
+                            assert!(!matches!(request.method, "get" | "get_opts"), "{request:?}");
+                            continue;
+                        };
+                        let overlap = (start.max(range.start), (start + len).min(range.end));
+                        if overlap.0 < overlap.1 {
+                            reads.push(overlap);
+                        }
+                    }
+                }
+            }
+        }
+        reads.sort_unstable();
+        reads
+    }
+
+    type SpilledFullEntries = HashMap<
+        lance_core::cache::InternalCacheKey,
+        (Option<lance_core::cache::CacheEntry>, Vec<u8>),
+    >;
 
     /// Cache backend that spills full `IVFPartitionKey<FlatIndex, RabitQuantizer>`
     /// entries to local disk bytes while keeping all other keys in RAM, allowing
@@ -2110,12 +2273,7 @@ mod tests {
     struct DiskOnlyFullEntryBackend {
         memory: lance_core::cache::QuickCacheBackend,
         full_type_id: &'static str,
-        full_entries: std::sync::Mutex<
-            HashMap<
-                lance_core::cache::InternalCacheKey,
-                (Option<lance_core::cache::CacheEntry>, Vec<u8>),
-            >,
-        >,
+        full_entries: std::sync::Mutex<SpilledFullEntries>,
         disk_fetches: AtomicUsize,
     }
 
@@ -2617,6 +2775,9 @@ mod tests {
             .await
             .unwrap();
 
+        // Use the async object-store reader so `IoStatsRecorder::record_read_started`
+        // and exact byte-range request tracking run on every read.
+        let async_uri = format!("file-object-store://{}", dir.as_str());
         let backend = Arc::new(DiskOnlyFullEntryBackend::new(8 << 20));
         let budget = with_budget.then(|| Arc::new(ReadMemoryBudget::new(8 << 20)));
         let mut session =
@@ -2625,7 +2786,7 @@ mod tests {
         if let Some(b) = &budget {
             session = session.with_read_memory_budget(b.clone());
         }
-        let ds = DatasetBuilder::from_uri(dir.as_str())
+        let ds = DatasetBuilder::from_uri(&async_uri)
             .with_session(Arc::new(session))
             .load()
             .await
@@ -2641,7 +2802,7 @@ mod tests {
         let (parts, dists) = idx.find_partitions(&normal_q).unwrap();
         let (parts, dists) = (Arc::new(parts), Arc::new(dists));
 
-        // 1. Run Normal to measure full-partition bytes and seed IVFPartitionKey entries.
+        // 1. Run Normal to seed IVFPartitionKey entries and verify ex-code reads happen for Normal.
         let _ = ds.table_state.storage.io_stats_incremental();
         let _normal_batches: Vec<RecordBatch> = idx
             .clone()
@@ -2660,8 +2821,12 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-        let normal_bytes = ds.table_state.storage.io_stats_incremental().read_bytes;
-        assert!(normal_bytes > 0);
+        let normal_requests = ds.table_state.storage.io_stats_incremental().requests;
+        assert!(
+            !auxiliary_column_reads(rabit, &normal_requests, RABIT_BLOCKED_EX_CODE_COLUMN)
+                .is_empty(),
+            "Normal control must read ex-code column ranges"
+        );
 
         // 2. Evict all full entries from RAM so they exist ONLY on the disk tier (`CacheTier::Local`).
         let spilled = backend.spill_all_full_entries_to_disk();
@@ -2675,10 +2840,24 @@ mod tests {
             assert!(!rabit.index_cache.peek_resident_with_key(&key).await);
         }
 
-        // 3. Run ApproxMode::Fast (single or batch, with or without read_budget).
+        // 3. Run ApproxMode::Fast (cold Plane 0 miss: single or batch, with or without read_budget).
         let fast_q = make_query(DIM, 10, ApproxMode::Fast, 1);
+        if let Some(b) = &budget {
+            b.reset_peak();
+        }
+        let recorder = budget.as_ref().map(|b| {
+            Arc::new(DirectBudgetRecorder {
+                budget: b.clone(),
+                samples: std::sync::Mutex::default(),
+            })
+        });
+        let io = recorder
+            .as_ref()
+            .map(|r| lance_io::scheduler::IoStats::with_recorder(r.clone()));
         let metrics = Arc::new(CountingMetrics {
             budget: budget.as_ref().map(|b| b.reader(QueryId::unique())),
+            recorder: recorder.clone(),
+            io,
             ..Default::default()
         });
         let _ = ds.table_state.storage.io_stats_incremental();
@@ -2731,7 +2910,7 @@ mod tests {
                 .await
                 .unwrap();
             let (got, direct_calls) = count_direct_searches(idx.clone().search_partitions(
-                fast_q,
+                fast_q.clone(),
                 parts.clone(),
                 dists.clone(),
                 0,
@@ -2746,26 +2925,829 @@ mod tests {
             assert_eq!(ranked_hits(&got), ranked_hits(&ref_res));
         }
 
-        let fast_io = ds.table_state.storage.io_stats_incremental();
+        let fast_requests = ds.table_state.storage.io_stats_incremental().requests;
         // Zero full-entry disk-tier deserializations!
         assert_eq!(
             backend.disk_fetches(),
             0,
             "Fast mode must never deserialize spilled FullPartition entries from disk"
         );
-        // Zero ex-column origin reads: Plane 0 (sign + small factors) is strictly
-        // smaller than half of full-partition bytes for 5-bit 96d RaBitQ.
+        // Exact column byte-range verification: sign codes read, ZERO ex-codes or ex-factors read.
         assert!(
-            fast_io.read_bytes > 0 && fast_io.read_bytes < normal_bytes / 2,
-            "expected Plane-0-only read bytes (< {}), got {}",
-            normal_bytes / 2,
-            fast_io.read_bytes
+            !auxiliary_column_reads(rabit, &fast_requests, RABIT_CODE_COLUMN).is_empty(),
+            "Fast cold miss must read sign codes"
         );
+        for ex_col in [
+            RABIT_BLOCKED_EX_CODE_COLUMN,
+            EX_ADD_FACTORS_COLUMN,
+            EX_SCALE_FACTORS_COLUMN,
+        ] {
+            assert!(
+                auxiliary_column_reads(rabit, &fast_requests, ex_col).is_empty(),
+                "Fast mode must read zero byte ranges overlapping {ex_col}"
+            );
+        }
+        // Exact cache/part-load metrics on cold miss across all 4 distinct partitions.
+        assert_eq!(metrics.cache_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.cache_misses.load(Ordering::Relaxed), 4);
+        assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 4);
         if let Some(b) = &budget {
+            let before_reads = recorder
+                .as_ref()
+                .unwrap()
+                .samples
+                .lock()
+                .unwrap()
+                .before_reads
+                .clone();
+            assert!(
+                !before_reads.is_empty() && before_reads.iter().all(|&bytes| bytes > 0),
+                "Plane 0 load must hold a read_budget reservation before storage I/O: {before_reads:?}"
+            );
+            assert!(
+                b.stats().peak_reserved_bytes > 0,
+                "peak_reserved_bytes must be > 0 during cold Plane 0 load"
+            );
             assert_eq!(
                 b.reserved_bytes(),
                 0,
                 "read_budget reservation must be released after Fast scoring completes"
+            );
+        }
+
+        // 4. Repeat Fast on warmed Plane 0 entries: all 4 hit RAM, zero misses, zero loads, zero I/O.
+        let warm_metrics = Arc::new(CountingMetrics {
+            budget: budget.as_ref().map(|b| b.reader(QueryId::unique())),
+            ..Default::default()
+        });
+        let _ = ds.table_state.storage.io_stats_incremental();
+        let _warm: Vec<RecordBatch> = idx
+            .clone()
+            .search_partitions(
+                fast_q,
+                parts,
+                dists,
+                0,
+                4,
+                Arc::new(NoFilter),
+                None,
+                warm_metrics.clone(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(warm_metrics.cache_hits.load(Ordering::Relaxed), 4);
+        assert_eq!(warm_metrics.cache_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(warm_metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        assert_eq!(ds.table_state.storage.io_stats_incremental().read_bytes, 0);
+        assert_eq!(backend.disk_fetches(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_sign_plane_budget_held_during_scoring_and_single_flight() {
+        use crate::DatasetBuilder;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+
+        const DIM: usize = 96;
+        let dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .with_seed(Seed::from(103))
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+            )
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(2),
+                FragmentRowCount::from(128),
+                Some(WriteParams {
+                    max_rows_per_file: 128,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(4),
+            RQBuildParams::new(5),
+        );
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let uuid = dataset
+            .load_indices_by_name("vec_idx")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .uuid;
+        let async_uri = format!("file-object-store://{}", dir.as_str());
+
+        // Part A: With cache disabled (`capacity == 0`), Plane 0 is not kept in RAM,
+        // so the read_budget reservation must be acquired before I/O, remain held
+        // throughout scoring (`at_scoring_end > 0`), and release to 0 once dropped.
+        let budget = Arc::new(ReadMemoryBudget::new(8 << 20));
+        let ds_uncached = DatasetBuilder::from_uri(&async_uri)
+            .with_session(Arc::new(
+                Session::new(0, 4 << 20, Arc::default())
+                    .with_index_resident_columns(ResidentColumnsSetting::Off)
+                    .with_read_memory_budget(budget.clone()),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_uncached = ds_uncached
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let fast_q = make_query(DIM, 10, ApproxMode::Fast, 1);
+        let (parts, dists) = idx_uncached.find_partitions(&fast_q).unwrap();
+        let (parts, dists) = (Arc::new(parts), Arc::new(dists));
+
+        for is_batch in [false, true] {
+            budget.reset_peak();
+            let recorder = Arc::new(DirectBudgetRecorder {
+                budget: budget.clone(),
+                samples: std::sync::Mutex::default(),
+            });
+            let io = lance_io::scheduler::IoStats::with_recorder(recorder.clone());
+            let metrics = Arc::new(CountingMetrics {
+                budget: Some(budget.reader(QueryId::unique())),
+                recorder: Some(recorder.clone()),
+                io: Some(io),
+                ..Default::default()
+            });
+            if is_batch {
+                let mut bq = fast_q.clone();
+                bq.key = Arc::new(Float32Array::from([[0.1f32; DIM], [0.2f32; DIM]].concat()));
+                let _ = idx_uncached
+                    .clone()
+                    .search_partitions_batch(
+                        bq,
+                        vec![parts.clone(), parts.clone()],
+                        vec![dists.clone(), dists.clone()],
+                        Arc::new(NoFilter),
+                        metrics.clone(),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                let _: Vec<RecordBatch> = idx_uncached
+                    .clone()
+                    .search_partitions(
+                        fast_q.clone(),
+                        parts.clone(),
+                        dists.clone(),
+                        0,
+                        parts.len(),
+                        Arc::new(NoFilter),
+                        None,
+                        metrics.clone(),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+            }
+            let samples = recorder.samples.lock().unwrap();
+            assert!(
+                !samples.before_reads.is_empty() && samples.before_reads.iter().all(|&b| b > 0),
+                "is_batch={is_batch} read before reserving: {:?}",
+                samples.before_reads
+            );
+            assert!(
+                !samples.at_scoring_end.is_empty() && samples.at_scoring_end.iter().all(|&b| b > 0),
+                "is_batch={is_batch} dropped uncached Plane 0 reservation before scoring finished: {:?}",
+                samples.at_scoring_end
+            );
+            assert!(budget.stats().peak_reserved_bytes > 0);
+            assert_eq!(budget.reserved_bytes(), 0);
+            assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 4);
+            assert_eq!(metrics.cache_misses.load(Ordering::Relaxed), 4);
+            assert_eq!(metrics.cache_hits.load(Ordering::Relaxed), 0);
+        }
+
+        // Part B: Single-flight deduplication across concurrent cold Plane 0 queries
+        // for BOTH non-resident (`Off`) and resident (`On`) sign-only branches:
+        // `parts_loaded` must count actual loader executions once per partition.
+        for setting in [ResidentColumnsSetting::Off, ResidentColumnsSetting::On] {
+            let ds_conc = DatasetBuilder::from_uri(&async_uri)
+                .with_session(Arc::new(
+                    Session::default().with_index_resident_columns(setting),
+                ))
+                .load()
+                .await
+                .unwrap();
+            let idx_conc = ds_conc
+                .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let shared_metrics = Arc::new(CountingMetrics::default());
+            let barrier = Arc::new(tokio::sync::Barrier::new(4));
+            let futs = (0..4).map(|_| {
+                let idx = idx_conc.clone();
+                let q = fast_q.clone();
+                let p = parts.clone();
+                let d = dists.clone();
+                let m = shared_metrics.clone();
+                let b = barrier.clone();
+                async move {
+                    b.wait().await;
+                    let _: Vec<RecordBatch> = idx
+                        .search_partitions(q, p, d, 0, 4, Arc::new(NoFilter), None, m)
+                        .await
+                        .unwrap()
+                        .try_collect()
+                        .await
+                        .unwrap();
+                }
+            });
+            futures::future::join_all(futs).await;
+            assert_eq!(
+                shared_metrics.parts_loaded.load(Ordering::Relaxed),
+                4,
+                "setting={setting:?} must record part_load once per partition under concurrent cold Fast queries"
+            );
+            assert_eq!(
+                shared_metrics.cache_misses.load(Ordering::Relaxed),
+                4,
+                "setting={setting:?} misses must match single-flight loads"
+            );
+            assert_eq!(
+                shared_metrics.cache_hits.load(Ordering::Relaxed),
+                12,
+                "setting={setting:?} concurrent waiters must observe cache hits"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_non_resident_chunking_bounds_live_memory_under_eviction() {
+        use crate::DatasetBuilder;
+        use lance_core::utils::tempfile::TempStrDir;
+
+        const DIM: usize = 96;
+        const NLIST: usize = 16;
+        let dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .with_seed(Seed::from(131))
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+            )
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(16),
+                FragmentRowCount::from(128),
+                Some(WriteParams {
+                    max_rows_per_file: 128,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(NLIST),
+            RQBuildParams::new(5),
+        );
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let uuid = dataset
+            .load_indices_by_name("vec_idx")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .uuid;
+
+        let ds_ref = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_ref = ds_ref
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        // Tight 32 KiB cache (`chunk_bytes = 16 KiB` = ~1–2 FullPartitions; total 16 FullPartitions ≈ 180+ KiB).
+        // Loading early cold partitions evicts later cached partitions.
+        let ds_tight = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::new(32 << 10, 4 << 20, Arc::default())
+                    .with_index_resident_columns(ResidentColumnsSetting::Off),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_tight = ds_tight
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let rabit_tight = idx_tight.as_any().downcast_ref::<RabitIndex>().unwrap();
+        let full_row_bytes =
+            estimated_loaded_row_bytes(rabit_tight.storage.metadata(), false, false);
+        let all_full_bytes: usize = (0..NLIST)
+            .map(|pid| rabit_tight.storage.partition_size(pid) * full_row_bytes)
+            .sum();
+
+        let all_parts = Arc::new(UInt32Array::from_iter_values(0u32..NLIST as u32));
+        let all_dists = Arc::new(Float32Array::from(vec![1.0f32; NLIST]));
+        let tail_parts = Arc::new(UInt32Array::from(vec![12u32, 13, 14, 15]));
+        let tail_dists = Arc::new(Float32Array::from(vec![1.0f32; 4]));
+
+        // 1. Warm tail partitions [12..15] as FullPartitions, then run single Accurate
+        //    probing all 16 (cold [0..11] first -> evicts tail!). Peak live parts must
+        //    stay bounded per chunk rather than pinning all warm partitions up front.
+        let accurate_q = make_query(DIM, 10, ApproxMode::Accurate, 1);
+        let _: Vec<RecordBatch> = idx_tight
+            .clone()
+            .search_partitions(
+                accurate_q.clone(),
+                tail_parts.clone(),
+                tail_dists.clone(),
+                0,
+                4,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ref_acc: Vec<RecordBatch> = idx_ref
+            .clone()
+            .search_partitions(
+                accurate_q.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ((got_acc, direct_acc), acc_tracker) =
+            track_live_direct_parts(count_direct_searches(idx_tight.clone().search_partitions(
+                accurate_q.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )))
+            .await;
+        assert_eq!(direct_acc, 1);
+        let got_acc: Vec<RecordBatch> = got_acc.unwrap().try_collect().await.unwrap();
+        assert_eq!(ranked_hits(&got_acc), ranked_hits(&ref_acc));
+        assert_eq!(acc_tracker.live_parts(), 0);
+        assert_eq!(acc_tracker.live_bytes(), 0);
+        assert!(
+            acc_tracker.peak_parts() <= 4,
+            "Accurate single query pinned too many partitions at once: peak_parts={}",
+            acc_tracker.peak_parts()
+        );
+        assert!(
+            acc_tracker.peak_bytes() < all_full_bytes / 2,
+            "Accurate single query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            acc_tracker.peak_bytes()
+        );
+
+        // 2. Warm head partitions [0..3] as FullPartitions, then run single & batch Fast
+        //    probing all 16: Fast reusing RAM FullPartitions must charge full-entry held
+        //    bytes to the chunk budget so peak pinned parts/bytes stay bounded.
+        let head_parts = Arc::new(UInt32Array::from(vec![0u32, 1, 2, 3]));
+        let head_dists = Arc::new(Float32Array::from(vec![1.0f32; 4]));
+        let _: Vec<RecordBatch> = idx_tight
+            .clone()
+            .search_partitions(
+                accurate_q,
+                head_parts,
+                head_dists,
+                0,
+                4,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+
+        let fast_q = make_query(DIM, 10, ApproxMode::Fast, 1);
+        let ref_fast: Vec<RecordBatch> = idx_ref
+            .clone()
+            .search_partitions(
+                fast_q.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ((got_fast, direct_fast), fast_tracker) =
+            track_live_direct_parts(count_direct_searches(idx_tight.clone().search_partitions(
+                fast_q.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            )))
+            .await;
+        assert_eq!(direct_fast, 1);
+        let got_fast: Vec<RecordBatch> = got_fast.unwrap().try_collect().await.unwrap();
+        assert_eq!(ranked_hits(&got_fast), ranked_hits(&ref_fast));
+        assert_eq!(fast_tracker.live_parts(), 0);
+        assert_eq!(fast_tracker.live_bytes(), 0);
+        assert!(
+            fast_tracker.peak_parts() < NLIST,
+            "Fast single query pinned all partitions: peak_parts={}",
+            fast_tracker.peak_parts()
+        );
+        assert!(
+            fast_tracker.peak_bytes() < all_full_bytes / 2,
+            "Fast single query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            fast_tracker.peak_bytes()
+        );
+
+        let ((got_batch_fast, direct_batch_fast), batch_tracker) =
+            track_live_direct_parts(count_direct_searches(idx_tight.search_partitions_batch(
+                fast_q,
+                vec![all_parts],
+                vec![all_dists],
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )))
+            .await;
+        assert_eq!(direct_batch_fast, 1);
+        assert_eq!(
+            ranked_hits(&got_batch_fast.unwrap()),
+            ranked_hits(&ref_fast)
+        );
+        assert_eq!(batch_tracker.live_parts(), 0);
+        assert_eq!(batch_tracker.live_bytes(), 0);
+        assert!(
+            batch_tracker.peak_parts() < NLIST,
+            "Fast batch query pinned all partitions: peak_parts={}",
+            batch_tracker.peak_parts()
+        );
+        assert!(
+            batch_tracker.peak_bytes() < all_full_bytes / 2,
+            "Fast batch query peak_bytes={} exceeded half of total full bytes={all_full_bytes}",
+            batch_tracker.peak_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rabit_direct_non_resident_parallel_scoring_and_cold_sign_plane_fri() {
+        use crate::DatasetBuilder;
+        use crate::dataset::optimize::{CompactionOptions, compact_files};
+        use lance_core::utils::tempfile::TempStrDir;
+
+        const DIM: usize = 64;
+        const NLIST: usize = 8;
+        let dir = TempStrDir::default();
+        // 6,144 rows across 4 fragments so > 4,096 live rows remain after deleting
+        // partition 0 and half of partition 1, forcing parallel sharding (> DIRECT_INLINE_ROWS).
+        let mut dataset = gen_batch()
+            .with_seed(Seed::from(179))
+            .col("id", array::step::<UInt64Type>())
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+            )
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(4),
+                FragmentRowCount::from(1536),
+                Some(WriteParams {
+                    max_rows_per_file: 1536,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::new(NLIST),
+            RQBuildParams::new(5),
+        );
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+        let uuid = dataset
+            .load_indices_by_name("vec_idx")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .uuid;
+
+        let ds_inspect = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::default().with_index_resident_columns(ResidentColumnsSetting::Off),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_inspect = ds_inspect
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let rabit_inspect = idx_inspect.as_any().downcast_ref::<RabitIndex>().unwrap();
+        let p0_batch = full_partition_batch(
+            &rabit_inspect
+                .load_partition_with_reservation(0, false, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let p1_batch = full_partition_batch(
+            &rabit_inspect
+                .load_partition_with_reservation(1, false, &NoOpMetricsCollector)
+                .await
+                .unwrap()
+                .0,
+        )
+        .unwrap();
+        let mut to_delete: Vec<u64> = p0_batch[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .to_vec();
+        to_delete.extend(
+            p1_batch[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .step_by(2)
+                .copied(),
+        );
+        let delete_expr = to_delete
+            .iter()
+            .map(|a| format!("_rowaddr = {a}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        dataset.delete(&delete_expr).await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let live_rows = dataset.count_rows(None).await.unwrap();
+        assert!(
+            live_rows > DIRECT_INLINE_ROWS,
+            "need > {DIRECT_INLINE_ROWS} live rows for parallel sharding, got {live_rows}"
+        );
+
+        let ds_on = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::default().with_index_resident_columns(ResidentColumnsSetting::On),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_on = ds_on
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+
+        // Open a fresh COLD non-resident index and run ApproxMode::Fast FIRST
+        // (before Normal/Accurate ever populate IVFPartitionKey) so cold FullSignPlane
+        // FRI row-ID translation + parallel sharding are genuinely exercised.
+        let ds_off = DatasetBuilder::from_uri(dir.as_str())
+            .with_session(Arc::new(
+                Session::default().with_index_resident_columns(ResidentColumnsSetting::Off),
+            ))
+            .load()
+            .await
+            .unwrap();
+        let idx_off = ds_off
+            .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let rabit_off = idx_off.as_any().downcast_ref::<RabitIndex>().unwrap();
+        assert!(rabit_off.storage.is_remapped());
+        assert!(!rabit_off.caches_partition_codes());
+
+        let all_parts = Arc::new(UInt32Array::from_iter_values(0u32..NLIST as u32));
+        let all_dists = Arc::new(Float32Array::from(vec![1.0f32; NLIST]));
+
+        for mode in [ApproxMode::Fast, ApproxMode::Normal, ApproxMode::Accurate] {
+            if mode == ApproxMode::Fast {
+                for pid in 0..NLIST {
+                    let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid);
+                    assert_eq!(
+                        rabit_off.index_cache.peek_tier_with_key(&full_key).await,
+                        lance_core::cache::CacheTier::Absent,
+                        "Fast FRI test must start with cold IVFPartitionKey for partition {pid}"
+                    );
+                }
+            }
+
+            // 1. Parallel scoring (`query_parallelism = 2`, > 4,096 live rows -> PARALLEL_SCORING_CHUNKS).
+            //    Run Fast first while IVFPartitionKey is still cold so cold FullSignPlane FRI runs.
+            let q_par = make_query(DIM, 10, mode, 2);
+            let ref_par: Vec<RecordBatch> = idx_on
+                .clone()
+                .search_partitions(
+                    q_par.clone(),
+                    all_parts.clone(),
+                    all_dists.clone(),
+                    0,
+                    NLIST,
+                    Arc::new(NoFilter),
+                    None,
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+
+            let before_parallel = super::super::PARALLEL_SCORING_CHUNKS.load(Ordering::Relaxed);
+            let (got_par, direct_par) = count_direct_searches(idx_off.clone().search_partitions(
+                q_par.clone(),
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            ))
+            .await;
+            assert_eq!(direct_par, 1, "parallel single {mode:?}");
+            let got_par: Vec<RecordBatch> = got_par.unwrap().try_collect().await.unwrap();
+            let after_parallel = super::super::PARALLEL_SCORING_CHUNKS.load(Ordering::Relaxed);
+            assert!(
+                after_parallel > before_parallel,
+                "expected parallel scoring path (> {DIRECT_INLINE_ROWS} rows) for {mode:?}"
+            );
+            let got_par_hits = ranked_hits(&got_par);
+            let ref_par_hits = ranked_hits(&ref_par);
+            if mode == ApproxMode::Fast {
+                // Fast mode has no statistical lower-bound pruning, so parallel sharding
+                // must be 100% bit-exact against ResidentColumnsSetting::On.
+                assert_eq!(
+                    got_par_hits, ref_par_hits,
+                    "parallel FRI cold FullSignPlane single parity failed"
+                );
+            } else {
+                // Multi-threaded Normal/Accurate tighten `shared_bound` concurrently across
+                // shards (and `idx_off` compacts deleted partition 0 before seeding while
+                // `idx_on` keeps tombstones), so verify exact distance bits for every hit,
+                // zero deleted rows, and high overlap against a wider `idx_on` exact window.
+                let ref_wide: Vec<RecordBatch> = idx_on
+                    .clone()
+                    .search_partitions(
+                        make_query(DIM, 32, mode, 1),
+                        all_parts.clone(),
+                        all_dists.clone(),
+                        0,
+                        NLIST,
+                        Arc::new(NoFilter),
+                        None,
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                let ref_map: HashMap<u64, u32> = ranked_hits(&ref_wide).into_iter().collect();
+                assert_eq!(got_par_hits.len(), 10, "parallel single {mode:?}");
+                for &(rid, bits) in &got_par_hits {
+                    assert_eq!(
+                        ref_map.get(&rid).copied(),
+                        Some(bits),
+                        "parallel FRI single {mode:?} returned unexpected row or distance bits for rid={rid}"
+                    );
+                }
+            }
+
+            // 2. Sequential single (`query_parallelism = 1`) and batch (`query_parallelism = 2`)
+            //    scan live rows in deterministic order with no cross-shard bound race: must be
+            //    100% bit-exact across all modes.
+            let q_seq = make_query(DIM, 10, mode, 1);
+            let ref_seq: Vec<RecordBatch> = idx_on
+                .clone()
+                .search_partitions(
+                    q_seq.clone(),
+                    all_parts.clone(),
+                    all_dists.clone(),
+                    0,
+                    NLIST,
+                    Arc::new(NoFilter),
+                    None,
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let (got_seq, direct_seq) = count_direct_searches(idx_off.clone().search_partitions(
+                q_seq,
+                all_parts.clone(),
+                all_dists.clone(),
+                0,
+                NLIST,
+                Arc::new(NoFilter),
+                None,
+                Arc::new(NoOpMetricsCollector),
+            ))
+            .await;
+            assert_eq!(direct_seq, 1, "seq single {mode:?}");
+            let got_seq: Vec<RecordBatch> = got_seq.unwrap().try_collect().await.unwrap();
+            assert_eq!(
+                ranked_hits(&got_seq),
+                ranked_hits(&ref_seq),
+                "deterministic FRI single parity failed for {mode:?}"
+            );
+
+            let ref_batch = idx_on
+                .clone()
+                .search_partitions_batch(
+                    q_par.clone(),
+                    vec![all_parts.clone()],
+                    vec![all_dists.clone()],
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap();
+            let (got_batch, direct_batch) =
+                count_direct_searches(idx_off.clone().search_partitions_batch(
+                    q_par,
+                    vec![all_parts.clone()],
+                    vec![all_dists.clone()],
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                ))
+                .await;
+            assert_eq!(direct_batch, 1, "batch {mode:?}");
+            assert_eq!(
+                ranked_hits(&got_batch.unwrap()),
+                ranked_hits(&ref_batch),
+                "parallel FRI batch parity failed for {mode:?}"
             );
         }
     }
@@ -2879,6 +3861,17 @@ mod tests {
                 .try_collect()
                 .await
                 .unwrap();
+            let ref_batch = idx_ref
+                .clone()
+                .search_partitions_batch(
+                    q.clone(),
+                    vec![parts.clone()],
+                    vec![dists.clone()],
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                )
+                .await
+                .unwrap();
 
             for (label, idx_test, expected_single_direct) in [
                 ("disabled", idx_disabled.clone(), 1usize),
@@ -2923,7 +3916,7 @@ mod tests {
                 assert_eq!(direct_batch, 1, "{label} batch {mode:?}");
                 assert_eq!(
                     ranked_hits(&got_batch.unwrap()),
-                    ranked_hits(&ref_single),
+                    ranked_hits(&ref_batch),
                     "{label} batch parity {mode:?}"
                 );
             }

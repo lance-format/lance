@@ -3534,9 +3534,62 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         ))
     }
 
+    /// Load Plane 0 (sign plane) for `partition_id` through `self.raw_cache`,
+    /// preserving `get_or_load`'s RAM-residency fast path, single-flight loader,
+    /// and read-budget reservation semantics.
+    ///
+    /// Records `part_load` only when the single-flight loader actually executes,
+    /// and returns any uncached read reservation for the caller to hold until
+    /// scoring completes.
+    pub(super) async fn load_sign_plane_with_reservation(
+        &self,
+        partition_id: usize,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<(Arc<PlaneBatch>, Option<Reservation>)> {
+        let key = self.storage.plane_key(partition_id, 0);
+        if metrics.read_budget().is_some()
+            && let Some(plane) = self.raw_cache.get_resident_with_key(&key).await
+        {
+            metrics.record_index_cache_hit();
+            return Ok((plane, None));
+        }
+        let reservation =
+            reserve_index_load(metrics, || self.storage.estimate_plane(partition_id, 0)).await;
+        let io_stats = metrics.io_stats();
+        let result = self
+            .raw_cache
+            .get_or_insert_with_key_hit(key, || async {
+                info!(
+                    target: TRACE_IO_EVENTS,
+                    r#type = IO_TYPE_LOAD_VECTOR_PART,
+                    index_type = "ivf",
+                    part_id = partition_id
+                );
+                metrics.record_part_load();
+                let batch = self
+                    .storage
+                    .read_plane_entry(partition_id, 0, io_stats.clone())
+                    .await?;
+                debug_assert!(
+                    !shares_resident_store(&batch),
+                    "plane 0 of partition {partition_id} would be cached with memory of a resident store"
+                );
+                Ok(PlaneBatch(batch))
+            })
+            .await;
+        match &result {
+            Ok((_, true)) => metrics.record_index_cache_hit(),
+            _ => metrics.record_index_cache_miss(),
+        }
+        let (plane, _) = result?;
+        let peek_key = self.storage.plane_key(partition_id, 0);
+        let reservation = unless_resident(&self.raw_cache, &peek_key, reservation).await;
+        Ok((plane, reservation))
+    }
+
     /// `reservation`, unless the cache keeps all of `planes` of partition
     /// `partition_id` in RAM; see [`unless_resident`].
-    pub(super) async fn unless_planes_resident(
+    async fn unless_planes_resident(
         &self,
         partition_id: usize,
         planes: &[u8],
@@ -3566,7 +3619,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     /// Reserves the query's read memory budget for loading `planes` of
     /// partition `partition_id` through the plane cache, but for those in RAM.
     /// The cache loads them itself, so residency is only peeked at.
-    pub(super) async fn reserve_planes(
+    async fn reserve_planes(
         &self,
         partition_id: usize,
         planes: &[u8],
