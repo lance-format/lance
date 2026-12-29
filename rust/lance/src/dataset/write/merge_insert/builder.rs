@@ -235,8 +235,26 @@ impl MergeInsertBuilder {
 
     /// Selects how the merged rows are written to disk.
     ///
-    /// The default [`MergeInsertWriteMode::Auto`] never selects the experimental
-    /// [`MergeInsertWriteMode::DataOverlay`] mode.
+    /// For a partial-schema update the two rewrite modes have different cost shapes.
+    /// [`MergeInsertWriteMode::RewriteColumns`] need not read or write the columns
+    /// the source omits, but its replacement column file covers every row of each
+    /// fragment it touches, so the bytes written barely fall as fewer rows match.
+    /// [`MergeInsertWriteMode::RewriteRows`] instead scales with the matched rows.
+    /// Patching columns wins once the fraction of rows matched exceeds roughly the
+    /// fraction of each row's bytes the updated columns occupy. For a KB-scale
+    /// update of an MB-per-row table that is nearly always the case, and for a
+    /// table whose columns are all narrow it may never be.
+    ///
+    /// The per-fragment matched row count that decides this is only known once
+    /// the join has run. For eligible partial-schema updates, the default
+    /// [`MergeInsertWriteMode::Auto`] uses these counts and stored column sizes
+    /// to choose the rewrite mode estimated to write fewer bytes in total.
+    ///
+    /// For update-only merges where few rows match per fragment, consider the
+    /// experimental [`MergeInsertWriteMode::DataOverlay`]. With a full or partial
+    /// source schema, it writes only the supplied non-key columns of matched rows.
+    /// Reads of those columns may need to merge overlays with the base data.
+    /// `Auto` never selects this mode.
     pub fn write_mode(&mut self, mode: MergeInsertWriteMode) -> &mut Self {
         self.params.write_mode = mode;
         self
