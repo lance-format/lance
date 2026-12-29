@@ -1361,10 +1361,9 @@ impl Scanner {
 
     fn has_blob_projection(&self) -> bool {
         let proj = &self.projection_plan.physical_projection;
-        self.dataset
-            .schema()
-            .fields_pre_order()
-            .any(|field| (field.is_blob() || field.is_blob_v2()) && proj.contains_field_id(field.id))
+        self.dataset.schema().fields_pre_order().any(|field| {
+            (field.is_blob() || field.is_blob_v2()) && proj.contains_field_id(field.id)
+        })
     }
 
     /// Returns `Some(exact_max_row_bytes)` when this scanner's projection is
@@ -3095,11 +3094,10 @@ impl Scanner {
                 let remaining = addrs.len() - offset;
                 let chunk_len = if let Some(row_bytes) = fixed_single_wave_row_bytes {
                     let remaining_budget = budget.saturating_sub(cumulative_bytes);
-                    let fit_rows = if row_bytes == 0 {
-                        remaining
-                    } else {
-                        (remaining_budget / row_bytes).max(1)
-                    };
+                    let fit_rows = remaining_budget
+                        .checked_div(row_bytes)
+                        .map(|rows| rows.max(1))
+                        .unwrap_or(remaining);
                     remaining.min(fit_rows).min(max_batch).max(1)
                 } else {
                     let local_bytes = cumulative_bytes.saturating_sub(initial_used_bytes);
@@ -5655,6 +5653,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fixed_width_single_wave_hydration_v2_filtered_read_and_v1_take() {
+        init_test_clock();
         use arrow_array::{
             BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array, NullArray,
             StructArray,
@@ -5677,7 +5676,12 @@ mod tests {
         let fsb_vals = Arc::new(
             FixedSizeBinaryArray::try_from_iter((0..n_slice * 64).map(|_| [7u8; 16])).unwrap(),
         );
-        let fsb_fsl = Arc::new(FixedSizeListArray::new(fsb_item.clone(), 64, fsb_vals, None));
+        let fsb_fsl = Arc::new(FixedSizeListArray::new(
+            fsb_item.clone(),
+            64,
+            fsb_vals,
+            None,
+        ));
         let struct_fields: arrow_schema::Fields = vec![
             Arc::new(Field::new("a", DataType::Int64, true)),
             Arc::new(Field::new("b", DataType::Null, true)),
@@ -5798,7 +5802,10 @@ mod tests {
                     .await
                 })
                 .await;
-            assert_eq!(fixed_pages, 3, "{label}: 220 rows at page_size=100 -> 3 pages");
+            assert_eq!(
+                fixed_pages, 3,
+                "{label}: 220 rows at page_size=100 -> 3 pages"
+            );
             assert_eq!(
                 probe.waves.load(AtomicOrdering::Relaxed),
                 3,
@@ -5810,7 +5817,10 @@ mod tests {
             );
             let got_ids = extract_i32_col(&fixed_batches, "id");
             let expected_ids: Vec<Option<i32>> = (0..total_rows).rev().map(Some).collect();
-            assert_eq!(got_ids, expected_ids, "{label}: exact row-for-row order parity");
+            assert_eq!(
+                got_ids, expected_ids,
+                "{label}: exact row-for-row order parity"
+            );
 
             // 2) Cross-band/tight max_page_bytes truncation preserves exact cursor & zero skips/dups.
             let (trunc_batches, trunc_pages) = collect_all_pages(
@@ -5828,7 +5838,10 @@ mod tests {
                 Some(360), // ~10 rows of (id:4 + vec:32 = 36 B/row)
             )
             .await;
-            assert!(trunc_pages >= 20, "{label}: tight max_page_bytes must split pages");
+            assert!(
+                trunc_pages >= 20,
+                "{label}: tight max_page_bytes must split pages"
+            );
             assert_eq!(extract_i32_col(&trunc_batches, "id"), expected_ids);
 
             // 3) Negative control: variable-width Utf8 column stays on multi-wave 1+4+16+64+15 (5 waves for page 1).
@@ -5979,7 +5992,10 @@ mod tests {
             .await;
         assert_eq!(v1_rows, 100);
         assert!(!v1_trunc);
-        assert_eq!(extract_i32_col(&v1_batches, "id"), (0..100).map(Some).collect::<Vec<_>>());
+        assert_eq!(
+            extract_i32_col(&v1_batches, "id"),
+            (0..100).map(Some).collect::<Vec<_>>()
+        );
         assert_eq!(v1_fixed_probe.waves.load(AtomicOrdering::Relaxed), 1);
         assert!(v1_fixed_probe.saw_take_exec.load(AtomicOrdering::Relaxed));
 
@@ -6012,10 +6028,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_fixed_width_single_wave_rejects_blob_projection() {
+        init_test_clock();
         use std::sync::atomic::Ordering as AtomicOrdering;
 
         let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().join("blob_neg_ctrl.lance").to_string_lossy().to_string();
+        let uri = dir
+            .path()
+            .join("blob_neg_ctrl.lance")
+            .to_string_lossy()
+            .to_string();
         let mut blob_meta = std::collections::HashMap::new();
         blob_meta.insert("lance-encoding:blob".to_string(), "true".to_string());
         let schema = Arc::new(Schema::new(vec![
