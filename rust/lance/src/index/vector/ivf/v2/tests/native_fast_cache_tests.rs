@@ -963,6 +963,18 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     use lance_index::vector::storage::resident_store_is_live;
     use lance_linalg::distance::DistanceType;
 
+    async fn assert_store_released(file: &IndexFileKey) {
+        // Concurrent cache checks can briefly upgrade every weak reference
+        // in the process-wide resident store registry.
+        timeout(DEADLINE, async {
+            while resident_store_is_live(file) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("resident store must be released after dropping the index and cache");
+    }
+
     // search_partitions returns heap iteration order. Compare the complete
     // id/distance pairs, and separately check the scanner's ranked result.
     async fn check_results(
@@ -1099,7 +1111,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
         (64 << 10, Auto, false),
         (64 << 10, On, true),
     ] {
-        assert!(!resident_store_is_live(&aux));
+        assert_store_released(&aux).await;
         let backend = Arc::new(QuickCacheBackend::with_shard_policy(
             capacity,
             QuickCacheShardPolicy::Single,
@@ -1126,5 +1138,5 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             reference
         );
     }
-    assert!(!resident_store_is_live(&aux));
+    assert_store_released(&aux).await;
 }
