@@ -1666,3 +1666,156 @@ async fn test_legacy_v0_live_data_overlay_vs_prior_corruption() {
     )
     .await;
 }
+
+/// Verifies the Step 5 history-budget boundary for ENT-5367 / ENT-5368:
+/// 1. A healthy unrelated-column `UPDATE` beyond the 64-version lookup budget
+///    fails closed on reads (exact query parity) WITHOUT setting
+///    `confirmed_damaged` or triggering an automatic 0-new-row
+///    `optimize_indices()` rebuild (preventing an unnecessary
+///    `FLAG_ROW_ADDR_INDICES` writer fence against older Spark writers).
+/// 2. In contrast, a real unsafe indexed-column `UPDATE` beyond the 64-version
+///    lookup budget IS caught by direct probe (`confirmed_damaged == true`) and
+///    repaired by `optimize_indices()` with 0 new rows.
+#[tokio::test]
+async fn test_history_budget_boundary_separates_query_fallback_from_auto_repair() {
+    let n = 20i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = vec![1; n as usize];
+    let texts: Vec<&str> = vec!["row"; n as usize];
+    let batch = make_kv_batch(&ids, &ks, &gs, &texts);
+
+    // 1. Healthy unrelated-column UPDATE after 70 harmless `update_config` commits:
+    let dir1 = TempStrDir::default();
+    let mut ds1 = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir1.as_str(),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+    ds1.create_index(
+        &["k"],
+        IndexType::BTree,
+        Some("k_idx".into()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        false,
+    )
+    .await
+    .unwrap();
+    downgrade_index_to_legacy_version(&mut ds1, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32).await;
+
+    for step in 0..70 {
+        let value = step.to_string();
+        ds1.update_config([("test_budget_step", value.as_str())])
+            .await
+            .unwrap();
+    }
+
+    let mut after_unrelated = UpdateBuilder::new(Arc::new(ds1))
+        .update_where("id = 0")
+        .unwrap()
+        .set("g", "42")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+
+    // Reads stay 100% exact via conservative fallback, while `confirmed_damaged`
+    // stays false so `optimize_indices()` is a strict no-op (no writer fence).
+    assert_filter_parity(&after_unrelated, &["k = 0", "k != 0", "k = 5", "g = 42"]).await;
+    let staleness = after_unrelated
+        .legacy_row_id_scalar_staleness("k_idx")
+        .await
+        .unwrap();
+    assert!(
+        staleness.values().all(|s| !s.confirmed_damaged),
+        "unverified healthy unrelated update beyond budget must NOT set confirmed_damaged"
+    );
+    let plan = plan_optimize_indices(&after_unrelated, &OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        plan.tasks.is_empty(),
+        "unverified healthy unrelated update beyond budget must NOT schedule automatic rebuild"
+    );
+    let version_before = after_unrelated.manifest.version;
+    let uuid_before = after_unrelated.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
+    after_unrelated
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(after_unrelated.manifest.version, version_before);
+    let after_opt_idx = after_unrelated.load_indices_by_name("k_idx").await.unwrap();
+    assert_eq!(after_opt_idx[0].uuid, uuid_before);
+    assert!(!after_opt_idx[0].results_are_row_addrs());
+
+    // 2. Real unsafe indexed-column UPDATE after 70 `update_config` commits:
+    let dir2 = TempStrDir::default();
+    let mut ds2 = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir2.as_str(),
+        Some(srid_write_params(1000)),
+    )
+    .await
+    .unwrap();
+    ds2.create_index(
+        &["k"],
+        IndexType::BTree,
+        Some("k_idx".into()),
+        &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        false,
+    )
+    .await
+    .unwrap();
+    let (_uuid2, build_version2) =
+        downgrade_index_to_legacy_version(&mut ds2, "k_idx", BTREE_ROW_ID_DOMAIN_VERSION as i32)
+            .await;
+
+    for step in 0..70 {
+        let value = step.to_string();
+        ds2.update_config([("test_budget_step", value.as_str())])
+            .await
+            .unwrap();
+    }
+
+    let mut after_unsafe = UpdateBuilder::new(Arc::new(ds2))
+        .update_where("id = 0")
+        .unwrap()
+        .set("k", "777")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset
+        .as_ref()
+        .clone();
+    let moved_frag = after_unsafe.fragments().last().unwrap().id as u32;
+    falsely_claim_fragments(&mut after_unsafe, "k_idx", &[moved_frag], build_version2).await;
+
+    assert_filter_parity(&after_unsafe, &["k = 777", "k = 0", "k != 777", "k != 0"]).await;
+    let unsafe_staleness = after_unsafe
+        .legacy_row_id_scalar_staleness("k_idx")
+        .await
+        .unwrap();
+    assert!(
+        unsafe_staleness.values().any(|s| s.confirmed_damaged),
+        "real unsafe indexed update beyond budget must be caught by direct probe and set confirmed_damaged"
+    );
+    after_unsafe
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        after_unsafe.load_indices_by_name("k_idx").await.unwrap()[0].results_are_row_addrs(),
+        "confirmed damaged index beyond budget must still repair on optimize_indices()"
+    );
+    assert_filter_parity(&after_unsafe, &["k = 777", "k = 0", "k != 777", "k != 0"]).await;
+}

@@ -3297,13 +3297,42 @@ impl Scanner {
         document_granularity: DocumentGranularity,
         target_fragments: &[Fragment],
     ) -> Result<FtsOverlayPlan> {
-        if target_fragments.iter().all(|f| f.overlays.is_empty()) {
+        let has_overlays = target_fragments.iter().any(|f| !f.overlays.is_empty());
+        if !has_overlays && !self.dataset.manifest.uses_stable_row_ids() {
             return Ok(FtsOverlayPlan::Unchanged(None));
         }
 
         let Some(segments) = self.fts_segments(column, document_granularity).await? else {
             return Ok(FtsOverlayPlan::Unchanged(None));
         };
+
+        // When any legacy row-ID-domain FTS segment has query-time withdrawn
+        // fragments, its immutable on-disk postings/doc-stats may still retain
+        // entries for those fragments. Fall back to a whole-corpus flat scan so
+        // BM25 / BM25F statistics are never double-counted with withdrawn
+        // fragments (whether withdrawn due to real corruption or an exhausted
+        // history verification budget).
+        if self.dataset.manifest.uses_stable_row_ids() {
+            for segment in &segments {
+                if !segment.can_follow_stable_row_ids() {
+                    continue;
+                }
+                let staleness = self
+                    .dataset
+                    .legacy_row_id_scalar_staleness(&segment.name)
+                    .await?;
+                if staleness
+                    .get(&segment.uuid)
+                    .is_some_and(|s| !s.withdrawn_fragments.is_empty())
+                {
+                    return Ok(FtsOverlayPlan::FullScan);
+                }
+            }
+        }
+
+        if !has_overlays {
+            return Ok(FtsOverlayPlan::Unchanged(Some(segments)));
+        }
 
         let stale_rows =
             IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?;

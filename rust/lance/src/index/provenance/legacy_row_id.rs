@@ -56,7 +56,8 @@ use super::fts::local_build_version;
 
 const MAX_PUBLICATION_SCAN: usize = 64;
 const MAX_HISTORY_CHECK: u64 = 64;
-const MAX_SAFE_UPDATE_LOOKUPS: usize = 16;
+const MAX_SAFE_UPDATE_LOOKUPS: usize = 64;
+const MAX_DIRECT_UNSAFE_PROBES: usize = 16;
 
 pub(crate) type LegacyRowIdIndexStaleness = HashMap<Uuid, LegacyRowIdSegmentStaleness>;
 
@@ -71,6 +72,17 @@ pub(crate) struct LegacyRowIdSegmentStaleness {
     /// and `LookupIndex`. Empty for legacy Inverted v0..v3 (whose stale
     /// fragments go into `withdrawn_fragments`).
     pub(crate) stale_rows: HashMap<u32, RoaringBitmap>,
+    /// Whether this segment has positive evidence of real index corruption
+    /// (rows created after the segment's watermark inside a claimed fragment,
+    /// or a verified unsafe mutation in `(watermark, last_updated_at]`), as
+    /// opposed to purely conservative query fallback from an exhausted history
+    /// budget, pruned transaction history, or missing inline row lineage.
+    ///
+    /// Automatic 0-new-row `optimize_indices()` rebuilds only fire when
+    /// `confirmed_damaged` is `true`, so unverified healthy legacy segments do
+    /// not unnecessarily upgrade to the row-address domain and fence older
+    /// Spark writers (`FLAG_ROW_ADDR_INDICES`).
+    pub(crate) confirmed_damaged: bool,
 }
 
 impl LegacyRowIdSegmentStaleness {
@@ -193,7 +205,8 @@ impl Dataset {
     }
 
     /// Return the subset of `segments` that are legacy row-ID-domain segments
-    /// with any query-time withdrawal or partial row-level staleness.
+    /// with positive evidence of index damage (`confirmed_damaged`), eligible
+    /// for automatic 0-new-row `optimize_indices()` repair.
     pub(crate) async fn legacy_row_id_stale_segments<'a>(
         &self,
         name: &str,
@@ -214,7 +227,7 @@ impl Dataset {
                 legacy_row_id_coverage_requires_verification(segment)
                     && staleness
                         .get(&segment.uuid)
-                        .is_some_and(|seg_staleness| !seg_staleness.is_clean())
+                        .is_some_and(|seg_staleness| seg_staleness.confirmed_damaged)
             })
             .collect())
     }
@@ -578,10 +591,14 @@ enum Step5VersionClass {
     /// `DataOverlay`, but materializes/strips `fragment.overlays` so stops the
     /// walk once an indexed `DataOverlay` has been seen.
     Rewrite,
-    /// Commit that could have altered `segment`'s indexed values (or missing
-    /// transaction). Stops the prefix walk immediately so a later unrelated
-    /// column `Update` cannot mask an earlier indexed-column corruption by
-    /// overwriting `last_updated_at`.
+    /// Transaction history for `version` is missing/pruned. Stops the prefix
+    /// walk so queries fail closed conservatively, without positively proving
+    /// corruption for automatic repair.
+    MissingHistory,
+    /// Commit whose read transaction could have altered `segment`'s indexed
+    /// values. Stops the prefix walk immediately (preventing a later unrelated
+    /// column `Update` from masking earlier corruption) AND provides positive
+    /// evidence of damage for automatic repair.
     Unsafe,
 }
 
@@ -593,7 +610,7 @@ async fn classify_step5_version(
     cache: &mut HistoryLookupCache,
 ) -> Result<Step5VersionClass> {
     let Some(tx) = cache.read_transaction(dataset, version).await?.cloned() else {
-        return Ok(Step5VersionClass::Unsafe);
+        return Ok(Step5VersionClass::MissingHistory);
     };
     match &tx.operation {
         Operation::Append { .. }
@@ -951,14 +968,36 @@ fn live_overlay_offsets_by_version(
     covered_by_version
 }
 
+#[derive(Default)]
+struct Step5Outcome {
+    safe_updates: HashSet<u64>,
+    live_overlays: HashSet<u64>,
+    /// Earliest version in `(wm, end_v]` whose committed transaction was
+    /// positively classified as `Step5VersionClass::Unsafe`.
+    first_confirmed_unsafe: Option<u64>,
+    /// Observed `u_ver > end_v` values directly probed and positively
+    /// classified as `Step5VersionClass::Unsafe` when the prefix walk stopped
+    /// at the lookup budget without seeing `Unsafe`.
+    direct_confirmed_unsafe: HashSet<u64>,
+}
+
+impl Step5Outcome {
+    fn is_confirmed_unsafe_update(&self, u_ver: u64) -> bool {
+        self.first_confirmed_unsafe
+            .is_some_and(|unsafe_v| u_ver >= unsafe_v)
+            || self.direct_confirmed_unsafe.contains(&u_ver)
+    }
+}
+
 fn collect_stale_offsets(
     created: &RowDatasetVersionSequence,
     updated: &RowDatasetVersionSequence,
     watermark: u64,
-    safe_update_versions: &HashSet<u64>,
+    step5: &Step5Outcome,
     live_overlay_offsets: &HashMap<u64, RoaringBitmap>,
-) -> RoaringBitmap {
+) -> (RoaringBitmap, bool) {
     let mut stale = RoaringBitmap::new();
+    let mut confirmed_damaged = false;
     let mut ci = 0usize;
     let mut ui = 0usize;
     let mut c_rem = created.runs.first().map_or(0, |run| run.len());
@@ -986,14 +1025,23 @@ fn collect_stale_offsets(
         let end = pos.saturating_add(step as u32);
         if c_ver > watermark {
             stale.insert_range(pos..end);
-        } else if u_ver > watermark && !safe_update_versions.contains(&u_ver) {
+            confirmed_damaged = true;
+        } else if u_ver > watermark && !step5.safe_updates.contains(&u_ver) {
+            let mut run_has_stale = false;
             if let Some(overlay_offsets) = live_overlay_offsets.get(&u_ver) {
                 let mut run_offsets = RoaringBitmap::new();
                 run_offsets.insert_range(pos..end);
                 run_offsets -= overlay_offsets;
-                stale |= run_offsets;
+                if !run_offsets.is_empty() {
+                    stale |= run_offsets;
+                    run_has_stale = true;
+                }
             } else {
                 stale.insert_range(pos..end);
+                run_has_stale = true;
+            }
+            if run_has_stale && step5.is_confirmed_unsafe_update(u_ver) {
+                confirmed_damaged = true;
             }
         }
         pos = end;
@@ -1001,7 +1049,7 @@ fn collect_stale_offsets(
         u_rem -= step;
     }
 
-    stale
+    (stale, confirmed_damaged)
 }
 
 async fn compute_legacy_row_id_staleness(
@@ -1035,13 +1083,15 @@ async fn compute_legacy_row_id_staleness(
             continue;
         }
 
-        // Step 2: Local build version check (fail closed if remote/future).
+        // Step 2: Local build version check (fail closed on reads if remote/future;
+        // do not mark `confirmed_damaged` without positive corruption evidence).
         let Some(build_version) = local_build_version(dataset, segment) else {
             result.insert(
                 segment.uuid,
                 LegacyRowIdSegmentStaleness {
                     withdrawn_fragments: claimed,
                     stale_rows: HashMap::new(),
+                    confirmed_damaged: false,
                 },
             );
             continue;
@@ -1123,24 +1173,26 @@ async fn compute_legacy_row_id_staleness(
         // at `v1` (`wm < v1 < v2`). Walking ascending from `wm + 1` and
         // breaking at the first unsafe commit guarantees no earlier corruption
         // is masked.
-        let mut max_u_ver_by_wm: HashMap<u64, u64> = HashMap::new();
+        let mut observed_u_vers_by_wm: HashMap<u64, Vec<u64>> = HashMap::new();
         for (frag_id, _, _, _, updated) in &suspect_complete_frags {
             let wm = frag_watermark(*frag_id);
+            let entry = observed_u_vers_by_wm.entry(wm).or_default();
             for run in &updated.runs {
                 let v = run.version();
                 if v > wm {
-                    max_u_ver_by_wm
-                        .entry(wm)
-                        .and_modify(|max_v| *max_v = (*max_v).max(v))
-                        .or_insert(v);
+                    entry.push(v);
                 }
             }
         }
-        let mut step5_by_wm: HashMap<u64, (HashSet<u64>, HashSet<u64>)> = HashMap::new();
-        for (wm, max_u_ver) in max_u_ver_by_wm {
+        let mut step5_by_wm: HashMap<u64, Step5Outcome> = HashMap::new();
+        for (wm, mut observed_u_vers) in observed_u_vers_by_wm {
+            observed_u_vers.sort_unstable();
+            observed_u_vers.dedup();
+            let Some(&max_u_ver) = observed_u_vers.last() else {
+                continue;
+            };
             let end_v = max_u_ver.min(wm.saturating_add(MAX_SAFE_UPDATE_LOOKUPS as u64));
-            let mut safe_updates = HashSet::new();
-            let mut live_overlays = HashSet::new();
+            let mut outcome = Step5Outcome::default();
             let mut seen_indexed_overlay = false;
             for v in (wm + 1)..=end_v {
                 match classify_step5_version(dataset, segment, v, &mut cache).await? {
@@ -1148,18 +1200,18 @@ async fn compute_legacy_row_id_staleness(
                         if seen_indexed_overlay {
                             break;
                         }
-                        safe_updates.insert(v);
+                        outcome.safe_updates.insert(v);
                     }
                     Step5VersionClass::SafeUnrelatedOverlay => {
                         if seen_indexed_overlay {
-                            live_overlays.insert(v);
+                            outcome.live_overlays.insert(v);
                         } else {
-                            safe_updates.insert(v);
+                            outcome.safe_updates.insert(v);
                         }
                     }
                     Step5VersionClass::LiveDataOverlay => {
                         seen_indexed_overlay = true;
-                        live_overlays.insert(v);
+                        outcome.live_overlays.insert(v);
                     }
                     Step5VersionClass::SafeNonUpdating => {}
                     Step5VersionClass::Rewrite => {
@@ -1167,10 +1219,32 @@ async fn compute_legacy_row_id_staleness(
                             break;
                         }
                     }
-                    Step5VersionClass::Unsafe => break,
+                    Step5VersionClass::MissingHistory => break,
+                    Step5VersionClass::Unsafe => {
+                        outcome.first_confirmed_unsafe = Some(v);
+                        break;
+                    }
                 }
             }
-            step5_by_wm.insert(wm, (safe_updates, live_overlays));
+            // If the contiguous prefix walk stopped at the lookup budget
+            // without encountering an unsafe commit, directly probe observed
+            // `u_ver > end_v` commits so a real unsafe update beyond the budget
+            // still sets `confirmed_damaged = true` while a healthy unrelated
+            // update or overlay does not trigger an unnecessary rebuild.
+            if outcome.first_confirmed_unsafe.is_none() && max_u_ver > end_v {
+                for &u_ver in observed_u_vers
+                    .iter()
+                    .filter(|&&v| v > end_v)
+                    .take(MAX_DIRECT_UNSAFE_PROBES)
+                {
+                    if classify_step5_version(dataset, segment, u_ver, &mut cache).await?
+                        == Step5VersionClass::Unsafe
+                    {
+                        outcome.direct_confirmed_unsafe.insert(u_ver);
+                    }
+                }
+            }
+            step5_by_wm.insert(wm, outcome);
         }
 
         // Step 6: Exact per-row physical offset extraction & classification.
@@ -1178,19 +1252,19 @@ async fn compute_legacy_row_id_staleness(
         for id in incomplete_frags {
             seg_staleness.withdrawn_fragments.insert(id);
         }
-        let empty_pair = (HashSet::new(), HashSet::new());
+        let empty_outcome = Step5Outcome::default();
         let is_legacy_fts = segment_has_inverted_details(segment);
         for (frag_id, fragment, physical_rows, created, updated) in suspect_complete_frags {
             let wm = frag_watermark(frag_id);
-            let (safe_versions, live_overlay_versions) =
-                step5_by_wm.get(&wm).unwrap_or(&empty_pair);
+            let outcome = step5_by_wm.get(&wm).unwrap_or(&empty_outcome);
             let live_overlay_offsets =
-                live_overlay_offsets_by_version(fragment, live_overlay_versions);
-            let stale_offsets =
-                collect_stale_offsets(&created, &updated, wm, safe_versions, &live_overlay_offsets);
+                live_overlay_offsets_by_version(fragment, &outcome.live_overlays);
+            let (stale_offsets, frag_confirmed_damaged) =
+                collect_stale_offsets(&created, &updated, wm, outcome, &live_overlay_offsets);
             if stale_offsets.is_empty() {
                 continue;
             }
+            seg_staleness.confirmed_damaged |= frag_confirmed_damaged;
             let stale_len = stale_offsets.len();
             let physical_u64 = physical_rows as u64;
             if is_legacy_fts
@@ -1235,17 +1309,39 @@ mod tests {
         // 12 rows:
         // [0..3): created=1, updated=1 (clean at w=2)
         // [3..5): created=1, updated=4 (safe unrelated update v=4 -> clean)
-        // [5..7): created=1, updated=5 (unsafe update v=5 -> stale)
+        // [5..7): created=1, updated=5 (unsafe update v=5 -> stale & confirmed_damaged)
         // [7..9): created=1, updated=6 (live overlay v=6 covers offset 7 only -> 7 clean, 8 stale)
-        // [9..12): created=4, updated=6 (inserted at v=4 > w=2 -> stale even if 6 has live overlay!)
+        // [9..12): created=4, updated=6 (inserted at v=4 > w=2 -> stale & confirmed_damaged even if 6 has live overlay!)
         let created = seq_from_runs(&[(9, 1), (3, 4)]);
         let updated = seq_from_runs(&[(3, 1), (2, 4), (2, 5), (5, 6)]);
-        let safe: HashSet<u64> = [4].into_iter().collect();
+        let outcome = Step5Outcome {
+            safe_updates: [4].into_iter().collect(),
+            live_overlays: [6].into_iter().collect(),
+            first_confirmed_unsafe: Some(5),
+            direct_confirmed_unsafe: HashSet::new(),
+        };
         let mut live_overlays = HashMap::new();
         live_overlays.insert(6u64, RoaringBitmap::from_iter([7u32, 9u32, 10u32]));
 
-        let stale = collect_stale_offsets(&created, &updated, 2, &safe, &live_overlays);
+        let (stale, confirmed) =
+            collect_stale_offsets(&created, &updated, 2, &outcome, &live_overlays);
         let expected: RoaringBitmap = [5u32, 6, 8, 9, 10, 11].into_iter().collect();
         assert_eq!(stale, expected);
+        assert!(confirmed);
+
+        // Unverified update beyond budget (c_ver <= w, no confirmed unsafe commit):
+        // query still marks stale (fail closed), but `confirmed_damaged` stays false!
+        let unverified_created = seq_from_runs(&[(4, 1)]);
+        let unverified_updated = seq_from_runs(&[(2, 1), (2, 99)]);
+        let unverified_outcome = Step5Outcome::default();
+        let (unverified_stale, unverified_confirmed) = collect_stale_offsets(
+            &unverified_created,
+            &unverified_updated,
+            2,
+            &unverified_outcome,
+            &HashMap::new(),
+        );
+        assert_eq!(unverified_stale, RoaringBitmap::from_iter([2u32, 3]));
+        assert!(!unverified_confirmed);
     }
 }
