@@ -26,7 +26,8 @@ use super::Dataset;
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
 use crate::index::frag_reuse::{
-    ScopedPruningIndices, resolve_query_segment_coverages_from_metadata, tagged_segment_coverages,
+    ScopedPruningIndices, SegmentRemappingPlan, resolve_query_segment_coverages_from_metadata,
+    tagged_segment_coverages,
 };
 use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
@@ -429,10 +430,11 @@ impl Dataset {
         let schedulers = IndexReadSchedulers::default();
         let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
         let table = self.table_view();
+        let has_frag_reuse = stored
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME);
         let shared = (fresh_segments.len() > 1
-            && !stored
-                .iter()
-                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            && !has_frag_reuse
             && fresh_segments.iter().all(|(segment_idx, _)| {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
@@ -455,13 +457,23 @@ impl Dataset {
                 })?),
                 None => None,
             };
-            let cached = opened_segments
-                .as_ref()
-                .and_then(|cache| cache.get(&search.column, &segment.uuid));
-            let index = match cached {
-                Some(index) => index,
-                None => {
-                    let opened = open_scalar_index_for_pruning(
+            // Never retain handles that may pin fragment-reuse or local-fragment remappers
+            // whose decoded history is not accounted for in the plugin's DeepSizeOf budget.
+            let can_cache = opened_segments.is_some()
+                && segment.local_fragment_aliases.is_empty()
+                && (!has_frag_reuse
+                    || matches!(segment_plan, Some(SegmentRemappingPlan::Identity)));
+            let cached = if can_cache {
+                opened_segments
+                    .as_ref()
+                    .and_then(|cache| cache.get(&search.column, &segment.uuid))
+            } else {
+                None
+            };
+            let (index, was_cached) = match cached {
+                Some(index) => (index, true),
+                None => (
+                    open_scalar_index_for_pruning(
                         self,
                         &search.column,
                         segment,
@@ -469,17 +481,21 @@ impl Dataset {
                         segment_plan,
                         shared,
                     )
-                    .await?;
-                    if let Some(cache) = opened_segments {
-                        cache.insert(search.column.clone(), segment.uuid, opened.clone());
-                    }
-                    opened
-                }
+                    .await?,
+                    false,
+                ),
             };
-            index
+            let matches = index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
-                .await
-                .map(|matches| (coverage, matches))
+                .await?;
+            if !was_cached
+                && can_cache
+                && matches.is_some()
+                && let Some(cache) = opened_segments
+            {
+                cache.insert(search.column.clone(), segment.uuid, index);
+            }
+            Ok::<_, Error>((coverage, matches))
         };
         let mut covered = RoaringBitmap::new();
         let mut hits = RoaringBitmap::new();

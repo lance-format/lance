@@ -3843,4 +3843,81 @@ async fn test_cold_multisegment_pruning_bounds_retained_memory_and_excludes_unre
         "ScalarIndexExec must never retain unrelated child scalar indices in OpenedScalarIndexCache"
     );
     assert_eq!(watched_cache.peak_retained_bytes(), 0);
+
+    // (4) Zero-cache multi-segment deferred compaction (v0 FRI):
+    // Build a 4-fragment dataset with 2 multi-fragment ZoneMap segments (`[0, 1]` and
+    // `[2, 3]`), compact each segment's fragments with `defer_index_remap: true`, and
+    // verify remapped segments conservatively retain all compacted fragments while
+    // NEVER being admitted into `OpenedScalarIndexCache` (avoiding pinning multiple
+    // decoded FRI histories outside `DeepSizeOf` accounting).
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    let tmp_compacted = TempStrDir::default();
+    let compacted_uri = tmp_compacted.as_str();
+    let mut ds_compacted = write_multi_fragment_fact(compacted_uri, 4, 50, false).await;
+    let mut compacted_segments = Vec::new();
+    for group in [&[0u32, 1u32][..], &[2u32, 3u32][..]] {
+        compacted_segments.push(
+            ds_compacted
+                .create_index_builder(&["k"], IndexType::Scalar, &zm_params)
+                .name("k_zonemap".to_string())
+                .fragments(group.to_vec())
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds_compacted
+        .commit_existing_index_segments("k_zonemap", "k", compacted_segments)
+        .await
+        .unwrap();
+    compact_files(
+        &mut ds_compacted,
+        CompactionOptions {
+            target_rows_per_fragment: 100,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let expected_compacted: RoaringBitmap = ds_compacted
+        .fragments()
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect();
+    assert_eq!(expected_compacted.len(), 2);
+    assert!(!expected_compacted.contains(0));
+
+    let (cold_compacted, _) = open_with_io_probe(compacted_uri, None).await;
+    assert!(
+        cold_compacted
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .any(|idx| idx.name == lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME),
+        "deferred compaction must create a fragment reuse index"
+    );
+    let remapped_cache = OpenedScalarIndexCache::default();
+    let mut remapped_pruning_cache = None;
+    let compacted_candidates = cold_compacted
+        .candidate_fragment_ids_for_expr_cached(
+            &compound_expr,
+            true,
+            &HashSet::new(),
+            &mut remapped_pruning_cache,
+            Some(&remapped_cache),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        compacted_candidates, expected_compacted,
+        "deferred-compaction remapped ZoneMap segments must return conservative candidates"
+    );
+    assert!(
+        remapped_cache.is_empty(),
+        "remapped segments under FRI must never be retained in OpenedScalarIndexCache"
+    );
+    assert_eq!(remapped_cache.peak_retained_bytes(), 0);
 }
