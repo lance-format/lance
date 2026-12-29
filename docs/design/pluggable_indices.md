@@ -14,10 +14,11 @@ Every index type, built in or third party, implements the same small traits. An 
 
 The work is split like this:
 
-- **Lance owns the table.** It decides which rows an index can answer for, scans the rest, and combines the two.
+- **Lance owns the table.** It decides which rows an index can answer for, and combines the results.
+- **A query crate owns brute force.** It answers the same questions over any rows, without an index.
 - **The index owns the indexed part.** It plans and runs the query over the rows it covers. It never sees a manifest, a DataFusion plan or an unindexed row.
 
-This works because of one rule: **an index accelerates a function, but does not define it.** `st_intersects` and `bm25` must also work on rows that no index covers. A crate therefore registers its functions separately from its index types. If an index is missing or declines, the query gets slower, not wrong.
+This works because of one rule: **an index accelerates a function, but does not define it.** `st_intersects` and `bm25` must also work on rows that no index covers. The brute-force version defines the operation, and an index is a faster way to run it. If an index is missing or declines, the query gets slower, not wrong.
 
 The proposal needs no table format change.
 
@@ -25,9 +26,10 @@ The proposal needs no table format change.
 
 1. **Lance splits the query, not the index.** In the plan, an index receives the query plan and returns a rewritten one, and the row-filtering code (`PreFilter`) moves out of `lance`. Every optimizer would then need to know about coverage, deleted rows and changed rows. Lance's scanner already handles all three, so I would leave them there. The cost is that `lance` calls the query traits directly and depends on the crate that defines them.
 2. **The traits avoid DataFusion types.** The plan puts them in `lance-index-datafusion`. If they use `Expr` or DataFusion streams, a plugin can't implement them over a stable C ABI, which the plan wants eventually.
-3. **The traits have their own release schedule.** Otherwise every plugin needs an update for every Lance release. They need their own crate, because `lance-index-core` depends on other Lance crates.
+3. **The traits have their own versions, and older ones stay supported.** Otherwise every plugin needs an update for every Lance release. They need their own crate, because `lance-index-core` depends on other Lance crates.
 4. **Builds are made of stages.** The plan doesn't mention distributed builds. One `train` step followed by `build` is too rigid for them.
 5. **Lance passes file access with each call.** In the plan, a plugin gets an index UUID and finds the files through a factory. How it finds the directory is [still open](https://github.com/westonpace/lance-index-plugins/issues/14). Passing access in avoids the question and suits a C ABI, but reopens [a decision already made](https://github.com/westonpace/lance-index-plugins/issues/10).
+6. **Brute force and indexed search go to different places.** The plan moves full-text and vector execution out of `lance` as one thing. I would put brute force in a query crate, and only the indexed path in plugins. Otherwise `lance` can't score a new row without naming the inverted index crate.
 
 The rest matches the plan: `lance` names no index type, the final binary registers them, and storage, training and query are separate traits.
 
@@ -82,7 +84,7 @@ A `Clause` is a function name, the position of the indexed column, and the const
 | Questions | filter, ordered | filter | ranked | ranked, filter |
 | Result | exact | superset, needs recheck | approximate, needs rescoring | exact |
 | Accelerates | `=`, `<`, `IN`, `IS NULL` | `st_*` | vector distance | `bm25`, `contains_tokens` |
-| Functions its crate supplies | none | `st_*` | none; distance is in core | BM25, tokenizers |
+| Brute-force version | DataFusion comparison | `st_*` functions | exact distance | flat BM25 |
 | Shared build stages | none | none | centroids and rotation | none |
 | Build input | sorted by value | any order | any order | by row address |
 | Merge | merge sorted runs | rebuild the tree | only if models match | merge postings |
@@ -95,7 +97,7 @@ A `Clause` is a function name, the position of the indexed column, and the const
         ┌──────────┴──────────┐
  covered by an index    everything else
         │                     │
-  the index's plan       Lance scans
+  the index's plan        brute force
         └──────────┬──────────┘
       Lance combines, sorts and limits
 ```
@@ -107,10 +109,21 @@ For the covered part, Lance offers each segment the clauses it declared in `oper
 Three things have to cross the split:
 
 - **Lance gives the index a row mask.** It covers deleted rows, changed rows and any filter. Filtering after a top-k search could return fewer than k rows.
-- **The index gives back its defaults.** If the query names no metric, the index's metric applies to scanned rows too, as it does today. Otherwise the two sets of scores can't be compared.
+- **The index gives back its settings.** If the query names no metric, the index's metric applies to scanned rows too, as it does today. The tokenizer works the same way. Otherwise the two sets of scores can't be compared.
 - **Statistics go both ways.** BM25 depends on counts over the whole table. Lance collects `rank_state` from each segment, computes the same for scanned rows, merges them, and passes the total to `rank`. FTS already does a version of this in `SharedFtsScorerExec`. The encoding of those counts is therefore part of the contract, not private to the plugin.
 
 **Escape hatch.** Some queries won't fit, such as FTS across several columns. For these, a plugin can supply its own optimizer, as in the plan, but it receives only the covered part. It uses DataFusion types, so it must be compiled with the same Lance version and isn't available over FFI.
+
+### Where brute force lives
+
+Brute force needs its own crate, here called `lance-query`. It takes rows and settings, and needs no index and no `Dataset`. Lance uses it for unindexed rows, for missing or declining plugins, and for unflushed mem-WAL rows that have no in-memory index.
+
+- **Vector search is close.** `KNNVectorDistanceExec` doesn't use a dataset today.
+- **FTS needs work first.** Flat BM25 is part of the inverted index module, and its execution node opens the index to get the tokenizer. Both should be separated before that index moves to its own crate.
+- **Both paths need some of the same code**, so it has to sit below both and avoid DataFusion. Distances (`lance-linalg`) and tokenizers (`lance-tokenizer`) are already separate. BM25 scoring and tokenizer settings aren't.
+- **A crate that adds a new function also supplies its brute-force version**, and registers it separately from its index types.
+
+Brute force is also the reference for testing: a plugin must return what it returns, within the plugin's stated guarantee.
 
 ### When an index can't be used
 
@@ -180,34 +193,38 @@ Three rules keep the two apart:
 | What changes | Version | Checked by | On mismatch |
 |---|---|---|---|
 | Segment files | Type URL, `index_version`, `index_feature_flags` | Lance, using the descriptor | Scan instead, and keep the index |
-| Rust traits | Semver of their crate | Cargo | Compile error |
-| C ABI | Major, minor, struct size | Lance, at registration | Major: refuse. Minor: use defaults |
+| Rust traits | Semver of their crate | Cargo | Minor: use defaults. Major: use the adapter, or fail to compile |
+| C ABI | Major, minor, struct size | Lance, at registration | Minor: use defaults. Major: use the adapter, or refuse |
 | Tasks and shared build files | Plugin version | Lance, on each worker | The worker refuses the task |
 
 The first row is already in the format, with two changes. Plugins declare what they support, so Lance can check it in one place. And Lance compares the whole type URL: today it compares only the last part, so two vendors' `BTreeIndexDetails` would collide.
 
 - **Changing a file format:** ship the reader first, and keep writing the old version for at least one stable release. A new layout gets a new type URL, and the old reader stays in the same crate.
-- **Changing the interface:** add optional methods that default to "not supported".
+- **Small interface changes:** add optional methods that default to "not supported". Structs need constructors and `#[non_exhaustive]`, because in Rust a new public field is otherwise a breaking change.
+- **Breaking interface changes:** the new major version ships an adapter that runs plugins written for the previous one. If a change only affects speed, the adapter hides it. If it affects the answer, the adapter declines for the old plugin, and Lance scans.
+- **How long:** I would support at least the previous major version. Each one costs an adapter, probably a few hundred lines.
+- **Functions never change meaning.** A new meaning gets a new name, as a new file layout does.
 - **Optional methods may affect speed, never answers.** An older plugin without `rank_state` would silently skew BM25 scores. So a ranking function declares that it needs statistics, and Lance scans any segment that can't supply them.
-- **Arrow releases:** the Rust traits use Arrow types, so a breaking Arrow release breaks them too. The C ABI is unaffected, because it uses the Arrow C Data Interface.
+- **Arrow releases:** the Rust traits use Arrow types, so a breaking Arrow release forces a new major version. The adapter can bridge it through the Arrow C Data Interface, at the cost of compiling in both Arrow versions. DataFusion types have no such interface. The C ABI is unaffected.
 
 ## Crates
 
 Changes to the plan's layout are marked with `+`.
 
 ```
-+ lance-index-api         the traits and plain data; Arrow only, own release schedule
++ lance-index-api         the traits and plain data; Arrow only, own versions, adapters for older ones
++ lance-query             brute force: exact distance, flat BM25, st_*; no index and no Dataset
 lance-index-core          what lance needs to manage tables
 lance-index-utils         helpers shared between indices
 lance-index-datafusion    interface and helpers for custom optimizers
 ├── lance-index-btree
 ├── lance-index-vector    IVF_RQ and the other vector types, which share a details message
-├── lance-index-inverted  FTS; + also registers BM25 and tokenizers
-└── lance-geo             RTREE; + also registers st_* functions
+├── lance-index-inverted  FTS
+└── lance-geo             RTREE
 + lance-index-ffi         C ABI adapters, both directions
 + lance-index-testkit     conformance tests
-lance                     table side: splitting, scanning, generic nodes, running builds, commits
-                          depends on lance-index-core and + lance-index-api
+lance                     table side: splitting, combining, generic nodes, running builds, commits
+                          depends on lance-index-core, + lance-index-api and + lance-query
 pylance, lance-jni        choose the plugins
 ```
 
@@ -234,9 +251,9 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 
 ## Next steps
 
-- **Storage stage (now):** nothing here changes it, unless file access is reopened.
+- **Storage stage (now):** decide where the first trait lives and how it is versioned, before plugins implement it. File access is the other open point.
 - **Training stage:** start from `BuildIndex`. Express today's distributed IVF_PQ build as stages, including the parallel merge into one segment.
-- **Query stage:** start from `QueryIndex`, and keep the current fast paths for vector search and FTS until benchmarks match.
+- **Query stage:** move brute force to its own crate first. Then start from `QueryIndex`, and keep the current fast paths for vector search and FTS until benchmarks match.
 - **Afterwards:** release the C ABI as experimental. Call it stable once a plugin outside this repository has shipped.
 
 ## What has been tested, and what hasn't
@@ -254,6 +271,8 @@ It follows the conventions in `lance-io-ffi`: versioned headers, optional functi
 
 **In a throwaway prototype outside Lance**, with toy indices: the C ABI, both in process and as a `dlopen`ed library. Also builds where each task was its own process, a crashed worker was retried, one segment was built in parallel, and chosen segments were merged. The Lance prototype has no C ABI and no merging yet.
 
+**Also outside Lance, contract versions:** a toy plugin written for version 1 of `lance-index-api`, on Arrow 58, ran in a host that only knew version 2, on Arrow 59. The adapter took about 230 lines for storage and queries. It hid a change that only affected speed, and declined for one that affected the answer. Without the adapter, the plugin failed to compile. Builds and the C ABI weren't tried.
+
 What putting it in Lance taught us:
 
 - **Filters and ordered reads were easy.** Two small hooks were enough. The boolean, coverage and merge logic didn't change.
@@ -266,7 +285,8 @@ Still open:
 
 - **Performance.** Nothing was benchmarked. Segments search independently, so sharing the current k-th best score between them would need an addition to `RankRequest`.
 - **Row identity.** A segment stores either row addresses or stable row IDs, and Lance works out which from a list of known index types. A plugin's type isn't on the list, so the segment's metadata should record it.
-- **Tokenizers.** Lance still reads the tokenizer from its own FTS details message. A full-text index from another vendor needs tokenizers registered as functions first.
+- **Brute force.** It hasn't been moved. The prototype uses it where it is.
+- **Tokenizers.** Lance still reads the tokenizer from its own FTS details message. For a full-text index from another vendor, the plugin has to report its tokenizer settings through the contract.
 - **Large builds.** `finish` still writes the whole segment on one machine. Fixed tasks aren't balanced by size. Shared files add I/O to local builds.
 - **BM25 statistics.** Deleting or changing rows after building shifts scores slightly compared with a scan, and the function's contract has to allow this. Fuzzy and prefix queries also draw terms from fragments outside the search, which I haven't modelled.
 - **Untested behaviour.** Cancellation, concurrent commits, remote storage and covering columns.
