@@ -110,6 +110,7 @@ impl Scanner {
             fragments: None,
             scalar_index_selection: None,
             index_segments: None,
+            vector_index_selection: None,
             fast_search: false,
             use_scalar_index: true,
             scalar_index_policy: ScalarIndexPolicy::default(),

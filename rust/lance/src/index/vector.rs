@@ -28,9 +28,10 @@ pub(crate) mod selection;
 pub mod sq;
 pub mod utils;
 
+pub use selection::load_segments_with_index_name;
 pub(crate) use selection::{
-    ResolvedVectorSelection, SegmentSelectionContext, UnknownCoveragePolicy,
-    resolve_vector_selection,
+    ResolvedVectorIndex, ResolvedVectorSelection, SegmentSelectionContext, UnknownCoveragePolicy,
+    resolve_named_vector_index, resolve_vector_selection,
 };
 
 #[cfg(test)]

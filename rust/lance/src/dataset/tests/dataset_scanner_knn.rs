@@ -12,7 +12,8 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Int32Array, ListArray,
-    RecordBatch, RecordBatchIterator, StructArray, UInt8Array, UInt32Array, UInt64Array,
+    RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt8Array, UInt32Array,
+    UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -42,7 +43,7 @@ use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount, array, g
 use lance_file::version::LanceFileVersion;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+use lance_index::scalar::{BuiltinIndexType, InvertedIndexParams, ScalarIndexParams};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::flat::index::FlatIndex;
@@ -9248,4 +9249,887 @@ async fn test_cosine_zero_query_prefilter_multivec_and_types() {
         let q = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), 8).unwrap();
         assert_eq!(rows("mv", &q).await, n);
     }
+}
+
+async fn make_named_vector_indices_dataset() -> Dataset {
+    // Vectors chosen so L2 and Cosine rank differently for query [2.0, 0.0, 0.0, 0.0]:
+    // - id 0: [1.9, 0.2, 0.0, 0.0] -> closest by L2, slightly off-axis
+    // - id 1: [10.0, 0.0, 0.0, 0.0] -> exact same direction (cosine=0), far by L2
+    // Remaining rows populate two fragments for multi-fragment coverage.
+    let mut vec_vals: Vec<f32> = Vec::with_capacity(16 * 4);
+    let mut vec2_vals: Vec<f32> = Vec::with_capacity(16 * 4);
+    let mut texts = Vec::with_capacity(16);
+    for i in 0..16 {
+        let v = match i {
+            0 => [1.9_f32, 0.2, 0.0, 0.0],
+            1 => [10.0_f32, 0.0, 0.0, 0.0],
+            _ => [0.5_f32, (i as f32) + 1.0, 0.0, 0.0],
+        };
+        vec_vals.extend_from_slice(&v);
+        vec2_vals.extend_from_slice(&[v[0] * 2.0, v[1], 1.0, 0.0]);
+        texts.push(if i % 2 == 0 { "hello" } else { "hello world" });
+    }
+    let ids = Int32Array::from_iter_values(0..16);
+    let vec_col = FixedSizeListArray::try_new_from_values(Float32Array::from(vec_vals), 4).unwrap();
+    let vec2_col =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec2_vals), 4).unwrap();
+    let text_col = StringArray::from(texts);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vec", vec_col.data_type().clone(), false),
+        ArrowField::new("vec2", vec2_col.data_type().clone(), false),
+        ArrowField::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(ids),
+            Arc::new(vec_col),
+            Arc::new(vec2_col),
+            Arc::new(text_col),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 8,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments().len(), 2);
+
+    let ivf = IvfBuildParams::new(1);
+    let l2_flat = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone());
+    let l2_sq = VectorIndexParams::with_ivf_sq_params(
+        MetricType::L2,
+        ivf.clone(),
+        SQBuildParams::default(),
+    );
+    let cos_flat = VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf);
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_l2_flat".into()),
+        &l2_flat,
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_l2_sq".into()),
+        &l2_sq,
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_cos_flat".into()),
+        &cos_flat,
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        Some("id_btree".into()),
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_simple".into()),
+        &InvertedIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["text"],
+        IndexType::Inverted,
+        Some("text_raw".into()),
+        &InvertedIndexParams::default()
+            .base_tokenizer("raw".into())
+            .stem(false)
+            .remove_stop_words(false),
+        false,
+    )
+    .await
+    .unwrap();
+    ds
+}
+
+#[rstest]
+#[case::l2_flat("idx_l2_flat", 0, "L2")]
+#[case::l2_sq("idx_l2_sq", 0, "L2")]
+#[case::cos_flat("idx_cos_flat", 1, "Cosine")]
+#[tokio::test]
+async fn test_named_vector_index_selects_by_name(
+    #[case] index_name: &str,
+    #[case] expected_top_id: i32,
+    #[case] expected_metric: &str,
+) {
+    let ds = make_named_vector_indices_dataset().await;
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+
+    let mut scan = ds.scan();
+    scan.project(&["id"]).unwrap();
+    scan.nearest("vec", &query, 3).unwrap().nprobes(1);
+    scan.with_vector_index_name(index_name).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains(&format!("name={index_name}"))
+            && plan.contains(&format!("metric={expected_metric}")),
+        "expected plan to use {index_name} ({expected_metric}), got:\n{plan}"
+    );
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["id"].as_primitive::<Int32Type>().value(0),
+        expected_top_id
+    );
+
+    // Quantized refinement only works on the SQ8 index, not the FLAT index.
+    let mut qscan = ds.scan();
+    qscan
+        .nearest("vec", &query, 3)
+        .unwrap()
+        .nprobes(1)
+        .quantized_refine(2);
+    qscan.with_vector_index_name(index_name).unwrap();
+    if index_name == "idx_l2_sq" {
+        let qbatch = qscan.try_into_batch().await.unwrap();
+        assert_eq!(qbatch.num_rows(), 3);
+    } else {
+        let err = qscan.create_plan().await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    }
+}
+
+#[rstest]
+#[case::empty_name("", "empty")]
+#[case::missing("missing_idx", "missing_idx")]
+#[case::btree_index("id_btree", "not a vector index")]
+#[case::fts_index("text_simple", "not a vector index")]
+#[tokio::test]
+async fn test_named_vector_index_rejects_invalid_names(
+    #[case] index_name: &str,
+    #[case] expected_msg: &str,
+    #[values(false, true)] empty_fragments: bool,
+) {
+    let ds = make_named_vector_indices_dataset().await;
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+    let mut scan = ds.scan();
+    scan.nearest("vec", &query, 2).unwrap();
+    scan.limit(Some(0), None).unwrap();
+    if empty_fragments {
+        scan.with_fragments(vec![]);
+    }
+    let err = match scan.with_vector_index_name(index_name) {
+        Err(err) => err,
+        Ok(_) => scan.create_plan().await.unwrap_err(),
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains(expected_msg),
+        "expected '{expected_msg}' in error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn test_named_vector_index_rejects_incompatible_options() {
+    let ds = make_named_vector_indices_dataset().await;
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+
+    // Wrong column.
+    let mut wrong_col = ds.scan();
+    wrong_col.nearest("vec2", &query, 2).unwrap();
+    wrong_col.with_vector_index_name("idx_cos_flat").unwrap();
+    let err = wrong_col.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("idx_cos_flat") && err.to_string().contains("vec2"),
+        "{err}"
+    );
+
+    // Metric mismatch (even with empty fragments).
+    let mut wrong_metric = ds.scan();
+    wrong_metric
+        .nearest("vec", &query, 2)
+        .unwrap()
+        .distance_metric(MetricType::L2);
+    wrong_metric.with_fragments(vec![]);
+    wrong_metric.with_vector_index_name("idx_cos_flat").unwrap();
+    let err = wrong_metric.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Cosine") && err.to_string().contains("L2"),
+        "{err}"
+    );
+
+    // use_index(false) conflicts with explicit vector index name.
+    let mut no_index = ds.scan();
+    no_index.nearest("vec", &query, 2).unwrap().use_index(false);
+    no_index.with_vector_index_name("idx_cos_flat").unwrap();
+    let err = no_index.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("use_index=false"), "{err}");
+
+    // No vector query at all.
+    let mut no_query = ds.scan();
+    no_query.with_vector_index_name("idx_cos_flat").unwrap();
+    let err = no_query.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("requires a vector query"), "{err}");
+}
+
+#[tokio::test]
+async fn test_named_vector_index_coverage_fallback_and_fast_search() {
+    let mut ds = make_named_vector_indices_dataset().await;
+
+    // Create an untrained (definition-only) Cosine index on `vec`.
+    let untrained_params =
+        VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, IvfBuildParams::new(1));
+    crate::index::CreateIndexBuilder::new(&mut ds, &["vec"], IndexType::Vector, &untrained_params)
+        .name("idx_cos_untrained".into())
+        .train(false)
+        .await
+        .unwrap();
+
+    // Append a new fragment (id=100, exact cosine match [20.0, 0.0, 0.0, 0.0]) uncovered by all indices.
+    let new_vec = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![20.0_f32, 0.0, 0.0, 0.0, 1.95, 0.05, 0.0, 0.0]),
+        4,
+    )
+    .unwrap();
+    let new_vec2 =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1.0_f32; 8]), 4).unwrap();
+    let schema = Arc::new(ArrowSchema::from(ds.schema()));
+    let append_batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![100, 101])),
+            Arc::new(new_vec),
+            Arc::new(new_vec2),
+            Arc::new(StringArray::from(vec!["hello", "hello world"])),
+        ],
+    )
+    .unwrap();
+    ds.append(
+        RecordBatchIterator::new(vec![Ok(append_batch)], schema),
+        None,
+    )
+    .await
+    .unwrap();
+    let tail_frag = ds.get_fragments().last().unwrap().metadata().clone();
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+
+    // 1. Partial coverage: non-fast search merges indexed + unindexed tail (id=101 is closer by L2 than id=0).
+    let mut partial = ds.scan();
+    partial.project(&["id"]).unwrap();
+    partial.nearest("vec", &query, 1).unwrap().nprobes(1);
+    partial.with_vector_index_name("idx_l2_flat").unwrap();
+    let batch = partial.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 101);
+
+    // Partial coverage with fast_search skips unindexed tail (id=0 wins).
+    let mut partial_fast = ds.scan();
+    partial_fast.project(&["id"]).unwrap();
+    partial_fast
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .nprobes(1)
+        .fast_search();
+    partial_fast.with_vector_index_name("idx_l2_flat").unwrap();
+    let batch = partial_fast.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 0);
+
+    // 2. Disjoint fragment scope (only unindexed tail): uses named index's metric on flat KNN.
+    let mut disjoint_cos = ds.scan();
+    disjoint_cos.project(&["id"]).unwrap();
+    disjoint_cos
+        .with_fragments(vec![tail_frag.clone()])
+        .nearest("vec", &query, 1)
+        .unwrap();
+    disjoint_cos.with_vector_index_name("idx_cos_flat").unwrap();
+    let batch = disjoint_cos.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 100);
+
+    let mut disjoint_l2 = ds.scan();
+    disjoint_l2.project(&["id"]).unwrap();
+    disjoint_l2
+        .with_fragments(vec![tail_frag.clone()])
+        .nearest("vec", &query, 1)
+        .unwrap();
+    disjoint_l2.with_vector_index_name("idx_l2_flat").unwrap();
+    let batch = disjoint_l2.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 101);
+
+    // Disjoint + fast_search returns empty.
+    let mut disjoint_fast = ds.scan();
+    disjoint_fast
+        .with_fragments(vec![tail_frag])
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .fast_search();
+    disjoint_fast
+        .with_vector_index_name("idx_cos_flat")
+        .unwrap();
+    assert_eq!(disjoint_fast.try_into_batch().await.unwrap().num_rows(), 0);
+
+    // 3. Empty/untrained (definition-only) named index: flat KNN inherits its Cosine metric;
+    // fast_search returns empty.
+    let mut empty_cov = ds.scan();
+    empty_cov.project(&["id"]).unwrap();
+    empty_cov.nearest("vec", &query, 2).unwrap();
+    empty_cov
+        .with_vector_index_name("idx_cos_untrained")
+        .unwrap();
+    let batch = empty_cov.try_into_batch().await.unwrap();
+    let top_ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    assert!(
+        top_ids.contains(&1) && top_ids.contains(&100),
+        "{top_ids:?}"
+    );
+
+    let mut empty_cov_fast = ds.scan();
+    empty_cov_fast
+        .nearest("vec", &query, 2)
+        .unwrap()
+        .fast_search();
+    empty_cov_fast
+        .with_vector_index_name("idx_cos_untrained")
+        .unwrap();
+    assert_eq!(empty_cov_fast.try_into_batch().await.unwrap().num_rows(), 0);
+}
+
+#[tokio::test]
+async fn test_named_vector_index_with_index_segments_agreement() {
+    let ds = make_named_vector_indices_dataset().await;
+    let sq_seg = ds.load_indices_by_name("idx_l2_sq").await.unwrap()[0].uuid;
+    let flat_seg = ds.load_indices_by_name("idx_l2_flat").await.unwrap()[0].uuid;
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+
+    // Matching name and segment UUID succeeds.
+    let mut ok_scan = ds.scan();
+    ok_scan
+        .with_vector_index_name("idx_l2_sq")
+        .unwrap()
+        .with_index_segments(vec![sq_seg])
+        .unwrap()
+        .nearest("vec", &query, 2)
+        .unwrap();
+    let plan = ok_scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("name=idx_l2_sq"), "{plan}");
+    assert_eq!(ok_scan.try_into_batch().await.unwrap().num_rows(), 2);
+
+    // Mismatched segment UUID is rejected.
+    let mut bad_scan = ds.scan();
+    bad_scan
+        .with_vector_index_name("idx_l2_sq")
+        .unwrap()
+        .with_index_segments(vec![flat_seg])
+        .unwrap()
+        .nearest("vec", &query, 2)
+        .unwrap();
+    let err = bad_scan.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("idx_l2_flat") && err.to_string().contains("idx_l2_sq"),
+        "{err}"
+    );
+}
+
+#[rstest]
+#[case::prefilter(true)]
+#[case::postfilter(false)]
+#[tokio::test]
+async fn test_named_vector_index_with_query_filters(#[case] prefilter: bool) {
+    let ds = make_named_vector_indices_dataset().await;
+    let query = Arc::new(Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0])) as ArrayRef;
+
+    // 1. FTS search with QueryFilter::Vector + both vector and FTS index names.
+    let vq = Query {
+        column: "vec".to_string(),
+        key: query.clone(),
+        k: 2,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(1),
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: None,
+        use_index: true,
+        query_parallelism: 0,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    let mut scan = ds.scan();
+    scan.project(&["id"]).unwrap();
+    scan.full_text_search(
+        lance_index::scalar::FullTextSearchQuery::new("hello".into())
+            .with_column("text".into())
+            .unwrap(),
+    )
+    .unwrap();
+    scan.filter_query(crate::dataset::scanner::QueryFilter::Vector(vq.clone()))
+        .unwrap();
+    scan.prefilter(prefilter);
+    scan.with_fts_index_name("text_simple").unwrap();
+    scan.with_vector_index_name("idx_cos_flat").unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let ids: Vec<i32> = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    // Under Cosine, id=1 ([10,0,0,0]) is the top neighbor and matches `text_simple` ("hello world").
+    assert!(
+        ids.contains(&1),
+        "expected Cosine neighbor id=1, got {ids:?}"
+    );
+
+    // Incompatible metric on QueryFilter::Vector fails even on postfilter.
+    let mut bad_vq = vq;
+    bad_vq.metric_type = Some(MetricType::L2);
+    let mut bad_scan = ds.scan();
+    bad_scan
+        .full_text_search(
+            lance_index::scalar::FullTextSearchQuery::new("hello".into())
+                .with_column("text".into())
+                .unwrap(),
+        )
+        .unwrap();
+    bad_scan
+        .filter_query(crate::dataset::scanner::QueryFilter::Vector(bad_vq))
+        .unwrap();
+    bad_scan.prefilter(prefilter);
+    bad_scan.with_vector_index_name("idx_cos_flat").unwrap();
+    let err = bad_scan.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Cosine") && err.to_string().contains("L2"),
+        "{err}"
+    );
+
+    // 2. Vector search with QueryFilter::Fts + both vector and FTS index names.
+    // Under `text_simple` all rows match "hello"; under Cosine id=1 wins over id=0.
+    let mut vf_scan = ds.scan();
+    vf_scan.project(&["id"]).unwrap();
+    vf_scan
+        .nearest("vec", query.as_ref(), 1)
+        .unwrap()
+        .nprobes(1);
+    vf_scan
+        .filter_query(crate::dataset::scanner::QueryFilter::Fts(
+            lance_index::scalar::FullTextSearchQuery::new("hello".into())
+                .with_column("text".into())
+                .unwrap(),
+        ))
+        .unwrap();
+    vf_scan.prefilter(prefilter);
+    vf_scan.with_fts_index_name("text_simple").unwrap();
+    vf_scan.with_vector_index_name("idx_cos_flat").unwrap();
+    let batch = vf_scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 1);
+}
+
+#[tokio::test]
+async fn test_named_vector_index_batch_cross_column_and_multivector() {
+    let ds = make_named_vector_indices_dataset().await;
+
+    // Batch nearest uses the named index and displays it in explain_plan.
+    let batch_keys = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0, 0.5, 2.0, 0.0, 0.0]),
+        4,
+    )
+    .unwrap();
+    let mut batch_scan = ds.scan();
+    batch_scan
+        .with_vector_index_name("idx_l2_sq")
+        .unwrap()
+        .nearest("vec", &batch_keys, 2)
+        .unwrap()
+        .nprobes(1);
+    let plan = batch_scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("ANNIvfBatch:") && plan.contains("name=idx_l2_sq"),
+        "{plan}"
+    );
+    assert_eq!(batch_scan.try_into_batch().await.unwrap().num_rows(), 4);
+
+    // Cross-column refinement uses named index for coarse column, flat exact for refine column.
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+    let mut refine_scan = ds.scan();
+    refine_scan
+        .with_vector_index_name("idx_l2_sq")
+        .unwrap()
+        .nearest("vec", &query, 2)
+        .unwrap()
+        .nprobes(1)
+        .refine(2)
+        .with_refine_column("vec2", &query, MetricType::L2)
+        .unwrap();
+    let plan = refine_scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("name=idx_l2_sq"), "{plan}");
+    assert_eq!(refine_scan.try_into_batch().await.unwrap().num_rows(), 2);
+
+    // Replacing nearest() retains with_vector_index_name.
+    let mut retain_scan = ds.scan();
+    retain_scan
+        .with_vector_index_name("idx_cos_flat")
+        .unwrap()
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .nearest("vec", &query, 2)
+        .unwrap()
+        .nprobes(1);
+    let plan = retain_scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("name=idx_cos_flat"), "{plan}");
+
+    // Multivector WARP selects named index and displays it in explain_plan.
+    let mv_values: Vec<f32> = (0..64).map(|i| (i as f32) + 1.0).collect();
+    let mv_flat =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(mv_values), 4).unwrap();
+    let mv_item = Arc::new(ArrowField::new("item", mv_flat.data_type().clone(), true));
+    let mv = ListArray::try_new(
+        mv_item,
+        OffsetBuffer::from_lengths(vec![2; 8]),
+        Arc::new(mv_flat),
+        None,
+    )
+    .unwrap();
+    let mv_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("mv", mv.data_type().clone(), false),
+    ]));
+    let mv_batch = RecordBatch::try_new(
+        mv_schema.clone(),
+        vec![Arc::new(Int32Array::from_iter_values(0..8)), Arc::new(mv)],
+    )
+    .unwrap();
+    let mut mv_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(mv_batch)], mv_schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::new(1);
+    mv_ds
+        .create_index(
+            &["mv"],
+            IndexType::Vector,
+            Some("mv_flat".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    mv_ds
+        .create_index(
+            &["mv"],
+            IndexType::Vector,
+            Some("mv_sq".into()),
+            &VectorIndexParams::with_ivf_sq_params(
+                MetricType::Cosine,
+                ivf,
+                SQBuildParams::default(),
+            ),
+            false,
+        )
+        .await
+        .unwrap();
+    let mv_q = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(vec![1.0_f32, 2.0, 3.0, 4.0]),
+        4,
+    )
+    .unwrap();
+    let mut mv_scan = mv_ds.scan();
+    mv_scan
+        .nearest("mv", &mv_q, 2)
+        .unwrap()
+        .nprobes(1)
+        .with_vector_index_name("mv_sq")
+        .unwrap();
+    let plan = mv_scan.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("Warp:") && plan.contains("name=mv_sq"),
+        "{plan}"
+    );
+    assert_eq!(mv_scan.try_into_batch().await.unwrap().num_rows(), 2);
+}
+
+#[tokio::test]
+async fn test_load_segments_with_index_name_vector() {
+    let ds = make_named_vector_indices_dataset().await;
+
+    // Unnamed picks first compatible index.
+    let unnamed = crate::index::vector::load_segments_with_index_name(&ds, "vec", None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unnamed[0].name, "idx_l2_flat");
+
+    // Named picks exact logical index.
+    let named_sq = crate::index::vector::load_segments_with_index_name(
+        &ds,
+        "vec",
+        Some(MetricType::L2),
+        Some("idx_l2_sq"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(named_sq[0].name, "idx_l2_sq");
+
+    let named_cos =
+        crate::index::vector::load_segments_with_index_name(&ds, "vec", None, Some("idx_cos_flat"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(named_cos[0].name, "idx_cos_flat");
+
+    // Errors: metric mismatch, wrong column, non-vector, missing, empty.
+    for (col, metric, name) in [
+        ("vec", Some(MetricType::L2), Some("idx_cos_flat")),
+        ("vec2", None, Some("idx_cos_flat")),
+        ("vec", None, Some("id_btree")),
+        ("vec", None, Some("missing_idx")),
+        ("vec", None, Some("")),
+    ] {
+        let err = crate::index::vector::load_segments_with_index_name(&ds, col, metric, name)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "{col}/{name:?}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_named_vector_index_multi_segment_and_nested_column() {
+    // 1. Multi-segment logical vector index: frag 0 has id=0 ([1.9, 0.2, 0, 0]),
+    // frag 1 has id=8 ([10.0, 0.0, 0.0, 0.0], exact Cosine match for [2, 0, 0, 0]).
+    let make_batch = |start_id: i32, first_vec: [f32; 4]| {
+        let mut vals = Vec::with_capacity(8 * 4);
+        vals.extend_from_slice(&first_vec);
+        for i in 1..8 {
+            vals.extend_from_slice(&[0.5_f32, (start_id + i) as f32 + 1.0, 0.0, 0.0]);
+        }
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), 4).unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("vec", fsl.data_type().clone(), false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(start_id..start_id + 8)),
+                Arc::new(fsl),
+            ],
+        )
+        .unwrap()
+    };
+
+    let b0 = make_batch(0, [1.9, 0.2, 0.0, 0.0]);
+    let b1 = make_batch(8, [10.0, 0.0, 0.0, 0.0]);
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0.clone())], b0.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::new(1);
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_multi_cos".into()),
+        &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+    ds.append(
+        RecordBatchIterator::new(vec![Ok(b1.clone())], b1.schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    ds.create_index(
+        &["vec"],
+        IndexType::Vector,
+        Some("idx_other_l2".into()),
+        &VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone()),
+        false,
+    )
+    .await
+    .unwrap();
+
+    let cos_segments = ds.load_indices_by_name("idx_multi_cos").await.unwrap();
+    assert_eq!(cos_segments.len(), 2);
+    let seg0 = cos_segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().is_some_and(|b| b.contains(0)))
+        .unwrap()
+        .uuid;
+    let other_seg = ds.load_indices_by_name("idx_other_l2").await.unwrap()[0].uuid;
+
+    let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+    // Full named multi-segment index searches both segments (id=8 in frag 1 wins by Cosine).
+    let mut all_segs = ds.scan();
+    all_segs.project(&["id"]).unwrap();
+    all_segs
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .nprobes(1)
+        .with_vector_index_name("idx_multi_cos")
+        .unwrap();
+    let plan = all_segs.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("name=idx_multi_cos") && plan.contains("deltas=2"),
+        "{plan}"
+    );
+    assert_eq!(
+        all_segs.try_into_batch().await.unwrap()["id"]
+            .as_primitive::<Int32Type>()
+            .value(0),
+        8
+    );
+
+    // Selecting a single-segment subset belonging to `idx_multi_cos` restricts search to frag 0.
+    let mut subset = ds.scan();
+    subset.project(&["id"]).unwrap();
+    subset
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .nprobes(1)
+        .with_vector_index_name("idx_multi_cos")
+        .unwrap()
+        .with_index_segments(vec![seg0])
+        .unwrap();
+    let plan = subset.explain_plan(false).await.unwrap();
+    assert!(
+        plan.contains("name=idx_multi_cos") && plan.contains("deltas=1"),
+        "{plan}"
+    );
+    assert_eq!(
+        subset.try_into_batch().await.unwrap()["id"]
+            .as_primitive::<Int32Type>()
+            .value(0),
+        0
+    );
+
+    // Mixing one matching segment with a foreign index segment fails validation.
+    let mut mixed_segs = ds.scan();
+    mixed_segs
+        .nearest("vec", &query, 1)
+        .unwrap()
+        .with_vector_index_name("idx_multi_cos")
+        .unwrap()
+        .with_index_segments(vec![seg0, other_seg])
+        .unwrap();
+    let err = mixed_segs.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("idx_other_l2") && err.to_string().contains("idx_multi_cos"),
+        "{err}"
+    );
+
+    // 2. Nested struct vector column (`nested.vec`) resolves canonical path and validates target.
+    let nested_vals = Float32Array::from(vec![
+        1.9_f32, 0.2, 0.0, 0.0, // id=0: closest by L2
+        10.0, 0.0, 0.0, 0.0, // id=1: closest by Cosine
+        0.5, 2.0, 0.0, 0.0, // id=2
+        0.5, 3.0, 0.0, 0.0, // id=3
+    ]);
+    let nested_fsl = FixedSizeListArray::try_new_from_values(nested_vals, 4).unwrap();
+    let nested_struct = StructArray::from(vec![(
+        Arc::new(ArrowField::new(
+            "vec",
+            nested_fsl.data_type().clone(),
+            false,
+        )),
+        Arc::new(nested_fsl.clone()) as ArrayRef,
+    )]);
+    let nested_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("nested", nested_struct.data_type().clone(), false),
+        ArrowField::new("other_vec", nested_fsl.data_type().clone(), false),
+    ]));
+    let nested_batch = RecordBatch::try_new(
+        nested_schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(nested_struct),
+            Arc::new(nested_fsl),
+        ],
+    )
+    .unwrap();
+    let mut nested_ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(nested_batch)], nested_schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    nested_ds
+        .create_index(
+            &["nested.vec"],
+            IndexType::Vector,
+            Some("nested_l2".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+    nested_ds
+        .create_index(
+            &["nested.vec"],
+            IndexType::Vector,
+            Some("nested_cos".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut nested_scan = nested_ds.scan();
+    nested_scan.project(&["id"]).unwrap();
+    nested_scan
+        .nearest("nested.vec", &query, 1)
+        .unwrap()
+        .nprobes(1)
+        .with_vector_index_name("nested_cos")
+        .unwrap();
+    let batch = nested_scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().value(0), 1);
+
+    let mut wrong_nested = nested_ds.scan();
+    wrong_nested
+        .nearest("other_vec", &query, 1)
+        .unwrap()
+        .with_vector_index_name("nested_cos")
+        .unwrap();
+    let err = wrong_nested.create_plan().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("nested.vec") && err.to_string().contains("other_vec"),
+        "{err}"
+    );
 }

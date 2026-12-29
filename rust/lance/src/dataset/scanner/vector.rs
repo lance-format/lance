@@ -222,6 +222,11 @@ impl Scanner {
         } else {
             Arc::new(vec![])
         };
+        let named_index = if use_index {
+            self.named_vector_index().await?
+        } else {
+            None
+        };
         let requested_fragments = self
             .fragments
             .as_ref()
@@ -231,6 +236,7 @@ impl Scanner {
                 &self.dataset,
                 &q.column,
                 q.metric_type,
+                named_index,
                 self.index_segments.as_deref(),
                 requested_fragments.as_ref(),
                 crate::index::vector::UnknownCoveragePolicy::Exclude,
@@ -1480,29 +1486,39 @@ impl Scanner {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (_, element_type) = get_vector_type(self.dataset.schema(), &q.column)?;
         let mut metric_type = q.metric_type;
-        // Ranking FTS hits still needs the index's metric, even though the rows
-        // are scored directly instead of being retrieved through ANN.
-        if metric_type.is_none() && q.use_index {
-            let column_id = self.dataset.schema().field_id(&q.column)?;
-            let indices = self.dataset.load_indices().await?;
-            if let Some(index) = indices.iter().find(|index| {
-                index.fields.first() == Some(&column_id)
-                    && crate::index::segment::index_type_is_known(index)
-            }) {
-                let index_metric = if let Some(metric) =
-                    crate::index::vector::details::metric_type_from_index_metadata(index)
+        // Ranking FTS hits or postfiltering with a vector query still needs
+        // the selected index's metric, even though the rows are scored directly
+        // instead of being retrieved through ANN.
+        if q.use_index {
+            if let Some(named_index) = self.named_vector_index().await? {
+                named_index.validate_target(&self.dataset, &q.column, metric_type)?;
+                if metric_type.is_none()
+                    && validate_distance_type_for(named_index.metric_type, &element_type).is_ok()
                 {
-                    metric
-                } else {
-                    self.dataset
-                        .open_vector_index(&q.column, &index.uuid, &NoOpMetricsCollector)
-                        .await?
-                        .metric_type()
-                };
-                // Match the flat fallback in vector_search for untrained indices
-                // whose recorded metric is incompatible with the column type.
-                if validate_distance_type_for(index_metric, &element_type).is_ok() {
-                    metric_type = Some(index_metric);
+                    metric_type = Some(named_index.metric_type);
+                }
+            } else if metric_type.is_none() {
+                let column_id = self.dataset.schema().field_id(&q.column)?;
+                let indices = self.dataset.load_indices().await?;
+                if let Some(index) = indices.iter().find(|index| {
+                    index.fields.first() == Some(&column_id)
+                        && crate::index::segment::index_type_is_known(index)
+                }) {
+                    let index_metric = if let Some(metric) =
+                        crate::index::vector::details::metric_type_from_index_metadata(index)
+                    {
+                        metric
+                    } else {
+                        self.dataset
+                            .open_vector_index(&q.column, &index.uuid, &NoOpMetricsCollector)
+                            .await?
+                            .metric_type()
+                    };
+                    // Match the flat fallback in vector_search for untrained indices
+                    // whose recorded metric is incompatible with the column type.
+                    if validate_distance_type_for(index_metric, &element_type).is_ok() {
+                        metric_type = Some(index_metric);
+                    }
                 }
             }
         }

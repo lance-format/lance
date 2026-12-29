@@ -294,12 +294,15 @@ impl DisplayAs for ANNIvfBatchExec {
                 )
             }
         }?;
+        let separator = if matches!(t, DisplayFormatType::TreeRender) {
+            "\n"
+        } else {
+            ", "
+        };
+        if let Some(first) = self.indices.first() {
+            write!(f, "{separator}name={}", first.name)?;
+        }
         if let Some(options) = self.quantized {
-            let separator = if matches!(t, DisplayFormatType::TreeRender) {
-                "\n"
-            } else {
-                ", "
-            };
             write!(f, "{separator}quantized_refine_factor={}", options.factor())?;
             if options.adaptive_exact() {
                 write!(f, "{separator}exact_routes=shared,independent")?;

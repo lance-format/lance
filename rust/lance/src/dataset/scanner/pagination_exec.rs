@@ -1353,6 +1353,9 @@ impl Scanner {
         }
         if let Some(vec_bytes) = vector_query_fp {
             owned.push(("vector_query", vec_bytes.to_vec()));
+            if let Some(index_name) = self.vector_index_name() {
+                owned.push(("vector_index_name", index_name.as_bytes().to_vec()));
+            }
         }
         if let Some(max_results) = page_req.max_results {
             owned.push(("max_results", (max_results as u64).to_le_bytes().to_vec()));

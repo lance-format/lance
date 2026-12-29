@@ -1318,6 +1318,11 @@ impl Scanner {
         } else {
             Arc::new(Vec::new())
         };
+        let named_index = if q.use_index {
+            self.named_vector_index().await?
+        } else {
+            None
+        };
         let requested_fragments = self
             .fragments
             .as_ref()
@@ -1327,6 +1332,7 @@ impl Scanner {
                 &self.dataset,
                 &q.column,
                 q.metric_type,
+                named_index,
                 self.index_segments.as_deref(),
                 requested_fragments.as_ref(),
                 crate::index::vector::UnknownCoveragePolicy::Exclude,
@@ -2172,10 +2178,12 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+        Array, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
+        StringArray,
     };
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
+    use lance_arrow::FixedSizeListArrayExt;
     use lance_index::scalar::ScalarIndexParams;
     use lance_index::vector::DIST_COL;
     use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -4488,5 +4496,223 @@ mod tests {
                 assert!(h.metadata().unwrap().next_page_token.is_none());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_vector_pagination_with_vector_index_name() {
+        init_test_clock();
+        let vectors = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![
+                1.9_f32, 0.2, 0.0, 0.0, // id 0: closest by L2
+                10.0, 0.0, 0.0, 0.0, // id 1: closest by Cosine (angle 0)
+                0.0, 5.0, 0.0, 0.0, // id 2
+                0.0, 0.0, 5.0, 0.0, // id 3
+            ]),
+            4,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vec", vectors.data_type().clone(), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        let dir = tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap().to_owned();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let ivf = IvfBuildParams::new(1);
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx_l2".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx_cos".into()),
+            &VectorIndexParams::with_ivf_flat_params(MetricType::Cosine, ivf),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let query = Float32Array::from(vec![2.0_f32, 0.0, 0.0, 0.0]);
+        let mut s = ds.scan();
+        s.project(&["id"]).unwrap();
+        s.nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let r = s
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h = r.metadata_handle();
+        let batches: Vec<RecordBatch> = r.try_collect().await.unwrap();
+        let ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                let col = b.column_by_name("id").unwrap().as_primitive::<Int32Type>();
+                (0..b.num_rows()).map(move |i| col.value(i))
+            })
+            .collect();
+        assert_eq!(
+            ids[0], 1,
+            "expected Cosine neighbor id=1 first, got {ids:?}"
+        );
+        let token = h
+            .metadata()
+            .unwrap()
+            .next_page_token
+            .clone()
+            .expect("expected continuation token");
+
+        // Continuing with the same named index succeeds and returns the remaining rows.
+        let mut s2 = ds.scan();
+        s2.project(&["id"]).unwrap();
+        s2.nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s2.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(token.clone()));
+        let page2: Vec<RecordBatch> = s2
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let page2_rows: usize = page2.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(page2_rows, 2);
+
+        // Reusing the token against a different vector index name fails fingerprint validation.
+        let mut s_mismatch = ds.scan();
+        s_mismatch.project(&["id"]).unwrap();
+        s_mismatch
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_l2")
+            .unwrap();
+        s_mismatch.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(token));
+        let Err(err) = s_mismatch
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected cursor fingerprint mismatch")
+        };
+        assert!(
+            matches!(
+                err,
+                MetadataExecutionError::Pagination(PaginationError::QueryMismatch { .. })
+            ),
+            "{err:?}"
+        );
+
+        // Even when naming the default first index (`idx_l2`), continuing without
+        // `with_vector_index_name` fails fingerprint validation.
+        let mut s_default_named = ds.scan();
+        s_default_named.project(&["id"]).unwrap();
+        s_default_named
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .nprobes(1)
+            .with_vector_index_name("idx_l2")
+            .unwrap();
+        s_default_named.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let r_l2 = s_default_named
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let h_l2 = r_l2.metadata_handle();
+        let _: Vec<RecordBatch> = r_l2.try_collect().await.unwrap();
+        let l2_token = h_l2
+            .metadata()
+            .unwrap()
+            .next_page_token
+            .clone()
+            .expect("expected continuation token for idx_l2");
+
+        let mut s_unnamed = ds.scan();
+        s_unnamed.project(&["id"]).unwrap();
+        s_unnamed.nearest("vec", &query, 4).unwrap().nprobes(1);
+        s_unnamed
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_page_token(l2_token));
+        let Err(err) = s_unnamed
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected cursor fingerprint mismatch between named and unnamed scans")
+        };
+        assert!(
+            matches!(
+                err,
+                MetadataExecutionError::Pagination(PaginationError::QueryMismatch { .. })
+            ),
+            "{err:?}"
+        );
+
+        // Paginated scans reject use_index(false) and missing index names with with_vector_index_name.
+        let mut s_no_index = ds.scan();
+        s_no_index
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .use_index(false)
+            .with_vector_index_name("idx_cos")
+            .unwrap();
+        s_no_index.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let Err(err) = s_no_index
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected use_index=false error on paginated scan")
+        };
+        assert!(
+            matches!(
+                &err,
+                MetadataExecutionError::Execution(crate::Error::InvalidInput { .. })
+            ) && err.to_string().contains("use_index=false"),
+            "{err:?}"
+        );
+
+        let mut s_missing = ds.scan();
+        s_missing
+            .nearest("vec", &query, 4)
+            .unwrap()
+            .with_vector_index_name("missing_idx")
+            .unwrap();
+        s_missing.paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        let Err(err) = s_missing
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+        else {
+            panic!("expected missing index error on paginated scan")
+        };
+        assert!(
+            matches!(
+                &err,
+                MetadataExecutionError::Execution(crate::Error::InvalidInput { .. })
+            ) && err.to_string().contains("missing_idx"),
+            "{err:?}"
+        );
     }
 }

@@ -29,8 +29,8 @@ use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, validate_distance_type_for,
 };
 use crate::index::vector::{
-    SegmentSelectionContext, UnknownCoveragePolicy, resolve_vector_selection,
-    vector_segments_are_address_domain,
+    SegmentSelectionContext, UnknownCoveragePolicy, resolve_named_vector_index,
+    resolve_vector_selection, vector_segments_are_address_domain,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::knn::{SegmentPreFilter, check_segment_contract, segment_ownership_mask};
@@ -360,6 +360,39 @@ impl Dataset {
         &self,
         request: &VectorTargetRequest,
     ) -> Result<ResolvedVectorTarget> {
+        self.resolve_vector_target_with_index_name(request, None)
+            .await
+    }
+
+    /// Resolve vector index handles, distance scaling, and flat-tail coverage
+    /// bound to this dataset snapshot, optionally selecting a logical index by name.
+    ///
+    /// When `index_name` is `None`, preserves [`Self::resolve_vector_target`]'s
+    /// implicit selection behavior. When `index_name` is `Some`, the named index must
+    /// exist on this snapshot, be a vector index on `request.column`, match
+    /// `request.requested_metric` (if supplied), and own every segment UUID in
+    /// `request.index_segments` (if supplied).
+    ///
+    /// ```
+    /// # use lance::dataset::retrieval::VectorTargetRequest;
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let request = VectorTargetRequest {
+    ///     column: "vector".to_string(),
+    ///     ..Default::default()
+    /// };
+    /// let target = dataset
+    ///     .resolve_vector_target_with_index_name(&request, Some("vector_idx"))
+    ///     .await?;
+    /// assert!(!target.segments().is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn resolve_vector_target_with_index_name(
+        &self,
+        request: &VectorTargetRequest,
+        index_name: Option<&str>,
+    ) -> Result<ResolvedVectorTarget> {
         let (vector_type, element_type) = get_vector_type(self.schema(), &request.column)?;
         if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
             return Err(Error::not_supported(
@@ -377,10 +410,15 @@ impl Dataset {
         });
         let fragments = requested.as_deref().unwrap_or_else(|| self.fragments());
         let indices = self.load_indices().await?;
+        let named_index = match index_name {
+            Some(name) => Some(resolve_named_vector_index(self, name).await?),
+            None => None,
+        };
         let selection = resolve_vector_selection(
             self,
             &request.column,
             request.requested_metric,
+            named_index.as_ref(),
             request.index_segments.as_deref(),
             request.requested_fragments.as_ref(),
             UnknownCoveragePolicy::Retain,
