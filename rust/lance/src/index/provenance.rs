@@ -1843,9 +1843,9 @@ fn same_optimize_source_metadata(stored: &IndexMetadata, source: &IndexMetadata)
 /// snapshot has been cleaned up. Other inputs need independent evidence.
 pub(super) async fn normalize_optimize_source_coverage(
     dataset: &Dataset,
+    listing: &[IndexMetadata],
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
-    let listing = load_all_indices(dataset).await?;
     for segment in segments {
         let in_listing = if dataset.staged_indices.is_none() {
             listing

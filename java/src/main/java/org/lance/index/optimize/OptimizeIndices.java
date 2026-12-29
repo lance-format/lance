@@ -49,15 +49,12 @@ import java.util.stream.Collectors;
  * an index a split build cannot handle is skipped with a warning unless {@link
  * OptimizeOptions#getIndexNames()} names it, which fails instead.
  *
- * <p>A split merges the segments it absorbs, so it applies only where that kind and those segments
- * allow it. A BloomFilter index stays one task while its segments do not merge by their zones, for
- * example a tagged history, differing build parameters, or zones left over a rewritten fragment.
- *
- * <p>LabelList segments must match the identifier domain written by the dataset. Incompatible
- * groups use one unsplit task.
- *
- * <p>Split ZoneMap optimize merges compatible v1 segments. Selected v0 or incompatible segments
- * stay in one task so the single-process optimize can rebuild them.
+ * <p>When ZoneMap or BloomFilter segments in one output have incompatible settings, tasks rebuild
+ * that output from its live fragments. A scalar migration to row addresses includes every legacy
+ * row-id segment, even outside the requested merge window. JSON type changes and full FTS rebuilds
+ * share one reference across tasks. Incremental FTS can split on stable-row-ID tables when new
+ * fragments do not overlap existing coverage. Repairs of missing or stale postings in existing
+ * fragments and BloomFilter maintenance on a tagged history still use one task.
  *
  * <p>An ordinary commit publishes every merged segment in one transaction anchored at the plan's
  * read version, so conflict detection covers everything committed since the plan was made. Results

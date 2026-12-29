@@ -364,34 +364,8 @@ async fn plan_scalar_upgrade(
         }
         inputs.push((fragment.id() as u32, count));
     }
-    // As in an ordinary optimize, a fragment over the task bound is a task of
-    // its own, and a type that cannot merge task outputs is built in one task.
-    let task_limit = options
-        .max_rows_per_task
-        .filter(|_| segment_has_merge_primitive(reference));
-    let group = plan.merges.len() as u32;
-    for fragments in pack_next_fit(inputs, task_limit) {
-        plan.tasks.push(OptimizeIndexTask {
-            plan_id: plan.plan_id,
-            read_version: plan.read_version,
-            group,
-            fragments,
-            reference: reference.clone(),
-            old_segments: Vec::new(),
-            num_indices_to_merge: Some(0),
-            segment_size_ratio: None,
-            enable_partition_rebalancing: false,
-            retrain: false,
-            rebuild: true,
-        });
-    }
-    plan.merges.push(OptimizeIndexMerge {
-        plan_id: plan.plan_id,
-        read_version: plan.read_version,
-        group,
-        old_segments: Vec::new(),
-        replaces: segments.iter().map(|segment| segment.uuid).collect(),
-    });
+    let replaces = segments.iter().map(|s| s.uuid).collect();
+    rebuild::pack(plan, reference, replaces, &[], inputs, options);
     Ok(rows)
 }
 

@@ -8,6 +8,8 @@ use super::json_filter_ids;
 use super::*;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::index::frag_reuse_reader::tests::persist_fixture;
+use crate::index::optimize::tests::execute_plan;
+use crate::index::optimize::{OptimizeIndicesPlan, commit_optimize_indices, plan_optimize_indices};
 use crate::index::{CreateIndexBuilder, IndexScanStatistics, IndexScanStatisticsOptions};
 use lance_arrow::json::JsonArray;
 use lance_index::pb::JsonIndexDetails;
@@ -435,6 +437,243 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
     assert_eq!(json_filter_ids(&dataset, predicate, false).await, vec![0]);
 }
 
+/// Let each segment infer its own type, leaving unlisted fragments unindexed.
+async fn segmented_json_dataset(
+    values: Vec<&str>,
+    stable: bool,
+    target: &str,
+    groups: &[(&str, &[u32])],
+) -> crate::Result<Dataset> {
+    let batch = json_id_batch(values);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let mut segments = Vec::new();
+    for &(path, fragments) in groups {
+        let params = ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+            "target_index_type": target, "path": path,
+        }));
+        segments.push(
+            CreateIndexBuilder::new(&mut dataset, &["json"], IndexType::Scalar, &params)
+                .name("json_idx".into())
+                .fragments(fragments.to_vec())
+                .execute_uncommitted()
+                .await?,
+        );
+    }
+    dataset
+        .commit_existing_index_segments("json_idx", "json", segments)
+        .await?;
+    Ok(dataset)
+}
+
+async fn assert_json_index_ids(
+    dataset: &Dataset,
+    filter: &str,
+    expected: &[u64],
+) -> crate::Result<()> {
+    let plan = dataset.scan().filter(filter)?.explain_plan(false).await?;
+    assert!(plan.contains("json_idx"), "{plan}");
+    assert_eq!(json_filter_ids(dataset, filter, true).await, expected);
+    assert_eq!(json_filter_ids(dataset, filter, false).await, expected);
+    Ok(())
+}
+
+#[rstest]
+#[case::single(None, true)]
+#[case::wide(Some(8), true)]
+#[case::separate(Some(1), true)]
+#[case::local_separate(Some(1), false)]
+#[tokio::test]
+async fn test_json_repair_null_only_sibling(
+    #[case] limit: Option<u64>,
+    #[case] distributed: bool,
+) -> crate::Result<()> {
+    // Independent builders inferred Int64 and the null-only Utf8 fallback.
+    let mut dataset = segmented_json_dataset(
+        vec![r#"{"x":1}"#, "{}", r#"{"x":2}"#],
+        false,
+        "btree",
+        &[("x", &[0]), ("x", &[1])],
+    )
+    .await?;
+    let options = OptimizeOptions::merge(1).max_rows_per_segment(limit);
+    if distributed {
+        let plan = plan_optimize_indices(&dataset, &options).await?;
+        let mut plan: OptimizeIndicesPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert!(
+            plan.tasks
+                .iter()
+                .all(|task| task.rebuild && task.old_segments.is_empty())
+        );
+        assert!(plan.merges.iter().all(|merge| merge.replaces.len() == 2));
+        // Completion order must not affect the inferred type.
+        plan.tasks.reverse();
+        let results = execute_plan(&dataset, &plan).await;
+        commit_optimize_indices(&mut dataset, results, &options).await?;
+    } else {
+        dataset.optimize_indices(&options).await?;
+    }
+    dataset.validate().await?;
+    let segments = dataset.load_indices_by_name("json_idx").await?;
+    assert_eq!(segments.len(), if limit == Some(1) { 3 } else { 1 });
+    for segment in &segments {
+        let details: JsonIndexDetails = segment.index_details.as_ref().unwrap().to_msg().unwrap();
+        assert_eq!(details.target_data_type(), JsonTargetDataType::Int64);
+    }
+    assert_json_index_ids(&dataset, "json_get_int(json, 'x') >= 1", &[0, 2]).await
+}
+
+#[tokio::test]
+async fn test_json_optimize_validates_original_paths() -> crate::Result<()> {
+    let mut dataset = segmented_json_dataset(
+        vec![r#"{"x":"hello","y":"world"}"#; 3],
+        false,
+        "ngram",
+        &[("x", &[0, 1]), ("y", &[2])],
+    )
+    .await?;
+    // A physical NGram merge would rebuild the first source, concealing
+    // its original path if validation happened after that rebuild.
+    dataset.delete("id = 1").await?;
+    let version = dataset.version_id();
+    let options = OptimizeOptions::merge(2).max_rows_per_task(Some(1));
+    let planning = plan_optimize_indices(&dataset, &options).await.unwrap_err();
+    let local = dataset.optimize_indices(&options).await.unwrap_err();
+    for err in [planning, local] {
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("must share a path"), "{err}");
+    }
+    assert_eq!(dataset.version_id(), version);
+    Ok(())
+}
+
+#[rstest]
+#[case::unbounded(None, 1)]
+#[case::split(Some(1), 1)]
+#[case::split_with_sibling(Some(1), 2)]
+#[tokio::test]
+async fn test_json_ngram_optimize_with_retired_fragment(
+    #[case] task_limit: Option<u64>,
+    #[case] merge_count: usize,
+    #[values(false, true)] stable: bool,
+) -> crate::Result<()> {
+    let hit = r#"{"x":"hello"}"#;
+    let mut dataset = segmented_json_dataset(
+        vec![hit, hit, hit, hit, r#"{"x":"other"}"#],
+        stable,
+        "ngram",
+        &[("x", &[0]), ("x", &[1, 2])],
+    )
+    .await?;
+    let retired = dataset
+        .load_indices_by_name("json_idx")
+        .await?
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(1))
+        .unwrap()
+        .uuid;
+    dataset.delete("id = 1").await?;
+
+    let options = OptimizeOptions::merge(merge_count).max_rows_per_task(task_limit);
+    let plan = plan_optimize_indices(&dataset, &options).await?;
+    if task_limit == Some(1) {
+        // Rebuild only the surviving fragment of the affected owner and the
+        // unindexed rows. The older sibling can still supply its postings.
+        assert_eq!(
+            plan.tasks
+                .iter()
+                .map(|t| t.fragments.clone())
+                .collect::<Vec<_>>(),
+            [vec![2], vec![3], vec![4]]
+        );
+        assert_eq!(plan.merges[0].replaces, [retired]);
+        assert_eq!(plan.merges[0].old_segments.len(), merge_count - 1);
+    } else {
+        assert_eq!(plan.tasks.len(), 1);
+        assert_eq!(plan.tasks[0].fragments, [3, 4]);
+        assert!(plan.tasks[0].old_segments.iter().any(|s| s.uuid == retired));
+        assert!(plan.merges[0].old_segments.is_empty());
+    }
+    dataset.optimize_indices(&options).await?;
+    let segments = dataset.load_indices_by_name("json_idx").await?;
+    assert_eq!(segments.len(), 3 - merge_count);
+    assert!(segments.iter().all(|s| s.uuid != retired));
+    assert_json_index_ids(
+        &dataset,
+        "contains(json_get_string(json, 'x'), 'hello')",
+        &[0, 2, 3],
+    )
+    .await
+}
+
+#[rstest]
+#[case::single(None, None, false)]
+#[case::shared_merge(Some(1), None, false)]
+#[case::separate_segments(None, Some(1), false)]
+#[case::overlay_outside_window(Some(3), None, true)]
+#[tokio::test]
+async fn test_json_optimize_keeps_one_type_across_fragments(
+    #[case] task_limit: Option<u64>,
+    #[case] segment_limit: Option<u64>,
+    #[case] overlay: bool,
+) {
+    let mut dataset = json_btree_dataset(vec!["{}"], "x").await;
+    // The first value confirms the fallback type. A worker seeing only the
+    // integer must not switch the index to Int64 and claim old rows.
+    let text = r#"{"x":"a"}"#;
+    let append = async |dataset: &mut Dataset, value: &str| {
+        let batch = json_batch(vec![value]);
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    };
+    if overlay {
+        // The default merge selects only the newer all-null sibling.
+        append(&mut dataset, "{}").await;
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        dataset = commit_overlay(
+            dataset,
+            "typed_sibling",
+            0,
+            &[0],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![Arc::new(
+                JsonArray::try_from_iter([Some(text)]).unwrap().into_inner(),
+            )],
+        )
+        .await;
+    } else {
+        append(&mut dataset, text).await;
+    }
+    append(&mut dataset, r#"{"x":2}"#).await;
+    let version = dataset.manifest.version;
+    let options = OptimizeOptions::default()
+        .max_rows_per_task(task_limit)
+        .max_rows_per_segment(segment_limit);
+    let error = dataset.optimize_indices(&options).await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("expected Utf8"), "{error}");
+    assert_eq!(dataset.manifest.version, version);
+}
+
 #[rstest]
 #[case::first_value("{}")]
 #[case::already_typed(r#"{"x":1}"#)]
@@ -442,6 +681,7 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
 async fn test_json_optimize_reads_overlay_for_type_inference(
     #[case] initial: &str,
     #[values(false, true)] append: bool,
+    #[values(None, Some(1))] task_limit: Option<u64>,
 ) {
     let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
     let mut dataset = commit_overlay(
@@ -466,20 +706,21 @@ async fn test_json_optimize_reads_overlay_for_type_inference(
             .await
             .unwrap();
     }
-    let bounded = OptimizeOptions::default().max_rows_per_segment(Some(1));
-    if !append {
-        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+    let options = OptimizeOptions::default().max_rows_per_task(task_limit);
+    if task_limit.is_some() {
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
             .await
             .unwrap();
-        // Learning a different query type requires replacing the entire index.
-        assert!(plan.tasks.is_empty());
-        assert_eq!(plan.merges.len(), usize::from(initial != "{}"));
+        if initial == "{}" {
+            assert_eq!(plan.tasks.len(), dataset.fragments().len());
+            assert!(plan.tasks.iter().all(|task| task.rebuild));
+        } else if !append {
+            assert!(plan.tasks.is_empty());
+        }
+        assert_eq!(plan.merges.len(), 1);
     }
     let version = dataset.manifest.version;
-    dataset
-        .optimize_indices(&OptimizeOptions::default())
-        .await
-        .unwrap();
+    dataset.optimize_indices(&options).await.unwrap();
 
     let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
     assert_eq!(segments.len(), 1);
@@ -3748,11 +3989,20 @@ mod zone_coverage_verification {
             .iter()
             .filter(|t| t.reference.name == fx.name)
             .collect();
-        assert_eq!(val_tasks.len(), 1);
+        let rebuilt: RoaringBitmap = val_tasks
+            .iter()
+            .flat_map(|task| task.fragments.iter().copied())
+            .collect();
+        assert_eq!(&rebuilt, ds.fragment_bitmap().as_ref());
         assert_eq!(
-            val_tasks[0].fragments,
-            fx.uncovered.iter().collect::<Vec<_>>()
+            val_tasks.len(),
+            if split { ds.fragments().len() } else { 1 }
         );
+        assert!(val_tasks.iter().all(|task| {
+            task.rebuild
+                && task.old_segments.is_empty()
+                && task.fragments.len() == if split { 1 } else { ds.fragments().len() }
+        }));
 
         let snapshot = ds.manifest.version;
         let expected_live = ds.fragment_bitmap().as_ref().clone();

@@ -611,7 +611,7 @@ async fn test_label_list_merge_only_and_covered_noop() {
 
 #[rstest::rstest]
 #[tokio::test]
-async fn test_label_list_incompatible_domain_stays_unsplit(
+async fn test_label_list_incompatible_domain_rebuilds_in_bounded_tasks(
     #[values(false, true)] stable_row_ids: bool,
 ) {
     let test_dir = TempStrDir::default();
@@ -646,7 +646,11 @@ async fn test_label_list_incompatible_domain_stays_unsplit(
     dataset.append(reader, Some(params(8))).await.unwrap();
     let options = OptimizeOptions::merge(1).max_rows_per_task(Some(8));
     let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-    assert_eq!(task_groups(&plan), vec![(0, vec![1, 2])]);
+    assert_eq!(
+        task_groups(&plan),
+        vec![(0, vec![0]), (0, vec![1]), (0, vec![2])]
+    );
+    assert!(plan.tasks.iter().all(|task| task.rebuild));
     let results = execute_plan(&dataset, &plan).await;
     commit_optimize_indices(&mut dataset, results, &options)
         .await
@@ -658,7 +662,7 @@ async fn test_label_list_incompatible_domain_stays_unsplit(
 }
 
 #[tokio::test]
-async fn test_label_list_legacy_sibling_keeps_current_reference_unsplit() {
+async fn test_label_list_rebuilds_legacy_sibling_with_current_reference() {
     let test_dir = TempStrDir::default();
     let mut dataset = write_label_list_dataset(&test_dir, 8, false).await;
     let batch = label_list_optimize_batch(8, 8);
@@ -699,7 +703,11 @@ async fn test_label_list_legacy_sibling_keeps_current_reference_unsplit() {
         plan.tasks[0].reference.index_version,
         LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32,
     );
-    assert_eq!(task_groups(&plan), vec![(0, vec![2, 3])]);
+    assert_eq!(
+        task_groups(&plan),
+        vec![(0, vec![0]), (0, vec![1]), (0, vec![2]), (0, vec![3])]
+    );
+    assert!(plan.tasks.iter().all(|task| task.rebuild));
     let results = execute_plan(&dataset, &plan).await;
     commit_optimize_indices(&mut dataset, results, &options)
         .await

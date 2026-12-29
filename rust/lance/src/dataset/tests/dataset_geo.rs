@@ -937,11 +937,12 @@ async fn test_rtree_optimize_drops_rewritten_rows(
         .await
         .unwrap();
     let indices = dataset.load_indices_by_name("rtree_index").await.unwrap();
-    // Bounded optimize preserves a source with pending remapping, as it does for
-    // other scalar indices, and builds only the new fragments.
+    // The selected owner and appended rows still produce a single output
+    // when a deferred remap requires several source-row tasks.
+    assert_eq!(indices.len(), 1);
     assert_eq!(
-        indices.len(),
-        if compact && task_rows.is_some() { 2 } else { 1 }
+        indices[0].fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
     );
 
     for (predicate, expected) in [
@@ -1397,12 +1398,8 @@ fn rtree_fixture_append_batch(
 ///
 /// Lance 14.0.2, a stable release from before RTree moved to the row-address
 /// domain, wrote format version 0, whose segments store logical row IDs. A
-/// split plan rebuilds only the segments it absorbs, so with the default
-/// `num_indices_to_merge` the older v0 segment would survive beside the
-/// address-domain result and the commit is rejected for mixing domains.
-/// The single-process migration folds every v0 segment into one rebuild;
-/// bounded optimize has to fall back to it, and must split normally once the
-/// index is migrated.
+/// bounded plan must replace both v0 segments even when the merge window
+/// selects only the newest one, or the commit would mix result domains.
 #[tokio::test]
 async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
     let dir =
@@ -1437,18 +1434,23 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
         .unwrap();
     assert_eq!(dataset.get_fragments().len(), 3);
 
-    // Default `num_indices_to_merge` selects the trailing segment only; the
-    // single-process plan absorbs the whole legacy cohort into one rebuild.
+    // Each fragment exceeds the task bound and gets its own task.
     let options = OptimizeOptions::default().max_rows_per_task(Some(4));
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
-    assert_eq!(
-        plan.tasks.len(),
-        1,
-        "legacy cohort must rebuild in one task"
+    assert_eq!(plan.tasks.len(), 3);
+    assert!(
+        plan.tasks
+            .iter()
+            .all(|task| task.rebuild && task.old_segments.is_empty())
     );
-    assert_eq!(plan.tasks[0].old_segments.len(), 2, "all v0 segments join");
+    assert_eq!(plan.merges.len(), 1);
+    assert!(
+        legacy
+            .iter()
+            .all(|s| plan.merges[0].replaces.contains(&s.uuid))
+    );
     let mut built = Vec::new();
     for task in &plan.tasks {
         built.push(task.execute(&dataset).await.unwrap().unwrap());
@@ -1485,8 +1487,7 @@ async fn test_rtree_bounded_optimize_migrates_whole_legacy_cohort() {
     )
     .await;
 
-    // The migrated index is address-domain, so a later bounded optimize splits
-    // again instead of rebuilding everything in one task.
+    // Once migrated, only the appended fragments need building.
     let appended = rtree_fixture_append_batch(schema.clone(), 24, 8);
     dataset
         .append(

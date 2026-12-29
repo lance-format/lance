@@ -14,11 +14,10 @@
 //! driver   commit_optimize_indices(dataset, merged_results, options)
 //! ```
 //!
-//! Without `max_rows_per_task` and `max_rows_per_segment` every index is one
-//! task: the single-process optimize over all of its segments and all of its
-//! unindexed fragments, with the caller's options, and a merge that passes the
-//! result through. That is `optimize_indices` itself, which is why the two
-//! paths cannot drift apart.
+//! Ordinary scalar optimization resolves the merge window, training definition
+//! and mandatory replacements once at the pinned snapshot. Without a row
+//! limit the plan emits one task and a pass-through merge. Row limits only
+//! change how this work is packed into build tasks and output segments.
 //!
 //! With a bound set, an index whose kind can merge segments (vector, BTree,
 //! Bitmap, BloomFilter, FMIndex, NGram, MinHash LSH, RTree, Inverted, LabelList,
@@ -26,29 +25,30 @@
 //! uncommitted segment each over a group of fragments, encoded
 //! against the model of a reference segment; merges combine the task results
 //! that carry their `group` with the committed segments they list into one
-//! segment. A task that is the only input of its merge folds those old
-//! segments in itself, in one pass. Separately, a scalar kind that moved to the
-//! row-address domain while a committed segment still stores row ids (an
-//! RTree segment written by a release before the move, say) stays unsplit:
-//! the split plan would rebuild only the segments it absorbs, leaving a
-//! row-id-domain sibling that the commit then rejects, so such a cohort is
-//! left to the single-process migration that folds every such segment into
-//! one rebuild. For a vector index `num_indices_to_merge` unset means append
-//! only: the single-process optimize appends a delta too, unless the
-//! partitions need rebalancing, which a split build does not do (set
-//! `retrain` for that). The other kinds are rebuilt whole by the
-//! single-process optimize, so they stay one task, as does a BloomFilter
-//! index whose segments do not merge by their zones.
+//! segment. A lone build can fold old segments into the same pass when
+//! they provide its training settings. A bounded scalar rebuild reads live
+//! fragments in tasks with shared settings. The merge replaces the original
+//! segments without reading their postings. A row-address migration must
+//! include every old row-id segment, even outside the requested merge window.
+//! JSON type changes and full FTS rebuilds share one reference across tasks.
+//! FTS can split incremental builds on stable-row-ID tables when the new
+//! fragments are disjoint from existing owners. A verified posting repair
+//! stays with its owners in one task, as do indices without a merge primitive.
+//!
+//! For a vector index `num_indices_to_merge` unset means append only: the
+//! single-process optimize appends a delta too, unless the partitions need
+//! rebalancing, which a split build does not do (set `retrain` for that).
 //!
 //! A default optimize also refreshes covered scalar segments whose indexed
 //! fields have newer overlay rows. A split plan with only such owners can have
-//! merge groups and no build tasks. A partly retired NGram owner instead
-//! rebuilds from its live fragments in bounded tasks. An explicit delta count or
-//! size ratio keeps its merge window. Plain stable-row-ID FTS verifies coverage independently.
+//! merge groups and no build tasks. Covering FTS refreshes reuse postings
+//! when the output fits one task and one segment. Larger refreshes and
+//! partly retired NGram owners rebuild from live fragments in bounded tasks.
+//! An explicit delta count or size ratio keeps its merge window. Plain
+//! stable-row-ID FTS verifies coverage independently.
 //!
-//! Split ZoneMap optimize merges compatible v1 segments. Selected v0 or
-//! incompatible segments stay in one task so the single-process optimize can
-//! rebuild them.
+//! Summary segments that can coexist need compatible settings only when
+//! packed together. Rebuild incompatible outputs from their source rows.
 //!
 //! [`OptimizeOptions::consolidate`] instead selects a suffix of complete vector
 //! segments within a physical-row budget, leaving unindexed fragments alone.
@@ -95,8 +95,7 @@
 //!
 //! A split build skips, with a warning, what its merge cannot handle: a table
 //! with a tagged fragment reuse history, a legacy (v1) vector index, new rows
-//! for a vector index with a segment search cannot read, and a scalar index
-//! that must be rebuilt from the whole column. Naming such an index in
+//! for a vector index with a segment search cannot read. Naming such an index in
 //! `OptimizeOptions::index_names` refuses instead.
 //!
 //! An unfiltered pass also skips an entire index when a segment cannot be
@@ -107,6 +106,7 @@
 //! fail the optimization.
 
 mod consolidate;
+mod rebuild;
 mod size_tiers;
 mod zonemap;
 
@@ -127,9 +127,6 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::pbold::InvertedIndexDetails;
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::scalar::InvertedIndexParams;
-use lance_index::scalar::label_list::{
-    LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
-};
 use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
@@ -141,9 +138,9 @@ use uuid::Uuid;
 use super::DatasetIndexExt;
 use super::append::{
     append_vector_segment, expects_definition_only, fragment_reuse_affects_segments,
-    index_field_path, is_definition_only_segment, merge_indices_with_unindexed_frags,
-    partition_dormant_vector_segments, rebuild_scalar_segment_from_rows,
-    select_scalar_segments_to_optimize, select_segments_to_merge, tagged_segment_coverage,
+    index_field_path, is_definition_only_segment, partition_dormant_vector_segments,
+    rebuild_scalar_segment_from_rows, select_scalar_segments_to_optimize, select_segments_to_merge,
+    tagged_segment_coverage,
 };
 use super::frag_reuse::{
     MissingCoverageReason, OpenPurpose, SegmentRemappingPlan, segment_coverage_reason,
@@ -155,12 +152,13 @@ use super::provenance::{
     plain_fts_coverage_requires_verification, plain_fts_merge_source_coverage,
 };
 use super::scalar;
+use super::scalar::maintenance::{self, Training};
 use super::segment::{
     index_is_usable, index_type_is_known, merged_minor_version, needs_deletion_cleanup,
     rebuild_changes_index_version, segment_has_bloomfilter_details, segment_has_inverted_details,
-    segment_has_label_list_details, segment_has_merge_primitive, segment_has_minhashlsh_details,
-    segment_has_vector_details, segment_has_zonemap_details, segment_is_behind,
-    segment_may_be_vector, unsupported_index_version, validate_segment_metadata,
+    segment_has_merge_primitive, segment_has_minhashlsh_details, segment_has_vector_details,
+    segment_has_zonemap_details, segment_is_behind, segment_may_be_vector,
+    unsupported_index_version, validate_segment_metadata,
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::descriptor::{
@@ -429,6 +427,9 @@ pub struct OptimizeIndicesPlan {
 }
 
 /// Build one new, uncommitted segment over a group of fragments.
+///
+/// Serialize tasks for workers using the same task format. Plans from the
+/// earlier candidate-list format must be regenerated before execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OptimizeIndexTask {
     pub plan_id: Uuid,
@@ -438,17 +439,20 @@ pub struct OptimizeIndexTask {
     /// The fragments to index, by id in the dataset at `read_version`.
     pub fragments: Vec<u32>,
     /// The segment whose model and parameters the new segment copies: the
-    /// index's newest committed segment, or, for a split rebuild, a
-    /// model-only segment the plan trained that lives outside the manifest.
+    /// selected committed segment, a JSON template with the planned target
+    /// type, or a model-only vector segment trained outside the manifest.
     #[serde(with = "index_metadata_hex")]
     pub reference: IndexMetadata,
-    /// The committed segments this task may fold into its output. For an
-    /// unsplit index these are all of its segments; for a split one, the
-    /// segments its merge absorbs when this task is the merge's only input.
-    #[serde(with = "index_metadata_hex::vec")]
+    /// Committed inputs. Ordinary scalar tasks carry the exact selected
+    /// sources, including any owners needed to repair verified FTS coverage.
+    // The required wire key is a two-way version barrier. Older tasks used
+    // old_segments for a candidate list, even for append. Neither generation
+    // can safely interpret the other's inputs. Replan on a version mismatch.
+    #[serde(rename = "sources_v2", with = "index_metadata_hex::vec")]
     pub old_segments: Vec<IndexMetadata>,
-    /// How many of `old_segments` to fold in, as
-    /// [`OptimizeOptions::num_indices_to_merge`] counts them.
+    /// For ordinary scalar tasks, the exact number of selected sources.
+    /// An upgrade unit instead has no merge count and rebuilds all its inputs.
+    /// Vector tasks retain the caller's merge count.
     pub num_indices_to_merge: Option<usize>,
     /// The [`OptimizeOptions::segment_size_ratio`] that `num_indices_to_merge`
     /// was derived from. No other segment is then folded in to drop its
@@ -463,7 +467,6 @@ pub struct OptimizeIndexTask {
     /// Build from source rows alone. Without `old_segments`: a scalar segment
     /// over `fragments` with the parameters of `reference`, whatever covers
     /// them now. With them: every one of them and `fragments`, as one index.
-    #[serde(default)]
     pub rebuild: bool,
 }
 
@@ -652,6 +655,8 @@ struct SplitInputs {
     fragments: Vec<Fragment>,
     /// The committed segments to absorb into the outputs.
     absorbed: Vec<IndexMetadata>,
+    /// Selected owners that cannot be dropped when isolated in an output.
+    must_rewrite: HashSet<Uuid>,
     /// The committed segments the outputs supersede without absorbing them.
     replaces: Vec<Uuid>,
 }
@@ -694,9 +699,8 @@ pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
 /// Plan the optimization of the dataset's indices.
 ///
 /// See the module documentation for what the plan contains and which indices
-/// it leaves alone. Unbounded tasks load FTS tokenizers on workers; the driver
-/// does not need their resources. Split scalar plans open a reference index
-/// during planning and may still require those resources on the driver.
+/// it leaves alone. Distributed planning reads FTS settings from storage.
+/// Only the executors need the corresponding tokenizer resources.
 pub async fn plan_optimize_indices(
     dataset: &Dataset,
     options: &OptimizeOptions,
@@ -761,12 +765,21 @@ async fn has_unsupported_frag_reuse_history(
         .has_unsupported_transitions())
 }
 
-/// Where optimization tasks execute. Split planning also opens reference indices
-/// on the driver.
+/// Where optimization tasks execute and need process-local resources.
 #[derive(Clone, Copy)]
 pub(crate) enum OptimizeExecution {
     Local,
     Distributed,
+}
+
+fn skip_unavailable_index(name: &str, named: bool, reason: &str) -> Result<()> {
+    if named {
+        return Err(Error::not_supported(format!(
+            "Cannot optimize index '{name}': {reason}"
+        )));
+    }
+    log::warn!("Skipping optimization of index '{name}': {reason}");
+    Ok(())
 }
 
 /// Capability checks must precede segment opens: an unavailable translator or
@@ -779,8 +792,8 @@ async fn optimization_unavailable_reason(
     tagged_history: Option<&IndexMetadata>,
     requires_local_tokenizer: bool,
 ) -> Result<Option<String>> {
-    for segment in segments {
-        if let Some(history) = tagged_history {
+    if let Some(history) = tagged_history {
+        for segment in segments {
             let cannot_translate = match segment_coverage_reason(dataset, segment).await? {
                 Some(MissingCoverageReason::Unsupported) => true,
                 // Scalar maintenance requires the plugin's batch remapping entry
@@ -819,8 +832,19 @@ async fn optimization_unavailable_reason(
                 )));
             }
         }
-        if requires_local_tokenizer
-            && let Some(details) = &segment.index_details
+    }
+    if requires_local_tokenizer {
+        return tokenizer_unavailable_reason(dataset, segments).await;
+    }
+    Ok(None)
+}
+
+async fn tokenizer_unavailable_reason(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> Result<Option<String>> {
+    for segment in segments {
+        if let Some(details) = &segment.index_details
             && segment_has_inverted_details(segment)
         {
             // The registry also accepts historical type URLs for this payload.
@@ -933,41 +957,10 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         if refresh.is_empty() && field_rules_out_vector_index(dataset, &segments) && *covered {
             continue;
         }
-        // Split tasks write the dataset's current LabelList domain. Keep an
-        // incompatible group unsplit so the existing append path can rebuild
-        // it, rather than independently migrating the old data in each task.
-        let label_list_version = if dataset.manifest.uses_stable_row_ids() {
-            LABEL_LIST_ROW_ADDR_DOMAIN_VERSION
-        } else {
-            LABEL_LIST_ROW_ID_DOMAIN_VERSION
-        } as i32;
-        let label_list_compatible = !segment_has_label_list_details(last)
-            || segments
-                .iter()
-                .all(|segment| segment.index_version == label_list_version);
-        // Without an N:1 merge the single-process optimize rebuilds the
-        // absorbed segments from scratch, and the only split that reproduces
-        // it is none. Inverted stays unsplit under stable row ids until its
-        // merge drops stale postings (issue #8085).
-        let split = bounded
-            && !segments.iter().any(|s| super::fts_covering::needs_rescan(dataset, s))
-            && !consolidate::is_consolidation(options)
-            && segment_has_merge_primitive(last)
-            && label_list_compatible
-            && !(segment_has_inverted_details(last) && dataset.manifest.uses_stable_row_ids())
-            // A split task rebuilds what it absorbs in the row-address domain
-            // but absorbs only the segments it selects. A row-id-domain segment
-            // of a migrated scalar type left beside that result would mix
-            // result domains, which the commit rejects. The unsplit plan folds
-            // every such segment into one rebuild, so let it run instead.
-            && !(dataset.manifest.uses_stable_row_ids()
-                && segments
-                    .iter()
-                    .any(|segment| stores_legacy_row_ids(segment)));
-        // Split scalar planning needs the tokenizer on the driver before it
-        // can dispatch tasks. Tagged histories are refused before that open.
-        let requires_local_tokenizer =
-            matches!(execution, OptimizeExecution::Local) || (split && !tagged);
+        // A single-task fallback and an upgrade can still consume the full
+        // candidate list. Ordinary scalar plans check their actual inputs below.
+        let local = matches!(execution, OptimizeExecution::Local);
+        let missing_coverage = segments.iter().any(|s| s.fragment_bitmap.is_none());
         let reason = if zone_unverifiable {
             Some("could not verify segment coverage".to_string())
         } else {
@@ -975,17 +968,12 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 dataset,
                 &segments,
                 tagged_history,
-                requires_local_tokenizer,
+                local && (tagged || missing_coverage || consolidate::is_consolidation(options)),
             )
             .await?
         };
         if let Some(reason) = reason {
-            if named {
-                return Err(Error::not_supported(format!(
-                    "Cannot optimize index '{name}': {reason}"
-                )));
-            }
-            log::warn!("Skipping optimization of index '{name}': {reason}");
+            skip_unavailable_index(&name, named, &reason)?;
             continue;
         }
         if consolidate::is_consolidation(options) {
@@ -995,20 +983,23 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // Query coverage can still include a fragment whose overlaid rows
         // are masked. Maintenance needs to schedule those fragments even if
         // no rows were appended and no segment merge was requested.
-        let unindexed = if !refresh.is_empty() {
-            Vec::new()
-        } else if !tagged
+        let verified_fts = if !tagged
             && dataset.manifest.uses_stable_row_ids()
             && segment_has_inverted_details(last)
-            && has_overlays
-            && let Some(coverage) = plain_fts_merge_source_coverage(dataset, &segments).await?
         {
-            super::scalar::merge::refresh_fragments(
+            plain_fts_merge_source_coverage(dataset, &segments).await?
+        } else {
+            None
+        };
+        let unindexed = if let Some(coverage) = &verified_fts {
+            scalar::merge::refresh_fragments(
                 dataset,
                 &segments,
                 &coverage.copyable,
-                coverage.missing,
+                coverage.missing.clone(),
             )?
+        } else if !refresh.is_empty() {
+            Vec::new()
         } else if let Some(covered) = &verified_coverage {
             // Reading the index files again could fail this time, and would then
             // make a healthy index look stale.
@@ -1026,48 +1017,20 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             None => Cow::Borrowed(options),
         };
         let options = options.as_ref();
-        let has_stale_zone_claim = dataset.manifest.uses_stable_row_ids()
-            && segments.iter().any(|s| {
-                s.zone_coverage_requires_verification()
-                    && s.fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|b| unindexed.iter().any(|f| b.contains(f.id as u32)))
-            });
-        let split = split && !has_stale_zone_claim;
-        let selected = if split && !segment_has_vector_details(last) {
-            select_scalar_segments_to_optimize(dataset, &segments, &unindexed, options, &refresh)
-        } else {
-            None
-        };
-        // BloomFilter splits only where its segments merge by their zones.
-        // That reads their metadata, so it waits until the index is known to
-        // be available.
-        let split = split
-            && (!segment_has_bloomfilter_details(last)
-                || bloomfilter_split_merges(
-                    dataset,
-                    tagged,
-                    last,
-                    selected.as_deref().unwrap_or_default(),
-                )
-                .await?);
-        if !split {
-            if bounded {
-                log::warn!("Index '{name}' is not split, so it is optimized in one task");
-            }
-            plan_unsplit_index(
-                &mut plan,
-                dataset,
-                &name,
-                &segments,
-                unindexed,
-                options,
-                !refresh.is_empty(),
-            )
-            .await?;
-            continue;
-        }
-        if tagged {
+        let vector = segment_has_vector_details(last);
+        let can_merge = segment_has_merge_primitive(last);
+        // Tagged translations, including the BloomFilter update, need all
+        // source metadata on one worker. Keep the existing split admission.
+        if bounded
+            && tagged
+            && can_merge
+            && !segment_has_bloomfilter_details(last)
+            && !(segment_has_inverted_details(last)
+                && (dataset.manifest.uses_stable_row_ids()
+                    || segments
+                        .iter()
+                        .any(|s| super::fts_covering::needs_rescan(dataset, s))))
+        {
             skip_unless_named(
                 &name,
                 named,
@@ -1076,9 +1039,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             )?;
             continue;
         }
-        if segment_has_zonemap_details(last)
-            && zonemap_needs_unsplit(dataset, last, selected.as_deref().unwrap_or_default()).await?
-        {
+        if tagged || (vector && (!bounded || !can_merge)) || (!vector && missing_coverage) {
             plan_unsplit_index(
                 &mut plan,
                 dataset,
@@ -1091,9 +1052,10 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             .await?;
             continue;
         }
-        let (field_path, _) = index_field_path(dataset, last).await?;
-        let inputs = if segment_has_vector_details(last) {
-            plan_split_vector_index(
+
+        let (inputs, training) = if vector {
+            let (field_path, _) = index_field_path(dataset, last).await?;
+            let inputs = plan_split_vector_index(
                 dataset,
                 &name,
                 &field_path,
@@ -1102,27 +1064,168 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 options,
                 named,
             )
-            .await?
+            .await?;
+            (inputs, Training::Incremental)
         } else {
-            plan_split_scalar_index(
+            let mut selected = if segments
+                .iter()
+                .any(|s| super::fts_covering::needs_rescan(dataset, s))
+            {
+                select_segments_to_merge(dataset, &segments, options)
+            } else if let Some(selected) = select_scalar_segments_to_optimize(
+                dataset, &segments, &unindexed, options, &refresh,
+            ) {
+                selected
+            } else {
+                continue;
+            };
+            let mut repair_fts = false;
+            if let Some(verified) = verified_fts {
+                // New fragments can be built independently. A missing posting or
+                // overlay inside an existing owner must be repaired with that
+                // owner, even in append mode. Preserve manifest order.
+                let scheduled: RoaringBitmap = unindexed.iter().map(|f| f.id as u32).collect();
+                let mut window: HashSet<_> = selected.iter().map(|s| s.uuid).collect();
+                for source in &segments {
+                    if source
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|b| !b.is_disjoint(&verified.missing))
+                        || verified
+                            .copyable
+                            .get(&source.uuid)
+                            .is_some_and(|b| !b.is_disjoint(&scheduled))
+                    {
+                        repair_fts = true;
+                        window.insert(source.uuid);
+                    }
+                }
+                if repair_fts {
+                    selected = segments
+                        .iter()
+                        .copied()
+                        .filter(|s| window.contains(&s.uuid))
+                        .collect();
+                }
+            }
+            if !can_merge {
+                rebuild::plan_single_scalar(&mut plan, dataset, &segments, selected, &unindexed)
+                    .await?;
+                continue;
+            }
+            // An explicit merge or a pass with new fragments can also select
+            // overlaid owners. Limit refreshes to this exact merge window.
+            let overlay_owners = if refresh.is_empty() && has_overlays {
+                scalar::merge::overlay_owners(dataset, &selected, Some(&overlays))?
+            } else {
+                refresh
+            };
+            let logical = rebuild::logical_plan(
                 dataset,
-                &name,
-                &field_path,
                 &segments,
-                unindexed,
+                &unindexed,
                 selected,
-                named,
-                &refresh,
+                &overlay_owners,
+                repair_fts,
             )
-            .await?
+            .await?;
+            // FTS owners already share one validated training definition.
+            // Unselected siblings cannot require a tokenizer for this pass.
+            if local
+                && segment_has_inverted_details(last)
+                && let Some(reason) =
+                    tokenizer_unavailable_reason(dataset, &[logical.reference()]).await?
+            {
+                skip_unavailable_index(&name, named, &reason)?;
+                continue;
+            }
+            match logical {
+                rebuild::LogicalPlan::Merge {
+                    reference,
+                    sources,
+                    replaces,
+                    training,
+                    must_rewrite,
+                } => (
+                    Some(SplitInputs {
+                        reference: reference.clone(),
+                        fragments: unindexed,
+                        absorbed: sources.into_iter().cloned().collect(),
+                        must_rewrite,
+                        replaces,
+                    }),
+                    training,
+                ),
+                rebuild::LogicalPlan::Rebuild {
+                    reference,
+                    coverage,
+                    replaces,
+                } => {
+                    let inputs = rebuild::inputs(dataset, coverage, options).await?;
+                    rebuild::pack(&mut plan, &reference, replaces, &[], inputs, options);
+                    continue;
+                }
+                rebuild::LogicalPlan::Fold {
+                    reference,
+                    sources,
+                    rescan,
+                } => {
+                    if let (Some(limit), Some(coverage)) = (task_row_limit(options), rescan) {
+                        let inputs = rebuild::inputs(dataset, coverage, options).await?;
+                        if inputs.iter().map(|(_, rows)| rows).sum::<u64>() > limit {
+                            let replaces = sources.iter().map(|s| s.uuid).collect();
+                            rebuild::pack(&mut plan, reference, replaces, &[], inputs, options);
+                            continue;
+                        }
+                    }
+                    push_single_task(
+                        &mut plan,
+                        reference,
+                        &sources,
+                        &unindexed,
+                        &OptimizeOptions::merge(sources.len()),
+                        false,
+                    );
+                    continue;
+                }
+            }
         };
         let Some(inputs) = inputs else { continue };
-        if refresh.is_empty() && inputs.fragments.is_empty() && inputs.absorbed.len() <= 1 {
-            continue;
-        }
-        pack_split_index(&mut plan, dataset, inputs, options, !refresh.is_empty()).await?;
+        pack_split_index(&mut plan, dataset, inputs, training, options).await?;
     }
     Ok(Some(plan))
+}
+
+/// A single build and a pass-through merge.
+fn push_single_task(
+    plan: &mut OptimizeIndicesPlan,
+    reference: &IndexMetadata,
+    sources: &[&IndexMetadata],
+    fragments: &[Fragment],
+    options: &OptimizeOptions,
+    rebuild: bool,
+) {
+    let group = plan.merges.len() as u32;
+    plan.tasks.push(OptimizeIndexTask {
+        plan_id: plan.plan_id,
+        read_version: plan.read_version,
+        group,
+        fragments: fragments.iter().map(|f| f.id as u32).collect(),
+        reference: reference.clone(),
+        old_segments: sources.iter().copied().cloned().collect(),
+        num_indices_to_merge: options.num_indices_to_merge,
+        segment_size_ratio: options.segment_size_ratio,
+        enable_partition_rebalancing: options.enable_partition_rebalancing,
+        retrain: options.retrain,
+        rebuild,
+    });
+    plan.merges.push(OptimizeIndexMerge {
+        plan_id: plan.plan_id,
+        read_version: plan.read_version,
+        group,
+        old_segments: Vec::new(),
+        replaces: Vec::new(),
+    });
 }
 
 /// One index as one task: the single-process optimize over every segment and
@@ -1142,32 +1245,8 @@ async fn plan_unsplit_index(
     {
         return Ok(());
     }
-    let (plan_id, read_version) = (plan.plan_id, plan.read_version);
-    let group = plan.merges.len() as u32;
     let last = *segments.last().expect("an index has at least one segment");
-    plan.tasks.push(OptimizeIndexTask {
-        plan_id,
-        read_version,
-        group,
-        fragments: unindexed
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-        reference: last.clone(),
-        old_segments: segments.iter().map(|segment| (*segment).clone()).collect(),
-        num_indices_to_merge: options.num_indices_to_merge,
-        segment_size_ratio: options.segment_size_ratio,
-        enable_partition_rebalancing: options.enable_partition_rebalancing,
-        retrain: options.retrain,
-        rebuild: false,
-    });
-    plan.merges.push(OptimizeIndexMerge {
-        plan_id,
-        read_version,
-        group,
-        old_segments: Vec::new(),
-        replaces: Vec::new(),
-    });
+    push_single_task(plan, last, segments, &unindexed, options, false);
     Ok(())
 }
 
@@ -1332,7 +1411,7 @@ async fn plan_split_vector_index(
         .iter()
         .map(|segment| (*segment).clone())
         .collect();
-    let absorbed = absorbable(dataset, name, reference, absorbed).await?;
+    let absorbed = absorbable_vector_segments(dataset, name, reference, absorbed).await?;
     if !absorbed.is_empty() {
         // Segments merge physically only when they share one model.
         let candidate_descs: Vec<&PhysicalVectorSegmentDescriptor> = descriptors
@@ -1362,132 +1441,9 @@ async fn plan_split_vector_index(
         reference: reference.clone(),
         fragments,
         absorbed,
+        must_rewrite: HashSet::new(),
         replaces: dormant.iter().map(|segment| segment.uuid).collect(),
     }))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn plan_split_scalar_index(
-    dataset: &Dataset,
-    name: &str,
-    field_path: &str,
-    segments: &[&IndexMetadata],
-    fragments: Vec<Fragment>,
-    selected: Option<Vec<&IndexMetadata>>,
-    named: bool,
-    refresh: &[&IndexMetadata],
-) -> Result<Option<SplitInputs>> {
-    let last = *segments.last().expect("an index has at least one segment");
-    let last =
-        scalar::json::reference_with_learned_type(dataset, field_path, last, segments).await?;
-    let reference_index = dataset
-        .open_scalar_index_for_maintenance(field_path, &last.uuid, &NoOpMetricsCollector)
-        .await?;
-    if reference_index.update_criteria().requires_old_data
-        || scalar::json::needs_type_rebuild(
-            dataset,
-            field_path,
-            reference_index.as_ref(),
-            &fragments,
-            refresh,
-        )
-        .await?
-    {
-        return skip_unless_named(
-            name,
-            named,
-            "the index can only be rebuilt from the whole column; optimize without \
-             max_rows_per_task and max_rows_per_segment, which also rebuilds it in the \
-             current format",
-        );
-    }
-    let Some(selected) = selected else {
-        return Ok(None);
-    };
-    let selected: Vec<_> = selected.into_iter().cloned().collect();
-    // The single-process merge removes a selected segment whose fragments are
-    // all gone along with the rest; the split merge cannot absorb it.
-    let dead = selected
-        .iter()
-        .filter(|segment| {
-            segment
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
-                .is_some_and(|bitmap| bitmap.is_empty())
-        })
-        .map(|segment| segment.uuid)
-        .collect();
-    let absorbed = absorbable(dataset, name, last, selected).await?;
-    Ok(Some(SplitInputs {
-        reference: last.clone(),
-        fragments,
-        absorbed,
-        replaces: dead,
-    }))
-}
-
-/// Whether the ZoneMap segments that a split plan can absorb need a rebuild.
-async fn zonemap_needs_unsplit(
-    dataset: &Dataset,
-    reference: &IndexMetadata,
-    selected: &[&IndexMetadata],
-) -> Result<bool> {
-    let mut candidates = selected.to_vec();
-    candidates.retain(|segment| has_live_coverage(dataset, segment));
-    if candidates.is_empty()
-        || split_maintenance_blocker(dataset, candidates.iter().copied())
-            .await?
-            .is_some()
-    {
-        return Ok(false);
-    }
-    scalar::zonemap::requires_rebuild_from_metadata(dataset, reference, &candidates).await
-}
-
-/// Whether a split build can merge the bloom filter segments it would absorb
-/// by their zones. Where it cannot, the index stays one task, as before: a
-/// tagged history is beyond the split merge, only a rebuild catches up a
-/// pending compaction remap, and a segment must record
-/// its null rows and share the parameters of the newest segment, which the
-/// build tasks use. Nor may a segment hold zones of a fragment that a column
-/// rewrite took out of it: a task would keep them through `update`, and a
-/// segment left alone in its bin keeps answering from them once another task
-/// indexes the fragment.
-async fn bloomfilter_split_merges(
-    dataset: &Dataset,
-    tagged: bool,
-    reference: &IndexMetadata,
-    selected: &[&IndexMetadata],
-) -> Result<bool> {
-    if tagged {
-        return Ok(false);
-    }
-    let absorbed = selected
-        .iter()
-        .copied()
-        .filter(|segment| {
-            segment
-                .effective_fragment_bitmap(dataset.fragment_bitmap())
-                .is_some_and(|bitmap| !bitmap.is_empty())
-        })
-        .collect::<Vec<_>>();
-    if absorbed.is_empty() {
-        return Ok(true);
-    }
-    let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-    if let Some(frag_reuse_index) = &frag_reuse_index
-        && fragment_reuse_affects_segments(frag_reuse_index, absorbed.iter().copied())
-    {
-        return Ok(false);
-    }
-    if !scalar::bloomfilter::segments_merge_by_zones(dataset, reference, &absorbed).await? {
-        return Ok(false);
-    }
-    Ok(!scalar::bloomfilter::segments_hold_rewritten_fragments(
-        dataset,
-        frag_reuse_index.as_deref(),
-        &absorbed,
-    )
-    .await?)
 }
 
 /// Train a fresh model over the whole table and plan every live fragment
@@ -1523,6 +1479,7 @@ async fn plan_split_rebuild(
         reference,
         fragments: dataset.fragments().as_ref().clone(),
         absorbed: Vec::new(),
+        must_rewrite: HashSet::new(),
         replaces: segments.iter().map(|segment| segment.uuid).collect(),
     }))
 }
@@ -1577,14 +1534,15 @@ async fn train_model_segment(
 
 fn has_live_coverage(dataset: &Dataset, segment: &IndexMetadata) -> bool {
     segment
-        .effective_fragment_bitmap(dataset.fragment_bitmap())
-        .is_some_and(|bitmap| !bitmap.is_empty())
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|bitmap| !bitmap.is_disjoint(dataset.fragment_bitmap()))
 }
 
 /// Drop the candidates a split merge cannot absorb. A segment with no live
 /// coverage has nothing to contribute; any other problem means the index only
 /// gets its new data appended, with a warning.
-async fn absorbable(
+async fn absorbable_vector_segments(
     dataset: &Dataset,
     name: &str,
     reference: &IndexMetadata,
@@ -1621,63 +1579,56 @@ async fn split_maintenance_blocker<'a>(
     Ok(None)
 }
 
+// A task's output is never split, so it holds no more than a segment may.
+fn task_row_limit(options: &OptimizeOptions) -> Option<u64> {
+    [options.max_rows_per_task, options.max_rows_per_segment]
+        .into_iter()
+        .flatten()
+        .min()
+}
+
 /// Pack one split index's inputs into tasks and merges and append them to
 /// the plan.
 async fn pack_split_index(
     plan: &mut OptimizeIndicesPlan,
     dataset: &Dataset,
     inputs: SplitInputs,
+    training: Training,
     options: &OptimizeOptions,
-    refresh: bool,
 ) -> Result<()> {
     let SplitInputs {
         reference,
         fragments,
         absorbed,
+        must_rewrite,
         replaces,
     } = inputs;
-    // An overlay advances the owner's build watermark, making its next pass
-    // idle. Deletion files persist, so deletion cleanup still needs new data.
-    let needs_lone_rewrite = |segment: &IndexMetadata| {
-        refresh || (!fragments.is_empty() && may_hold_stale_postings(dataset, segment))
-    };
+    let task_limit = task_row_limit(options);
     let mut build_inputs = Vec::with_capacity(fragments.len());
     for fragment in &fragments {
         build_inputs.push((
             fragment.id as u32,
-            fragment_row_count(dataset, fragment).await?,
+            if task_limit.is_some() {
+                fragment_row_count(dataset, fragment).await?
+            } else {
+                0
+            },
         ));
     }
     build_inputs.sort_by_key(|(id, _)| *id);
-    // A task's output is never split, so it holds no more than a segment may.
-    let task_limit = [options.max_rows_per_task, options.max_rows_per_segment]
-        .into_iter()
-        .flatten()
-        .min();
     let fragment_groups = pack_next_fit_with_rows(build_inputs, task_limit);
 
-    enum MergeInput<'a> {
-        Absorbed(&'a IndexMetadata),
-        Build(Vec<u32>, Option<&'a IndexMetadata>),
+    enum MergeInput {
+        Source(usize, Option<u32>),
+        Build(Vec<u32>),
     }
     let mut merge_inputs = Vec::with_capacity(absorbed.len() + fragment_groups.len());
-    for segment in &absorbed {
-        // The NGram merge reads stored postings and cannot drop retired coverage
-        // without a reuse mapping. Pending remaps have been excluded by absorbable.
-        let rebuild = refresh
-            && segment
-                .index_details
-                .as_deref()
-                .and_then(IndexDetailsType::backing_type)
-                == Some(IndexDetailsType::NGram)
-            && segment
-                .fragment_bitmap
-                .as_ref()
-                .is_some_and(|coverage| !coverage.is_subset(dataset.fragment_bitmap()));
+    for (ordinal, segment) in absorbed.iter().enumerate() {
+        let coverage = segment.effective_fragment_bitmap(dataset.fragment_bitmap());
+        let first = coverage.as_ref().and_then(RoaringBitmap::min);
         let mut rows = 0;
-        let mut rebuild_inputs = Vec::new();
-        if (rebuild || options.max_rows_per_segment.is_some())
-            && let Some(coverage) = segment.effective_fragment_bitmap(dataset.fragment_bitmap())
+        if options.max_rows_per_segment.is_some()
+            && let Some(coverage) = coverage
         {
             for id in coverage {
                 let fragment = dataset.find_fragment(u64::from(id)).ok_or_else(|| {
@@ -1685,89 +1636,124 @@ async fn pack_split_index(
                         "missing live fragment {id} while packing an optimize merge"
                     ))
                 })?;
-                let count = fragment_row_count(dataset, fragment).await?;
-                if rebuild {
-                    rebuild_inputs.push((id, count));
-                } else {
-                    rows += count;
-                }
+                rows += fragment_row_count(dataset, fragment).await?;
             }
         }
-        if rebuild {
-            for (fragments, rows) in pack_next_fit_with_rows(rebuild_inputs, task_limit) {
-                merge_inputs.push((MergeInput::Build(fragments, Some(segment)), rows));
-            }
-        } else {
-            merge_inputs.push((MergeInput::Absorbed(segment), rows));
-        }
+        merge_inputs.push((MergeInput::Source(ordinal, first), rows));
     }
     for (group, rows) in fragment_groups {
-        merge_inputs.push((MergeInput::Build(group, None), rows));
+        merge_inputs.push((MergeInput::Build(group), rows));
     }
-    // In fragment order, so an output segment covers a contiguous run too.
-    merge_inputs.sort_by_cached_key(|(input, _)| match input {
-        MergeInput::Absorbed(segment) => segment
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
-            .and_then(|bitmap| bitmap.min()),
-        MergeInput::Build(fragments, _) => fragments.first().copied(),
+    // Pack by fragment, but keep the logical source order within each output.
+    merge_inputs.sort_by_key(|(input, _)| match input {
+        MergeInput::Source(_, first) => *first,
+        MergeInput::Build(fragments) => fragments.first().copied(),
     });
 
-    for bin in pack_next_fit(merge_inputs, options.max_rows_per_segment) {
-        let mut absorbed = Vec::new();
+    // Eliminate idle outputs as a group. A selected scalar owner with no
+    // live fragments still needs a result to carry its removal to commit.
+    let mut bins = pack_next_fit(merge_inputs, options.max_rows_per_segment);
+    bins.retain(|bin| match bin.as_slice() {
+        [MergeInput::Source(i, _)] => must_rewrite.contains(&absorbed[*i].uuid),
+        _ => true,
+    });
+    if bins.is_empty()
+        && !replaces.is_empty()
+        && !segment_has_vector_details(&reference)
+        && let Some((i, _)) = absorbed
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, s)| s.total_size_bytes().unwrap_or(u64::MAX))
+    {
+        // Fold just the smallest live owner. An explicit task distinguishes
+        // this from a merge whose expected builds failed to arrive.
+        bins.push(vec![
+            MergeInput::Source(i, None),
+            MergeInput::Build(Vec::new()),
+        ]);
+    }
+    for bin in bins {
+        let mut ordinals = Vec::new();
         let mut builds = Vec::new();
-        let mut rebuilt = BTreeSet::new();
         for input in bin {
             match input {
-                MergeInput::Absorbed(segment) => absorbed.push(segment.clone()),
-                MergeInput::Build(fragments, source) => {
-                    rebuilt.extend(source.map(|segment| segment.uuid));
-                    builds.push((fragments, source));
-                }
+                MergeInput::Source(ordinal, _) => ordinals.push(ordinal),
+                MergeInput::Build(fragments) => builds.push(fragments),
             }
         }
-        // One old segment and nothing to add to it: leave it as it is.
-        if builds.is_empty()
-            && absorbed.len() <= 1
-            && !absorbed.first().is_some_and(needs_lone_rewrite)
-        {
-            continue;
+        if !segment_has_vector_details(&reference) {
+            ordinals.sort_unstable();
         }
-        let (plan_id, read_version) = (plan.plan_id, plan.read_version);
-        let group = plan.merges.len() as u32;
-        // A fresh rebuild reads only its assigned rows. Merge any other
-        // live owners with its output through the incremental merge.
-        let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 && rebuilt.is_empty() {
-            (absorbed, Vec::new())
-        } else {
-            (Vec::new(), absorbed)
-        };
-        for (fragments, source) in builds {
-            plan.tasks.push(OptimizeIndexTask {
-                plan_id,
-                read_version,
-                group,
-                fragments,
-                reference: source.unwrap_or(&reference).clone(),
-                num_indices_to_merge: Some(absorbed_by_task.len()),
-                segment_size_ratio: None,
-                enable_partition_rebalancing: false,
-                old_segments: absorbed_by_task.clone(),
-                retrain: false,
-                rebuild: source.is_some(),
-            });
+        let absorbed = ordinals
+            .into_iter()
+            .map(|i| &absorbed[i])
+            .collect::<Vec<_>>();
+        // An unbounded merge runs on the build worker, even without new rows.
+        if task_limit.is_none() && builds.is_empty() {
+            builds.push(Vec::new());
         }
-        plan.merges.push(OptimizeIndexMerge {
-            plan_id,
-            read_version,
-            group,
-            old_segments: absorbed_by_merge,
-            replaces: replaces.iter().copied().chain(rebuilt).collect(),
-        });
+        match rebuild::output(dataset, training, &reference, &absorbed, &builds).await? {
+            rebuild::Output::Merge { reference, build } => {
+                build.push_group(plan, reference, builds, &absorbed, &replaces);
+            }
+            rebuild::Output::Rebuild {
+                reference,
+                sources,
+                retained,
+            } => {
+                let coverage =
+                    rebuild::source_coverage(dataset, &sources, builds.into_iter().flatten())?;
+                let replaced = sources
+                    .iter()
+                    .map(|s| s.uuid)
+                    .chain(replaces.iter().copied())
+                    .collect();
+                let inputs = rebuild::inputs(dataset, coverage, options).await?;
+                rebuild::pack(plan, reference, replaced, &retained, inputs, options);
+            }
+        }
     }
     Ok(())
 }
 
 impl OptimizeIndexTask {
+    /// Decode the exact scalar inputs once. Upgrades, tagged histories and
+    /// pre-coverage segments still carry candidates for single-task maintenance.
+    fn scalar_selection<'a>(
+        &'a self,
+        sources: &[&'a IndexMetadata],
+        tagged: bool,
+    ) -> Result<Option<maintenance::Selection<'a>>> {
+        if tagged
+            || segment_has_vector_details(&self.reference)
+            || (self.rebuild && self.num_indices_to_merge.is_none())
+            || sources.iter().any(|s| s.fragment_bitmap.is_none())
+        {
+            return Ok(None);
+        }
+        if self.num_indices_to_merge != Some(self.old_segments.len()) {
+            return Err(Error::invalid_input(format!(
+                "Invalid optimize task for '{}': num_indices_to_merge={:?} does not match {} selected sources; replan the optimization",
+                self.reference.name,
+                self.num_indices_to_merge,
+                self.old_segments.len()
+            )));
+        }
+        // On append the sole candidate is a template, never an owner.
+        Ok(Some(maintenance::Selection {
+            sources: if self.old_segments.is_empty() {
+                Vec::new()
+            } else {
+                sources.to_vec()
+            },
+            training: if self.rebuild || self.old_segments.is_empty() {
+                maintenance::TrainingPlan::Rebuild(Box::new(Cow::Borrowed(&self.reference)))
+            } else {
+                maintenance::TrainingPlan::Incremental(&self.reference)
+            },
+        }))
+    }
+
     /// Build this task's segment. `dataset` may be at any version; the task
     /// reads the version it was planned from. `None` when there was nothing
     /// to do after all (a steady-state table, say).
@@ -1802,9 +1788,9 @@ impl OptimizeIndexTask {
             .into_iter()
             .map(|fragment| fragment.metadata().clone())
             .collect::<Vec<_>>();
-        // With old segments a rebuild is the single-process optimize, told
-        // to build every one of them again.
-        if self.rebuild && !self.old_segments.is_empty() {
+        // Upgrade units have no merge window. An ordinary single-task
+        // rebuild already carries its exact sources and training definition.
+        if self.rebuild && !self.old_segments.is_empty() && self.num_indices_to_merge.is_none() {
             options.max_rows_to_upgrade = Some(u64::MAX);
         }
         let mut source_segments;
@@ -1813,7 +1799,7 @@ impl OptimizeIndexTask {
                 rebuild_scalar_segment_from_rows(
                     &dataset,
                     &self.reference,
-                    self.fragments.clone(),
+                    fragments,
                     options.progress.clone(),
                 )
                 .await?,
@@ -1849,40 +1835,33 @@ impl OptimizeIndexTask {
             } else {
                 self.old_segments.clone()
             };
-            super::provenance::normalize_optimize_source_coverage(&dataset, &mut source_segments)
-                .await?;
+            let listing = load_all_indices(&dataset).await?;
+            super::provenance::normalize_optimize_source_coverage(
+                &dataset,
+                &listing,
+                &mut source_segments,
+            )
+            .await?;
             let candidates: Vec<_> = source_segments.iter().collect();
-            // A delta containing a withdrawn live fragment can reuse stable or physical
-            // row IDs still present in its former owner's posting lists. Rebuild those
-            // owners from this snapshot before publishing another segment for the rows.
-            let stale: Vec<_> = candidates
+            let tagged = listing
                 .iter()
-                .copied()
-                .filter(|s| super::fts_covering::needs_rescan(&dataset, s))
-                .collect();
-            if !self.old_segments.is_empty() && !stale.is_empty() {
-                let tagged = tagged_segment_coverage(&dataset, &candidates, None)
-                    .await?
-                    .is_some();
-                // Rebuilding writes addresses for stable-row-id tables, so any
-                // older row-id candidates must be replaced in the same commit.
-                let migrate = dataset.manifest.uses_stable_row_ids()
-                    && candidates
-                        .iter()
-                        .any(|segment| !segment.results_are_row_addrs());
-                let selected = if tagged || migrate {
-                    candidates
-                } else {
-                    let mut selected = select_segments_to_merge(&dataset, &candidates, &options);
-                    for old in stale {
-                        if !selected.iter().any(|s| s.uuid == old.uuid) {
-                            selected.push(old);
-                        }
-                    }
-                    selected
-                };
+                .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
+            let selection = self.scalar_selection(&candidates, tagged)?;
+            // A one-task update can refresh overlay rows while ingesting
+            // postings. Only a change in population forces it to rescan.
+            if selection.is_none()
+                && !self.old_segments.is_empty()
+                && segment_has_inverted_details(&self.reference)
+                && let Some(mut selected) = super::fts_covering::rescan_sources(
+                    &dataset,
+                    &candidates,
+                    &select_segments_to_merge(&dataset, &candidates, &options),
+                    &[],
+                )
+            {
                 let mut bitmap: RoaringBitmap = self.fragments.iter().copied().collect();
                 if tagged {
+                    selected = candidates;
                     // Several source fragments can map into one destination. A tagged
                     // rebuild reads the current live fragments exactly once.
                     bitmap = dataset.fragment_bitmap().as_ref().clone();
@@ -1896,7 +1875,6 @@ impl OptimizeIndexTask {
                 }
                 let segment = super::fts_covering::rebuild_segment(
                     &dataset,
-                    &self.reference,
                     &selected,
                     bitmap,
                     options.progress.clone(),
@@ -1910,8 +1888,14 @@ impl OptimizeIndexTask {
                     segment,
                 }));
             }
-            merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
-                .await?
+            Box::pin(super::append::merge_indices_impl(
+                dataset.clone(),
+                &candidates,
+                &fragments,
+                &options,
+                selection,
+            ))
+            .await?
         };
         let Some(results) = results else {
             return Ok(None);
@@ -1922,7 +1906,11 @@ impl OptimizeIndexTask {
             .map(|segment| segment.uuid)
             .collect();
         let mut segment = results.into_metadata(&self.reference);
-        super::fts_covering::record_population(&mut segment, &dataset);
+        if self.rebuild && self.old_segments.is_empty() {
+            super::fts_covering::record_build(&mut segment, &dataset).await?;
+        } else {
+            super::fts_covering::record_population(&mut segment, &dataset);
+        }
         super::provenance::record_written_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
@@ -2290,16 +2278,21 @@ async fn commit_optimize_indices_with_config(
         load_all_indices(&planned).await?
     };
 
+    // Several outputs of a rebuild can name the same set of old owners.
+    let owners: HashSet<_> = committed_segments
+        .iter()
+        .map(|segment| (segment.uuid, segment.name.as_str()))
+        .collect();
     let mut replaced: HashSet<Uuid> = HashSet::new();
     let mut by_name: BTreeMap<String, Vec<IndexMetadata>> = BTreeMap::new();
     for result in results {
         // A result only ever replaces segments of its own index.
         let name = &result.segment.name;
-        if let Some(uuid) = result.replaces.iter().find(|uuid| {
-            !committed_segments
-                .iter()
-                .any(|segment| segment.uuid == **uuid && segment.name == *name)
-        }) {
+        if let Some(uuid) = result
+            .replaces
+            .iter()
+            .find(|uuid| !owners.contains(&(**uuid, name.as_str())))
+        {
             return Err(Error::invalid_input(format!(
                 "result for index '{name}' replaces segment {uuid}, which that index does not \
                  have at dataset version {read_version}"
@@ -2399,7 +2392,7 @@ async fn executed_upgrade_units(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use arrow_array::cast::AsArray;
@@ -2803,7 +2796,7 @@ mod tests {
     }
 
     /// Execute every task, then every merge, as a driver would.
-    async fn execute_plan(
+    pub async fn execute_plan(
         dataset: &Dataset,
         plan: &OptimizeIndicesPlan,
     ) -> Vec<IndexSegmentResult> {
@@ -2966,7 +2959,16 @@ mod tests {
         assert_eq!(refreshed.dataset_version, snapshot);
         assert_eq!(dataset.version_id(), snapshot + 1);
         assert_eq!(plan.merges.len(), 1);
-        assert_eq!(plan.tasks.len(), usize::from(task_limit.is_none()));
+        // With a clean sibling the affected owner contains only fragment 1.
+        // A bounded refresh then rebuilds it without reading the sibling.
+        if task_limit.is_some() && source.fragment_bitmap.as_ref().unwrap().len() == 1 {
+            assert_eq!(plan.tasks.len(), 1);
+            assert!(plan.tasks[0].rebuild);
+            assert_eq!(plan.tasks[0].fragments, [1]);
+            assert_eq!(plan.merges[0].replaces, [source.uuid]);
+        } else {
+            assert_eq!(plan.tasks.len(), usize::from(task_limit.is_none()));
+        }
         assert_eq!(segments(&dataset, VECTOR_INDEX).await, vectors);
         assert_eq!(
             dataset
@@ -3270,36 +3272,263 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::append(0)]
+    #[case::merge_tail(1)]
     #[tokio::test]
-    async fn test_split_merge_drops_segments_with_no_live_fragments() {
-        let test_dir = TempStrDir::default();
-        let mut dataset = write_dataset(&test_dir, 1000, 500).await;
+    async fn test_scalar_task_requires_exact_sources(#[case] count: usize) -> Result<()> {
+        let mut dataset = write_dataset("memory://", 2, 2).await;
         create_btree_index(&mut dataset).await;
-        for _ in 0..2 {
-            append(&mut dataset, 500, 500).await; // fragments 2, then 3
-            dataset
-                .optimize_indices(&OptimizeOptions::append())
-                .await
-                .unwrap();
-        }
-        assert_eq!(segments(&dataset, SCALAR_INDEX).await.len(), 3);
-        // The first segment's fragments are gone.
-        dataset.delete("id < 1000").await.unwrap();
+        append(&mut dataset, 2, 2).await;
+        dataset.optimize_indices(&OptimizeOptions::append()).await?;
+        append(&mut dataset, 1, 1).await;
+        let owners = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(owners.len(), 2);
+        let plan = plan_optimize_indices(&dataset, &OptimizeOptions::merge(count)).await?;
+        let mut task: OptimizeIndexTask =
+            serde_json::from_slice(&serde_json::to_vec(&plan.tasks[0]).unwrap()).unwrap();
+        let mut result = task.execute(&dataset).await?.unwrap();
+        assert_eq!(
+            result.replaces,
+            owners[2 - count..]
+                .iter()
+                .map(|s| s.uuid)
+                .collect::<Vec<_>>()
+        );
 
-        // Nothing new to index: one merge folds the two live segments and
-        // replaces the dead one.
-        let options = OptimizeOptions::merge(3).max_rows_per_segment(Some(1000));
-        let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert!(plan.tasks.is_empty());
-        assert_eq!(plan.merges.len(), 1);
-        assert_eq!(plan.merges[0].old_segments.len(), 2);
-        let merged = execute_plan(&dataset, &plan).await;
-        commit_optimize_indices(&mut dataset, merged, &options)
-            .await
+        // A valid UUID from another index must not authorize replacement.
+        result.replaces.push(owners[0].uuid);
+        result.segment.name = "other".into();
+        let error =
+            commit_optimize_indices(&mut dataset, vec![result], &OptimizeOptions::merge(count))
+                .await
+                .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("index 'other' replaces segment"),
+            "{error}"
+        );
+
+        // The old wire format carried all candidates, including on append.
+        // Accepting it as an exact selection would replace both old owners.
+        task.old_segments = owners;
+        let mut wire = serde_json::to_value(&task).unwrap();
+        let fields = wire.as_object_mut().unwrap();
+        let candidates = fields.remove("sources_v2").unwrap();
+        fields.insert("old_segments".into(), candidates);
+        let error = serde_json::from_value::<OptimizeIndexTask>(wire).unwrap_err();
+        assert!(error.to_string().contains("sources_v2"), "{error}");
+
+        // Rust callers can also construct a task directly.
+        let error = task.execute(&dataset).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("selected sources"), "{error}");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::unbounded(None, true)]
+    #[case::wide(Some(999), true)]
+    #[case::split(Some(4), true)]
+    #[case::local_split(Some(4), false)]
+    #[tokio::test]
+    async fn test_deferred_btree_preserves_selected_owners(
+        #[case] limit: Option<u64>,
+        #[case] distributed: bool,
+    ) -> Result<()> {
+        let mut dataset = write_dataset("memory://", 4, 2).await;
+        create_btree_index(&mut dataset).await;
+        append(&mut dataset, 4, 2).await;
+        dataset.optimize_indices(&OptimizeOptions::append()).await?;
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 4,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        let old = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(old.len(), 2);
+        let reuse = dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await?
             .unwrap();
-        let segments = segments(&dataset, SCALAR_INDEX).await;
-        assert_eq!(segments.len(), 1);
-        assert_eq!(coverage(&segments), RoaringBitmap::from_iter([2u32, 3]));
+        assert!(fragment_reuse_affects_segments(&reuse, old.iter()));
+        let options = OptimizeOptions::merge(2).max_rows_per_task(limit);
+        if distributed {
+            let plan = plan_optimize_indices(&dataset, &options).await?;
+            let plan: OptimizeIndicesPlan =
+                serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+            assert_eq!(plan.merges.len(), 1);
+            if limit == Some(4) {
+                assert_eq!(plan.tasks.len(), 2);
+                assert!(
+                    plan.tasks
+                        .iter()
+                        .all(|t| t.rebuild && t.fragments.len() == 1)
+                );
+            } else {
+                assert_eq!(plan.tasks.len(), 1);
+                assert_eq!(plan.tasks[0].old_segments.len(), 2);
+            }
+            let results = execute_plan(&dataset, &plan).await;
+            commit_optimize_indices(&mut dataset, results, &options).await?;
+        } else {
+            dataset.optimize_indices(&options).await?;
+        }
+        dataset.validate().await?;
+        let merged = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(merged.len(), 1);
+        assert!(old.iter().all(|source| merged[0].uuid != source.uuid));
+        assert_eq!(coverage(&merged), **dataset.fragment_bitmap());
+        assert_scalar_query_matches_scan(&dataset, "id IN (1, 5)").await;
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::unbounded(None, None)]
+    #[case::fold(None, Some(2))]
+    #[case::partial_builds(Some(1), Some(2))]
+    #[tokio::test]
+    async fn test_fts_rejects_inconsistent_selected_tokenizers(
+        #[case] task_limit: Option<u64>,
+        #[case] segment_limit: Option<u64>,
+    ) -> Result<()> {
+        let data = arrow_array::record_batch!((
+            "text",
+            Utf8,
+            [
+                "kiwi home",
+                "kiwi home",
+                "kiwi home",
+                "kiwi home",
+                "kiwi home"
+            ]
+        ))?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let mut inputs = Vec::new();
+        for (fragment, words) in [(0, None), (1, Some(vec!["kiwi".to_string()]))] {
+            let params = InvertedIndexParams::default().custom_stop_words(words);
+            inputs.push(
+                dataset
+                    .create_index_builder(&["text"], IndexType::Inverted, &params)
+                    .name("text_idx".into())
+                    .fragments(vec![fragment])
+                    .execute_uncommitted()
+                    .await?,
+            );
+        }
+        dataset
+            .commit_existing_index_segments("text_idx", "text", inputs)
+            .await?;
+        // One task can fold both appended rows or fold only the first and
+        // train the second separately. They must have the same tokenizer.
+        for _ in 0..2 {
+            dataset
+                .append(
+                    RecordBatchIterator::new([Ok(data.slice(0, 1))], data.schema()),
+                    None,
+                )
+                .await?;
+        }
+        let version = dataset.version_id();
+        let options = OptimizeOptions::merge(2)
+            .max_rows_per_task(task_limit)
+            .max_rows_per_segment(segment_limit);
+        for error in [
+            plan_optimize_indices(&dataset, &options).await.unwrap_err(),
+            dataset.optimize_indices(&options).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(
+                error.to_string().contains("inconsistent tokenization"),
+                "{error}"
+            );
+        }
+        assert_eq!(dataset.version_id(), version);
+        // The sibling outside a smaller window must not veto this update.
+        dataset
+            .optimize_indices(
+                &OptimizeOptions::merge(1)
+                    .max_rows_per_task(task_limit)
+                    .max_rows_per_segment(segment_limit),
+            )
+            .await?;
+        assert!(dataset.unindexed_fragments("text_idx").await?.is_empty());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::unbounded(1, None, None, true)]
+    #[case::bounded_task(1, Some(1), None, true)]
+    #[case::isolated(2, None, Some(2), true)]
+    #[case::together(2, None, Some(4), true)]
+    #[case::local_isolated(2, None, Some(2), false)]
+    #[tokio::test]
+    async fn test_split_merge_drops_segments_with_no_live_fragments(
+        #[case] live: usize,
+        #[case] task_limit: Option<u64>,
+        #[case] segment_limit: Option<u64>,
+        #[case] distributed: bool,
+    ) -> Result<()> {
+        let mut dataset = write_dataset("memory://", 4, 2).await;
+        create_btree_index(&mut dataset).await;
+        // Deletion keeps the last definition. Append deliberately leaves it
+        // outside the merge window until the explicit merge below.
+        dataset.delete("id < 4").await?;
+        let retired = segments(&dataset, SCALAR_INDEX).await[0].uuid;
+        for _ in 0..live {
+            append(&mut dataset, 2, 2).await;
+            dataset.optimize_indices(&OptimizeOptions::append()).await?;
+        }
+        let before = segments(&dataset, SCALAR_INDEX).await;
+        assert_eq!(before.len(), live + 1);
+        let options = OptimizeOptions::merge(before.len())
+            .max_rows_per_task(task_limit)
+            .max_rows_per_segment(segment_limit);
+        if distributed {
+            let plan = plan_optimize_indices(&dataset, &options).await?;
+            let plan: OptimizeIndicesPlan =
+                serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+            assert_eq!(plan.merges.len(), 1);
+            let merge = &plan.merges[0];
+            assert_eq!(merge.replaces, [retired]);
+            if segment_limit == Some(4) {
+                // A real merge already removes the retired owner.
+                assert!(plan.tasks.is_empty());
+                assert_eq!(merge.old_segments.len(), 2);
+            } else {
+                assert_eq!(plan.tasks.len(), 1);
+                assert!(plan.tasks[0].fragments.is_empty());
+                assert_eq!(plan.tasks[0].old_segments.len(), 1);
+                assert!(!plan.tasks[0].rebuild);
+                assert!(merge.execute(&dataset, &[]).await?.is_none());
+            }
+            let results = execute_plan(&dataset, &plan).await;
+            commit_optimize_indices(&mut dataset, results, &options).await?;
+        } else {
+            dataset.optimize_indices(&options).await?;
+        }
+        dataset.validate().await?;
+        let after = segments(&dataset, SCALAR_INDEX).await;
+        assert!(after.iter().all(|s| s.uuid != retired));
+        assert_eq!(after.len(), if segment_limit == Some(2) { 2 } else { 1 });
+        assert_eq!(coverage(&after), **dataset.fragment_bitmap());
+        assert_scalar_query_matches_scan(&dataset, "id IN (1, 3)").await;
+        let idle = plan_optimize_indices(&dataset, &options).await?;
+        assert!(idle.tasks.is_empty() && idle.merges.is_empty());
+        Ok(())
     }
 
     #[rstest::rstest]
@@ -3386,30 +3615,76 @@ mod tests {
             .unwrap();
     }
 
+    #[rstest::rstest]
+    #[case::append(false, None, 1)]
+    #[case::rewrite(true, None, 1)]
+    #[case::rewrite_split_output(true, Some(100), 2)]
     #[tokio::test]
-    async fn test_bloom_filter_segments_with_different_params_are_rebuilt() {
+    async fn test_bloom_filter_segments_with_different_params_are_rebuilt(
+        #[case] rewrite: bool,
+        #[case] segment_limit: Option<u64>,
+        #[case] outputs: usize,
+    ) {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 200, 50).await; // fragments 0..=3
-        commit_bloom_segments(&mut dataset, &[(vec![0, 1], 64), (vec![2, 3], 32)]).await;
-        let indexed_files = data_files(&dataset, 0..4);
-        append(&mut dataset, 50, 25).await; // fragments 4, 5
+        commit_bloom_segments(&mut dataset, &[(vec![2, 3], 32), (vec![0, 1], 64)]).await;
+        let reference = segments(&dataset, BLOOM_INDEX).await[0].uuid;
+        let task_limit = if rewrite {
+            // Fragment 1 is withdrawn, but its old zones remain in the file.
+            dataset = rewrite_value(dataset, test_dir.as_str(), 52).await;
+            50
+        } else {
+            append(&mut dataset, 50, 25).await; // fragments 4, 5
+            25
+        };
 
-        // The split merge would refuse the mix, so the index stays one task,
-        // which rebuilds both segments from the column.
-        let options = OptimizeOptions::merge(2).max_rows_per_task(Some(25));
+        let options = OptimizeOptions::merge(2)
+            .max_rows_per_task(Some(task_limit))
+            .max_rows_per_segment(segment_limit);
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(task_groups(&plan), vec![(0, vec![4, 5])]);
-        assert_eq!(plan.tasks[0].old_segments.len(), 2);
+        assert_eq!(plan.tasks.len(), dataset.fragments().len());
+        assert_eq!(plan.merges.len(), outputs);
+        assert_eq!(plan.merges[0].replaces.len(), 2);
+        let mut built = Vec::new();
         read_paths(&dataset);
-        let merged = execute_plan(&dataset, &plan).await;
+        for (id, task) in plan.tasks.iter().enumerate() {
+            assert!(task.rebuild && task.old_segments.is_empty());
+            assert_eq!(task.reference.uuid, reference);
+            assert_eq!(task.fragments, [id as u32]);
+            built.push(task.execute(&dataset).await.unwrap().unwrap());
+            let paths = read_paths(&dataset);
+            let read = dataset
+                .fragments()
+                .iter()
+                .filter(|f| {
+                    f.files
+                        .iter()
+                        .any(|file| paths.iter().any(|p| p.ends_with(&file.path)))
+                })
+                .map(|f| f.id)
+                .collect::<Vec<_>>();
+            assert_eq!(read, [id as u64], "{paths:?}");
+        }
+        let mut merged = Vec::new();
+        for merge in &plan.merges {
+            merged.push(merge.execute(&dataset, &built).await.unwrap().unwrap());
+        }
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();
-        assert!(read_any(&read_paths(&dataset), &indexed_files));
         let segments = segments(&dataset, BLOOM_INDEX).await;
-        assert_eq!(segments.len(), 1);
+        assert_eq!(segments.len(), outputs);
         assert_eq!(coverage(&segments), *dataset.fragment_bitmap().as_ref());
-        assert_bloom_answers(&dataset, &(0..250).collect::<Vec<_>>()).await;
+        if rewrite {
+            assert_eq!(ids_where(&dataset, "value = 5200").await, [52]);
+            assert_bloom_answers(
+                &dataset,
+                &(0..200).filter(|id| *id != 52).collect::<Vec<_>>(),
+            )
+            .await;
+        } else {
+            assert_bloom_answers(&dataset, &(0..250).collect::<Vec<_>>()).await;
+        }
     }
 
     /// Rewrite the `value` of row `id`, in its 50-row fragment, to `id * 100`
@@ -4241,7 +4516,10 @@ mod tests {
     #[case::zonemap(IndexType::ZoneMap)]
     #[case::bloomfilter(IndexType::BloomFilter)]
     #[tokio::test]
-    async fn test_srid_fri_merge_after_local_zonemap_optimize(#[case] index_type: IndexType) {
+    async fn test_srid_fri_merge_after_local_zonemap_optimize(
+        #[case] index_type: IndexType,
+        #[values(None, Some(4))] task_limit: Option<u64>,
+    ) {
         let dir = TempStrDir::default();
         let mut dataset = write_srid_dataset(dir.as_str(), 2).await;
         // A zone is larger than a written fragment but smaller than the
@@ -4285,7 +4563,7 @@ mod tests {
         assert!(compacted.is_disjoint(original.fragment_bitmap.as_ref().unwrap()));
         append(&mut dataset, SRID_FRAGMENT_ROWS, SRID_FRAGMENT_ROWS).await;
         dataset
-            .optimize_indices(&OptimizeOptions::merge(1))
+            .optimize_indices(&OptimizeOptions::merge(1).max_rows_per_task(task_limit))
             .await
             .unwrap();
         let dataset = Dataset::open(dir.as_str()).await.unwrap();
@@ -5927,7 +6205,7 @@ mod tests {
     }
 
     /// Only a rebuild catches up a pending compaction remap, so the segments it
-    /// affects are rebuilt, in one task even when the optimize is bounded.
+    /// affects are rebuilt from the live destinations, without appended data.
     #[tokio::test]
     async fn test_bloom_filter_segments_rebuild_under_a_pending_remap() {
         let test_dir = TempStrDir::default();
@@ -5964,8 +6242,13 @@ mod tests {
 
         let options = OptimizeOptions::merge(2).max_rows_per_task(Some(25));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        assert_eq!(plan.tasks[0].old_segments.len(), 2);
+        assert_eq!(plan.tasks.len(), 2);
+        assert!(
+            plan.tasks
+                .iter()
+                .all(|t| t.rebuild && t.fragments.len() == 1)
+        );
+        assert_eq!(plan.merges[0].replaces.len(), 2);
         read_paths(&dataset);
         let merged = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, merged, &options)
@@ -6130,8 +6413,20 @@ mod tests {
         let options = OptimizeOptions::merge(2)
             .max_rows_per_task(Some(4))
             .max_rows_per_segment(segment_limit);
+        // Once the footers are cached, planning needs no zone data.
+        for segment in segments(&dataset, SCALAR_INDEX).await {
+            scalar::zonemap::stored_merge_parameters(&dataset, &segment)
+                .await
+                .unwrap();
+        }
         read_paths(&dataset);
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+        let reads = read_paths(&dataset);
+        assert!(!read_any(&reads, &indexed_files), "{reads:?}");
+        assert!(
+            !reads.iter().any(|path| path.ends_with("zonemap.lance")),
+            "{reads:?}"
+        );
         assert_eq!(plan.tasks.len(), appended_rows / 4);
         assert_eq!(plan.merges.len(), expected_segments);
         if segment_limit.is_some() {
@@ -7414,6 +7709,8 @@ mod tests {
 
     #[rstest::rstest]
     #[case::split(Some(4), 2)]
+    #[case::bounded_single_source(Some(4), 1)]
+    #[case::unsplit_multiple_sources(None, 2)]
     #[case::unsplit_single_source(None, 1)]
     #[tokio::test]
     async fn test_zonemap_preserves_shared_remap_policy(
@@ -7508,19 +7805,25 @@ mod tests {
             .await
             .unwrap();
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        if task_limit.is_some() {
-            assert!(plan.tasks[0].old_segments.is_empty());
-            assert_eq!(
-                plan.tasks[0].fragments,
-                vec![dataset.fragments().last().unwrap().id as u32]
-            );
+        if source_count > 1 {
+            // A pending remap prevents combining these sources physically.
+            // Both plans replace the same owners and read the same live rows.
+            assert_eq!(plan.tasks.len() > 1, task_limit.is_some());
+            let rebuilt: RoaringBitmap = plan
+                .tasks
+                .iter()
+                .flat_map(|t| t.fragments.iter().copied())
+                .collect();
+            assert_eq!(rebuilt, **dataset.fragment_bitmap());
             assert!(
-                plan.merges
+                plan.tasks
                     .iter()
-                    .all(|merge| merge.old_segments.is_empty() && merge.replaces.is_empty())
+                    .all(|t| t.rebuild && t.old_segments.is_empty())
             );
+            assert_eq!(plan.merges.len(), 1);
+            assert_eq!(plan.merges[0].replaces.len(), source_count);
         } else {
+            assert_eq!(plan.tasks.len(), 1);
             assert_eq!(plan.tasks[0].old_segments.len(), source_count);
         }
         let results = execute_plan(&dataset, &plan).await;
@@ -7528,16 +7831,8 @@ mod tests {
             .await
             .unwrap();
         let merged = segments(&dataset, SCALAR_INDEX).await;
-        if task_limit.is_some() {
-            assert_eq!(merged.len(), source_count + 1);
-            assert!(
-                old.iter()
-                    .all(|source| merged.iter().any(|segment| segment.uuid == source.uuid))
-            );
-        } else {
-            assert_eq!(merged.len(), 1);
-            assert!(old.iter().all(|source| merged[0].uuid != source.uuid));
-        }
+        assert_eq!(merged.len(), 1);
+        assert!(old.iter().all(|source| merged[0].uuid != source.uuid));
         assert!(merged.iter().all(|segment| segment.index_version == 1));
         assert_eq!(coverage(&merged), **dataset.fragment_bitmap());
         for predicate in ["value IS NULL", "value >= 3.0"] {
@@ -7609,10 +7904,22 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::separate(Some(4), Some(4), 1, 3)]
+    #[case::together(Some(4), Some(12), 3, 1)]
+    #[case::one_task(Some(100), None, 1, 1)]
+    #[case::unbounded(None, None, 1, 1)]
     #[tokio::test]
-    async fn test_zonemap_rebuilds_incompatible_null_policies_in_one_task() {
+    async fn test_zonemap_rebuilds_incompatible_null_policies_within_an_output(
+        #[case] task_limit: Option<u64>,
+        #[case] segment_limit: Option<u64>,
+        #[case] task_count: usize,
+        #[case] output_count: usize,
+    ) {
         let mut dataset = write_dataset("memory://", 8, 4).await;
-        for (fragment, store_null_bitmap) in [(0, false), (1, true)] {
+        // Choose the reference in selection order, even when packing by
+        // fragment puts the second source first.
+        for (fragment, store_null_bitmap) in [(1, true), (0, false)] {
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(
                 &serde_json::json!({"rows_per_zone": 2, "store_null_bitmap": store_null_bitmap}),
             );
@@ -7630,26 +7937,42 @@ mod tests {
                 .unwrap();
         }
         append(&mut dataset, 4, 4).await;
+        let old = segments(&dataset, SCALAR_INDEX).await;
         let options = OptimizeOptions::merge(2)
-            .max_rows_per_task(Some(4))
-            .max_rows_per_segment(Some(4));
+            .max_rows_per_task(task_limit)
+            .max_rows_per_segment(segment_limit);
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
-        assert_eq!(plan.tasks.len(), 1);
-        assert_eq!(plan.tasks[0].old_segments.len(), 2);
-        assert_eq!(plan.tasks[0].fragments, vec![2]);
+        assert_eq!(plan.tasks.len(), task_count);
+        if task_limit == Some(4) {
+            assert!(
+                plan.tasks
+                    .iter()
+                    .all(|t| t.fragments.len() == 1 && t.old_segments.is_empty())
+            );
+        }
+        if task_limit.is_some() && output_count == 1 {
+            assert!(
+                plan.tasks
+                    .iter()
+                    .all(|task| task.reference.uuid == old[0].uuid)
+            );
+        }
         let results = execute_plan(&dataset, &plan).await;
         commit_optimize_indices(&mut dataset, results, &options)
             .await
             .unwrap();
 
         let rebuilt = segments(&dataset, SCALAR_INDEX).await;
-        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt.len(), output_count);
+        if output_count > 1 {
+            assert!(old.iter().all(|s| rebuilt.iter().any(|r| s.uuid == r.uuid)));
+        }
         assert_eq!(coverage(&rebuilt), **dataset.fragment_bitmap());
         assert_eq!(
             scalar::zonemap::stored_merge_parameters(&dataset, &rebuilt[0])
                 .await
                 .unwrap(),
-            (2, false),
+            (2, true),
         );
         assert_scalar_query_matches_scan(&dataset, "id >= 2 AND id < 10").await;
     }

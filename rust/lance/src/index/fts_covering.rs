@@ -268,10 +268,42 @@ pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
             .is_some_and(|(stored, live)| *stored == live)
 }
 
+/// A withdrawn live fragment can reuse IDs still present in an old owner's
+/// postings. Include those owners even in append mode, and migrate any
+/// remaining legacy identifiers in the same commit. A physical merge also
+/// needs a rescan when it must refresh postings and stored values together.
+/// Such a refresh alone must stay within the selected merge window.
+pub(super) fn rescan_sources<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    window: &[&'a IndexMetadata],
+    refresh_window: &[&'a IndexMetadata],
+) -> Option<Vec<&'a IndexMetadata>> {
+    let withdrawn = segments.iter().any(|s| needs_rescan(dataset, s));
+    if !withdrawn && refresh_window.is_empty() {
+        return None;
+    }
+    if dataset.manifest.uses_stable_row_ids() && segments.iter().any(|s| !s.results_are_row_addrs())
+    {
+        return Some(segments.to_vec());
+    }
+    if !withdrawn {
+        return Some(refresh_window.to_vec());
+    }
+    let mut selected = window.to_vec();
+    let window = selected.iter().map(|s| s.uuid).collect::<HashSet<_>>();
+    selected.extend(
+        segments
+            .iter()
+            .copied()
+            .filter(|s| !window.contains(&s.uuid) && needs_rescan(dataset, s)),
+    );
+    Some(selected)
+}
+
 /// Rebuild the postings and their payload from exactly the same pinned population.
 pub fn rebuild_segment<'a>(
     dataset: &'a Dataset,
-    reference: &'a IndexMetadata,
     sources: &'a [&'a IndexMetadata],
     fragments: RoaringBitmap,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -279,17 +311,14 @@ pub fn rebuild_segment<'a>(
     // Keep the FTS rebuild state off the caller's stack. Vector maintenance
     // shares the same async callers and can run on a JVM thread.
     Box::pin(async move {
-        let (path, _) = super::append::index_field_path(dataset, reference).await?;
-        let params =
-            super::scalar::inverted::covering_rebuild_params(dataset, &path, reference, sources)
-                .await?;
+        let rebuild = super::scalar::inverted::plan_covering_rebuild(dataset, sources).await?;
         let uuid = Uuid::new_v4();
         let ids = fragments.iter().collect::<Vec<_>>();
         let built = super::scalar::build_scalar_index(
             dataset,
-            &path,
+            &rebuild.column,
             uuid,
-            &params,
+            &rebuild.params,
             true,
             Some(ids),
             None,
@@ -306,7 +335,7 @@ pub fn rebuild_segment<'a>(
             index_details: Some(Arc::new(built.index_details)),
             index_version: built.index_version as i32,
             files: Some(built.files),
-            ..reference.clone()
+            ..rebuild.reference.clone()
         };
         record_build(&mut segment, dataset).await?;
         segment.minor_version = super::segment::written_minor_version(&segment);

@@ -3,6 +3,9 @@
 
 //! JSON path extraction around the existing scalar segment mergers.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use lance_core::error::LanceOptionExt;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -14,6 +17,7 @@ use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
 
+use super::maintenance::TrainingPlan;
 use super::merge::{RefreshScope, RowMergePlan};
 use super::segment_merge::empty_value_row_addr_stream;
 use super::{TrainingRows, TrainingScanOptions, scan_training_data};
@@ -22,19 +26,19 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::{Dataset, Error, Result};
 
 /// Inspect only newly indexed rows before expanding a JSON rebuild's coverage.
-pub(in crate::index) async fn needs_type_rebuild(
+async fn rebuild_target_type(
     dataset: &Dataset,
     field_path: &str,
     index: &dyn ScalarIndex,
     fragments: &[Fragment],
     overlay_sources: &[&IndexMetadata],
-) -> Result<bool> {
+) -> Result<Option<JsonTargetDataType>> {
     let Some(json) = index
         .as_any()
         .downcast_ref::<JsonIndex>()
         .filter(|json| json.needs_type_inference())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let rows = if overlay_sources.is_empty() {
         TrainingRows::Fragments(fragments.to_vec())
@@ -58,40 +62,117 @@ pub(in crate::index) async fn needs_type_rebuild(
         TrainingScanOptions::default(),
     )
     .await?;
-    json.needs_type_rebuild(data).await
+    json.rebuild_target_type(data).await
 }
 
-/// Prefer a learned type over a null-only Utf8 delta that looks like a fallback.
-pub(in crate::index) async fn reference_with_learned_type<'a>(
+/// Only the task's parameter template changes. The UUID still locates the
+/// original target files and the manifest continues to describe those files.
+fn typed_reference(
+    reference: &IndexMetadata,
+    target_type: JsonTargetDataType,
+) -> Result<IndexMetadata> {
+    let mut reference = reference.clone();
+    let details = Arc::make_mut(reference.index_details.as_mut().expect_ok()?);
+    let mut json = JsonIndexDetails::decode(details.value.as_slice())?;
+    json.target_data_type = target_type as i32;
+    details.value = json.encode_to_vec();
+    Ok(reference)
+}
+
+/// An all-null source normally asks its builder to infer a type. On a worker
+/// the assigned fragments might all be null, so use the planner's type.
+pub(in crate::index) fn rebuild_reference(
+    reference: &IndexMetadata,
+    index: Arc<dyn ScalarIndex>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let Some(json) = index
+        .as_any()
+        .downcast_ref::<JsonIndex>()
+        .filter(|j| j.needs_type_inference())
+    else {
+        return Ok(index);
+    };
+    let details = reference.index_details.as_deref().expect_ok()?;
+    let planned = JsonIndexDetails::decode(details.value.as_slice())?;
+    // For an older wrapper the opened target can still supply the type.
+    // Reconstructing the wrapper disables inference for this build only.
+    Ok(Arc::new(
+        JsonIndex::new(json.target_index().clone(), planned.path)
+            .with_target_data_type(planned.target_data_type),
+    ))
+}
+
+/// Resolve one definition before any source can be discarded, rewritten, or
+/// split off. Independent builds may have recorded Utf8 for a null-only shard
+/// while another shard learned the actual type. Only a proven fallback may
+/// change type. A real disagreement between learned types must be reported.
+pub(in crate::index) async fn training_reference<'a>(
     dataset: &Dataset,
     field_path: &str,
-    preferred: &'a IndexMetadata,
     segments: &[&'a IndexMetadata],
-) -> Result<&'a IndexMetadata> {
-    if !preferred.index_details.as_ref().is_some_and(|details| {
-        IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
-    }) {
-        return Ok(preferred);
-    }
-    for candidate in std::iter::once(preferred).chain(
-        segments
-            .iter()
-            .rev()
-            .copied()
-            .filter(|segment| segment.uuid != preferred.uuid),
-    ) {
+    fragments: &[Fragment],
+) -> Result<TrainingPlan<'a>> {
+    let details = segments
+        .iter()
+        .map(|s| {
+            let details = s.index_details.as_deref().expect_ok()?;
+            JsonIndexDetails::decode(details.value.as_slice()).map_err(Error::from)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_definition(&details)?;
+    let preferred = *segments.last().expect_ok()?;
+    let mut learned = None;
+    let mut fallback = false;
+    let mut fallback_index = None;
+    for (&candidate, definition) in segments.iter().zip(&details).rev() {
+        let recorded = definition.recorded_target_data_type();
+        if let Some((_, data_type)) = &learned
+            && recorded.is_some()
+            && &recorded == data_type
+        {
+            continue;
+        }
         let index = dataset
             .open_scalar_index_for_maintenance(field_path, &candidate.uuid, &NoOpMetricsCollector)
             .await?;
-        if index
-            .as_any()
-            .downcast_ref::<JsonIndex>()
-            .is_some_and(|index| !index.needs_type_inference())
-        {
-            return Ok(candidate);
+        let json = index.as_any().downcast_ref::<JsonIndex>().expect_ok()?;
+        if json.needs_type_inference() {
+            fallback = true;
+            if candidate.uuid == preferred.uuid {
+                fallback_index = Some(index);
+            }
+            continue;
+        }
+        let data_type = recorded.or_else(|| json.training_data_type());
+        if let Some((_, expected)) = &learned {
+            if expected != &data_type {
+                return Err(Error::invalid_input(format!(
+                    "JSON segments for path '{}' have different target data types: {expected:?} and {data_type:?}",
+                    definition.path,
+                )));
+            }
+        } else {
+            learned = Some((candidate, data_type));
         }
     }
-    Ok(preferred)
+    if let Some((reference, data_type)) = learned {
+        // Even an append must repair the incompatible null-only siblings.
+        return Ok(
+            if fallback && data_type != Some(arrow_schema::DataType::Utf8) {
+                TrainingPlan::Rebuild(Box::new(Cow::Borrowed(reference)))
+            } else {
+                TrainingPlan::Incremental(reference)
+            },
+        );
+    }
+    let index = fallback_index.expect_ok()?;
+    match rebuild_target_type(dataset, field_path, index.as_ref(), fragments, segments).await? {
+        Some(target) => {
+            let template = typed_reference(preferred, target)?;
+            Ok(TrainingPlan::Rebuild(Box::new(Cow::Owned(template))))
+        }
+        None => Ok(TrainingPlan::Incremental(preferred)),
+    }
 }
 
 /// Only targets with an incremental N:1 merge participate in the split plan.
@@ -113,23 +194,13 @@ pub(in crate::index) fn validate_merge_segments(segments: &[&prost_types::Any]) 
         .iter()
         .map(|details| JsonIndexDetails::decode(details.value.as_slice()).map_err(Error::from))
         .collect::<Result<Vec<_>>>()?;
+    validate_definition(&details)?;
     let Some(first) = details.first() else {
         return Ok(());
     };
-    let target = first.target_details.as_ref().expect_ok()?;
-    let mut targets = Vec::with_capacity(details.len());
     let mut recorded_type = None;
     let mut has_unspecified = false;
     for details in &details {
-        let other = details.target_details.as_ref().expect_ok()?;
-        if details.path != first.path
-            || !super::index_details_type_matches(&other.type_url, &target.type_url)
-        {
-            return Err(Error::invalid_input(format!(
-                "JSON segments must share a path and target index type: expected path '{}' and {}, got '{}' and {}",
-                first.path, target.type_url, details.path, other.type_url,
-            )));
-        }
         // Older wrappers did not record the type. The native mergers still
         // validate the actual key schemas when they open the sources.
         if details.target_data_type == JsonTargetDataType::Unspecified as i32 {
@@ -143,7 +214,6 @@ pub(in crate::index) fn validate_merge_segments(segments: &[&prost_types::Any]) 
                 )));
             }
         }
-        targets.push(other);
     }
     // The result uses the first source's metadata, so an unspecified first
     // source could discard an unknown type recorded by another source.
@@ -155,6 +225,29 @@ pub(in crate::index) fn validate_merge_segments(segments: &[&prost_types::Any]) 
             "JSON segments for path '{}' mix an unspecified target data type with unknown target data type {}",
             first.path, recorded_type,
         )));
+    }
+    Ok(())
+}
+
+/// A rebuild cannot resolve different paths or target configurations by
+/// silently choosing whichever segment was packed first.
+fn validate_definition(details: &[JsonIndexDetails]) -> Result<()> {
+    let Some(first) = details.first() else {
+        return Ok(());
+    };
+    let target = first.target_details.as_ref().expect_ok()?;
+    let mut targets = Vec::with_capacity(details.len());
+    for details in details {
+        let other = details.target_details.as_ref().expect_ok()?;
+        if details.path != first.path
+            || !super::index_details_type_matches(&other.type_url, &target.type_url)
+        {
+            return Err(Error::invalid_input(format!(
+                "JSON segments must share a path and target index type: expected path '{}' and {}, got '{}' and {}",
+                first.path, target.type_url, details.path, other.type_url,
+            )));
+        }
+        targets.push(other);
     }
     super::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(target)?

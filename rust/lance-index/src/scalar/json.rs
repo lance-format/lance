@@ -228,18 +228,39 @@ impl JsonIndex {
     /// # }
     /// ```
     pub async fn needs_type_rebuild(&self, new_data: SendableRecordBatchStream) -> Result<bool> {
+        Ok(self.rebuild_target_type(new_data).await?.is_some())
+    }
+
+    /// Return the new target type when a fallback index needs rebuilding.
+    /// A planner can use this type for every fragment, including null-only ones.
+    ///
+    /// ```
+    /// # use lance_index::scalar::json::JsonIndex;
+    /// # use datafusion_execution::SendableRecordBatchStream;
+    /// # async fn plan(index: &JsonIndex, rows: SendableRecordBatchStream) -> lance_core::Result<()> {
+    /// let target_type = index.rebuild_target_type(rows).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn rebuild_target_type(
+        &self,
+        new_data: SendableRecordBatchStream,
+    ) -> Result<Option<JsonTargetDataType>> {
         if !self.needs_type_inference() {
-            return Ok(false);
+            return Ok(None);
         }
         let target_type = self.resolve_target_data_type()?.map(DataType::from);
         let mut values = JsonIndexPlugin::extract_json(new_data, self.path.clone())?;
         while let Some(batch) = values.try_next().await? {
             if let Some(inferred_type) = JsonIndexPlugin::infer_type_from_batch(&batch, &self.path)?
             {
-                return Ok(Some(inferred_type) != target_type);
+                if target_type.as_ref() == Some(&inferred_type) {
+                    return Ok(None);
+                }
+                return Ok(Some(JsonIndexTargetType::try_from(&inferred_type)?.to_pb()));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The raw `JsonTargetDataType` to write into details this index produces.
