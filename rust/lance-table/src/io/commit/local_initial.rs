@@ -296,8 +296,15 @@ impl InitialHistoryLock {
         let mut existing = HashSet::new();
         for file in files {
             let path = path_to_filesystem(file)?;
-            if fs::symlink_metadata(&path).is_ok() {
-                existing.insert(path);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    existing.insert(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // Ownership must be settled before any copy starts: recovering
+                // access later would make a source-owned file look like a copy
+                // this attempt created, and cleanup would delete it.
+                Err(error) => return Err(error.into()),
             }
         }
         Ok(existing)
@@ -772,6 +779,35 @@ mod tests {
                 .join(CLONE_STAGING_DIR)
                 .join(CLONE_RESUME_DIR)
                 .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_destinations_propagates_metadata_errors() {
+        let root = TempStrDir::default();
+        let data = Path::new(root.as_str()).join("target/data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("regular-file"), b"source-owned").unwrap();
+        let as_object_path = |path: &std::path::Path| ObjectPath::from_absolute_path(path).unwrap();
+
+        let missing = as_object_path(&data.join("missing"));
+        let present = as_object_path(&data.join("regular-file"));
+        let existing =
+            InitialHistoryLock::existing_destinations(&[missing.clone(), present.clone()]).unwrap();
+        assert_eq!(
+            existing.len(),
+            1,
+            "NotFound is absence, existing is ownership"
+        );
+
+        // A file where a directory component is expected is not NotFound. If
+        // access recovered before cleanup, treating it as absence would let
+        // cleanup delete a source-owned destination.
+        let blocked = as_object_path(&data.join("regular-file/child"));
+        assert!(
+            InitialHistoryLock::existing_destinations(&[missing, present, blocked]).is_err(),
+            "ownership must be settled before copying starts"
         );
     }
 
