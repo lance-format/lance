@@ -52,6 +52,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn shared_and_admitted(&self) -> bool {
         self.lead.len() <= SHARED_AND_MAX_LOGICAL_CLAUSES
             && self.search_after.is_none()
+            && self.max_doc_id_exclusive.is_none()
             && self.memory.is_none()
             && self.candidate_memory.is_none()
     }
@@ -160,7 +161,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             others += bound;
         }
         let max_score = widened_score_sum(self.lead.len(), full);
-        if max_score >= self.threshold {
+        if !self.and_window_upper_bound_rejected(max_score) {
             self.up_to = Some(end);
             self.and_max_score = max_score;
             #[cfg(test)]
@@ -851,6 +852,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut first_score_limit: Option<f32> = None;
         let mut first_score_limit_key: Option<(u32, u64, bool)> = None;
 
+        let max_doc_inclusive = match self.max_doc_id_exclusive {
+            Some(0) => return Ok(vec![]),
+            Some(max) => Some(max - 1),
+            None => None,
+        };
         // The conjunction can only start at the max of the clauses' first docs.
         let mut target: u64 = 0;
         for posting in &self.lead {
@@ -861,11 +867,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         'window: loop {
+            if max_doc_inclusive.is_some_and(|max| target > max) {
+                break;
+            }
             #[cfg(test)]
             {
                 self.and_window_stats.windows_sliced += 1;
             }
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             let window_started_with_floor = self.threshold > 0.0;
             let mut prepared = None;
             if window_started_with_floor {
@@ -875,7 +887,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 if prepared.is_none() {
                     let advanced = self.and_advance_target(target);
-                    if advanced == TERMINATED_DOC_ID {
+                    if advanced == TERMINATED_DOC_ID
+                        || max_doc_inclusive.is_some_and(|max| advanced > max)
+                    {
                         break;
                     }
                     target = advanced;
@@ -902,6 +916,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 end
             };
+            if let Some(max_doc) = max_doc_inclusive {
+                win_end = win_end.min(max_doc);
+            }
 
             // A wide window runs to the lead block's end instead of the nearest
             // follower block end, so the window setup is paid once per lead block.
@@ -1587,8 +1604,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             ),
                         )?
                     };
-                    if is_inserted && let Some(kth) = candidates.kth_score_if_full() {
-                        self.update_threshold(kth, params.wand_factor);
+                    if is_inserted && self.on_candidate_inserted(&candidates, params.wand_factor) {
+                        if HAS_GROUP && let Some(group) = group.as_ref() {
+                            group.leave_window(&mut self.lead[group.clause]);
+                        }
+                        break 'window;
                     }
                 }
             }

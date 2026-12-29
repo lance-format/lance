@@ -45,6 +45,7 @@ pub(crate) mod visibility;
 
 pub use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    MergeIndexSegmentsOptions,
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};

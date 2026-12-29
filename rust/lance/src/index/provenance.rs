@@ -23,8 +23,8 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::DataOverlayFile;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{
-    DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
-    is_detached_version,
+    DataFile, DeletionFile, Fragment, IndexFile, IndexMetadata, Manifest, ROW_ID_FIELD_ID,
+    RowIdMeta, is_detached_version,
 };
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -881,6 +881,12 @@ const MAX_ORDERED_DELETION_READS: usize = 32;
 /// The most table versions the coverage walk reads ahead of its comparisons.
 const MAX_WALK_READ_AHEAD: usize = 8;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Table versions the commit-time coverage walk compared.
+    pub(crate) static WALKED_VERSIONS: std::cell::Cell<usize>;
+}
+
 struct OrderedBuild {
     snapshot: Snapshot<Dataset>,
     published: HashMap<Uuid, IndexMetadata>,
@@ -1074,16 +1080,20 @@ async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<Or
 pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
+    walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None, None, &[]).await
+    unverified_coverage_at_commit(dataset, segment, None, None, &[], walks).await
 }
 
+/// With `walks`, a later attempt of the same commit continues the history
+/// walk of an earlier one instead of starting again from the build.
 pub(crate) async fn unverified_coverage_at_commit(
     dataset: &Dataset,
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
     rebased_from: Option<u64>,
     local_built_indices: &[IndexMetadata],
+    walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
     // A raw CreateIndex can also publish a segment with no live rows.
     // A foreign detached version would make even that empty segment
@@ -1104,6 +1114,7 @@ pub(crate) async fn unverified_coverage_at_commit(
         rebased_from,
         local_built_indices,
         StagedCoverageMode::Commit,
+        walks,
     )
     .await
 }
@@ -1447,6 +1458,7 @@ async fn unverified_coverage(
     rebased_from: Option<u64>,
     local_built_indices: &[IndexMetadata],
     mode: StagedCoverageMode,
+    walks: Option<&CoverageWalks>,
 ) -> Result<RoaringBitmap> {
     let merging = matches!(mode, StagedCoverageMode::Merge);
     let Some(coverage) = &segment.fragment_bitmap else {
@@ -1547,13 +1559,48 @@ async fn unverified_coverage(
         }
     }
 
-    let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
-        Some(read) => Some(read.clone()),
-        None => match dataset.checkout_version(segment.dataset_version).await {
-            Ok(built) => Some(built),
-            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
-            Err(error) => return Err(error),
-        },
+    // A restore can hide an intervening value change from endpoint checks.
+    let overlay_watermark = mode.overlay_watermark(segment);
+    // Unreadable fields fail only a walk: a segment that keeps its coverage
+    // for them returns before walking.
+    let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)
+        .map(|ids| {
+            let mut ids: Vec<i32> = ids.into_iter().collect();
+            ids.sort_unstable();
+            ids
+        });
+    let inputs = |indexed: Vec<i32>| CoverageWalkInputs {
+        built_at: segment.dataset_version,
+        base_id: segment.base_id,
+        files: segment.files.clone(),
+        branch: dataset.manifest.branch.clone(),
+        indexed,
+        overlay_watermark,
+    };
+    let resumed = match (&indexed, walks) {
+        (Ok(indexed), Some(walks)) => {
+            let wanted = inputs(indexed.clone());
+            walks.get(&segment.uuid).filter(|walk| {
+                walk.inputs == wanted
+                    && walk.walked_to <= dataset.manifest.version
+                    && coverage.is_subset(&walk.domain)
+            })
+        }
+        _ => None,
+    };
+    let built = if resumed.is_some() {
+        // A walk resumes only for coverage within what it walked, which
+        // already excludes what the build preserves below.
+        None
+    } else {
+        match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
+            Some(read) => Some(read.clone()),
+            None => match dataset.checkout_version(segment.dataset_version).await {
+                Ok(built) => Some(built),
+                Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+                Err(error) => return Err(error),
+            },
+        }
     };
     if preserve_opaque && let Some(built) = &built {
         // Unreadable legacy fields retain direct coverage for maintenance
@@ -1565,61 +1612,220 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
 
-    // A restore can hide an intervening value change from endpoint checks.
-    let overlay_watermark = mode.overlay_watermark(segment);
-    let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
-        &coverage & built.fragment_bitmap().as_ref()
-    });
-    let mut seen = verified.clone();
-    let indexed: Vec<i32> =
-        indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?
-            .into_iter()
-            .collect();
-    // The walk below reads every version since the build, which is slow on a
-    // busy table; a record written with the segment avoids it.
-    tracing::warn!(
-        index_uuid = %segment.uuid,
-        built_version = segment.dataset_version,
-        current_version = dataset.manifest.version,
-        reason = if has_record {
-            "coverage record did not settle all coverage"
-        } else {
-            "no coverage record"
-        },
-        "Verifying index coverage by reading every table version since the segment was built"
-    );
+    if resumed.is_none() {
+        // The walk below reads every version since the build, which is slow
+        // on a busy table; a record written with the segment avoids it.
+        tracing::warn!(
+            index_uuid = %segment.uuid,
+            built_version = segment.dataset_version,
+            current_version = dataset.manifest.version,
+            reason = if has_record {
+                "coverage record did not settle all coverage"
+            } else {
+                "no coverage record"
+            },
+            "Verifying index coverage by reading every table version since the segment was built"
+        );
+    }
+    let walk = walk_coverage(
+        dataset,
+        segment,
+        &coverage,
+        inputs(indexed?),
+        built,
+        resumed,
+        walks,
+    )
+    .await?;
+    if walk
+        .last
+        .as_ref()
+        .is_some_and(|last| last.manifest().version == dataset.manifest.version)
+    {
+        coverage -= &walk.verified;
+    }
+    if let Some(walks) = walks {
+        walks.insert(segment.uuid, walk);
+    }
+    if !coverage.is_empty() && segment_has_zonemap_details(segment) {
+        coverage -=
+            super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
+    }
+    Ok(coverage)
+}
+
+/// Coverage walks of one commit, kept across its attempts so that an attempt
+/// reads only the versions committed since the walk last stopped. Clones
+/// share the walks.
+#[derive(Clone, Default)]
+pub(crate) struct CoverageWalks(Arc<std::sync::Mutex<CoverageWalksState>>);
+
+#[derive(Default)]
+struct CoverageWalksState {
+    walks: HashMap<Uuid, Arc<CoverageWalk>>,
+    /// The table version the latest walk stopped at. Walks that stop at the
+    /// same version share it, so a commit with many segments keeps one
+    /// fragment lookup per version rather than one per segment.
+    last: Option<Arc<Snapshot<Dataset>>>,
+}
+
+impl std::fmt::Debug for CoverageWalks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverageWalks").finish_non_exhaustive()
+    }
+}
+
+impl CoverageWalks {
+    fn get(&self, segment: &Uuid) -> Option<Arc<CoverageWalk>> {
+        self.0.lock().unwrap().walks.get(segment).cloned()
+    }
+
+    /// The kept table version, if it is `manifest`'s.
+    fn kept(&self, manifest: &Manifest) -> Option<Arc<Snapshot<Dataset>>> {
+        let state = self.0.lock().unwrap();
+        state
+            .last
+            .clone()
+            .filter(|last| same_table_version(last.manifest(), manifest))
+    }
+
+    fn insert(&self, segment: Uuid, mut walk: CoverageWalk) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(last) = &walk.last {
+            match &state.last {
+                Some(kept) if same_table_version(kept.manifest(), last.manifest()) => {
+                    walk.last = Some(kept.clone());
+                }
+                _ => state.last = Some(last.clone()),
+            }
+        }
+        state.walks.insert(segment, Arc::new(walk));
+    }
+}
+
+fn same_table_version(left: &Manifest, right: &Manifest) -> bool {
+    left.version == right.version && left.branch == right.branch
+}
+
+/// What a segment's coverage walk depends on besides the coverage walked.
+#[derive(PartialEq)]
+struct CoverageWalkInputs {
+    built_at: u64,
+    base_id: Option<u32>,
+    files: Option<Vec<IndexFile>>,
+    branch: Option<String>,
+    indexed: Vec<i32>,
+    overlay_watermark: Option<u64>,
+}
+
+/// A walk from a segment's build through `walked_to`. Committed versions do
+/// not change, so a later walk can continue from where this one stopped.
+pub(crate) struct CoverageWalk {
+    inputs: CoverageWalkInputs,
+    /// The coverage walked.
+    domain: RoaringBitmap,
+    walked_to: u64,
+    /// The table at `walked_to`, or `None` if that version was removed.
+    last: Option<Arc<Snapshot<Dataset>>>,
+    /// Fragments of `domain` whose indexed data is unchanged from the build,
+    /// or that the walk saw appended, through `last`.
+    verified: RoaringBitmap,
+    /// Fragments of `domain` present in some walked version.
+    seen: RoaringBitmap,
+}
+
+/// Walks the versions after the build, or after where `resumed` stopped, up
+/// to and including `dataset`'s version, tracking which fragments of
+/// `coverage` keep their indexed data.
+async fn walk_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    coverage: &RoaringBitmap,
+    inputs: CoverageWalkInputs,
+    built: Option<Dataset>,
+    resumed: Option<Arc<CoverageWalk>>,
+    walks: Option<&CoverageWalks>,
+) -> Result<CoverageWalk> {
     let current = dataset.manifest.version;
-    let versions: Vec<_> = dataset
-        .retained_versions()
-        .await?
-        .into_iter()
-        .filter(|&version| version > segment.dataset_version && version <= current)
-        .collect();
+    // A resumed walk does not list the history: a version committed since
+    // it stopped can only be missing if cleanup removed it.
+    let (versions, listed, mut previous, mut verified, mut seen) = match &resumed {
+        Some(walk) => (
+            (walk.walked_to + 1..=current).collect::<Vec<_>>(),
+            false,
+            walk.last.clone(),
+            &walk.verified & coverage,
+            &walk.seen & coverage,
+        ),
+        None => {
+            let versions = dataset
+                .retained_versions()
+                .await?
+                .into_iter()
+                .filter(|&version| version > segment.dataset_version && version <= current)
+                .collect();
+            let verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
+                coverage & built.fragment_bitmap().as_ref()
+            });
+            (
+                versions,
+                true,
+                built.map(|built| Arc::new(Snapshot::new(built))),
+                verified.clone(),
+                verified,
+            )
+        }
+    };
+    let mut walked_to = resumed.map_or(segment.dataset_version, |walk| walk.walked_to);
     let read_ahead = MAX_WALK_READ_AHEAD
         .min(dataset.table_state.storage.io_parallelism())
         .max(1);
     // Manifest reads overlap; comparisons stay in version order.
     let mut snapshots = stream::iter(versions)
         .map(|version| async move {
-            let snapshot = if version == current {
-                Snapshot::new(dataset.clone())
-            } else {
-                Snapshot::new(dataset.checkout_version(version).await.map_err(|error| {
-                    Error::io(format!(
+            if version == current {
+                let snapshot = walks
+                    .and_then(|walks| walks.kept(&dataset.manifest))
+                    .unwrap_or_else(|| Arc::new(Snapshot::new(dataset.clone())));
+                return Ok((version, Some(snapshot)));
+            }
+            let snapshot = match dataset.checkout_version(version).await {
+                Ok(table) => Some(Arc::new(Snapshot::new(table))),
+                Err(
+                    Error::DatasetNotFound { .. }
+                    | Error::NotFound { .. }
+                    | Error::VersionNotFound { .. },
+                ) if !listed => None,
+                Err(error) => {
+                    return Err(Error::io(format!(
                         "cannot read dataset version {version} to check index coverage: {error}"
-                    ))
-                })?)
+                    )));
+                }
             };
-            Ok::<_, Error>((version, Arc::new(snapshot)))
+            Ok::<_, Error>((version, snapshot))
         })
         .buffered(read_ahead);
-    let mut previous = built.map(|built| Arc::new(Snapshot::new(built)));
     while let Some((version, snapshot)) = snapshots.try_next().await? {
+        #[cfg(test)]
+        let _ = WALKED_VERSIONS.try_with(|walked| walked.set(walked.get() + 1));
+        walked_to = version;
+        let Some(snapshot) = snapshot else {
+            verified.clear();
+            previous = None;
+            continue;
+        };
         if let Some(before) = &previous
             && before.manifest().version + 1 == version
         {
             for id in std::mem::take(&mut verified) {
-                if !indexed_data_differs(before, &snapshot, id, &indexed, overlay_watermark).await?
+                if !indexed_data_differs(
+                    before,
+                    &snapshot,
+                    id,
+                    &inputs.indexed,
+                    inputs.overlay_watermark,
+                )
+                .await?
                 {
                     verified.insert(id);
                 }
@@ -1627,7 +1833,7 @@ async fn unverified_coverage(
         } else {
             verified.clear();
         }
-        let introduced: RoaringBitmap = (&coverage - &seen)
+        let introduced: RoaringBitmap = (coverage - &seen)
             .into_iter()
             .filter(|&id| snapshot.fragment(id).is_some())
             .collect();
@@ -1671,15 +1877,14 @@ async fn unverified_coverage(
         }
         previous = Some(snapshot);
     }
-    if previous.is_none_or(|snapshot| snapshot.manifest().version != dataset.manifest.version) {
-        verified.clear();
-    }
-    coverage -= &verified;
-    if !coverage.is_empty() && segment_has_zonemap_details(segment) {
-        coverage -=
-            super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
-    }
-    Ok(coverage)
+    Ok(CoverageWalk {
+        inputs,
+        domain: coverage.clone(),
+        walked_to,
+        last: previous,
+        verified,
+        seen,
+    })
 }
 
 fn matches_merge_source(stored: &IndexMetadata, source: &IndexMetadata) -> bool {
@@ -1725,6 +1930,7 @@ pub(crate) async fn normalize_staged_coverage_with_built(
             None,
             local_built_indices,
             StagedCoverageMode::Merge,
+            None,
         )
         .await?;
         withdrawn |= !unverified.is_empty();
@@ -1738,6 +1944,7 @@ pub(crate) async fn normalize_staged_coverage_with_built(
 pub(super) async fn normalize_staged_publication(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
+    walks: Option<&CoverageWalks>,
 ) -> Result<Option<Arc<CompactFragReuseIndex>>> {
     let mut recovered = None;
     for segment in segments {
@@ -1750,7 +1957,7 @@ pub(super) async fn normalize_staged_publication(
             validate_staged_coverage_record(dataset, segment, &record, snapshot, Some(dataset))
                 .await?;
         }
-        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
+        let mut unverified = unverified_staged_coverage(dataset, segment, walks).await?;
         if unverified.is_empty() {
             continue;
         }
@@ -1855,9 +2062,16 @@ pub(super) async fn normalize_optimize_source_coverage(
             listing.contains(segment)
         };
         if !in_listing {
-            let unverified =
-                unverified_coverage(dataset, segment, None, None, &[], StagedCoverageMode::Merge)
-                    .await?;
+            let unverified = unverified_coverage(
+                dataset,
+                segment,
+                None,
+                None,
+                &[],
+                StagedCoverageMode::Merge,
+                None,
+            )
+            .await?;
             withdraw_unverified_coverage(segment, &unverified);
         }
     }

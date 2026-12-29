@@ -249,8 +249,10 @@ def _to_tensor(
 
 
 def _from_numpy(data: np.ndarray) -> torch.Tensor:
+    if not data.dtype.isnative:
+        data = data.astype(data.dtype.newbyteorder("="))
     # PyTorch cannot represent negative strides, even on a size-one axis.
-    if any(stride < 0 for stride in data.strides):
+    elif any(stride < 0 for stride in data.strides):
         data = data.copy()
     return torch.from_numpy(data)
 
