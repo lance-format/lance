@@ -10,8 +10,9 @@ use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JObject, JString, JValue};
 use jni::sys::jboolean;
+use lance::Dataset;
 use lance::dataset::cleanup::{
-    CleanupCandidateFile, CleanupExplanation, CleanupFileKind, CleanupPolicy,
+    CleanupCandidateFile, CleanupExplanation, CleanupFileKind, CleanupPolicy, CleanupPolicyBuilder,
     CleanupReferencedBranch, RemovalStats, parse_cleanup_policy,
 };
 use lance::dataset::expire::{
@@ -293,7 +294,8 @@ fn inner_cleanup_with_policy<'local>(
     jdelete_rate_limit: JObject,
     jretention_policy: JObject,
 ) -> Result<JObject<'local>> {
-    let policy = extract_cleanup_policy(env, &jpolicy)?;
+    let dataset = clone_dataset(env, &jdataset)?;
+    let policy = extract_cleanup_policy(env, &jpolicy, &dataset.inner)?;
     let retention_policy: Option<String> = env.get_optional(&jretention_policy, |env, obj| {
         Ok(env.get_string(&JString::from(obj))?.into())
     })?;
@@ -315,8 +317,6 @@ fn inner_cleanup_with_policy<'local>(
         })
     })?;
     let stats = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
         let mut operation = dataset.inner.cleanup(policy);
         if let Some(value) = retention_policy {
             operation = operation.with_retention_policy(parse_cleanup_policy(&value)?)?;
@@ -360,7 +360,8 @@ fn inner_explain_cleanup_with_policy<'local>(
     jmax_candidate_files: JObject,
     jretention_policy: JObject,
 ) -> Result<JObject<'local>> {
-    let policy = extract_cleanup_policy(env, &jpolicy)?;
+    let dataset = clone_dataset(env, &jdataset)?;
+    let policy = extract_cleanup_policy(env, &jpolicy, &dataset.inner)?;
     let retention_policy: Option<String> = env.get_optional(&jretention_policy, |env, obj| {
         Ok(env.get_string(&JString::from(obj))?.into())
     })?;
@@ -379,7 +380,6 @@ fn inner_explain_cleanup_with_policy<'local>(
         .transpose()?;
 
     let explanation = {
-        let dataset = clone_dataset(env, &jdataset)?;
         let mut operation = dataset.inner.cleanup(policy);
         if let Some(value) = retention_policy {
             operation = operation.with_retention_policy(parse_cleanup_policy(&value)?)?;
@@ -517,14 +517,25 @@ fn expire_versions_stats_to_java<'local>(
     )?)
 }
 
-fn extract_cleanup_policy(env: &mut JNIEnv<'_>, jpolicy: &JObject) -> Result<CleanupPolicy> {
+fn extract_cleanup_policy(
+    env: &mut JNIEnv<'_>,
+    jpolicy: &JObject,
+    dataset: &Dataset,
+) -> Result<CleanupPolicy> {
     let before_ts_millis = env.get_optional_u64_from_method(jpolicy, "getBeforeTimestampMillis")?;
     let before_timestamp = before_ts_millis.map(|millis| {
         let st = UNIX_EPOCH + Duration::from_millis(millis);
         DateTime::<Utc>::from(st)
     });
 
-    let before_version = env.get_optional_u64_from_method(jpolicy, "getBeforeVersion")?;
+    let before_version = match env.get_optional_long_from_method(jpolicy, "getRetainVersions")? {
+        Some(n) => {
+            block_on(CleanupPolicyBuilder::default().retain_n_versions(dataset, n))?
+                .build()
+                .before_version
+        }
+        None => env.get_optional_u64_from_method(jpolicy, "getBeforeVersion")?,
+    };
 
     let versions = env.get_optional_from_method(jpolicy, "getVersions", |env, list_obj| {
         let mut versions = HashSet::new();
