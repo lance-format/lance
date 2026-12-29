@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int32Type;
+use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
@@ -22,6 +22,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::bitmap::BITMAP_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::btree::BTREE_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::inverted::InvertedIndexParams;
+use lance_index::scalar::inverted::query::{FtsQuery, PhraseQuery};
 use lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
@@ -1645,6 +1646,450 @@ async fn test_legacy_inverted_v0_staleness_and_optimize_repair() {
         .unwrap();
     assert_eq!(after_opt.num_rows(), 2);
     assert_filter_parity(&dataset, &["contains_tokens(text, 'needle_token')"]).await;
+}
+
+/// Build an SRID dataset with a genuine legacy `_rowid`-domain Inverted v3
+/// index attached on `"text"` using `params`.
+async fn build_srid_with_legacy_inverted_index(
+    dir: &std::path::Path,
+    texts: &[&str],
+    max_rows_per_file: usize,
+    params: &InvertedIndexParams,
+) -> (Dataset, u64) {
+    let n = texts.len() as i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = (0..n).collect();
+    let batch = make_kv_batch(&ids, &ks, &gs, texts);
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.to_str().unwrap(),
+        Some(srid_write_params(max_rows_per_file)),
+    )
+    .await
+    .unwrap();
+
+    // Write all rows into a single non-SRID fragment so their `_rowid` values
+    // are contiguous `0..n`, matching the SRID dataset's stable row IDs even
+    // when the SRID dataset spans multiple fragments.
+    let legacy_src_dir = TempStrDir::default();
+    let mut legacy_src = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        legacy_src_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: texts.len().max(1),
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    legacy_src
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            params,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut saved_indices = legacy_src
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    assert!(
+        !saved_indices[0].results_are_row_addrs(),
+        "non-SRID Inverted build must be in row-ID domain"
+    );
+
+    let idx_uuid = saved_indices[0].uuid.to_string();
+    copy_dir_recursive(
+        &std::path::Path::new(legacy_src_dir.as_str())
+            .join("_indices")
+            .join(&idx_uuid),
+        &dir.join("_indices").join(&idx_uuid),
+    );
+    let build_version = dataset.manifest.version;
+    let srid_frag_bitmap = dataset.fragment_bitmap().as_ref().clone();
+    for idx in &mut saved_indices {
+        if idx.name == "text_idx" {
+            idx.dataset_version = build_version;
+            idx.fragment_bitmap = Some(srid_frag_bitmap.clone());
+        }
+    }
+    let published_text_idx = saved_indices
+        .iter()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap()
+        .clone();
+    let create_tx = Transaction::new(
+        build_version,
+        Operation::CreateIndex {
+            new_indices: vec![published_text_idx],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    persist_fixture_with_transaction(&mut dataset, saved_indices, Some(to_format_tx(&create_tx)))
+        .await;
+    (dataset, build_version)
+}
+
+fn extract_fts_id_scores(batch: &RecordBatch) -> Vec<(i32, f32)> {
+    let ids = batch["id"].as_primitive::<Int32Type>();
+    let scores = batch["_score"].as_primitive::<Float32Type>();
+    (0..batch.num_rows())
+        .map(|i| (ids.value(i), scores.value(i)))
+        .collect()
+}
+
+fn assert_fts_id_scores_eq(actual: &[(i32, f32)], expected: &[(i32, f32)], context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: result count mismatch (actual={actual:?}, expected={expected:?})"
+    );
+    for (idx, (&(actual_id, actual_score), &(expected_id, expected_score))) in
+        actual.iter().zip(expected.iter()).enumerate()
+    {
+        assert_eq!(
+            actual_id, expected_id,
+            "{context}: rank {idx} id mismatch (actual={actual:?}, expected={expected:?})"
+        );
+        assert!(
+            (actual_score - expected_score).abs() < 1e-5,
+            "{context}: rank {idx} score mismatch for id={actual_id} (actual={actual_score}, expected={expected_score})"
+        );
+    }
+}
+
+/// Verifies that withdrawing legacy row-ID-domain Inverted coverage (both
+/// complete withdrawal and partial multi-fragment withdrawal) scores the
+/// current corpus exactly once, retains the index's custom tokenizer, and
+/// collects whole-corpus BM25 statistics before applying candidate filters
+/// or fragment selections for both Match and Phrase queries.
+#[tokio::test]
+async fn test_legacy_inverted_unrelated_update_preserves_ranking() {
+    let texts = [
+        "alpha alpha",
+        "beta filler filler filler filler filler",
+        "alpha",
+    ];
+    let match_query = FullTextSearchQuery::new("alpha beta".into()).limit(Some(3));
+    let phrase_query = FullTextSearchQuery::new_query(FtsQuery::Phrase(
+        PhraseQuery::new("beta filler".into()).with_column(Some("text".into())),
+    ))
+    .limit(Some(3));
+    let params = InvertedIndexParams::default().with_position(true);
+
+    // Case 1: Complete withdrawal (single fragment rewritten by unrelated-column UPDATE).
+    {
+        let dir = TempStrDir::default();
+        let (mut ds, build_version) = build_srid_with_legacy_inverted_index(
+            std::path::Path::new(dir.as_str()),
+            &texts,
+            1000,
+            &params,
+        )
+        .await;
+        assert_eq!(ds.fragments().len(), 1);
+
+        let healthy_match = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_match.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "precondition: healthy Match ranking must put id=0 first"
+        );
+        let healthy_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_phrase.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1],
+        );
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id < 3",
+            "g",
+            "42",
+        )
+        .await;
+        assert_eq!(
+            ds.unindexed_fragments("text_idx").await.unwrap().len(),
+            ds.fragments().len(),
+            "Case 1 precondition: complete withdrawal leaves all fragments unindexed"
+        );
+
+        let after_match = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(&after_match, &healthy_match, "complete withdrawal Match");
+
+        // Candidate filter must be applied at emission AFTER whole-corpus stats.
+        let filtered_match = extract_fts_id_scores(
+            &ds.scan()
+                .filter("id < 2")
+                .unwrap()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let expected_filtered: Vec<(i32, f32)> = healthy_match
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id < 2)
+            .collect();
+        assert_fts_id_scores_eq(
+            &filtered_match,
+            &expected_filtered,
+            "complete withdrawal filtered Match (whole-corpus stats)",
+        );
+
+        let after_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(&after_phrase, &healthy_phrase, "complete withdrawal Phrase");
+
+        let filtered_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .filter("id >= 1")
+                .unwrap()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &filtered_phrase,
+            &healthy_phrase,
+            "complete withdrawal filtered Phrase (whole-corpus stats)",
+        );
+    }
+
+    // Case 2: Partial withdrawal (2 fragments; only fragment 1 is rewritten and withdrawn).
+    {
+        let dir = TempStrDir::default();
+        let (mut ds, build_version) = build_srid_with_legacy_inverted_index(
+            std::path::Path::new(dir.as_str()),
+            &texts,
+            2,
+            &params,
+        )
+        .await;
+        assert_eq!(
+            ds.fragments().len(),
+            2,
+            "Case 2 precondition: must span 2 fragments"
+        );
+
+        let healthy_match = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let healthy_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id = 2",
+            "g",
+            "42",
+        )
+        .await;
+        let unindexed = ds.unindexed_fragments("text_idx").await.unwrap();
+        assert_eq!(
+            unindexed.len(),
+            1,
+            "Case 2 precondition: only the updated fragment must be withdrawn"
+        );
+        assert_eq!(ds.fragments().len(), 2);
+
+        let after_match = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(&after_match, &healthy_match, "partial withdrawal Match");
+
+        let filtered_match = extract_fts_id_scores(
+            &ds.scan()
+                .filter("id < 2")
+                .unwrap()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let expected_filtered: Vec<(i32, f32)> = healthy_match
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id < 2)
+            .collect();
+        assert_fts_id_scores_eq(
+            &filtered_match,
+            &expected_filtered,
+            "partial withdrawal filtered Match (whole-corpus stats)",
+        );
+
+        // Targeting ONLY the withdrawn fragment via `with_fragments` must still
+        // score against the whole corpus without double-counting index stats.
+        let scoped_match = extract_fts_id_scores(
+            &ds.scan()
+                .with_fragments(unindexed)
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let expected_scoped: Vec<(i32, f32)> = healthy_match
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id == 2)
+            .collect();
+        assert_fts_id_scores_eq(
+            &scoped_match,
+            &expected_scoped,
+            "partial withdrawal fragment-scoped Match (whole-corpus stats)",
+        );
+
+        let after_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(&after_phrase, &healthy_phrase, "partial withdrawal Phrase");
+
+        let filtered_phrase = extract_fts_id_scores(
+            &ds.scan()
+                .filter("id >= 1")
+                .unwrap()
+                .full_text_search(phrase_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &filtered_phrase,
+            &healthy_phrase,
+            "partial withdrawal filtered Phrase (whole-corpus stats)",
+        );
+    }
+
+    // Case 3: Custom tokenizer (`lower_case(false)`) must be retained on full-scan fallback.
+    {
+        let dir = TempStrDir::default();
+        let case_sensitive_texts = [
+            "Alpha alpha",
+            "beta filler filler filler filler filler",
+            "alpha",
+        ];
+        let custom_params = InvertedIndexParams::default()
+            .lower_case(false)
+            .with_position(true);
+        let (mut ds, build_version) = build_srid_with_legacy_inverted_index(
+            std::path::Path::new(dir.as_str()),
+            &case_sensitive_texts,
+            1000,
+            &custom_params,
+        )
+        .await;
+        let case_query = FullTextSearchQuery::new("Alpha".into()).limit(Some(3));
+        let healthy_case = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(case_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_case.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0],
+            "precondition: lower_case(false) matches only uppercase 'Alpha'"
+        );
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            "id < 3",
+            "g",
+            "42",
+        )
+        .await;
+
+        let after_case = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(case_query)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(
+            &after_case,
+            &healthy_case,
+            "withdrawn legacy FTS must retain custom lower_case(false) tokenizer",
+        );
+    }
 }
 
 /// Verifies that a live `DataOverlay` on an indexed column of a healthy legacy
