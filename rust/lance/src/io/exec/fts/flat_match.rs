@@ -43,7 +43,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
     InvertedIndexParams, MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
-    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
+    flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema, prepare_bm25_query_with_operator,
 };
 use lance_select::MaskDomain;
 use tracing::instrument;
@@ -713,6 +713,10 @@ pub struct FlatMatchQueryExec {
     /// Optional canonical expanded vocabulary + corpus-wide BM25 scorer.
     /// Mutually exclusive with `base_scorer`.
     prepared_query: Option<Arc<PreparedBm25Query>>,
+    /// When true and indexed segments are opened without an explicit scorer
+    /// override, prepare a canonical scorer from the indexed segments alone so
+    /// already-indexed rerank candidates are not double-counted into corpus stats.
+    score_with_indexed_corpus_only: bool,
     /// Publishes the scorer extended with this flat branch's documents.
     shared_scorer: Option<Arc<SharedFtsScorer>>,
     /// Optional pre-resolved segment list. See
@@ -820,6 +824,7 @@ impl FlatMatchQueryExec {
             candidate_filter: PreFilterSource::None,
             base_scorer: None,
             prepared_query: None,
+            score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: None,
             index_name: None,
@@ -881,6 +886,7 @@ impl FlatMatchQueryExec {
             unindexed_input,
             base_scorer: None,
             prepared_query: None,
+            score_with_indexed_corpus_only: false,
             shared_scorer: None,
             preset_segments: Some(segments),
             index_name: None,
@@ -915,6 +921,17 @@ impl FlatMatchQueryExec {
         self
     }
 
+    /// Score input documents against the opened index segments' corpus
+    /// statistics without adding the input rows back into those statistics.
+    ///
+    /// Used by vector-prefiltered BM25 reranking when the entire table is
+    /// already covered by healthy index segments so reranked candidates are
+    /// not double-counted.
+    pub(crate) fn with_indexed_corpus_scoring_only(mut self) -> Self {
+        self.score_with_indexed_corpus_only = true;
+        self
+    }
+
     /// Tokenize flat documents and queries with `params` directly, ignoring
     /// any on-disk FTS index on `dataset`.
     pub fn with_tokenizer_params(mut self, params: InvertedIndexParams) -> Self {
@@ -942,6 +959,7 @@ impl FlatMatchQueryExec {
             candidate_filter: self.candidate_filter.clone(),
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: Some(scorer),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
@@ -1036,6 +1054,7 @@ impl FlatMatchQueryExec {
             candidate_filter: self.candidate_filter.clone(),
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
@@ -1105,6 +1124,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
             candidate_filter,
             base_scorer: self.base_scorer.clone(),
             prepared_query: self.prepared_query.clone(),
+            score_with_indexed_corpus_only: self.score_with_indexed_corpus_only,
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
@@ -1129,6 +1149,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let candidate_filter = self.candidate_filter.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let preset_prepared_query = self.prepared_query.clone();
+        let score_with_indexed_corpus_only = self.score_with_indexed_corpus_only;
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
         let index_name = self.index_name.clone();
@@ -1188,87 +1209,124 @@ impl ExecutionPlan for FlatMatchQueryExec {
                     }
                     .filter(|segments| !segments.is_empty())
                 };
-                let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
-                    None => {
-                        // A residual-only distributed scope must not implicitly
-                        // open every committed segment. Read tokenizer metadata
-                        // from the pinned snapshot without constructing an index
-                        // or borrowing any of its document/term statistics.
-                        let resolved_params = match tokenizer_params {
-                            Some(params) => Some(params),
-                            None => {
-                                load_fts_tokenizer_params(
-                                    &ds,
-                                    &column,
-                                    document_granularity,
-                                    index_name.as_deref(),
-                                )
-                                .await?
-                            }
-                        };
-                        let (doc_tokenizer, mut query_tokenizer) = match resolved_params {
-                            Some(params) => {
-                                let tokenizer = params.build()?;
-                                let query_tokenizer = params
-                                    .match_query_tokenizer_override(
-                                        tokenizer.as_ref(),
-                                        query.fuzziness,
+                let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer, prepared_query) =
+                    match segments {
+                        None => {
+                            // A residual-only distributed scope must not implicitly
+                            // open every committed segment. Read tokenizer metadata
+                            // from the pinned snapshot without constructing an index
+                            // or borrowing any of its document/term statistics.
+                            let resolved_params = match tokenizer_params {
+                                Some(params) => Some(params),
+                                None => {
+                                    load_fts_tokenizer_params(
+                                        &ds,
+                                        &column,
+                                        document_granularity,
+                                        index_name.as_deref(),
                                     )
-                                    .unwrap_or_else(|| tokenizer.clone());
-                                (tokenizer, query_tokenizer)
-                            }
-                            None => {
-                                let tokenizer = default_text_tokenizer();
-                                (tokenizer.clone(), tokenizer)
-                            }
-                        };
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        (
-                            doc_tokenizer,
-                            query_tokenizer,
-                            Vec::new(),
-                            preset_base_scorer.map(|scorer| (*scorer).clone()),
-                        )
-                    }
-                    Some(segments) => {
-                        let _details = load_segment_details(&ds, &column, &segments).await?;
-                        let indices =
-                            open_fts_segments(&ds, &column, &segments, &metrics.index_metrics)
-                                .await?;
-                        metrics.record_parts_searched(
-                            indices.iter().map(|index| index.partition_count()).sum(),
-                        );
-                        let first_index = indices.first().ok_or(DataFusionError::Execution(
-                            format!("FTS index for column {} has no segments", column),
-                        ))?;
-                        let doc_tokenizer = first_index.tokenizer();
-                        let mut query_tokenizer =
-                            first_index.tokenizer_for_match_query(query.fuzziness);
-                        let query_tokens =
-                            try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
-                        record_tokenized_query(&tokenized_query, &query_tokens);
-                        let base_scorer = match preset_base_scorer {
-                            Some(scorer) => Some((*scorer).clone()),
-                            None if is_fuzzy || preset_prepared_query.is_some() => None,
-                            None => {
-                                let scorer_start = std::time::Instant::now();
-                                let scorer = build_global_bm25_scorer(
-                                    &indices,
-                                    &query_tokens,
-                                    &FtsSearchParams::new(),
-                                    Some(metrics.as_ref()),
-                                )
-                                .boxed()
-                                .await?;
-                                metrics.record_scorer_build(scorer_start.elapsed());
-                                Some(scorer)
-                            }
-                        };
-                        (doc_tokenizer, query_tokenizer, indices, base_scorer)
-                    }
-                };
+                                    .await?
+                                }
+                            };
+                            let (doc_tokenizer, mut query_tokenizer) = match resolved_params {
+                                Some(params) => {
+                                    let tokenizer = params.build()?;
+                                    let query_tokenizer = params
+                                        .match_query_tokenizer_override(
+                                            tokenizer.as_ref(),
+                                            query.fuzziness,
+                                        )
+                                        .unwrap_or_else(|| tokenizer.clone());
+                                    (tokenizer, query_tokenizer)
+                                }
+                                None => {
+                                    let tokenizer = default_text_tokenizer();
+                                    (tokenizer.clone(), tokenizer)
+                                }
+                            };
+                            let query_tokens =
+                                try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
+                            record_tokenized_query(&tokenized_query, &query_tokens);
+                            (
+                                doc_tokenizer,
+                                query_tokenizer,
+                                Vec::new(),
+                                preset_base_scorer.map(|scorer| (*scorer).clone()),
+                                preset_prepared_query,
+                            )
+                        }
+                        Some(segments) => {
+                            let _details = load_segment_details(&ds, &column, &segments).await?;
+                            let indices =
+                                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics)
+                                    .await?;
+                            metrics.record_parts_searched(
+                                indices.iter().map(|index| index.partition_count()).sum(),
+                            );
+                            let first_index = indices.first().ok_or(DataFusionError::Execution(
+                                format!("FTS index for column {} has no segments", column),
+                            ))?;
+                            let doc_tokenizer = first_index.tokenizer();
+                            let mut query_tokenizer =
+                                first_index.tokenizer_for_match_query(query.fuzziness);
+                            let query_tokens =
+                                try_collect_query_tokens(&query.terms, &mut query_tokenizer)?;
+                            record_tokenized_query(&tokenized_query, &query_tokens);
+                            let (base_scorer, prepared_query) = match preset_prepared_query {
+                                Some(prepared) => (None, Some(prepared)),
+                                None if score_with_indexed_corpus_only
+                                    && preset_base_scorer.is_none() =>
+                                {
+                                    let scorer_start = std::time::Instant::now();
+                                    let prepare_params = FtsSearchParams::new()
+                                        .with_fuzziness(query.fuzziness)
+                                        .with_max_expansions(query.max_expansions)
+                                        .with_prefix_length(query.prefix_length)
+                                        .with_last_as_prefix(query.last_as_prefix)
+                                        .with_phrase_slop(phrase_slop);
+                                    let prepared = prepare_bm25_query_with_operator(
+                                        &indices,
+                                        query_tokens,
+                                        &prepare_params,
+                                        query.operator,
+                                        Some(metrics.as_ref()),
+                                        None,
+                                    )
+                                    .boxed()
+                                    .await?;
+                                    metrics.record_scorer_build(scorer_start.elapsed());
+                                    (None, Some(Arc::new(prepared)))
+                                }
+                                None => {
+                                    let base_scorer = match preset_base_scorer {
+                                        Some(scorer) => Some((*scorer).clone()),
+                                        None if is_fuzzy => None,
+                                        None => {
+                                            let scorer_start = std::time::Instant::now();
+                                            let scorer = build_global_bm25_scorer(
+                                                &indices,
+                                                &query_tokens,
+                                                &FtsSearchParams::new(),
+                                                Some(metrics.as_ref()),
+                                            )
+                                            .boxed()
+                                            .await?;
+                                            metrics.record_scorer_build(scorer_start.elapsed());
+                                            Some(scorer)
+                                        }
+                                    };
+                                    (base_scorer, None)
+                                }
+                            };
+                            (
+                                doc_tokenizer,
+                                query_tokenizer,
+                                indices,
+                                base_scorer,
+                                prepared_query,
+                            )
+                        }
+                    };
 
                 flat_bm25_search_stream_with_fuzzy_and_scorer(
                     unindexed_input,
@@ -1291,7 +1349,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
                         max_expansions: query.max_expansions,
                         prefix_length: query.prefix_length,
                         last_as_prefix: query.last_as_prefix,
-                        prepared_query: preset_prepared_query,
+                        prepared_query,
                     },
                 )
                 .await

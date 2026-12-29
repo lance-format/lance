@@ -2287,6 +2287,18 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "{label}: healthy baseline must rank id=0 first"
         );
 
+        let before_rerank_top2 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+
         // Before withdrawal, distributed BM25 export and checked import succeed.
         let mut healthy_stats_scan = ds.scan();
         healthy_stats_scan
@@ -2351,6 +2363,10 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             &rerank_top2,
             &expected_top2,
             &format!("{label} rerank k=2 whole-corpus stats"),
+        );
+        assert_eq!(
+            before_rerank_top2, rerank_top2,
+            "{label}: unrelated g-only update must preserve hybrid rerank k=2 order and scores"
         );
 
         // 3. Distributed BM25 export must fail closed on withdrawn legacy segments.
@@ -2457,6 +2473,35 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "precondition: physical row 1 ('alpha alpha') must outscore physical row 0"
         );
 
+        let before_update = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .limit(Some(1), None)
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let before_limit_zero = ds
+            .scan()
+            .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(0)))
+            .unwrap()
+            .prefilter(true)
+            .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            before_limit_zero.num_rows(),
+            0,
+            "pre-update vector rerank with FTS limit(0) must return 0 rows"
+        );
+
         apply_legacy_spark_empty_field_update(
             std::path::Path::new(dir.as_str()),
             &mut ds,
@@ -2485,6 +2530,25 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             &rerank_unbounded_top1,
             &healthy_top1,
             "unbounded vector rerank with scanner limit(1) must sort by BM25 score DESC",
+        );
+        assert_eq!(
+            before_update, rerank_unbounded_top1,
+            "unrelated g-only update must not change hybrid vector+FTS top-1 id or BM25 score"
+        );
+        let after_limit_zero = ds
+            .scan()
+            .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(0)))
+            .unwrap()
+            .prefilter(true)
+            .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            after_limit_zero.num_rows(),
+            0,
+            "post-update vector rerank with FTS limit(0) must return 0 rows"
         );
     }
 }

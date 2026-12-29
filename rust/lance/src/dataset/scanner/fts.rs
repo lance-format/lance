@@ -3471,45 +3471,61 @@ impl Scanner {
                 let document_granularity = match_query.document_granularity.ok_or_else(|| {
                     Error::internal("FTS Match query granularity was not resolved".to_string())
                 })?;
-                if matches!(
-                    self.fts_overlay_plan(&column, document_granularity, self.dataset.fragments())
-                        .await?,
-                    FtsOverlayPlan::FullScan
-                ) {
-                    if self.fast_search || self.dataset.fragments().is_empty() {
-                        return Ok(Arc::new(EmptyExec::new(fts_schema(
-                            document_granularity,
-                            FtsIdentityDomain::RowAddr,
-                        ))));
+                let overlay_plan = self
+                    .fts_overlay_plan(&column, document_granularity, self.dataset.fragments())
+                    .await?;
+                let params = q.params();
+                let (preset_segments, fully_indexed) = match overlay_plan {
+                    FtsOverlayPlan::FullScan => {
+                        if self.fast_search || self.dataset.fragments().is_empty() {
+                            return Ok(Arc::new(EmptyExec::new(fts_schema(
+                                document_granularity,
+                                FtsIdentityDomain::RowAddr,
+                            ))));
+                        }
+                        let all_frags = self.dataset.fragments().to_vec();
+                        let flat_plan = self
+                            .plan_flat_match_query_with_segments(
+                                all_frags,
+                                IndexVisibility::from_physical_rows(
+                                    self.dataset.clone(),
+                                    HashMap::new(),
+                                ),
+                                match_query,
+                                &params,
+                                FlatMatchFilter::AtEmission(PreFilterSource::FilteredRowIds(input)),
+                                None,
+                                Some(Vec::new()),
+                            )
+                            .await?;
+                        let sort_exprs = Self::fts_score_sort_exprs(flat_plan.schema().as_ref())?;
+                        if params.limit == Some(0) {
+                            return zero_candidate_plan(flat_plan, sort_exprs.into());
+                        }
+                        let flat_plan = Arc::new(RepartitionExec::try_new(
+                            flat_plan,
+                            Partitioning::RoundRobinBatch(1),
+                        )?);
+                        return Ok(Arc::new(
+                            SortExec::new(sort_exprs.into(), flat_plan).with_fetch(params.limit),
+                        ));
                     }
-                    let all_frags = self.dataset.fragments().to_vec();
-                    let params = q.params();
-                    let flat_plan = self
-                        .plan_flat_match_query_with_segments(
-                            all_frags,
-                            IndexVisibility::from_physical_rows(
-                                self.dataset.clone(),
-                                HashMap::new(),
-                            ),
-                            match_query,
-                            &params,
-                            FlatMatchFilter::AtEmission(PreFilterSource::FilteredRowIds(input)),
-                            None,
-                            Some(Vec::new()),
-                        )
-                        .await?;
-                    let sort_exprs = Self::fts_score_sort_exprs(flat_plan.schema().as_ref())?;
-                    if params.limit == Some(0) {
-                        return zero_candidate_plan(flat_plan, sort_exprs.into());
+                    FtsOverlayPlan::Unchanged(segments) => {
+                        let index = self
+                            .fts_index_metadata(&column, document_granularity)
+                            .await?;
+                        let fully_indexed = match &index {
+                            Some(index) => self
+                                .dataset
+                                .unindexed_fragments(&index.name)
+                                .await?
+                                .is_empty(),
+                            None => false,
+                        };
+                        (segments, fully_indexed)
                     }
-                    let flat_plan = Arc::new(RepartitionExec::try_new(
-                        flat_plan,
-                        Partitioning::RoundRobinBatch(1),
-                    )?);
-                    return Ok(Arc::new(
-                        SortExec::new(sort_exprs.into(), flat_plan).with_fetch(params.limit),
-                    ));
-                }
+                    FtsOverlayPlan::RowLevel { segments, .. } => (Some(segments), false),
+                };
                 let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
                 let resolved =
                     resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
@@ -3552,18 +3568,51 @@ impl Scanner {
                     input
                 };
 
-                let mut exec = FlatMatchQueryExec::new_with_document_granularity(
-                    self.dataset.clone(),
-                    match_query.clone(),
-                    q.params(),
-                    input,
-                    document_granularity,
-                    document_column,
-                );
+                let mut exec = match preset_segments {
+                    Some(segments) => {
+                        FlatMatchQueryExec::new_with_segments_and_document_granularity(
+                            self.dataset.clone(),
+                            match_query.clone(),
+                            params.clone(),
+                            input,
+                            segments,
+                            document_granularity,
+                            document_column,
+                        )
+                    }
+                    None => FlatMatchQueryExec::new_with_document_granularity(
+                        self.dataset.clone(),
+                        match_query.clone(),
+                        params.clone(),
+                        input,
+                        document_granularity,
+                        document_column,
+                    ),
+                };
                 if let Some(index_name) = self.fts_index_name() {
                     exec = exec.with_index_name(index_name)?;
                 }
-                Ok(Arc::new(exec))
+                if fully_indexed {
+                    exec = exec.with_indexed_corpus_scoring_only();
+                }
+                // Sort reranked candidates by BM25 score descending so downstream
+                // scanner limits cut by BM25 relevance consistently with the
+                // whole-corpus fallback while preserving vector distance order on
+                // score ties.
+                let sort_exprs: LexOrdering = [PhysicalSortExpr {
+                    expr: expressions::col(SCORE_COL, exec.schema().as_ref())?,
+                    options: SortOptions {
+                        descending: true,
+                        nulls_first: false,
+                    },
+                }]
+                .into();
+                if params.limit == Some(0) {
+                    return zero_candidate_plan(Arc::new(exec), sort_exprs);
+                }
+                Ok(Arc::new(
+                    SortExec::new(sort_exprs, Arc::new(exec)).with_fetch(params.limit),
+                ))
             }
             _ => {
                 let default_filter = ExprFilterPlan::default();
