@@ -1298,7 +1298,7 @@ async fn read_segment_ivf_lengths(dataset: &Dataset, uuid: &Uuid) -> Vec<u32> {
     let ivf_pos: usize = reader
         .schema()
         .metadata
-        .get(lance_index::vector::ivf::IVF_METADATA_KEY)
+        .get(lance_index::vector::ivf::storage::IVF_METADATA_KEY)
         .expect("PQ auxiliary file must carry IVF metadata")
         .parse()
         .unwrap();
@@ -1444,10 +1444,19 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
     })
     .await;
     let after_worker = metrics.snapshot();
-    assert!(
-        after_worker.files_created >= before_worker.files_created + 4,
-        "distributed worker StreamDirect must spill source untranspose and output transpose \
-         through session SpillStore (before={before_worker:?}, after={after_worker:?})"
+    // 2 oversized partitions across 2 transposed source shards:
+    // - source SpillPqPartitionUntransposer allocates 2 files * 2 shards * 2 partitions = 8 files
+    // - output SpillPqPartitionTransposer allocates 2 files * 2 partitions = 4 files
+    // Total = 12 files (strictly > 4 output-only max and > 8 source-only max), proving both
+    // source untranspose and output transpose spilled through the dataset session SpillStore.
+    let worker_files = after_worker
+        .files_created
+        .saturating_sub(before_worker.files_created);
+    assert_eq!(
+        worker_files, 12,
+        "distributed worker StreamDirect must spill both source untranspose (8 files) and \
+         output transpose (4 files) through session SpillStore \
+         (before={before_worker:?}, after={after_worker:?})"
     );
     assert!(
         after_worker.bytes_written > before_worker.bytes_written,

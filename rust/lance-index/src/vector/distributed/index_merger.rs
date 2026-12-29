@@ -85,6 +85,7 @@ static PARTITION_PREFETCH_WINDOW_COUNT_OVERRIDE: LazyLock<Option<usize>> = LazyL
         .and_then(|v| v.parse::<usize>().ok())
 });
 
+#[cfg(any(test, feature = "test-oracle"))]
 tokio::task_local! {
     static TEST_MERGE_WINDOW_BYTE_BUDGET: usize;
 }
@@ -93,6 +94,7 @@ tokio::task_local! {
 /// allowing integration tests in downstream crates (`lance`) to force
 /// `PartitionWork::StreamDirect` spilling through `Dataset::execute_index_merge_task`
 /// without mutating process-global env vars or allocating multi-hundred-MiB fixtures.
+#[cfg(any(test, feature = "test-oracle"))]
 #[doc(hidden)]
 pub async fn with_merge_window_byte_budget_for_test<F: std::future::Future>(
     budget_bytes: usize,
@@ -116,11 +118,13 @@ struct MergeMemoryConfig {
 
 impl MergeMemoryConfig {
     fn from_env_and_cgroup() -> Self {
+        #[allow(unused_mut)]
         let mut cfg = Self::for_memory_limit(
             lance_core::memory::cgroup_memory_limit_bytes(),
             *PARTITION_WINDOW_SIZE,
             *PARTITION_PREFETCH_WINDOW_COUNT_OVERRIDE,
         );
+        #[cfg(any(test, feature = "test-oracle"))]
         if let Ok(budget) = TEST_MERGE_WINDOW_BYTE_BUDGET.try_with(|&b| b) {
             cfg.window_byte_budget = budget;
             cfg.chunk_target_bytes = budget.max(1);
