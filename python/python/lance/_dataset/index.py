@@ -8,7 +8,9 @@ from __future__ import annotations
 import copy
 import dataclasses
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, Union
+from uuid import UUID
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -127,7 +129,10 @@ class VectorIndexReader:
 
     def num_partitions(self) -> int:
         """
-        Returns the number of partitions in the dataset.
+        Return the number of partitions in the first segment.
+
+        Independently trained segments can have different partition counts.
+        Use :meth:`num_partitions_per_segment` to iterate over them.
 
         Returns
         -------
@@ -135,7 +140,46 @@ class VectorIndexReader:
             The number of partitions.
         """
 
-        return self.stats["indices"][0]["num_partitions"]
+        first = self.stats["indices"][0]
+        if not first:
+            return self._partition_counts[self.stats["segment_formats"][0]["uuid"]]
+        return first["num_partitions"]
+
+    @cached_property
+    def _partition_counts(self) -> dict[str, int]:
+        # index_stats returns {} for a segment covering no fragments. It may
+        # still have a trained model with empty partitions.
+        segments = self.stats["indices"]
+        if not all(segments):
+            layout = self.dataset.index_scan_statistics(
+                self.index_name, include_segment_stats=True
+            )
+            return {
+                segment.uuid: segment.ivf.num_partitions
+                for segment in layout.segments
+                if segment.ivf is not None
+            }
+        try:
+            return {segment["uuid"]: segment["num_partitions"] for segment in segments}
+        except KeyError as exc:
+            raise ValueError(f"Index '{self.index_name}' is not an IVF index") from exc
+
+    def num_partitions_per_segment(self) -> dict[str, int]:
+        """Return the partition count of each IVF segment, keyed by UUID string.
+
+        Each segment numbers its partitions from zero. The same partition
+        number can refer to different centroids in different segments.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            reader = VectorIndexReader(dataset, "vector_idx")
+            for segment, count in reader.num_partitions_per_segment().items():
+                for i in range(count):
+                    partition = reader.read_partition(i, segment_uuid=segment)
+        """
+        return self._partition_counts.copy()
 
     @property
     def results_are_row_addrs(self) -> bool:
@@ -201,10 +245,14 @@ class VectorIndexReader:
         )
 
     def read_partition(
-        self, partition_id: int, *, with_vector: bool = False
+        self,
+        partition_id: int,
+        *,
+        with_vector: bool = False,
+        segment_uuid: str | UUID | None = None,
     ) -> pa.Table:
         """
-        Returns a pyarrow table for the given IVF partition
+        Read one IVF partition from a selected segment or across all segments.
 
         Parameters
         ----------
@@ -213,12 +261,25 @@ class VectorIndexReader:
         with_vector: bool, default False
             Whether to include the vector column in the reader,
             for IVF_PQ, the vector column is PQ codes
+        segment_uuid : str or uuid.UUID, optional
+            Read only this segment of the named index at the reader's dataset
+            version. The partition ID is local to the segment. If omitted,
+            read the same partition number from every segment.
 
         Returns
         -------
         pa.Table
             A pyarrow table for the given partition: the identifier column
             first, then quantized vectors (if with_vector is True).
+
+        Raises
+        ------
+        IndexError
+            If the partition ID is out of range for the selected segment.
+        ValueError
+            If the UUID is invalid or does not belong to this index.
+        TypeError
+            If the segment UUID is neither a string nor a UUID object.
 
         Notes
         -----
@@ -237,12 +298,25 @@ class VectorIndexReader:
             rows = reader.dataset.take_row_ids(row_ids.drop_null().to_pylist())
         """
 
-        if partition_id < 0 or partition_id >= self.num_partitions():
+        if segment_uuid is None:
+            count = self.num_partitions()
+        else:
+            if not isinstance(segment_uuid, (str, UUID)):
+                raise TypeError("segment_uuid must be a str or uuid.UUID")
+            segment_uuid = str(segment_uuid)
+            try:
+                key = str(UUID(segment_uuid))
+                count = self._partition_counts[key]
+            except (ValueError, KeyError) as exc:
+                raise ValueError(
+                    f"Invalid segment '{segment_uuid}' for index '{self.index_name}'"
+                ) from exc
+        if partition_id < 0 or partition_id >= count:
             raise IndexError(
                 f"Partition id {partition_id} is out of range, "
-                f"expected 0 <= partition_id < {self.num_partitions()}"
+                f"expected 0 <= partition_id < {count}"
             )
 
         return self.dataset._ds.read_index_partition(
-            self.index_name, partition_id, with_vector
+            self.index_name, partition_id, with_vector, segment_uuid=segment_uuid
         ).read_all()

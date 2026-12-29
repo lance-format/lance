@@ -706,6 +706,13 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
         },
     ));
 
+    // Reading just one segment still uses the whole index to translate its identifiers.
+    let err =
+        crate::index::vector::select_partition_segment(&mixed, "vector_idx", segments[0].uuid)
+            .unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("disagree on the identity domain"));
+
     let index = dataset
         .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
         .await
@@ -726,6 +733,14 @@ async fn test_vector_search_rejects_mixed_identity_domains() {
             && error.contains("stores row ids"),
         "the error must name both offenders: {error}"
     );
+
+    mixed[1].index_version = segments[0].index_version;
+    mixed[1].fields = vec![dataset.schema().field_id("id").unwrap()];
+    let err =
+        crate::index::vector::select_partition_segment(&mixed, "vector_idx", segments[0].uuid)
+            .unwrap_err();
+    assert!(matches!(err, crate::Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("declare different fields"));
     let _ = batch;
 }
 

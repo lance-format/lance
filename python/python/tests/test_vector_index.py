@@ -4606,8 +4606,8 @@ def test_partition_reader_keeps_index_snapshot(tmp_path):
 
 
 def test_read_partition(indexed_dataset):
-    idx_name = indexed_dataset.describe_indices()[0].name
-    reader = VectorIndexReader(indexed_dataset, idx_name)
+    index = indexed_dataset.describe_indices()[0]
+    reader = VectorIndexReader(indexed_dataset, index.name)
     assert reader.num_partitions() == 4
 
     num_rows = indexed_dataset.count_rows()
@@ -4621,6 +4621,9 @@ def test_read_partition(indexed_dataset):
     row_sum = 0
     for part_id in range(reader.num_partitions()):
         res = reader.read_partition(part_id, with_vector=True)
+        assert reader.read_partition(
+            part_id, with_vector=True, segment_uuid=index.segments[0].uuid
+        ).equals(res)
         row_sum += res.num_rows
         pq_column = res["__pq_code"]
         assert "_rowid" in res.column_names
@@ -4634,6 +4637,147 @@ def test_read_partition(indexed_dataset):
     with pytest.raises(ValueError, match="not vector index"):
         indexed_dataset.create_scalar_index("id", index_type="BTREE")
         VectorIndexReader(indexed_dataset, "id_idx")
+
+
+def test_read_partition_by_segment(tmp_path):
+    points = np.array([[i, 0] for i in range(8)], dtype=np.float32)
+    ds = lance.write_dataset(
+        vec_to_table(points).append_column("id", pa.array(range(8))),
+        tmp_path,
+        max_rows_per_file=4,
+    )
+    segments = [
+        ds.create_index_uncommitted(
+            "vector",
+            "IVF_FLAT",
+            fragment_ids=[fragment.fragment_id],
+            num_partitions=len(centroids),
+            ivf_centroids=centroids,
+        )
+        for fragment, centroids in zip(
+            ds.get_fragments(), [points[[0, 3]], points[4:]], strict=True
+        )
+    ]
+    ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    reader = VectorIndexReader(ds, "vector_idx")
+    first, second = (segment.uuid for segment in segments)
+    counts = reader.num_partitions_per_segment()
+    assert counts == {first: 2, second: 4}
+
+    def ids(partition):
+        row_ids = reader.to_row_ids(partition.column(0))
+        return sorted(
+            ds.take_row_ids(row_ids.to_pylist(), columns=["id"])["id"].to_pylist()
+        )
+
+    # Partition numbers are local, even for partitions present in both segments.
+    assert ids(reader.read_partition(0)) == [0, 1, 4]
+    assert ids(reader.read_partition(0, segment_uuid=first)) == [0, 1]
+    assert ids(reader.read_partition(0, segment_uuid=second)) == [4]
+    last = reader.read_partition(3, segment_uuid=uuid.UUID(second), with_vector=True)
+    assert ids(last) == [7]
+    assert last.column(1).to_pylist() == [[7.0, 0.0]]
+    for segment, count in counts.items():
+        with pytest.raises(IndexError, match="out of range"):
+            reader.read_partition(-1, segment_uuid=segment)
+        with pytest.raises(IndexError, match=f"partition_id < {count}"):
+            reader.read_partition(count, segment_uuid=segment)
+
+    all_ids = [
+        row_id
+        for segment, count in counts.items()
+        for i in range(count)
+        for row_id in ids(reader.read_partition(i, segment_uuid=segment))
+    ]
+    assert sorted(all_ids) == list(range(8))
+    hits = ds.to_table(
+        columns=["id"],
+        nearest={"column": "vector", "q": points[3], "k": 3, "nprobes": 2},
+        fast_search=True,
+    )
+    assert set(hits["id"].to_pylist()) == {2, 3, 4}
+
+
+@pytest.mark.parametrize("with_data_segment", [False, True])
+def test_read_partition_of_trained_empty_segment(tmp_path, with_data_segment):
+    points = np.array([[i, 0] for i in range(4)], dtype=np.float32)
+    ds = lance.write_dataset(vec_to_table(points), tmp_path)
+    groups = [[0], []] if with_data_segment else [[]]
+    segments = [
+        ds.create_index_uncommitted(
+            "vector",
+            "IVF_FLAT",
+            fragment_ids=group,
+            num_partitions=2,
+            ivf_centroids=points[[0, 3]],
+        )
+        for group in groups
+    ]
+    ds.commit_existing_index_segments("vector_idx", "vector", segments)
+    reader = VectorIndexReader(ds, "vector_idx")
+    assert reader.num_partitions() == 2
+    assert reader.num_partitions_per_segment() == {s.uuid: 2 for s in segments}
+    partition = reader.read_partition(1, segment_uuid=segments[-1].uuid)
+    assert partition.column_names == ["_rowid"]
+    assert partition.num_rows == 0
+
+
+def test_read_partition_rejects_foreign_and_replaced_segments(fragment_vector_dataset):
+    ds, original = fragment_vector_dataset
+    reader = VectorIndexReader(ds, "vector_idx")
+    before = reader.read_partition(0)
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        name="other_idx",
+        num_partitions=1,
+        ivf_centroids=np.zeros((1, 4), dtype=np.float32),
+    )
+    other = VectorIndexReader(ds, "other_idx")
+    with pytest.raises(ValueError, match=f"{original}.*other_idx"):
+        other.read_partition(0, segment_uuid=original)
+
+    ds.create_index(
+        "vector",
+        "IVF_FLAT",
+        num_partitions=2,
+        replace=True,
+        ivf_centroids=np.array([[0, 0, 0, 0], [11, 0, 0, 0]], dtype=np.float32),
+    )
+    assert reader.num_partitions_per_segment() == {original: 1}
+    assert reader.read_partition(0, segment_uuid=original).equals(before)
+    fresh = VectorIndexReader(ds, "vector_idx")
+    with pytest.raises(ValueError, match=original):
+        fresh.read_partition(0, segment_uuid=original)
+
+
+@pytest.mark.parametrize(
+    "segment_uuid,error,message",
+    [
+        (uuid.UUID(int=0), ValueError, "00000000-.*vector_idx"),
+        ("not-a-uuid", ValueError, "not-a-uuid"),
+        (123, TypeError, "segment_uuid"),
+    ],
+)
+def test_read_partition_invalid_segment(
+    fragment_vector_dataset, segment_uuid, error, message
+):
+    ds, _ = fragment_vector_dataset
+    reader = VectorIndexReader(ds, "vector_idx")
+    with pytest.raises(error, match=message):
+        reader.read_partition(0, segment_uuid=segment_uuid)
+
+
+def test_read_partition_rejects_scalar_segment(tmp_path):
+    # FM also reports num_partitions, but has no IVF partitions.
+    ds = lance.write_dataset(pa.table({"text": ["one", "two"]}), tmp_path)
+    ds.create_scalar_index("text", "FM")
+    segment = ds.describe_indices()[0].segments[0]
+    reader = VectorIndexReader(ds, "text_idx")
+    with pytest.raises(ValueError, match="not an IVF index"):
+        reader.num_partitions_per_segment()
+    with pytest.raises(ValueError, match="not a vector index segment"):
+        ds._ds.read_index_partition("text_idx", 0, segment_uuid=segment.uuid)
 
 
 @pytest.mark.parametrize(
@@ -4665,6 +4809,8 @@ def test_read_partition_identifiers_translate_to_row_ids(
     assert reader.results_are_row_addrs == (stable_row_ids and row_addr_domain)
 
     partition = reader.read_partition(0)
+    segment = dataset.describe_indices()[0].segments[0]
+    assert reader.read_partition(0, segment_uuid=segment.uuid).equals(partition)
     identity = "_rowaddr" if reader.results_are_row_addrs else "_rowid"
     assert partition.column_names[0] == identity
     stored = partition[identity]

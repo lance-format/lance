@@ -81,7 +81,7 @@ use tracing::instrument;
 use utils::get_vector_type;
 use uuid::Uuid;
 
-use super::{IndexParams, loading::DatasetIndexInternalExt};
+use super::{DatasetIndexExt, IndexParams, loading::DatasetIndexInternalExt};
 use crate::dataset::index::dataset_format_version;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::{Error, Result, dataset::Dataset};
@@ -289,7 +289,6 @@ pub async fn vector_index_row_addrs_to_row_ids(
     addrs: impl IntoIterator<Item = Option<u64>>,
 ) -> Result<Vec<Option<u64>>> {
     let addrs: Vec<Option<u64>> = addrs.into_iter().collect();
-    use crate::index::DatasetIndexExt;
     let segments = dataset.load_indices_by_name(index_name).await?;
     let Some(to_row_id) = vector_segments_row_addr_to_row_id(dataset, &segments).await? else {
         return Ok(addrs);
@@ -599,6 +598,84 @@ impl<'a> LogicalIvfView<'a> {
             ))),
         }
     }
+}
+
+fn select_partition_segment<'a>(
+    indices: &'a [IndexMetadata],
+    index_name: &str,
+    segment_uuid: Uuid,
+) -> Result<&'a IndexMetadata> {
+    let mut segments = indices.iter().filter(|segment| segment.name == index_name);
+    let selected = segments
+        .clone()
+        .find(|segment| segment.uuid == segment_uuid)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Segment {segment_uuid} does not belong to index '{index_name}' at this snapshot"
+            ))
+        })?;
+    // Callers translate identifiers using the logical index, even when only
+    // one segment's files are read.
+    vector_segments_are_address_domain(segments.clone())?;
+    if let Some(other) = segments.find(|segment| !selected.declares_same_fields(segment)) {
+        return Err(Error::invalid_input(format!(
+            "Index '{index_name}' segments {segment_uuid} and {} declare different fields",
+            other.uuid
+        )));
+    }
+    Ok(selected)
+}
+
+/// Reads a local IVF partition from one segment of the named vector index.
+///
+/// Only the selected segment is opened. The identifier column follows
+/// [`LogicalIvfView::read_partition`], including its distinction between
+/// physical row addresses and row IDs.
+///
+/// ```
+/// # use lance::{Dataset, Result, index::vector::read_segment_partition};
+/// # async fn example(dataset: &Dataset, segment_uuid: uuid::Uuid) -> Result<()> {
+/// let partition = read_segment_partition(dataset, "vector_idx", segment_uuid, 0, false).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn read_segment_partition(
+    dataset: &Dataset,
+    index_name: &str,
+    segment_uuid: Uuid,
+    partition_id: usize,
+    with_vector: bool,
+) -> Result<SendableRecordBatchStream> {
+    let indices = dataset.load_indices().await?;
+    let segment = select_partition_segment(&indices, index_name, segment_uuid)?;
+    if !dataset.is_vector_index_segment(segment).await? {
+        return Err(Error::invalid_input(format!(
+            "Segment {segment_uuid} of '{index_name}' is not a vector index segment"
+        )));
+    }
+    let field_id = segment.keyed_field().ok_or_else(|| {
+        Error::index(format!(
+            "Index segment {segment_uuid} must have one keyed vector field"
+        ))
+    })?;
+    let column = dataset.schema().field_path(field_id)?;
+    let index = dataset
+        .open_vector_index_from_metadata(&column, segment, &NoOpMetricsCollector)
+        .await?;
+    let count = index.ivf_model().num_partitions();
+    if partition_id >= count {
+        return Err(Error::invalid_input(format!(
+            "Partition id {partition_id} is out of range for segment {segment_uuid}, expected 0 <= partition_id < {count}"
+        )));
+    }
+    LogicalVectorIndex::try_new(
+        index_name.to_owned(),
+        column,
+        vec![(segment.clone(), index)],
+    )?
+    .as_ivf()?
+    .read_partition(partition_id, with_vector)
+    .await
 }
 
 /// Parameters of each index stage.

@@ -65,7 +65,7 @@ use lance::dataset::{
     transaction::{Operation, Transaction},
 };
 use lance::index::vector::utils::{get_vector_type, validate_vector_index};
-use lance::index::vector::vector_index_row_addrs_to_row_ids;
+use lance::index::vector::{read_segment_partition, vector_index_row_addrs_to_row_ids};
 use lance::index::{
     DatasetIndexExt, DatasetIndexInternalExt, IndexMergePlan, IndexMergeResult,
     IndexScanStatisticsOptions, vector::VectorIndexParams,
@@ -4478,20 +4478,32 @@ impl Dataset {
         Ok(())
     }
 
-    #[pyo3(signature = (index_name,partition_id, with_vector=false))]
+    #[pyo3(signature = (index_name, partition_id, with_vector=false, *, segment_uuid=None))]
     fn read_index_partition(
         &self,
-        index_name: String,
+        index_name: &str,
         partition_id: usize,
         with_vector: bool,
+        segment_uuid: Option<&str>,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
-        let stream = rt()
-            .block_on(
+        let stream = if let Some(segment_uuid) = segment_uuid {
+            let uuid = Uuid::parse_str(segment_uuid).map_err(|err| {
+                PyValueError::new_err(format!(
+                    "invalid index segment uuid '{segment_uuid}': {err}"
+                ))
+            })?;
+            rt().block_on(
+                None,
+                read_segment_partition(&self.ds, index_name, uuid, partition_id, with_vector),
+            )?
+        } else {
+            rt().block_on(
                 None,
                 self.ds
-                    .read_index_partition(&index_name, partition_id, with_vector),
+                    .read_index_partition(index_name, partition_id, with_vector),
             )?
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
         let reader = Box::new(LanceReader::from_stream(DatasetRecordBatchStream::new(
             stream,
