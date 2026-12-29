@@ -1035,6 +1035,7 @@ class LanceDataset(pa.dataset.Dataset):
         ] = None,
         use_scalar_index: Optional[bool] = None,
         scalar_index_policy: Optional[str] = None,
+        search_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1229,6 +1230,11 @@ class LanceDataset(pa.dataset.Dataset):
             scalar_index_policy="require_full").to_table()`` fails after an
             unindexed append. See ``ScannerBuilder.scalar_index_policy`` for
             supported scans.
+        search_index_policy: str, default "auto"
+            Set to ``"require_full"`` to raise ``ValueError`` at planning time
+            if vector or full-text indices do not cover every selected fragment
+            or stale index rows need replay. See
+            ``ScannerBuilder.search_index_policy`` for supported searches.
         ignored_scalar_indices: iterable of str, default None
             Logical scalar index names to ignore during expression-filter planning
             and ordered reads.
@@ -1452,6 +1458,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.use_stats, use_stats)
         setopt(builder.use_scalar_index, use_scalar_index)
         setopt(builder.scalar_index_policy, scalar_index_policy)
+        setopt(builder.search_index_policy, search_index_policy)
         setopt(builder.ignored_scalar_indices, ignored_scalar_indices)
         setopt(builder.ordered_index, ordered_index)
         setopt(builder.fast_search, fast_search)
@@ -1899,6 +1906,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         scalar_index_policy: Optional[str] = None,
+        search_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -1974,6 +1982,8 @@ class LanceDataset(pa.dataset.Dataset):
             ``ScannerBuilder.use_scalar_index`` for more information.
         scalar_index_policy: str, default "auto"
             See ``ScannerBuilder.scalar_index_policy`` for the coverage rules.
+        search_index_policy: str, default "auto"
+            See ``ScannerBuilder.search_index_policy`` for the coverage rules.
         ignored_scalar_indices: iterable of str, default None
             Scalar index names to ignore during expression-filter planning and
             ordered reads. See ``ScannerBuilder.ignored_scalar_indices`` for more
@@ -2076,6 +2086,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             scalar_index_policy=scalar_index_policy,
+            search_index_policy=search_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2121,6 +2132,7 @@ class LanceDataset(pa.dataset.Dataset):
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
         scalar_index_policy: Optional[str] = None,
+        search_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         include_deleted_rows: Optional[bool] = None,
@@ -2174,6 +2186,7 @@ class LanceDataset(pa.dataset.Dataset):
             late_materialization=late_materialization,
             use_scalar_index=use_scalar_index,
             scalar_index_policy=scalar_index_policy,
+            search_index_policy=search_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,
@@ -2793,6 +2806,7 @@ class LanceDataset(pa.dataset.Dataset):
         blob_handling: Optional[str] = None,
         use_scalar_index: Optional[bool] = None,
         scalar_index_policy: Optional[str] = None,
+        search_index_policy: Optional[str] = None,
         ignored_scalar_indices: Optional[Iterable[str]] = None,
         ordered_index: Optional[str] = None,
         strict_batch_size: Optional[bool] = None,
@@ -2838,6 +2852,7 @@ class LanceDataset(pa.dataset.Dataset):
             blob_handling=blob_handling,
             use_scalar_index=use_scalar_index,
             scalar_index_policy=scalar_index_policy,
+            search_index_policy=search_index_policy,
             ignored_scalar_indices=ignored_scalar_indices,
             ordered_index=ordered_index,
             scan_in_order=scan_in_order,

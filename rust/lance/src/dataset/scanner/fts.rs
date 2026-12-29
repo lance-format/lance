@@ -82,7 +82,7 @@ use crate::{Error, Result};
 
 use super::minhash::UncoveredRowIdentity;
 use super::vector::VectorFilter;
-use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
+use super::{FilterPlan, PlannedFilteredScan, Scanner, SearchIndexPolicy, fts_indexed_columns};
 
 /// Filter inputs shared by every leaf of a full-text query. Each leaf
 /// supplies its own stale rows and may have a different prefilter source.
@@ -1570,6 +1570,7 @@ impl Scanner {
         // incorporated into a persistent index.
         let allow_indexed_stats_residual = !cross_column
             && !self.fast_search
+            && self.search_index_policy != SearchIndexPolicy::RequireFull
             && self.fragments.is_none()
             && filter_plan.is_empty()
             && self.external_row_mask.is_none()
@@ -1596,7 +1597,9 @@ impl Scanner {
                 // scan targets can change its terms. The compound scorer only
                 // sees indexed terms, so either one sends such a tree to the
                 // fallback.
-                let overlay_scope = if expands_vocabulary {
+                let overlay_scope = if expands_vocabulary
+                    && self.search_index_policy != SearchIndexPolicy::RequireFull
+                {
                     self.dataset.fragments()
                 } else {
                     target_fragments
@@ -1606,7 +1609,10 @@ impl Scanner {
                     self.fts_overlay_plan(&column, document_granularity, overlay_scope),
                 )
                 .await?;
-                let unindexed_fragments = if expands_vocabulary && !self.fast_search {
+                let unindexed_fragments = if expands_vocabulary
+                    && !self.fast_search
+                    && self.search_index_policy != SearchIndexPolicy::RequireFull
+                {
                     unindexed_fragments
                 } else {
                     self.retain_target_fragments(unindexed_fragments)
@@ -2091,6 +2097,14 @@ impl Scanner {
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
+                    self.check_full_search_coverage(
+                        "full-text",
+                        &column,
+                        target_fragments.len(),
+                        unindexed_fragments.len(),
+                        false,
+                        false,
+                    )?;
                     if self.fast_search {
                         return Ok(Arc::new(EmptyExec::new(output_schema)));
                     }
@@ -2123,6 +2137,14 @@ impl Scanner {
                         segments,
                     } => (stale_rows, Some(segments)),
                     FtsOverlayPlan::FullScan => {
+                        self.check_full_search_coverage(
+                            "full-text",
+                            &column,
+                            target_fragments.len(),
+                            target_fragments.len(),
+                            false,
+                            true,
+                        )?;
                         if self.fast_search {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
@@ -2142,6 +2164,14 @@ impl Scanner {
                         return Self::combine_fts_leaf_plans(None, Some(flat_phrase_plan), params);
                     }
                 };
+                self.check_full_search_coverage(
+                    "full-text",
+                    &column,
+                    target_fragments.len(),
+                    unindexed_fragments.len(),
+                    !stale_rows.is_empty(),
+                    stale_rows.has_stale_unknown_coverage(),
+                )?;
                 let segments = match preset_segments {
                     Some(segments) => segments,
                     None => self
@@ -2200,6 +2230,14 @@ impl Scanner {
                 if target_fragments.is_empty() {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
+                self.check_full_search_coverage(
+                    "full-text",
+                    &column,
+                    target_fragments.len(),
+                    target_fragments.len(),
+                    false,
+                    false,
+                )?;
                 if self.fast_search {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
@@ -2262,6 +2300,7 @@ impl Scanner {
             && self.filter.query_filter.is_none();
         if !is_primary_fts
             || self.fast_search
+            || self.search_index_policy == SearchIndexPolicy::RequireFull
             || params.wand_factor != 1.0
             || params.phrase_slop.is_some()
             || match_query.document_granularity != Some(DocumentGranularity::Row)
@@ -2453,6 +2492,14 @@ impl Scanner {
                 if !target_fragments.is_empty()
                     && unindexed_fragments.len() == target_fragments.len()
                 {
+                    self.check_full_search_coverage(
+                        "full-text",
+                        &column,
+                        target_fragments.len(),
+                        unindexed_fragments.len(),
+                        false,
+                        false,
+                    )?;
                     if self.fast_search {
                         return Ok(Arc::new(EmptyExec::new(output_schema)));
                     }
@@ -2487,11 +2534,12 @@ impl Scanner {
                     return Self::combine_fts_leaf_plans(None, Some(flat_match_plan), params);
                 }
 
-                let overlay_scope = if is_fuzzy {
-                    self.dataset.fragments()
-                } else {
-                    target_fragments
-                };
+                let overlay_scope =
+                    if is_fuzzy && self.search_index_policy != SearchIndexPolicy::RequireFull {
+                        self.dataset.fragments()
+                    } else {
+                        target_fragments
+                    };
                 let (stale_rows, preset_segments) = match self
                     .fts_overlay_plan(&column, document_granularity, overlay_scope)
                     .await?
@@ -2505,6 +2553,14 @@ impl Scanner {
                         segments,
                     } => (stale_rows, Some(segments)),
                     FtsOverlayPlan::FullScan => {
+                        self.check_full_search_coverage(
+                            "full-text",
+                            &column,
+                            target_fragments.len(),
+                            target_fragments.len(),
+                            false,
+                            true,
+                        )?;
                         if self.fast_search {
                             return Ok(Arc::new(EmptyExec::new(output_schema)));
                         }
@@ -2540,11 +2596,20 @@ impl Scanner {
                         return Self::combine_fts_leaf_plans(None, Some(flat_match_plan), params);
                     }
                 };
-                let flat_fragments = if is_fuzzy {
-                    all_unindexed
-                } else {
-                    unindexed_fragments
-                };
+                self.check_full_search_coverage(
+                    "full-text",
+                    &column,
+                    target_fragments.len(),
+                    unindexed_fragments.len(),
+                    !stale_rows.is_empty(),
+                    stale_rows.has_stale_unknown_coverage(),
+                )?;
+                let flat_fragments =
+                    if is_fuzzy && self.search_index_policy != SearchIndexPolicy::RequireFull {
+                        all_unindexed
+                    } else {
+                        unindexed_fragments
+                    };
                 let has_flat_path =
                     !self.fast_search && (!flat_fragments.is_empty() || !stale_rows.is_empty());
                 let shared_scorer = (has_flat_path
@@ -2612,6 +2677,14 @@ impl Scanner {
                 if target_fragments.is_empty() {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
+                self.check_full_search_coverage(
+                    "full-text",
+                    &column,
+                    target_fragments.len(),
+                    target_fragments.len(),
+                    false,
+                    false,
+                )?;
                 if self.fast_search {
                     return Ok(Arc::new(EmptyExec::new(output_schema)));
                 }
@@ -2946,13 +3019,16 @@ impl Scanner {
             ))));
         }
 
-        // Candidate fragments do not define the corpus: even an index-only
-        // selection needs statistics from unindexed rows outside that selection.
-        let corpus_fragments = if self.fast_search {
-            target_fragments
-        } else {
-            self.dataset.fragments()
-        };
+        // By default, candidate fragments do not define the corpus: even an
+        // index-only selection needs statistics from unindexed rows outside that
+        // selection. RequireFull instead uses the selected index domain so it never
+        // reads unindexed fragments outside the selection.
+        let corpus_fragments =
+            if self.fast_search || self.search_index_policy == SearchIndexPolicy::RequireFull {
+                target_fragments
+            } else {
+                self.dataset.fragments()
+            };
 
         // Kept per column; see `FlatStatsCoverage`.
         let mut per_column_coverage = Vec::with_capacity(query.column_names().len());
@@ -3040,6 +3116,15 @@ impl Scanner {
             .filter(|fragment| uncovered.contains(fragment.id as u32))
             .cloned()
             .collect();
+        let columns = query.column_names().collect::<Vec<_>>().join(",");
+        self.check_full_search_coverage(
+            "full-text",
+            &columns,
+            target_fragments.len(),
+            uncovered_fragments.len(),
+            !stale_rows.is_empty(),
+            needs_whole_corpus,
+        )?;
         // The complement: fragments every target column indexes, and so the only
         // ones the indexed scan can score completely.
         let covered: RoaringBitmap = target_fragments

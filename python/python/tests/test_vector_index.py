@@ -42,6 +42,28 @@ from lance.util import (  # noqa: E402
 from lance.vector import vec_to_table  # noqa: E402
 
 
+def test_require_full_vector_search_binding(tmp_path):
+    vectors = np.arange(32 * 8, dtype=np.float32).reshape(32, 8)
+    table = vec_to_table(vectors).append_column("id", pa.array(np.arange(32)))
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=16)
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    dataset = lance.write_dataset(table.slice(0, 1), dataset, mode="append")
+    nearest = {"column": "vector", "q": np.zeros(8, dtype=np.float32), "k": 4}
+
+    with pytest.raises(ValueError, match="require_full.*2 of 3 fragments"):
+        dataset.to_table(nearest=nearest, search_index_policy="require_full")
+    with pytest.raises(ValueError, match="unknown search_index_policy 'invalid'"):
+        dataset.to_table(nearest=nearest, search_index_policy="invalid")
+
+    selected = {"fragments": dataset.get_fragments()[:2], "nearest": nearest}
+    required = dataset.scanner(
+        **selected, search_index_policy="require_full"
+    ).to_table()
+    automatic = dataset.scanner(**selected, search_index_policy="auto").to_table()
+    assert required.num_rows == 4
+    assert required.equals(automatic)
+
+
 @pytest.mark.parametrize(
     "index_type,metric",
     [

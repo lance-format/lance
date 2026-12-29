@@ -211,6 +211,40 @@ impl FromStr for ScalarIndexPolicy {
     }
 }
 
+/// Coverage required from vector and full-text indices for a search.
+///
+/// See [`Scanner::search_index_policy`] for the supported searches.
+///
+/// ```
+/// # use lance::dataset::scanner::SearchIndexPolicy;
+/// assert_eq!("require_full".parse::<SearchIndexPolicy>()?, SearchIndexPolicy::RequireFull);
+/// # Ok::<(), lance::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchIndexPolicy {
+    /// Allow fallback to scanning data, subject to [`Scanner::fast_search`].
+    #[default]
+    Auto,
+    /// Require index coverage for every selected fragment before execution.
+    RequireFull,
+}
+
+impl FromStr for SearchIndexPolicy {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("require_full") {
+            Ok(Self::RequireFull)
+        } else {
+            Err(Error::invalid_input(format!(
+                "unknown search_index_policy '{value}', expected auto or require_full"
+            )))
+        }
+    }
+}
+
 /// Materialization style for the scanner
 ///
 /// This only affects columns that are not used in a filter
@@ -706,6 +740,7 @@ pub struct Scanner {
     /// to handle this better in the future as well)
     use_scalar_index: bool,
     scalar_index_policy: ScalarIndexPolicy,
+    search_index_policy: SearchIndexPolicy,
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,
