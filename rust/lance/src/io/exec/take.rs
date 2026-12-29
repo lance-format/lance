@@ -110,6 +110,10 @@ struct TakeStream {
     scan_scheduler: Arc<ScanScheduler>,
     /// Bounds the memory of batches being taken, if the session has a budget.
     scan_budget: Option<ScanBudget>,
+    /// Retains the caller's DataFusion `MemoryPool` across `SpawnedTask::spawn`
+    /// so task-owned admission leases stay held until `map_batch` fully exits
+    /// even if the outer stream is cancelled mid-gather.
+    _memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// The metrics for the stream
     metrics: TakeStreamMetrics,
 }
@@ -125,6 +129,7 @@ impl TakeStream {
         partition: usize,
         batch_size_bytes: Option<u64>,
         scan_budget: Option<ScanBudget>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Self {
         let materialize_blob_v2_binary =
             crate::dataset::blob::schema_has_blob_v2_binary_view(fields_to_take.as_ref());
@@ -146,6 +151,7 @@ impl TakeStream {
             readers_cache: Arc::new(Mutex::new(HashMap::new())),
             scan_scheduler,
             scan_budget,
+            _memory_pool: memory_pool,
             metrics: TakeStreamMetrics::new(metrics, partition),
         }
     }
@@ -886,6 +892,7 @@ impl ExecutionPlan for TakeExec {
                     ),
                 )
             });
+        let memory_pool = context.memory_pool().clone();
         let input_stream = self.input.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let schema_to_take = self.schema_to_take.clone();
@@ -911,6 +918,7 @@ impl ExecutionPlan for TakeExec {
                 partition,
                 batch_size_bytes,
                 scan_budget,
+                Some(memory_pool),
             ));
             take_stream.apply(input_stream)
         });
@@ -1401,6 +1409,7 @@ mod tests {
             scheduler,
             &ExecutionPlanMetricsSet::new(),
             0,
+            None,
             None,
             None,
         );
@@ -2019,6 +2028,70 @@ mod tests {
         assert!(
             err_res.is_err(),
             "nonexistent fragment open must return error"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_take_exec_retains_task_context_memory_pool_until_stream_drops() -> Result<()> {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let dir = tempfile::tempdir()?;
+        let uri = dir.path().join("take_pool_hold.lance");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40]))],
+        )?;
+        let ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                uri.to_str().unwrap(),
+                None,
+            )
+            .await?,
+        );
+
+        let addr_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let addr_batch = RecordBatch::try_new(
+            addr_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![0u64, 1, 2, 3]))],
+        )?;
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            addr_schema,
+            futures::stream::once(async move { Ok(addr_batch) }),
+        ));
+        let input = Arc::new(OneShotExec::new(input_stream));
+        let proj = ds.empty_projection().union_column("id", OnMissing::Error)?;
+        let take_exec = TakeExec::try_new(ds, input, proj)?.unwrap();
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let stream = take_exec.execute(0, task_ctx)?;
+        // After dropping `task_ctx`, `TakeStream` must still hold an `Arc<dyn MemoryPool>`
+        // reference so spawned `map_batch` tasks retain admission leases until exit.
+        assert!(
+            Arc::strong_count(&pool) > 1,
+            "TakeExec stream must retain TaskContext MemoryPool after task_ctx drops"
+        );
+        let batches: Vec<RecordBatch> = stream.try_collect().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert_eq!(
+            Arc::strong_count(&pool),
+            1,
+            "TakeExec must release TaskContext MemoryPool once stream and spawned tasks exit"
         );
         Ok(())
     }

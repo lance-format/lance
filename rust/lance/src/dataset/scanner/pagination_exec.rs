@@ -42,7 +42,7 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, BlobKind, Field as LanceField};
 use lance_core::utils::address::RowAddress;
-use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, ROW_ID_FIELD, ROW_OFFSET_FIELD};
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::exec::{
     LanceExecutionOptions, RecordBatchExec, execute_plan_with_context, get_session_context,
@@ -669,6 +669,9 @@ fn approx_array_value_bytes(col: &dyn Array, row: usize) -> usize {
         return 0;
     }
     match col.data_type() {
+        DataType::Null => 0,
+        DataType::Boolean => 1,
+        DataType::FixedSizeBinary(w) => (*w).max(0) as usize,
         DataType::Utf8 => col.as_string::<i32>().value(row).len().saturating_add(4),
         DataType::LargeUtf8 => col.as_string::<i64>().value(row).len().saturating_add(8),
         DataType::Utf8View => col.as_string_view().value(row).len().saturating_add(16),
@@ -707,6 +710,79 @@ fn approx_array_value_bytes(col: &dyn Array, row: usize) -> usize {
             .primitive_width()
             .unwrap_or_else(|| col.get_array_memory_size().div_ceil(col.len().max(1))),
     }
+}
+
+/// Exact per-row upper bound matching [`approx_array_value_bytes`] for strictly
+/// fixed-width Arrow types (`None` for any variable-width, dictionary, or
+/// unsupported nested type).
+fn fixed_datatype_approx_bytes(dt: &DataType) -> Option<usize> {
+    match dt {
+        DataType::Null => Some(0),
+        DataType::Boolean => Some(1),
+        DataType::FixedSizeBinary(w) => usize::try_from(*w).ok(),
+        DataType::FixedSizeList(item, len) => {
+            let len = usize::try_from(*len).ok()?;
+            fixed_datatype_approx_bytes(item.data_type())?.checked_mul(len)
+        }
+        DataType::Struct(children) => {
+            let mut sum = 0usize;
+            for child in children.iter() {
+                sum = sum.checked_add(fixed_datatype_approx_bytes(child.data_type())?)?;
+            }
+            Some(sum)
+        }
+        dt => dt.primitive_width(),
+    }
+}
+
+/// Exact per-row upper bound matching [`approx_row_bytes`] when every field in
+/// `schema` is strictly fixed-width (`None` if any field is variable-width or
+/// overflows `usize`).
+fn fixed_schema_approx_row_bytes(schema: &ArrowSchema) -> Option<usize> {
+    let mut sum = 0usize;
+    for field in schema.fields() {
+        sum = sum.checked_add(fixed_datatype_approx_bytes(field.data_type())?)?;
+    }
+    Some(sum)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHydrationProbe {
+    waves: std::sync::atomic::AtomicUsize,
+    saw_filtered_read_exec: std::sync::atomic::AtomicBool,
+    saw_take_exec: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_HYDRATION_PROBE: Arc<TestHydrationProbe>;
+}
+
+#[cfg(test)]
+fn record_test_hydration_plan(plan: &Arc<dyn ExecutionPlan>) {
+    fn inspect_plan(plan: &Arc<dyn ExecutionPlan>, probe: &TestHydrationProbe) {
+        let name = plan.name();
+        if name == "FilteredReadExec" {
+            probe
+                .saw_filtered_read_exec
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if name == "Take" || name == "TakeExec" {
+            probe
+                .saw_take_exec
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for child in plan.children() {
+            inspect_plan(child, probe);
+        }
+    }
+
+    let _ = TEST_HYDRATION_PROBE.try_with(|probe| {
+        probe
+            .waves
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        inspect_plan(plan, probe);
+    });
 }
 
 /// Estimate the payload byte size of a single row `row` in `batch`.
@@ -1281,6 +1357,65 @@ impl Scanner {
                 && proj.contains_field_id(field.id)
                 && !proj.blob_handling.returns_description(field)
         })
+    }
+
+    fn has_blob_projection(&self) -> bool {
+        let proj = &self.projection_plan.physical_projection;
+        self.dataset
+            .schema()
+            .fields_pre_order()
+            .any(|field| (field.is_blob() || field.is_blob_v2()) && proj.contains_field_id(field.id))
+    }
+
+    /// Returns `Some(exact_max_row_bytes)` when this scanner's projection is
+    /// strictly fixed-width, non-blob, and consists solely of direct
+    /// non-fallible column passthroughs, allowing `hydrate_ordered_addrs_with_budget`
+    /// to size the full budget-fitting wave upfront in a single hydration plan
+    /// execution (covering both default V2 `FilteredReadExec` and legacy V1 `TakeExec`).
+    fn fixed_width_single_wave_row_bytes(
+        &self,
+        metric_col_name: Option<&str>,
+    ) -> Result<Option<usize>> {
+        if self.has_blob_projection() {
+            return Ok(None);
+        }
+        let phys_arrow = self.projection_plan.physical_projection.to_arrow_schema();
+        let mut probe_fields: Vec<Arc<arrow_schema::Field>> = phys_arrow.fields().to_vec();
+        let mut push_unique = |field: arrow_schema::Field| {
+            if !probe_fields.iter().any(|f| f.name() == field.name()) {
+                probe_fields.push(Arc::new(field));
+            }
+        };
+        push_unique(ROW_ADDR_FIELD.clone());
+        push_unique(ROW_ID_FIELD.clone());
+        if self.projection_plan.must_add_row_offset {
+            push_unique(ROW_OFFSET_FIELD.clone());
+        }
+        if let Some(col_name) = metric_col_name {
+            let metric_field = if col_name == SCORE_COL {
+                SCORE_FIELD.clone()
+            } else {
+                arrow_schema::Field::new(col_name, DataType::Float32, true)
+            };
+            push_unique(metric_field);
+        }
+        let probe_schema = ArrowSchema::new(probe_fields);
+        if fixed_schema_approx_row_bytes(&probe_schema).is_none() {
+            return Ok(None);
+        }
+        let final_projection = self.calculate_final_projection(&probe_schema)?;
+        let mut out_fields = Vec::with_capacity(final_projection.len());
+        for (expr, name) in &final_projection {
+            let Some(col) = expr.downcast_ref::<expressions::Column>() else {
+                return Ok(None);
+            };
+            let Some(src_field) = probe_schema.fields().get(col.index()) else {
+                return Ok(None);
+            };
+            out_fields.push(Arc::new(src_field.as_ref().clone().with_name(name)));
+        }
+        let probe_out_schema = ArrowSchema::new(out_fields);
+        Ok(fixed_schema_approx_row_bytes(&probe_out_schema))
     }
 
     pub(super) fn build_paginated_query_result(
@@ -2940,6 +3075,8 @@ impl Scanner {
             // excluded row whose non-failing output columns already exceed the remaining budget
             // cleanly truncates the current page instead of failing it.
             let max_batch = self.get_batch_size().max(1);
+            let fixed_single_wave_row_bytes =
+                self.fixed_width_single_wave_row_bytes(metric_col.map(|(name, _)| name))?;
             let mut offset = 0usize;
             let mut chunk_cap = if self.has_materialized_blob_projection() {
                 // Known-size direct-column Blob projections were already bounded by
@@ -2955,16 +3092,27 @@ impl Scanner {
                     truncated_by_bytes = true;
                     break;
                 }
-                let local_bytes = cumulative_bytes.saturating_sub(initial_used_bytes);
-                let est_remaining_rows = local_bytes
-                    .checked_div(delivered_rows)
-                    .map(|avg| (budget.saturating_sub(cumulative_bytes) / avg.max(1)).max(1))
-                    .unwrap_or(chunk_cap);
-                let chunk_len = (addrs.len() - offset)
-                    .min(chunk_cap)
-                    .min(est_remaining_rows)
-                    .min(max_batch)
-                    .max(1);
+                let remaining = addrs.len() - offset;
+                let chunk_len = if let Some(row_bytes) = fixed_single_wave_row_bytes {
+                    let remaining_budget = budget.saturating_sub(cumulative_bytes);
+                    let fit_rows = if row_bytes == 0 {
+                        remaining
+                    } else {
+                        (remaining_budget / row_bytes).max(1)
+                    };
+                    remaining.min(fit_rows).min(max_batch).max(1)
+                } else {
+                    let local_bytes = cumulative_bytes.saturating_sub(initial_used_bytes);
+                    let est_remaining_rows = local_bytes
+                        .checked_div(delivered_rows)
+                        .map(|avg| (budget.saturating_sub(cumulative_bytes) / avg.max(1)).max(1))
+                        .unwrap_or(chunk_cap);
+                    remaining
+                        .min(chunk_cap)
+                        .min(est_remaining_rows)
+                        .min(max_batch)
+                        .max(1)
+                };
                 let chunk = &addrs[offset..offset + chunk_len];
                 let metric_chunk = metric_col.map(|(n, s)| (n, &s[offset..offset + chunk_len]));
 
@@ -2976,6 +3124,8 @@ impl Scanner {
                     take_plan =
                         Arc::new(AddRowOffsetExec::try_new(take_plan, self.dataset.clone()).await?);
                 }
+                #[cfg(test)]
+                record_test_hydration_plan(&take_plan);
                 let final_projection =
                     self.calculate_final_projection(take_plan.schema().as_ref())?;
                 let chunk_schema =
@@ -5501,5 +5651,422 @@ mod tests {
             extract_i32_col(&paged_builtin, "id"),
             vec![Some(1), Some(3)]
         );
+    }
+
+    #[tokio::test]
+    async fn test_fixed_width_single_wave_hydration_v2_filtered_read_and_v1_take() {
+        use arrow_array::{
+            BooleanArray, FixedSizeBinaryArray, FixedSizeListArray, Float32Array, NullArray,
+            StructArray,
+        };
+        use lance_file::version::LanceFileVersion;
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        // Verify exact slice-safe `approx_array_value_bytes` on FixedSizeList<Boolean, 1024>
+        // and FixedSizeList<FixedSizeBinary(16), 64> at n=1000 (zero O(n^2) buffer smearing).
+        let n_slice = 1000usize;
+        let bool_item = Arc::new(Field::new("item", DataType::Boolean, true));
+        let bool_vals = Arc::new(BooleanArray::from(vec![true; n_slice * 1024]));
+        let bool_fsl = Arc::new(FixedSizeListArray::new(
+            bool_item.clone(),
+            1024,
+            bool_vals,
+            None,
+        ));
+        let fsb_item = Arc::new(Field::new("item", DataType::FixedSizeBinary(16), true));
+        let fsb_vals = Arc::new(
+            FixedSizeBinaryArray::try_from_iter((0..n_slice * 64).map(|_| [7u8; 16])).unwrap(),
+        );
+        let fsb_fsl = Arc::new(FixedSizeListArray::new(fsb_item.clone(), 64, fsb_vals, None));
+        let struct_fields: arrow_schema::Fields = vec![
+            Arc::new(Field::new("a", DataType::Int64, true)),
+            Arc::new(Field::new("b", DataType::Null, true)),
+        ]
+        .into();
+        let struct_arr = Arc::new(StructArray::new(
+            struct_fields.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..n_slice as i64)) as ArrayRef,
+                Arc::new(NullArray::new(n_slice)) as ArrayRef,
+            ],
+            None,
+        ));
+        let slice_schema = Arc::new(Schema::new(vec![
+            Field::new("bits", DataType::FixedSizeList(bool_item, 1024), false),
+            Field::new("digests", DataType::FixedSizeList(fsb_item, 64), false),
+            Field::new("meta", DataType::Struct(struct_fields), false),
+        ]));
+        let slice_batch =
+            RecordBatch::try_new(slice_schema.clone(), vec![bool_fsl, fsb_fsl, struct_arr])
+                .unwrap();
+        let expected_bound = fixed_schema_approx_row_bytes(&slice_schema).unwrap();
+        assert_eq!(expected_bound, 1024 + 64 * 16 + 8);
+        for r in [0, 1, 500, n_slice - 1] {
+            let measured = approx_row_bytes(&slice_batch, r);
+            assert_eq!(
+                measured, expected_bound,
+                "row {r} must be O(1) exact without smearing unsliced backing buffer"
+            );
+        }
+
+        // Test Default V2 (`V2_0` and `V2_2` -> `FilteredReadExec`) end-to-end cursor pagination.
+        for (label, file_version) in [
+            ("v2_0_filtered_read", LanceFileVersion::V2_0),
+            ("v2_2_filtered_read", LanceFileVersion::V2_2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir
+                .path()
+                .join(format!("single_wave_{label}.lance"))
+                .to_string_lossy()
+                .to_string();
+
+            let dim = 8i32;
+            let total_rows = 220i32;
+            let vec_item = Arc::new(Field::new("item", DataType::Float32, true));
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("score_key", DataType::Int64, false),
+                Field::new("vec", DataType::FixedSizeList(vec_item.clone(), dim), false),
+                Field::new("payload", DataType::Utf8, false),
+            ]));
+            let mut ds_opt: Option<Dataset> = None;
+            for frag_idx in 0..4i32 {
+                let start = frag_idx * 55;
+                let end = (start + 55).min(total_rows);
+                let len = (end - start) as usize;
+                let ids: Vec<i32> = (start..end).collect();
+                let keys: Vec<i64> = (start..end).map(|i| (total_rows - i) as i64).collect();
+                let vec_vals = Arc::new(Float32Array::from(vec![1.5_f32; len * dim as usize]));
+                let vec_arr = Arc::new(FixedSizeListArray::new(
+                    vec_item.clone(),
+                    dim,
+                    vec_vals,
+                    None,
+                ));
+                let payloads: Vec<String> = (start..end).map(|i| format!("row-{i:04}")).collect();
+                let batch = RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(ids)),
+                        Arc::new(Int64Array::from(keys)),
+                        vec_arr,
+                        Arc::new(StringArray::from(payloads)),
+                    ],
+                )
+                .unwrap();
+                let mode = if ds_opt.is_none() {
+                    WriteMode::Create
+                } else {
+                    WriteMode::Append
+                };
+                ds_opt = Some(
+                    Dataset::write(
+                        RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                        &uri,
+                        Some(WriteParams {
+                            mode,
+                            data_storage_version: Some(file_version),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
+            let ds = Arc::new(ds_opt.unwrap());
+
+            // 1) Fixed-width projection with max_page_bytes -> EXACTLY 1 wave per page of 100!
+            // Also verify system-column deduplication (`_rowid`, `_rowaddr`).
+            let probe = Arc::new(TestHydrationProbe::default());
+            let (fixed_batches, fixed_pages) = TEST_HYDRATION_PROBE
+                .scope(probe.clone(), async {
+                    collect_all_pages(
+                        &ds,
+                        100,
+                        |s| {
+                            s.order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                                "score_key".to_string(),
+                            )]))
+                            .unwrap()
+                            .project(&["id", "score_key", "vec", "_rowid", "_rowaddr"])
+                            .unwrap();
+                        },
+                        None,
+                        Some(16 * 1024 * 1024),
+                    )
+                    .await
+                })
+                .await;
+            assert_eq!(fixed_pages, 3, "{label}: 220 rows at page_size=100 -> 3 pages");
+            assert_eq!(
+                probe.waves.load(AtomicOrdering::Relaxed),
+                3,
+                "{label}: fixed-width single-wave fast path must execute 1 hydration wave per page (3 total, not 5/page)"
+            );
+            assert!(
+                probe.saw_filtered_read_exec.load(AtomicOrdering::Relaxed),
+                "{label}: V2 dataset must hydrate via FilteredReadExec"
+            );
+            let got_ids = extract_i32_col(&fixed_batches, "id");
+            let expected_ids: Vec<Option<i32>> = (0..total_rows).rev().map(Some).collect();
+            assert_eq!(got_ids, expected_ids, "{label}: exact row-for-row order parity");
+
+            // 2) Cross-band/tight max_page_bytes truncation preserves exact cursor & zero skips/dups.
+            let (trunc_batches, trunc_pages) = collect_all_pages(
+                &ds,
+                100,
+                |s| {
+                    s.order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                        "score_key".to_string(),
+                    )]))
+                    .unwrap()
+                    .project(&["id", "vec"])
+                    .unwrap();
+                },
+                None,
+                Some(360), // ~10 rows of (id:4 + vec:32 = 36 B/row)
+            )
+            .await;
+            assert!(trunc_pages >= 20, "{label}: tight max_page_bytes must split pages");
+            assert_eq!(extract_i32_col(&trunc_batches, "id"), expected_ids);
+
+            // 3) Negative control: variable-width Utf8 column stays on multi-wave 1+4+16+64+15 (5 waves for page 1).
+            let var_probe = Arc::new(TestHydrationProbe::default());
+            let mut var_scan = ds.scan();
+            var_scan
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                    "score_key".to_string(),
+                )]))
+                .unwrap()
+                .project(&["id", "payload"])
+                .unwrap()
+                .paginate(
+                    PageRequest::new(NonZeroUsize::new(100).unwrap())
+                        .with_max_page_bytes(16 * 1024 * 1024),
+                );
+            let var_rows = TEST_HYDRATION_PROBE
+                .scope(var_probe.clone(), async {
+                    let mut stream = var_scan
+                        .try_into_stream_with_metadata(MetadataRequest::new())
+                        .await
+                        .unwrap();
+                    let mut count = 0usize;
+                    while let Some(b) = stream.try_next().await.unwrap() {
+                        count += b.num_rows();
+                    }
+                    count
+                })
+                .await;
+            assert_eq!(var_rows, 100);
+            assert_eq!(
+                var_probe.waves.load(AtomicOrdering::Relaxed),
+                5,
+                "{label}: variable-width Utf8 projection must remain on safe 1+4+16+64+15 (5 waves)"
+            );
+
+            // 4) Negative control: fallible projection expression `1 / id` stays off fast path
+            // and preserves budget-aware error isolation (row 0 has id=219 != 0, row 219 has id=0).
+            let expr_probe = Arc::new(TestHydrationProbe::default());
+            let mut expr_scan = ds.scan();
+            expr_scan
+                .order_by(Some(vec![ColumnOrdering::asc_nulls_last(
+                    "score_key".to_string(),
+                )]))
+                .unwrap()
+                .project_with_transform(&[("id", "id"), ("inv", "1 / id")])
+                .unwrap()
+                .paginate(
+                    PageRequest::new(NonZeroUsize::new(100).unwrap())
+                        .with_max_page_bytes(16 * 1024 * 1024),
+                );
+            let expr_rows = TEST_HYDRATION_PROBE
+                .scope(expr_probe.clone(), async {
+                    let mut stream = expr_scan
+                        .try_into_stream_with_metadata(MetadataRequest::new())
+                        .await
+                        .unwrap();
+                    let mut count = 0usize;
+                    while let Some(b) = stream.try_next().await.unwrap() {
+                        count += b.num_rows();
+                    }
+                    count
+                })
+                .await;
+            assert_eq!(expr_rows, 100);
+            assert_eq!(
+                expr_probe.waves.load(AtomicOrdering::Relaxed),
+                5,
+                "{label}: non-column expression must remain on adaptive multi-wave path"
+            );
+        }
+
+        // Test Legacy V1 (`TakeExec`) directly:
+        // (a) Top-level cursor pagination still rejects V1 with PaginationError::Unsupported.
+        // (b) `hydrate_ordered_addrs_with_budget` directly exercises `TakeExec` and collapses
+        //     fixed-width 100-row hydration to 1 wave (while Utf8 stays at 5 waves).
+        let v1_dir = tempfile::tempdir().unwrap();
+        let v1_uri = v1_dir
+            .path()
+            .join("single_wave_v1_legacy_take.lance")
+            .to_string_lossy()
+            .to_string();
+        let v1_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let v1_batch = RecordBatch::try_new(
+            v1_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..100i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..100i32).map(|i| format!("v1-{i}")).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let v1_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(v1_batch)], v1_schema),
+                &v1_uri,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::Legacy),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut v1_rejected = v1_ds.scan();
+        v1_rejected
+            .project(&["id"])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(10).unwrap()));
+        assert!(matches!(
+            v1_rejected
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        let v1_addrs: Vec<u64> = (0..100u64).collect();
+        let v1_fixed_probe = Arc::new(TestHydrationProbe::default());
+        let mut v1_fixed_scan = v1_ds.scan();
+        v1_fixed_scan.project(&["id"]).unwrap();
+        let v1_opts = LanceExecutionOptions::default();
+        let v1_session = get_session_context(&v1_opts);
+        let v1_ctx = get_task_context(&v1_session, &v1_opts).unwrap();
+        let (v1_batches, v1_rows, _, v1_trunc, _) = TEST_HYDRATION_PROBE
+            .scope(v1_fixed_probe.clone(), async {
+                v1_fixed_scan
+                    .hydrate_ordered_addrs_with_budget(
+                        &v1_fixed_scan,
+                        &v1_addrs,
+                        None,
+                        &[],
+                        Some(16 * 1024 * 1024),
+                        false,
+                        0,
+                        false,
+                        v1_opts.clone(),
+                        v1_ctx.clone(),
+                    )
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(v1_rows, 100);
+        assert!(!v1_trunc);
+        assert_eq!(extract_i32_col(&v1_batches, "id"), (0..100).map(Some).collect::<Vec<_>>());
+        assert_eq!(v1_fixed_probe.waves.load(AtomicOrdering::Relaxed), 1);
+        assert!(v1_fixed_probe.saw_take_exec.load(AtomicOrdering::Relaxed));
+
+        let v1_var_probe = Arc::new(TestHydrationProbe::default());
+        let mut v1_var_scan = v1_ds.scan();
+        v1_var_scan.project(&["id", "payload"]).unwrap();
+        let (_, v1_var_rows, _, _, _) = TEST_HYDRATION_PROBE
+            .scope(v1_var_probe.clone(), async {
+                v1_var_scan
+                    .hydrate_ordered_addrs_with_budget(
+                        &v1_var_scan,
+                        &v1_addrs,
+                        None,
+                        &[],
+                        Some(16 * 1024 * 1024),
+                        false,
+                        0,
+                        false,
+                        v1_opts,
+                        v1_ctx,
+                    )
+                    .await
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(v1_var_rows, 100);
+        assert_eq!(v1_var_probe.waves.load(AtomicOrdering::Relaxed), 5);
+        assert!(v1_var_probe.saw_take_exec.load(AtomicOrdering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn test_fixed_width_single_wave_rejects_blob_projection() {
+        use std::sync::atomic::Ordering as AtomicOrdering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("blob_neg_ctrl.lance").to_string_lossy().to_string();
+        let mut blob_meta = std::collections::HashMap::new();
+        blob_meta.insert("lance-encoding:blob".to_string(), "true".to_string());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("blob", DataType::LargeBinary, true).with_metadata(blob_meta),
+        ]));
+        let ids: Vec<i32> = (0..10).collect();
+        let blobs: Vec<Option<&[u8]>> = (0..10).map(|_| Some(b"hello-blob".as_slice())).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(arrow_array::LargeBinaryArray::from(blobs)),
+            ],
+        )
+        .unwrap();
+        let ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &uri,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut scan = ds.scan();
+        scan.project(&["id", "blob"]).unwrap();
+        assert!(scan.has_blob_projection());
+        assert_eq!(scan.fixed_width_single_wave_row_bytes(None).unwrap(), None);
+
+        // Even with BlobDescriptions handling, blob column must never trigger fixed-width fast path.
+        let probe = Arc::new(TestHydrationProbe::default());
+        scan.paginate(
+            PageRequest::new(NonZeroUsize::new(10).unwrap()).with_max_page_bytes(1024 * 1024),
+        );
+        let rows = TEST_HYDRATION_PROBE
+            .scope(probe.clone(), async {
+                let mut stream = scan
+                    .try_into_stream_with_metadata(MetadataRequest::new())
+                    .await
+                    .unwrap();
+                let mut count = 0usize;
+                while let Some(b) = stream.try_next().await.unwrap() {
+                    count += b.num_rows();
+                }
+                count
+            })
+            .await;
+        assert_eq!(rows, 10);
+        // Materialized blob projection runs via inspect_blob_page_plan (1 chunk_cap=max_batch)
+        // or multi-wave; critically fixed_width_single_wave_row_bytes stayed None.
+        assert!(probe.waves.load(AtomicOrdering::Relaxed) >= 1);
     }
 }
