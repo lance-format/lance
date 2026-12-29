@@ -1957,6 +1957,148 @@ async fn test_deferred_remap_preserves_legacy_nullable_label_list_version() {
 }
 
 #[tokio::test]
+async fn test_legacy_nullable_label_list_direct_merge_and_update_preserve_v0() {
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::ROW_ADDR;
+    use lance_index::progress::NoopIndexBuildProgress;
+    use lance_index::scalar::label_list::{
+        BITMAP_LOOKUP_NAME, LABEL_LIST_NULLS_METADATA_KEY, LabelListIndex, LabelListIndexPlugin,
+    };
+    use lance_index::scalar::lance_format::LanceIndexStore;
+    use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
+    use lance_index::scalar::{IndexStore, LabelListQuery, ScalarIndex};
+
+    let dir =
+        crate::utils::test::copy_test_data_to_tmp("v3.0.1/nullable_label_list/data.lance").unwrap();
+    let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let original = dataset.load_indices_by_name("labels_idx").await.unwrap();
+    assert_eq!(original[0].index_version, 0);
+
+    let opened = crate::index::scalar::open_scalar_index(
+        &dataset,
+        "labels",
+        &original[0],
+        &lance_index::metrics::NoOpMetricsCollector,
+    )
+    .await
+    .unwrap();
+    let legacy = opened
+        .as_any()
+        .downcast_ref::<LabelListIndex>()
+        .expect("expected LabelListIndex");
+
+    // 1) Direct `LabelListIndex::merge_segments` on the released v0 fixture (rows 1 & 5
+    // are NULL lists) must preserve index_version = 0 and omit `lance:label_list_nulls`.
+    let storage = dataset.storage(None).await.unwrap();
+    let merge_store = Arc::new(LanceIndexStore::new(
+        storage.clone(),
+        dataset.indices_dir().join(Uuid::new_v4().to_string()),
+        Arc::new(lance_core::cache::LanceCache::no_cache()),
+    ));
+    let created_merge = LabelListIndex::merge_segments(
+        &[legacy],
+        None,
+        merge_store.as_ref(),
+        &[None],
+        &NoopIndexBuildProgress,
+    )
+    .await
+    .unwrap();
+    assert_eq!(created_merge.index_version, 0);
+    let merge_reader = merge_store
+        .open_index_file(BITMAP_LOOKUP_NAME)
+        .await
+        .unwrap();
+    assert!(
+        !merge_reader
+            .schema()
+            .metadata
+            .contains_key(LABEL_LIST_NULLS_METADATA_KEY),
+        "direct merge_segments on v0 fixture must not fabricate list-nulls metadata"
+    );
+    let reopened_merge = LabelListIndexPlugin
+        .load_index(
+            merge_store,
+            &created_merge.index_details,
+            created_merge.index_version,
+            None,
+            &lance_core::cache::LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let err = reopened_merge
+        .search(
+            &LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+
+    // 2) Direct `ScalarIndex::update` on the released v0 fixture must likewise preserve
+    // index_version = 0 and omit `lance:label_list_nulls`.
+    let mut builder =
+        arrow_array::builder::ListBuilder::new(arrow_array::builder::Int64Builder::new());
+    builder.values().append_value(42);
+    builder.append(true);
+    builder.append(false);
+    let values: ArrayRef = Arc::new(builder.finish());
+    let row_addrs: ArrayRef = Arc::new(arrow_array::UInt64Array::from(vec![100u64, 101u64]));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(VALUE_COLUMN_NAME, values.data_type().clone(), true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ])),
+        vec![values, row_addrs],
+    )
+    .unwrap();
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        futures::stream::iter([Ok(batch)]),
+    ));
+
+    let update_store = Arc::new(LanceIndexStore::new(
+        storage,
+        dataset.indices_dir().join(Uuid::new_v4().to_string()),
+        Arc::new(lance_core::cache::LanceCache::no_cache()),
+    ));
+    let created_update = legacy
+        .update(stream, update_store.as_ref(), None)
+        .await
+        .unwrap();
+    assert_eq!(created_update.index_version, 0);
+    let update_reader = update_store
+        .open_index_file(BITMAP_LOOKUP_NAME)
+        .await
+        .unwrap();
+    assert!(
+        !update_reader
+            .schema()
+            .metadata
+            .contains_key(LABEL_LIST_NULLS_METADATA_KEY),
+        "direct ScalarIndex::update on v0 fixture must not fabricate list-nulls metadata"
+    );
+    let reopened_update = LabelListIndexPlugin
+        .load_index(
+            update_store,
+            &created_update.index_details,
+            created_update.index_version,
+            None,
+            &lance_core::cache::LanceCache::no_cache(),
+        )
+        .await
+        .unwrap();
+    let err = reopened_update
+        .search(
+            &LabelListQuery::IsNull,
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, crate::Error::NotSupported { .. }), "{err}");
+}
+
+#[tokio::test]
 async fn test_synthetic_buffer_v0_label_list_rejects_is_null_direct_and_scan() {
     use crate::dataset::transaction::Operation;
 

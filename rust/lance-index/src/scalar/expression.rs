@@ -547,18 +547,20 @@ impl MultiQueryParserView<'_> {
         column: &str,
         data_type: &DataType,
     ) -> Option<IndexedExpression> {
-        let label_list_valid = validate_label_list_data_type(data_type).is_ok();
+        let mut label_list_valid = None;
         let queries = self
             .parsers
             .iter()
             .filter_map(|parser| parser.visit_is_null(column))
             .filter(|indexed| {
-                label_list_valid
-                    || !matches!(
-                        indexed.scalar_query.as_ref(),
-                        Some(ScalarIndexExpr::Query(search))
-                            if search.query.as_any().is::<LabelListQuery>()
-                    )
+                let is_label_list = matches!(
+                    indexed.scalar_query.as_ref(),
+                    Some(ScalarIndexExpr::Query(search))
+                        if search.query.as_any().is::<LabelListQuery>()
+                );
+                !is_label_list
+                    || *label_list_valid
+                        .get_or_insert_with(|| validate_label_list_data_type(data_type).is_ok())
             });
         choose_query(self.fragment_bitmaps, queries, true)
     }

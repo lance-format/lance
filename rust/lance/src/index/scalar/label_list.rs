@@ -13,7 +13,7 @@ pub(in crate::index) fn segments_support_merge(
     let Some(first) = segments.first() else {
         return Ok(false);
     };
-    let field = first
+    let _field = first
         .keyed_field()
         .and_then(|id| dataset.schema().field_by_id(id))
         .ok_or_else(|| {
@@ -25,6 +25,6 @@ pub(in crate::index) fn segments_support_merge(
     let row_addresses = first.results_are_row_addrs();
     Ok(segments.iter().all(|segment| {
         segment.results_are_row_addrs() == row_addresses
-            && (!field.nullable || segment.index_version >= LABEL_LIST_NULLS_MIN_VERSION)
+            && segment.index_version >= LABEL_LIST_NULLS_MIN_VERSION
     }))
 }

@@ -482,7 +482,7 @@ impl RowMergePlan {
             && !super::label_list::segments_support_merge(dataset, segments)?
         {
             return Err(Error::invalid_input(
-                "LabelList segments need a common row domain and list-null metadata for nullable lists; rebuild the index first",
+                "LabelList segments need a common row domain and list-null metadata; rebuild the index first",
             ));
         }
         let created = match self.kind {
