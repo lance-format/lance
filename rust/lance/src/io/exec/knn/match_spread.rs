@@ -21,9 +21,8 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Float32Array, RecordBatch, UInt32Array, cast::AsArray};
 use datafusion::error::Result as DataFusionResult;
-use futures::TryStreamExt;
-use futures::future::try_join_all;
-use lance_core::utils::tokio::spawn_cpu;
+use futures::{TryStreamExt, stream};
+use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{ROW_ID, Result};
 use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
@@ -31,40 +30,54 @@ use lance_index::vector::{Query, VectorIndex};
 
 use super::adaptive_probe::UnfilteredProbeBudgets;
 use super::found_rows::{FoundRows, ProbePosition};
+use super::search_admitted_partitions;
+use crate::index::vector::ivf::search_memory::{SegmentSearchMemory, partition_memory};
 
 /// Count the rows of each partition that pass `prefilter`.
 ///
-/// Meant for partitions that were just searched, whose row ids are cached.
+/// Meant for partitions that were just searched, whose row ids are usually
+/// cached. Those of the others are read again, so a partition takes memory like
+/// in a search, until its rows are counted.
 pub(super) async fn count_matches(
     index: &Arc<dyn VectorIndex>,
     partition_ids: &[u32],
     prefilter: &Arc<dyn PreFilter>,
+    memory: Option<&SegmentSearchMemory>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<usize>> {
     prefilter.wait_for_ready().await?;
     if prefilter.selects_nothing() {
         return Ok(vec![0; partition_ids.len()]);
     }
-    let partitions = try_join_all(partition_ids.iter().map(|&partition_id| async move {
-        let rows = index
-            .partition_reader(partition_id as usize, false, metrics)
-            .await?;
-        rows.try_collect::<Vec<_>>().await
-    }))
-    .await?;
-    let prefilter = prefilter.clone();
-    spawn_cpu(move || {
-        let mut offsets = Vec::new();
-        let mut count = |batch: &RecordBatch| {
-            let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
-            prefilter.filter_row_offsets_into(row_ids.values(), &mut offsets);
-            offsets.len()
-        };
-        Ok(partitions
-            .iter()
-            .map(|batches| batches.iter().map(&mut count).sum())
-            .collect())
-    })
+    search_admitted_partitions(
+        stream::iter(0..partition_ids.len()),
+        Arc::new(UInt32Array::from(partition_ids.to_vec())),
+        memory.cloned(),
+        get_num_compute_intensive_cpus().max(1),
+        |idx| async move {
+            let rows = index
+                .partition_reader(partition_ids[idx] as usize, false, metrics)
+                .await?;
+            let batches: Vec<RecordBatch> = rows.try_collect().await?;
+            let prefilter = prefilter.clone();
+            let reservation = partition_memory();
+            spawn_cpu(move || {
+                let mut offsets = Vec::new();
+                let num_matches = batches
+                    .iter()
+                    .map(|batch| {
+                        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+                        prefilter.filter_row_offsets_into(row_ids.values(), &mut offsets);
+                        offsets.len()
+                    })
+                    .sum::<usize>();
+                drop((batches, reservation));
+                Ok(num_matches)
+            })
+            .await
+        },
+    )
+    .try_collect()
     .await
 }
 
@@ -108,6 +121,7 @@ impl SpreadBudget {
         &self,
         num_probes: usize,
         prefilter: &Arc<dyn PreFilter>,
+        memory: Option<&SegmentSearchMemory>,
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<(ProbePosition, usize)>> {
         let partitions = &self.partitions.values()[..num_probes];
@@ -117,8 +131,9 @@ impl SpreadBudget {
         while total < self.k && matches.len() < num_probes {
             let start = matches.len();
             let end = num_probes.min(start + wave);
+            let wave_partitions = &partitions[start..end];
             let counts =
-                count_matches(&self.index, &partitions[start..end], prefilter, metrics).await?;
+                count_matches(&self.index, wave_partitions, prefilter, memory, metrics).await?;
             for (rank, num_matches) in (start..end).zip(counts) {
                 matches.push((ProbePosition::new(&self.q_c_dists, rank), num_matches));
                 total += num_matches;
@@ -261,7 +276,7 @@ mod tests {
         let prefilter: Arc<dyn PreFilter> =
             Arc::new(FixedPreFilter(Arc::new(RowAddrMask::from_allowed(allowed))));
         let nearest = budget_for(&query(), index, 1.0)
-            .count_nearest(num_probes, &prefilter, &NoOpMetricsCollector)
+            .count_nearest(num_probes, &prefilter, None, &NoOpMetricsCollector)
             .await
             .unwrap();
         let mut found = FoundRows::new(K);

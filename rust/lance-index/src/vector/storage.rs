@@ -2513,6 +2513,11 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         Ok(batch)
     }
 
+    /// The bytes [`Self::read_partition_row_ids`] loads and decodes.
+    pub async fn estimate_partition_row_ids(&self, part_id: usize) -> Result<u64> {
+        self.estimate_file_columns(part_id, &[ROW_ID]).await
+    }
+
     /// Where each stored row of partition `part_id` sits in the storage
     /// [`Self::load_partition`] builds: `Some(position)` for a row the
     /// row-ID remapping keeps, `None` for one it drops. Surviving rows keep

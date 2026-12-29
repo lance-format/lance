@@ -36,7 +36,6 @@ use std::sync::Arc;
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, ArrayRef, Float32Array, RecordBatch, UInt32Array, cast::AsArray};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{ROW_ID, Result};
 use lance_index::metrics::MetricsCollector;
@@ -208,22 +207,15 @@ impl BatchDelta {
             .copied()
             .collect();
         let probed: Vec<u32> = probed.into_iter().collect();
-        let counting: Vec<_> = probed
-            .chunks(PARTITIONS_PER_COUNT)
-            .map(|partition_ids| {
-                count_matches(
-                    &self.index,
-                    partition_ids,
-                    &self.filter.prefilter,
-                    &metrics.index_metrics,
-                )
-            })
-            .collect();
-        let counts: Vec<Vec<usize>> = stream::iter(counting)
-            .buffered(get_num_compute_intensive_cpus().max(1))
-            .try_collect()
-            .await?;
-        let counts: HashMap<u32, usize> = probed.into_iter().zip(counts.concat()).collect();
+        let counts = count_matches(
+            &self.index,
+            &probed,
+            &self.filter.prefilter,
+            self.memory.as_ref(),
+            &metrics.index_metrics,
+        )
+        .await?;
+        let counts: HashMap<u32, usize> = probed.into_iter().zip(counts).collect();
         Ok(self
             .plans
             .iter()
@@ -461,9 +453,6 @@ pub(super) async fn search_batch(
 /// `cap * k` rows whatever the batch size; 1024 probes of a 1024-d Float32 query
 /// copy 4 MiB. The round cap is the larger of this and the compute CPU count.
 const MAX_LATE_PROBES_PER_ROUND: usize = 1024;
-
-/// Partitions whose matches are counted in one job on the CPU pool.
-const PARTITIONS_PER_COUNT: usize = 32;
 
 struct LateSearchProgress {
     /// Per delta and query, the rank of the next partition to consume.

@@ -2896,7 +2896,12 @@ impl ANNIvfSubIndexExec {
                     row_share,
                 )?;
                 let nearest = spread
-                    .count_nearest(min_nprobes, &prefilter, &metrics.index_metrics)
+                    .count_nearest(
+                        min_nprobes,
+                        &prefilter,
+                        memory.as_ref(),
+                        &metrics.index_metrics,
+                    )
                     .await?;
                 matches.lock().unwrap().extend(nearest);
                 Ok(Some(spread))

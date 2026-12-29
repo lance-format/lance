@@ -5,7 +5,7 @@
 //! partitions, of whichever segment, hold enough rows.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::Int32Type;
 use arrow_array::cast::AsArray;
@@ -15,25 +15,40 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_index::IndexType;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::vector::Query;
 use lance_index::vector::bq::RQBuildParams;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::pq::PQBuildParams;
+use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_linalg::distance::DistanceType;
 use lance_select::RowAddrMask;
 use rstest::rstest;
 
 use super::found_rows::ProbePosition;
+use super::match_spread::count_matches;
 use super::tests::{
     base_query, empty_prefilter, prefilter_with_mask, prepared_index_multi, prepared_metrics,
 };
-use super::{ANNIvfEarlySearchResults, ANNIvfSubIndexExec, KNN_INDEX_SCHEMA, measures_spread};
+use super::{
+    ANNIvfEarlySearchResults, ANNIvfSubIndexExec, AnnIndexMetrics, KNN_INDEX_SCHEMA,
+    measures_spread,
+};
+use crate::dataset::WriteParams;
+use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::VectorIndexParams;
+use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
+use crate::session::Session;
 use crate::{Dataset, Result};
 
 /// Centroid distances of the four partitions of a segment, with one row in each.
@@ -266,6 +281,10 @@ fn ivf_hnsw(ivf: IvfBuildParams) -> VectorIndexParams {
     VectorIndexParams::ivf_hnsw(DistanceType::L2, ivf, HnswBuildParams::default())
 }
 
+fn ivf_pq(ivf: IvfBuildParams) -> VectorIndexParams {
+    VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf, PQBuildParams::new(2, 4))
+}
+
 fn ivf_rq(ivf: IvfBuildParams) -> VectorIndexParams {
     VectorIndexParams::with_ivf_rq_params(DistanceType::L2, ivf, RQBuildParams::new(1))
 }
@@ -273,6 +292,14 @@ fn ivf_rq(ivf: IvfBuildParams) -> VectorIndexParams {
 /// A dataset with one index segment per entry. A segment has a partition at each
 /// `(x, label)`, with rows of this label at `x + offset` and a little beyond.
 async fn write_segments(segments: &[(f32, Vec<(f32, i32)>)], index_params: IndexParams) -> Dataset {
+    write_segments_in(Arc::default(), segments, index_params).await
+}
+
+async fn write_segments_in(
+    session: Arc<Session>,
+    segments: &[(f32, Vec<(f32, i32)>)],
+    index_params: IndexParams,
+) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("label", DataType::Int32, false),
@@ -303,7 +330,14 @@ async fn write_segments(segments: &[(f32, Vec<(f32, i32)>)], index_params: Index
         let reader = RecordBatchIterator::new([Ok(batch)], schema.clone());
         match &mut dataset {
             Some(dataset) => dataset.append(reader, None).await.unwrap(),
-            None => dataset = Some(Dataset::write(reader, "memory://", None).await.unwrap()),
+            None => {
+                let params = WriteParams {
+                    session: Some(session.clone()),
+                    ..Default::default()
+                };
+                let written = Dataset::write(reader, "memory://", Some(params)).await;
+                dataset = Some(written.unwrap());
+            }
         }
     }
     let mut dataset = dataset.unwrap();
@@ -492,4 +526,135 @@ async fn test_filtered_rabitq_search_goes_on_after_far_rows() {
         ids.iter().all(|id| nearest_cluster.contains(id)),
         "{ids:?} must be rows of the nearest cluster {nearest_cluster:?}"
     );
+}
+
+/// A session that keeps no index partition and has read memory for one byte, so
+/// every partition that is read has to wait until another query returns its memory.
+fn session_without_memory() -> Arc<Session> {
+    let session = Session::default().with_read_memory_limit(1);
+    session.set_index_cache_capacity(0).unwrap();
+    Arc::new(session)
+}
+
+/// Prefilter that passes every row, and notes the memory that is reserved in the read
+/// budget and in the task's pool while it is applied.
+struct ReservedWhileFiltering {
+    budget: Arc<ReadMemoryBudget>,
+    pool: Arc<dyn MemoryPool>,
+    reserved: Mutex<Vec<(u64, usize)>>,
+}
+
+#[async_trait]
+impl PreFilter for ReservedWhileFiltering {
+    async fn wait_for_ready(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+
+    fn mask(&self) -> Arc<RowAddrMask> {
+        let reserved = (self.budget.reserved_bytes(), self.pool.reserved());
+        self.reserved.lock().unwrap().push(reserved);
+        Arc::new(RowAddrMask::all_rows())
+    }
+
+    fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
+        self.mask().selected_indices(row_ids)
+    }
+}
+
+/// Counting the matches reads the row ids again if no cache keeps them. Like the
+/// search, it waits for read memory, and takes it until the rows are counted.
+#[rstest]
+#[tokio::test]
+async fn test_counting_matches_takes_read_memory(
+    #[values(ivf_flat, ivf_hnsw, ivf_pq, ivf_rq)] index_params: IndexParams,
+    #[values(false, true)] is_pool_limited: bool,
+) {
+    const NUM_PARTITIONS: usize = 40;
+    let clusters = (0..NUM_PARTITIONS).map(|i| (i as f32 * 10.0, 1)).collect();
+    let dataset =
+        write_segments_in(session_without_memory(), &[(0.0, clusters)], index_params).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let index = dataset
+        .open_vector_index("vec", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let budget = dataset.session.read_budget().unwrap();
+    let metrics = AnnIndexMetrics::new(&ExecutionPlanMetricsSet::new(), 0)
+        .with_read_budget(&dataset.session, &Arc::new(TaskContext::default()));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let memory = is_pool_limited
+        .then(|| SegmentSearchMemory::new(PartitionSearchMemory::for_pool(&pool).unwrap(), &index));
+    let filter = Arc::new(ReservedWhileFiltering {
+        budget: budget.clone(),
+        pool: pool.clone(),
+        reserved: Mutex::default(),
+    });
+    let prefilter: Arc<dyn PreFilter> = filter.clone();
+    let count = async |partitions: &[u32]| {
+        count_matches(
+            &index,
+            partitions,
+            &prefilter,
+            memory.as_ref(),
+            &metrics.index_metrics,
+        )
+        .await
+        .unwrap()
+    };
+
+    let other_query = budget.reader(QueryId::unique());
+    let reservation = other_query.admission().reserve(2).await;
+    let partitions: Vec<u32> = (0..NUM_PARTITIONS as u32).collect();
+    let counting = count(&partitions);
+    tokio::pin!(counting);
+    // Only as many partitions as can be counted at once are in memory.
+    let num_waiting = get_num_compute_intensive_cpus().clamp(1, NUM_PARTITIONS);
+    let all_wait = async {
+        while budget.waiting_readers() < num_waiting {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        counts = &mut counting => panic!("{counts:?} counted without read memory"),
+        _ = all_wait => {}
+    }
+    assert_eq!(budget.waiting_readers(), num_waiting);
+    drop(reservation);
+    assert_eq!(counting.await, [ROWS_PER_CLUSTER; NUM_PARTITIONS]);
+
+    filter.reserved.lock().unwrap().clear();
+    assert_eq!(count(&[0]).await, [ROWS_PER_CLUSTER]);
+    let (read_bytes, pool_bytes) = filter.reserved.lock().unwrap()[0];
+    let row_id_bytes = ROWS_PER_CLUSTER * size_of::<u64>();
+    if is_pool_limited {
+        // This reservation replaces the one in the read budget.
+        assert!(pool_bytes >= row_id_bytes, "{pool_bytes} bytes reserved");
+    } else {
+        assert!(
+            read_bytes >= row_id_bytes as u64,
+            "{read_bytes} bytes reserved"
+        );
+    }
+    assert_eq!((budget.reserved_bytes(), pool.reserved()), (0, 0));
+}
+
+/// The readers of a query share the memory it may take beyond the limit, so a search
+/// ends even if no partition fits.
+#[rstest]
+#[tokio::test]
+async fn test_filtered_search_ends_without_read_memory(
+    #[values(ivf_flat, ivf_hnsw)] index_params: IndexParams,
+) {
+    let clusters: Vec<_> = (0..20)
+        .map(|i| (i as f32 * 10.0, i32::from(i >= 5)))
+        .collect();
+    let segments = [(0.0, clusters.clone()), (0.005, clusters)];
+    let dataset = write_segments_in(session_without_memory(), &segments, index_params).await;
+    assert_finds_the_nearest_rows(&dataset, None).await;
+    assert_eq!(dataset.session.read_budget().unwrap().reserved_bytes(), 0);
 }

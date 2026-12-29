@@ -3391,6 +3391,25 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         }
     }
 
+    /// Read the row ids of a partition that is not resident, within the query's
+    /// read memory budget.
+    async fn read_partition_row_ids(
+        &self,
+        partition_id: usize,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RecordBatch> {
+        let reservation = reserve_index_load(metrics, || {
+            self.storage.estimate_partition_row_ids(partition_id)
+        })
+        .await;
+        let batch = self
+            .storage
+            .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
+            .await?;
+        hold_for_scoring(reservation);
+        Ok(batch)
+    }
+
     fn compact_row_id_batch(batch: RecordBatch) -> Result<RecordBatch> {
         // Arrow IPC slices report their backing allocation's capacity.
         // A row ID slice can keep the omitted vectors alive.
@@ -4967,10 +4986,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                         let batch = RecordBatch::try_new(pq_schema.clone(), vec![row_ids])?;
                         Self::compact_row_id_batch(batch)?
                     } else {
-                        let batch = self
-                            .storage
-                            .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
-                            .await?;
+                        let batch = self.read_partition_row_ids(partition_id, metrics).await?;
                         let row_ids = batch
                             .column_by_name(ROW_ID)
                             .ok_or_else(|| Error::schema(format!("column {ROW_ID} not found")))?
@@ -4989,10 +5005,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                     return Self::project_partition_stream(&partition.storage, false);
                 }
             }
-            let batch = self
-                .storage
-                .read_partition_row_ids(partition_id, metrics.io_stats().as_ref())
-                .await?;
+            let batch = self.read_partition_row_ids(partition_id, metrics).await?;
             let schema = batch.schema();
             return Ok(Box::pin(RecordBatchStreamAdapter::new(
                 schema,
