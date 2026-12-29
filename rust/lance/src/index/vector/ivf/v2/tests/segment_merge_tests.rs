@@ -1271,11 +1271,52 @@ async fn test_commit_rejects_changed_storage_metadata_rq_rotation() {
     );
 }
 
+async fn read_segment_ivf_lengths(dataset: &Dataset, uuid: &Uuid) -> Vec<u32> {
+    use prost::Message;
+
+    let aux_path = dataset
+        .indices_dir()
+        .join(uuid.to_string().as_str())
+        .join(INDEX_AUXILIARY_FILE_NAME);
+    let object_store = dataset.storage(None).await.unwrap();
+    let scheduler = ScanScheduler::new(
+        object_store.clone(),
+        SchedulerConfig::max_bandwidth(object_store.as_ref()),
+    );
+    let reader = FileReader::try_open(
+        scheduler
+            .open_file(&aux_path, &CachedFileSize::unknown())
+            .await
+            .unwrap(),
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &LanceCache::no_cache(),
+        FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let ivf_pos: usize = reader
+        .schema()
+        .metadata
+        .get(lance_index::vector::ivf::IVF_METADATA_KEY)
+        .expect("PQ auxiliary file must carry IVF metadata")
+        .parse()
+        .unwrap();
+    let buf = reader.read_global_buffer(ivf_pos as u32).await.unwrap();
+    let ivf = lance_index::pb::Ivf::decode(buf).unwrap();
+    ivf.lengths
+}
+
 #[tokio::test]
 async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() {
+    use lance_index::vector::distributed::index_merger::with_merge_window_byte_budget_for_test;
     use lance_io::spill::LocalSpillStore;
 
     const INDEX_NAME: &str = "vector_pq_spill_idx";
+    const NUM_ROWS: usize = 1024;
+    const ROWS_PER_FRAG: usize = 256;
+    const DIM: usize = 32;
+
     let test_dir = TempStrDir::default();
     let spill_parent = tempfile::tempdir().unwrap();
     let spill_store = Arc::new(
@@ -1285,14 +1326,33 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
     );
     let metrics = spill_store.metrics();
 
-    let (schema, batches) = make_two_fragment_batches();
+    // Build a skewed 4-fragment dataset: 80% of rows (id % 5 != 0) cluster around +10.0
+    // (oversized hotspot partition 1) and 20% (id % 5 == 0) around -10.0 (partition 0).
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x1D24_9055);
+    let ids = Arc::new(UInt64Array::from_iter_values(0..NUM_ROWS as u64));
+    let mut values = Vec::with_capacity(NUM_ROWS * DIM);
+    for row_id in 0..NUM_ROWS {
+        let center = if row_id % 5 == 0 { -10.0f32 } else { 10.0f32 };
+        for _ in 0..DIM {
+            values.push(center + rng.random_range(-0.4f32..0.4f32));
+        }
+    }
+    let vectors = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32).unwrap(),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("vector", vectors.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, vectors]).unwrap();
+
     let session = Arc::new(Session::default().with_spill_store(spill_store));
-    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
     let mut dataset = Dataset::write(
         reader,
         test_dir.as_str(),
         Some(WriteParams {
-            max_rows_per_file: TWO_FRAG_ROWS_PER_FILE,
+            max_rows_per_file: ROWS_PER_FRAG,
             session: Some(session.clone()),
             ..Default::default()
         }),
@@ -1300,12 +1360,23 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
     .await
     .unwrap();
 
-    let params = shared_model_params(&dataset, IndexType::IvfPq).await;
+    let mut centroid_vals = Vec::with_capacity(2 * DIM);
+    centroid_vals.extend(std::iter::repeat_n(-10.0f32, DIM));
+    centroid_vals.extend(std::iter::repeat_n(10.0f32, DIM));
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_vals), DIM as i32)
+            .unwrap(),
+    );
+    let ivf_params = IvfBuildParams::try_with_centroids(2, centroids).unwrap();
+    let (_, pq_params) = prepare_ivf_pq(&dataset, "vector", DIM, 2, 8, 8, 4, 7).await;
+    let params = VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params);
+
     let fragment_groups = dataset
         .get_fragments()
         .iter()
         .map(|f| vec![f.id() as u32])
         .collect::<Vec<_>>();
+    assert_eq!(fragment_groups.len(), 4);
     let shards =
         build_segments_for_fragment_groups(&mut dataset, fragment_groups, &params, INDEX_NAME)
             .await;
@@ -1314,7 +1385,7 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
         .await
         .unwrap();
 
-    // Round 1: merge row-major shards into two transposed PQ segments.
+    // Round 1: merge 4 row-major shards into two already-transposed PQ segments.
     let plan1 = dataset
         .plan_index_segment_merge(INDEX_NAME, 2, None)
         .await
@@ -1334,41 +1405,122 @@ async fn test_ivf_pq_distributed_merge_with_deletions_reclaims_session_spills() 
         .unwrap();
     let round1_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(round1_indices.len(), 2);
+    let mut pre_hot_rows = 0u32;
+    let mut pre_total_rows = 0u32;
     for idx in &round1_indices {
         assert!(read_pq_segment_transposed(&dataset, &idx.uuid).await);
+        let lengths = read_segment_ivf_lengths(&dataset, &idx.uuid).await;
+        assert_eq!(lengths.len(), 2);
+        pre_hot_rows += lengths[1];
+        pre_total_rows += lengths.iter().sum::<u32>();
     }
+    assert_eq!(pre_total_rows as usize, NUM_ROWS);
+    assert!(
+        pre_hot_rows > 700,
+        "expected oversized hotspot partition 1, got {pre_hot_rows}"
+    );
 
-    // Delete noncontiguous rows before Round 2 so the second merge filters rows from
-    // already-transposed PQ segments and validates provenance at commit time.
-    dataset.delete("id % 5 = 0").await.unwrap();
+    // Delete noncontiguous rows across BOTH partitions (including inside the oversized
+    // hotspot partition 1, since 7 is coprime to 5).
+    dataset.delete("id % 7 = 0").await.unwrap();
+    let expected_surviving_total = (0..NUM_ROWS).filter(|id| id % 7 != 0).count();
+    let expected_surviving_hot = (0..NUM_ROWS)
+        .filter(|id| id % 5 != 0 && id % 7 != 0)
+        .count();
 
     let plan2 = dataset
         .plan_index_segment_merge(INDEX_NAME, 2, None)
         .await
         .unwrap();
     assert_eq!(plan2.tasks.len(), 1);
-    let result2 = dataset.execute_index_merge_task(&plan2, 0).await.unwrap();
-    dataset
-        .commit_index_merge_results(&plan2, vec![result2])
-        .await
-        .unwrap();
+
+    // Force an oversized-partition budget (512 bytes) so the distributed worker MUST
+    // take `PartitionWork::StreamDirect`, exercising both SpillPqPartitionUntransposer
+    // and SpillPqPartitionTransposer through the dataset session's SpillStore.
+    let before_worker = metrics.snapshot();
+    assert_eq!(before_worker.live_files, 0);
+    let result2 = with_merge_window_byte_budget_for_test(512, async {
+        dataset.execute_index_merge_task(&plan2, 0).await.unwrap()
+    })
+    .await;
+    let after_worker = metrics.snapshot();
+    assert!(
+        after_worker.files_created >= before_worker.files_created + 4,
+        "distributed worker StreamDirect must spill source untranspose and output transpose \
+         through session SpillStore (before={before_worker:?}, after={after_worker:?})"
+    );
+    assert!(
+        after_worker.bytes_written > before_worker.bytes_written,
+        "distributed worker must write spilled bytes through session SpillStore \
+         (before={before_worker:?}, after={after_worker:?})"
+    );
+    assert_eq!(
+        after_worker.live_files, 0,
+        "worker spills must be reclaimed before returning: {after_worker:?}"
+    );
+    assert_eq!(
+        after_worker.charged_bytes, 0,
+        "worker charged bytes must return to 0: {after_worker:?}"
+    );
+
+    // Coordinator commit validation must separately spill through the session SpillStore
+    // when digesting output + transposed source segments.
+    with_merge_window_byte_budget_for_test(512, async {
+        dataset
+            .commit_index_merge_results(&plan2, vec![result2])
+            .await
+            .unwrap()
+    })
+    .await;
+    let after_commit = metrics.snapshot();
+    assert!(
+        after_commit.files_created > after_worker.files_created,
+        "coordinator commit validation must spill through session SpillStore \
+         (after_worker={after_worker:?}, after_commit={after_commit:?})"
+    );
+    assert!(
+        after_commit.bytes_written > after_worker.bytes_written,
+        "coordinator commit validation must write spilled bytes through session SpillStore \
+         (after_worker={after_worker:?}, after_commit={after_commit:?})"
+    );
+    assert_eq!(
+        after_commit.live_files, 0,
+        "all coordinator spills must be reclaimed: {after_commit:?}"
+    );
+    assert_eq!(
+        after_commit.charged_bytes, 0,
+        "charged bytes must return to 0 after commit: {after_commit:?}"
+    );
 
     let final_indices = dataset.load_indices_by_name(INDEX_NAME).await.unwrap();
     assert_eq!(final_indices.len(), 1);
     assert!(read_pq_segment_transposed(&dataset, &final_indices[0].uuid).await);
+    let final_lengths = read_segment_ivf_lengths(&dataset, &final_indices[0].uuid).await;
+    assert_eq!(final_lengths.len(), 2);
+    assert_eq!(
+        final_lengths.iter().sum::<u32>() as usize,
+        expected_surviving_total
+    );
+    assert_eq!(
+        final_lengths[1] as usize, expected_surviving_hot,
+        "deletions inside oversized hotspot partition 1 must be reflected accurately"
+    );
+    assert!(final_lengths[1] < pre_hot_rows);
     assert_merged_index_recall(&dataset, "vector", 0.15).await;
 
-    let usage = metrics.snapshot();
-    assert!(
-        usage.files_created > 0,
-        "expected session spill activity: {usage:?}"
-    );
-    assert_eq!(
-        usage.live_files, 0,
-        "all spills must be reclaimed: {usage:?}"
-    );
-    assert_eq!(
-        usage.charged_bytes, 0,
-        "charged bytes must return to 0: {usage:?}"
-    );
+    let spill_dir_entries: Vec<_> = std::fs::read_dir(spill_parent.path())
+        .unwrap()
+        .collect::<std::io::Result<Vec<_>>>()
+        .unwrap();
+    for entry in &spill_dir_entries {
+        if entry.path().is_dir() {
+            let nested = std::fs::read_dir(entry.path()).unwrap().count();
+            assert_eq!(
+                nested,
+                0,
+                "expected no leaked spill files inside {:?}",
+                entry.path()
+            );
+        }
+    }
 }

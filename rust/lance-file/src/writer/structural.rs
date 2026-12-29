@@ -3151,6 +3151,7 @@ mod eager_tests {
         use std::task::{Context, Poll};
 
         use lance_derive::async_trait;
+        use lance_encoding::buffer::LanceBuffer;
         use lance_io::object_writer::WriteResult;
         use lance_io::spill::{
             LocalSpillStore, PreparedSpillIo, Spill, SpillResources, SpillStore,
@@ -3168,24 +3169,73 @@ mod eager_tests {
             }
         }
 
-        // 1) Lazy threshold: below limit creates 0 spill files; above limit spills to SpillStore,
-        //    reads back exact pages in write_column_metadatas, and reclaims spill on completion.
+        fn make_encoded_page(
+            column_idx: u32,
+            row_number: u64,
+            num_rows: u64,
+            fill: u8,
+        ) -> EncodedPage {
+            EncodedPage {
+                data: vec![LanceBuffer::from(vec![fill; 64])],
+                description: PageEncoding::Structural(Box::default()),
+                num_rows,
+                column_idx,
+                row_number,
+            }
+        }
+
+        async fn decode_column_metadatas(
+            storage: &Storage,
+            path: &Path,
+            positions: &[(u64, u64)],
+        ) -> (bytes::Bytes, Vec<pbfile::ColumnMetadata>) {
+            let reader = storage.open(path).await.unwrap();
+            let raw = reader.get_all().await.unwrap();
+            let mut decoded = Vec::with_capacity(positions.len());
+            for &(pos, len) in positions {
+                let start = pos as usize;
+                let end = start + len as usize;
+                let meta = pbfile::ColumnMetadata::decode(&raw[start..end]).unwrap();
+                decoded.push(meta);
+            }
+            (raw, decoded)
+        }
+
+        // 1) Lazy threshold & pre-/post-activation write_page rollover parity:
+        //    below limit creates 0 spill files; above limit spills pre-activation
+        //    pages to SpillStore, appends post-activation write_page() calls to
+        //    the same spill file, writes exact decoded ColumnMetadata parity
+        //    against an unspilled control sink, and reclaims spill on completion.
         let spill_store = LocalSpillStore::new().unwrap();
         let metrics = spill_store.metrics();
         let storage = Storage::memory();
-        let writer = storage
-            .create(&Path::from("structural_spill_meta.lance"))
-            .await
-            .unwrap();
-        let mut sink = super::StructuralFileSink::new(writer);
+        let spilled_path = Path::from("structural_spill_meta.lance");
+        let ref_path = Path::from("structural_ref_meta.lance");
+        let mut sink = super::StructuralFileSink::new(storage.create(&spilled_path).await.unwrap());
+        let mut ref_sink = super::StructuralFileSink::new(storage.create(&ref_path).await.unwrap());
         sink.initialize_columns(2);
+        ref_sink.initialize_columns(2);
+
+        // Pre-activation page writes through the real `write_page` path.
         for i in 0..8u64 {
-            sink.column_metadata[0].pages.push(make_page(i));
-            sink.in_memory_page_metadata_bytes += 64;
+            let fill = (i + 1) as u8;
+            sink.write_page(make_encoded_page(0, i * 100, 100, fill))
+                .await
+                .unwrap();
+            ref_sink
+                .write_page(make_encoded_page(0, i * 100, 100, fill))
+                .await
+                .unwrap();
         }
-        for i in 10..14u64 {
-            sink.column_metadata[1].pages.push(make_page(i));
-            sink.in_memory_page_metadata_bytes += 64;
+        for i in 0..4u64 {
+            let fill = (i + 40) as u8;
+            sink.write_page(make_encoded_page(1, i * 50, 50, fill))
+                .await
+                .unwrap();
+            ref_sink
+                .write_page(make_encoded_page(1, i * 50, 50, fill))
+                .await
+                .unwrap();
         }
 
         // High limit -> no spill created.
@@ -3194,7 +3244,7 @@ mod eager_tests {
             .unwrap();
         assert_eq!(metrics.snapshot().files_created, 0);
 
-        // Low limit -> spills to SpillStore.
+        // Low limit -> activates spill and drains pre-activation pages.
         sink.spill_page_metadata_if_needed_with_limit(&spill_store, 128)
             .await
             .unwrap();
@@ -3204,16 +3254,70 @@ mod eager_tests {
         assert!(sink.column_metadata[1].pages.is_empty());
         assert_eq!(sink.in_memory_page_metadata_bytes, 0);
 
-        // Push a few more pages after spill activation and flush again (reuses same spill file).
-        sink.column_metadata[0].pages.push(make_page(99));
-        sink.in_memory_page_metadata_bytes += 64;
+        // Post-activation page writes through real `write_page` (must append into active spill).
+        for i in 8..11u64 {
+            let fill = (i + 1) as u8;
+            sink.write_page(make_encoded_page(0, i * 100, 75, fill))
+                .await
+                .unwrap();
+            ref_sink
+                .write_page(make_encoded_page(0, i * 100, 75, fill))
+                .await
+                .unwrap();
+        }
+        for i in 4..6u64 {
+            let fill = (i + 40) as u8;
+            sink.write_page(make_encoded_page(1, i * 50, 25, fill))
+                .await
+                .unwrap();
+            ref_sink
+                .write_page(make_encoded_page(1, i * 50, 25, fill))
+                .await
+                .unwrap();
+        }
         sink.spill_page_metadata_if_needed_with_limit(&spill_store, 128)
             .await
             .unwrap();
-        assert_eq!(metrics.snapshot().files_created, 1);
+        assert_eq!(
+            metrics.snapshot().files_created,
+            1,
+            "post-activation pages must reuse the active spill file"
+        );
 
         let positions = sink.write_column_metadatas().await.unwrap();
-        assert_eq!(positions.len(), 2);
+        sink.shutdown().await.unwrap();
+        let ref_positions = ref_sink.write_column_metadatas().await.unwrap();
+        ref_sink.shutdown().await.unwrap();
+
+        assert_eq!(positions, ref_positions);
+        let (spilled_raw, spilled_metas) =
+            decode_column_metadatas(&storage, &spilled_path, &positions).await;
+        let (ref_raw, ref_metas) =
+            decode_column_metadatas(&storage, &ref_path, &ref_positions).await;
+        assert_eq!(
+            spilled_metas, ref_metas,
+            "spilled pre+post-activation column metadata must match unspilled reference bit-for-bit"
+        );
+        assert_eq!(spilled_metas[0].pages.len(), 11);
+        assert_eq!(spilled_metas[1].pages.len(), 6);
+        assert_eq!(spilled_metas[0].pages[10].priority, 1000);
+        assert_eq!(spilled_metas[0].pages[10].length, 75);
+        assert_eq!(spilled_metas[1].pages[5].priority, 250);
+        assert_eq!(spilled_metas[1].pages[5].length, 25);
+        // Verify page data buffers written both before and after activation.
+        for (col_idx, meta) in spilled_metas.iter().enumerate() {
+            for (page_idx, page) in meta.pages.iter().enumerate() {
+                let expected_fill = if col_idx == 0 {
+                    (page_idx + 1) as u8
+                } else {
+                    (page_idx + 40) as u8
+                };
+                let off = page.buffer_offsets[0] as usize;
+                let sz = page.buffer_sizes[0] as usize;
+                assert_eq!(&spilled_raw[off..off + sz], &vec![expected_fill; 64][..]);
+                assert_eq!(&ref_raw[off..off + sz], &vec![expected_fill; 64][..]);
+            }
+        }
         let usage = metrics.snapshot();
         assert_eq!(usage.live_files, 0, "spill must be reclaimed: {usage:?}");
         assert_eq!(
