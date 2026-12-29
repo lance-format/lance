@@ -306,7 +306,7 @@ impl Dataset {
     ) -> Result<RoaringBitmap> {
         let mut withdrawn = RoaringBitmap::new();
         if self.manifest.uses_stable_row_ids() {
-            for segment in segments {
+            for segment in segments.iter_mut() {
                 if plain_fts_coverage_requires_verification(segment)
                     && let Some(removed) = self
                         .fts_withdrawals(&segment.name)
@@ -316,6 +316,10 @@ impl Dataset {
                 {
                     withdrawn |= &*coverage & removed;
                     *coverage -= removed;
+                } else if segment_has_inverted_details(segment) {
+                    withdrawn |= self
+                        .apply_legacy_row_id_withdrawals(std::slice::from_mut(segment))
+                        .await?;
                 }
             }
         }

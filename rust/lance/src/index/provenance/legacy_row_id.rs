@@ -1,0 +1,997 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Query-time provenance verification and row-level staleness extraction for
+//! legacy row-ID-domain scalar/FTS indexes on stable-row-ID (SRID) tables.
+//!
+//! Historical Lance Core 12 (`v12.0.0`) and Core 14 (`v14.0.3`) writers ran
+//! `assign_row_ids` before `collect_pure_rewrite_row_update_frags_ids`, causing
+//! Spark `MERGE INTO` (`Operation::Update(RewriteRows)`) to register newly
+//! inserted fragments into `fragment_bitmap` of every `can_follow_stable_row_ids`
+//! index. Legacy Spark `UPDATE` writers also passed an empty
+//! `fields_for_preserving_frag_bitmap`, silently preserving coverage even when
+//! an indexed column was modified. Eager compaction (`Operation::Rewrite`) then
+//! carried those false claims forward into compacted fragments while preserving
+//! exact per-row `created_at_version_meta` and `last_updated_at_version_meta`
+//! RLE sequences.
+//!
+//! This module verifies legacy row-ID-domain segments lazily and caches results
+//! per dataset snapshot:
+//! - Healthy v1/v2+ address-domain indexes and non-SRID tables are skipped in O(1).
+//! - Healthy unmutated legacy v0 indexes pass on inline manifest metadata alone
+//!   with zero storage I/O.
+//! - Suspect fragments recover legitimate Core 12/14 `min()` merge watermarks
+//!   (capped at `tx.read_version`, never `V_pub - 1`) and healthy unrelated-column
+//!   updates when retained history proves them safe.
+//! - Unverified / 100%-stale / >25%-stale / legacy-FTS-stale fragments are
+//!   withdrawn from query coverage (without mutating `load_indices()`).
+//! - Bounded partially stale scalar fragments (`0 < stale <= 25%`) remain in
+//!   coverage and expose exact physical stale offsets to `IndexVisibility` and
+//!   `LookupIndex` so indexed reads stay fast while returning 100% exact results.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+use lance_table::format::overlay::staleness::field_affects_index;
+use lance_table::format::{
+    Fragment, IndexMetadata, RowDatasetVersionMeta, RowDatasetVersionSequence,
+};
+use lance_table::system_index::is_system_index;
+use roaring::RoaringBitmap;
+use tokio::sync::{Mutex, OnceCell};
+use uuid::Uuid;
+
+use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
+use crate::index::DatasetIndexExt;
+use crate::index::segment::{
+    index_is_usable, segment_has_inverted_details, segment_has_vector_details,
+};
+use crate::{Dataset, Error, Result};
+
+use super::fts::local_build_version;
+
+const MAX_PUBLICATION_SCAN: usize = 64;
+const MAX_HISTORY_CHECK: u64 = 64;
+const MAX_SAFE_UPDATE_LOOKUPS: usize = 16;
+
+pub(crate) type LegacyRowIdIndexStaleness = HashMap<Uuid, LegacyRowIdSegmentStaleness>;
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct LegacyRowIdSegmentStaleness {
+    /// Fragments withdrawn from query-time coverage (100% stale, >25% stale,
+    /// missing/spilled/truncated version metadata, or unverified).
+    pub(crate) withdrawn_fragments: RoaringBitmap,
+    /// Covered fragments with bounded partial staleness (0 < stale <= 25% of
+    /// physical_rows, complete inline version metadata). Maps fragment_id ->
+    /// exact stale physical row offsets for `IndexVisibility` / `overlay_block`
+    /// and `LookupIndex`. Empty for legacy Inverted v0..v3 (whose stale
+    /// fragments go into `withdrawn_fragments`).
+    pub(crate) stale_rows: HashMap<u32, RoaringBitmap>,
+}
+
+impl LegacyRowIdSegmentStaleness {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.withdrawn_fragments.is_empty() && self.stale_rows.is_empty()
+    }
+}
+
+type GroupStaleness = Arc<OnceCell<Arc<LegacyRowIdIndexStaleness>>>;
+
+/// Snapshot-scoped cache of legacy row-ID-domain scalar/FTS staleness per
+/// logical index name. Unrelated indexes never block on each other's reads.
+#[derive(Default)]
+pub(crate) struct LegacyRowIdCoverageCache {
+    groups: Mutex<HashMap<String, GroupStaleness>>,
+}
+
+/// Whether a segment is a legacy row-ID-domain non-vector index whose coverage
+/// requires verification on stable-row-ID tables.
+///
+/// Address-domain v1/v2+ segments return `false` in O(1) via
+/// `!index.can_follow_stable_row_ids()`.
+pub(crate) fn legacy_row_id_coverage_requires_verification(index: &IndexMetadata) -> bool {
+    index_is_usable(index)
+        && !is_system_index(index)
+        && !segment_has_vector_details(index)
+        && index.can_follow_stable_row_ids()
+        && index
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|bitmap| !bitmap.is_empty())
+}
+
+/// Zero-I/O manifest-only check for whether a legacy row-ID segment has any
+/// claimed fragment that cannot be proven clean from inline version metadata
+/// alone. Used by `ScalarIndexPlanning::MetadataOnly` and metadata-only stats.
+pub(crate) fn legacy_row_id_has_suspect_fragments(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+) -> bool {
+    if !dataset.manifest.uses_stable_row_ids()
+        || !legacy_row_id_coverage_requires_verification(index)
+    {
+        return false;
+    }
+    let Some(claimed) = index.effective_fragment_bitmap(dataset.fragment_bitmap()) else {
+        return false;
+    };
+    if claimed.is_empty() {
+        return false;
+    }
+    let Some(build_version) = local_build_version(dataset, index) else {
+        return true;
+    };
+    let fragments = dataset.fragments();
+    claimed.iter().any(|id| {
+        fragments
+            .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+            .is_ok_and(|pos| !fragment_is_clean_at_watermark(&fragments[pos], build_version))
+    })
+}
+
+impl Dataset {
+    /// Cached per-segment staleness for a named legacy row-ID index on this
+    /// snapshot. Returns an empty map immediately on non-SRID tables or when no
+    /// segment matches [`legacy_row_id_coverage_requires_verification`].
+    pub(crate) async fn legacy_row_id_scalar_staleness(
+        &self,
+        name: &str,
+    ) -> Result<Arc<LegacyRowIdIndexStaleness>> {
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(Arc::default());
+        }
+        let base = self
+            .staged_indices
+            .as_ref()
+            .map_or(self, |staged| staged.base.as_ref());
+        let cell = {
+            let mut groups = base.legacy_row_id_coverage.groups.lock().await;
+            if let Some(cell) = groups.get(name) {
+                cell.clone()
+            } else {
+                groups.entry(name.to_owned()).or_default().clone()
+            }
+        };
+        cell.get_or_try_init(|| async {
+            Box::pin(compute_legacy_row_id_staleness(base, name))
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .cloned()
+    }
+
+    /// Subtract query-time withdrawn fragments from any eligible legacy
+    /// row-ID-domain segment in `segments` and return the union of removed
+    /// fragment IDs. Does not mutate cached `load_indices()` listings.
+    pub(crate) async fn apply_legacy_row_id_withdrawals(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        let mut withdrawn = RoaringBitmap::new();
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(withdrawn);
+        }
+        for segment in segments {
+            if !legacy_row_id_coverage_requires_verification(segment) {
+                continue;
+            }
+            let staleness = self.legacy_row_id_scalar_staleness(&segment.name).await?;
+            if let Some(seg_staleness) = staleness.get(&segment.uuid)
+                && !seg_staleness.withdrawn_fragments.is_empty()
+                && let Some(coverage) = &mut segment.fragment_bitmap
+            {
+                withdrawn |= &*coverage & &seg_staleness.withdrawn_fragments;
+                *coverage -= &seg_staleness.withdrawn_fragments;
+            }
+        }
+        Ok(withdrawn)
+    }
+
+    /// Return the subset of `segments` that are legacy row-ID-domain segments
+    /// with any query-time withdrawal or partial row-level staleness.
+    pub(crate) async fn legacy_row_id_stale_segments<'a>(
+        &self,
+        name: &str,
+        segments: &[&'a IndexMetadata],
+    ) -> Result<Vec<&'a IndexMetadata>> {
+        if !self.manifest.uses_stable_row_ids()
+            || !segments
+                .iter()
+                .any(|segment| legacy_row_id_coverage_requires_verification(segment))
+        {
+            return Ok(Vec::new());
+        }
+        let staleness = self.legacy_row_id_scalar_staleness(name).await?;
+        Ok(segments
+            .iter()
+            .copied()
+            .filter(|segment| {
+                legacy_row_id_coverage_requires_verification(segment)
+                    && staleness
+                        .get(&segment.uuid)
+                        .is_some_and(|seg_staleness| !seg_staleness.is_clean())
+            })
+            .collect())
+    }
+}
+
+fn load_complete_inline_versions(
+    meta: &Option<RowDatasetVersionMeta>,
+    physical_rows: usize,
+) -> Option<RowDatasetVersionSequence> {
+    let Some(meta @ RowDatasetVersionMeta::Inline(_)) = meta else {
+        return None;
+    };
+    let sequence = meta.load_sequence().ok()?;
+    (sequence.len() == physical_rows as u64).then_some(sequence)
+}
+
+fn fragment_is_clean_at_watermark(fragment: &Fragment, watermark: u64) -> bool {
+    let Some(physical_rows) = fragment.physical_rows else {
+        return false;
+    };
+    if physical_rows == 0 {
+        return true;
+    }
+    let (Some(created), Some(updated)) = (
+        load_complete_inline_versions(&fragment.created_at_version_meta, physical_rows),
+        load_complete_inline_versions(&fragment.last_updated_at_version_meta, physical_rows),
+    ) else {
+        return false;
+    };
+    created.runs.iter().all(|run| run.version() <= watermark)
+        && updated.runs.iter().all(|run| run.version() <= watermark)
+}
+
+struct HistoryLookupCache {
+    transactions: HashMap<u64, Option<Transaction>>,
+    snapshots: HashMap<u64, Option<Dataset>>,
+}
+
+impl HistoryLookupCache {
+    fn new() -> Self {
+        Self {
+            transactions: HashMap::new(),
+            snapshots: HashMap::new(),
+        }
+    }
+
+    async fn read_transaction(
+        &mut self,
+        dataset: &Dataset,
+        version: u64,
+    ) -> Result<Option<&Transaction>> {
+        if let Entry::Vacant(entry) = self.transactions.entry(version) {
+            let tx = match dataset.read_transaction_by_version(version).await {
+                Ok(tx) => tx,
+                Err(error) if is_missing_history_error(&error) => None,
+                Err(error) => return Err(error),
+            };
+            entry.insert(tx);
+        }
+        Ok(self.transactions.get(&version).and_then(Option::as_ref))
+    }
+
+    async fn checkout_snapshot(
+        &mut self,
+        dataset: &Dataset,
+        version: u64,
+    ) -> Result<Option<&Dataset>> {
+        if let Entry::Vacant(entry) = self.snapshots.entry(version) {
+            let snapshot = match dataset.checkout_version(version).await {
+                Ok(ds) => Some(ds),
+                Err(error) if is_missing_history_error(&error) => None,
+                Err(error) => return Err(error),
+            };
+            entry.insert(snapshot);
+        }
+        Ok(self.snapshots.get(&version).and_then(Option::as_ref))
+    }
+}
+
+fn is_missing_history_error(error: &Error) -> bool {
+    matches!(
+        error.find_root(),
+        Error::NotFound { .. } | Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }
+    )
+}
+
+fn field_list_affects_index(
+    field_ids: &[u32],
+    index: &IndexMetadata,
+    dataset_schema: &lance_core::datatypes::Schema,
+    prev_schema: Option<&lance_core::datatypes::Schema>,
+) -> bool {
+    if index.fields.is_empty() {
+        return true;
+    }
+    field_ids.iter().any(|&raw_id| {
+        let Ok(fid) = i32::try_from(raw_id) else {
+            return true;
+        };
+        if field_affects_index(fid, &index.fields, dataset_schema) {
+            return true;
+        }
+        prev_schema.is_some_and(|schema| field_affects_index(fid, &index.fields, schema))
+    })
+}
+
+fn merge_affects_index(
+    prev_dataset: &Dataset,
+    next_fragments: &[Fragment],
+    next_schema: &lance_core::datatypes::Schema,
+    index: &IndexMetadata,
+    require_no_new_fragments: bool,
+) -> bool {
+    if index.fields.is_empty() {
+        return true;
+    }
+    let prev_schema = prev_dataset.schema();
+    // Every indexed field must survive unchanged in schema.
+    for &indexed_fid in &index.fields {
+        let (Some(prev_field), Some(next_field)) = (
+            prev_schema.field_by_id(indexed_fid),
+            next_schema.field_by_id(indexed_fid),
+        ) else {
+            return true;
+        };
+        if prev_field.data_type() != next_field.data_type() {
+            return true;
+        }
+    }
+    let prev_frags_by_id: HashMap<u64, &Fragment> = prev_dataset
+        .fragments()
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect();
+    if require_no_new_fragments
+        && (next_fragments.len() != prev_frags_by_id.len()
+            || next_fragments
+                .iter()
+                .any(|fragment| !prev_frags_by_id.contains_key(&fragment.id)))
+    {
+        return true;
+    }
+
+    // Check that for every pre-existing fragment present in `next_fragments`,
+    // the physical data files storing any field affecting `index` are unchanged.
+    for next_frag in next_fragments {
+        if let Some(prev_frag) = prev_frags_by_id.get(&next_frag.id)
+            && affecting_files(prev_frag, prev_schema, index)
+                != affecting_files(next_frag, next_schema, index)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+type AffectingFileFingerprint<'a> = (Option<u32>, &'a str, Vec<(i32, Option<i32>)>, u32, u32);
+
+fn affecting_files<'a>(
+    fragment: &'a Fragment,
+    schema: &lance_core::datatypes::Schema,
+    index: &IndexMetadata,
+) -> Vec<AffectingFileFingerprint<'a>> {
+    let mut files: Vec<AffectingFileFingerprint<'a>> = fragment
+        .files
+        .iter()
+        .filter_map(|file| {
+            let matching: Vec<(i32, Option<i32>)> = file
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|&(_, &fid)| field_affects_index(fid, &index.fields, schema))
+                .map(|(pos, &fid)| (fid, file.column_indices.get(pos).copied()))
+                .collect();
+            if matching.is_empty() {
+                None
+            } else {
+                Some((
+                    file.base_id,
+                    file.path.as_str(),
+                    matching,
+                    file.file_major_version,
+                    file.file_minor_version,
+                ))
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    files
+}
+
+/// Whether commit `version` strictly inside `(build_version, V_pub)` is proven
+/// unable to introduce unindexed rows or stale values into `segment`'s coverage.
+async fn is_step4_history_commit_clean(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    version: u64,
+    tx: &Transaction,
+    cache: &mut HistoryLookupCache,
+) -> Result<bool> {
+    match &tx.operation {
+        Operation::Append { .. }
+        | Operation::Delete { .. }
+        | Operation::CreateIndex { .. }
+        | Operation::Rewrite { .. }
+        | Operation::UpdateConfig { .. }
+        | Operation::ReserveFragments { .. }
+        | Operation::Clone { .. }
+        | Operation::UpdateBases { .. }
+        | Operation::UpdateMemWalState { .. } => Ok(true),
+        Operation::DataReplacement {
+            data_change: false, ..
+        } => Ok(true),
+        Operation::DataReplacement {
+            replacements,
+            data_change: true,
+        } => {
+            if segment.fields.is_empty() {
+                return Ok(false);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            let touches_index = replacements.iter().any(|group| {
+                group.1.fields.iter().any(|&fid| {
+                    field_affects_index(fid, &segment.fields, dataset.schema())
+                        || prev_schema
+                            .as_ref()
+                            .is_some_and(|schema| field_affects_index(fid, &segment.fields, schema))
+                })
+            });
+            Ok(!touches_index)
+        }
+        // NEVER admit RewriteRows with `!new_fragments.is_empty()` in Step 4:
+        // Core 12/14 ran `assign_row_ids` before collecting pure rewrite frags,
+        // so newly inserted rows in `new_fragments` could falsely enter
+        // `fragment_bitmap`. Genuine unrelated-column rewritten rows have
+        // `c_ver <= build_version` and are still exonerated by Step 5 + Step 6.
+        // Also require `fields_modified` disjoint from `segment.fields` since
+        // proto3 decodes pre-UpdateMode horizontal updates as RewriteRows.
+        Operation::Update {
+            update_mode: None | Some(UpdateMode::RewriteRows),
+            new_fragments,
+            fields_modified,
+            ..
+        } => {
+            if !new_fragments.is_empty() {
+                return Ok(false);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            Ok(!field_list_affects_index(
+                fields_modified,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ))
+        }
+        Operation::Update {
+            update_mode: Some(UpdateMode::RewriteColumns),
+            new_fragments,
+            fields_for_preserving_frag_bitmap,
+            fields_modified,
+            ..
+        } => {
+            if !new_fragments.is_empty() || fields_modified.is_empty() {
+                return Ok(false);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            Ok(!field_list_affects_index(
+                fields_modified,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ) && !field_list_affects_index(
+                fields_for_preserving_frag_bitmap,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ))
+        }
+        Operation::Merge {
+            fragments, schema, ..
+        } => {
+            if version == 0 {
+                return Ok(false);
+            }
+            let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
+                return Ok(false);
+            };
+            Ok(!merge_affects_index(prev, fragments, schema, segment, true))
+        }
+        Operation::Overwrite { .. }
+        | Operation::Restore { .. }
+        | Operation::Project { .. }
+        | Operation::DataOverlay { .. }
+        | Operation::CompositeOperation(_)
+        | Operation::Unknown { .. } => Ok(false),
+    }
+}
+
+/// Whether commit `version` is proven to be a healthy unrelated-column update
+/// that could not have changed `segment`'s indexed values for rows with
+/// `created_at_version <= watermark`.
+async fn is_step5_safe_unrelated_update(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    version: u64,
+    cache: &mut HistoryLookupCache,
+) -> Result<bool> {
+    let Some(tx) = cache.read_transaction(dataset, version).await?.cloned() else {
+        return Ok(false);
+    };
+    match &tx.operation {
+        Operation::Update {
+            update_mode: None | Some(UpdateMode::RewriteRows),
+            fields_for_preserving_frag_bitmap,
+            fields_modified,
+            ..
+        } => {
+            if fields_for_preserving_frag_bitmap.is_empty() {
+                return Ok(false);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            Ok(!field_list_affects_index(
+                fields_for_preserving_frag_bitmap,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ) && !field_list_affects_index(
+                fields_modified,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ))
+        }
+        Operation::Update {
+            update_mode: Some(UpdateMode::RewriteColumns),
+            new_fragments,
+            fields_for_preserving_frag_bitmap,
+            fields_modified,
+            ..
+        } => {
+            if !new_fragments.is_empty() || fields_modified.is_empty() {
+                return Ok(false);
+            }
+            let prev_schema = if version > 0 {
+                cache
+                    .checkout_snapshot(dataset, version - 1)
+                    .await?
+                    .map(|ds| ds.schema().clone())
+            } else {
+                None
+            };
+            Ok(!field_list_affects_index(
+                fields_modified,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ) && !field_list_affects_index(
+                fields_for_preserving_frag_bitmap,
+                segment,
+                dataset.schema(),
+                prev_schema.as_ref(),
+            ))
+        }
+        Operation::Merge {
+            fragments, schema, ..
+        } => {
+            if version == 0 {
+                return Ok(false);
+            }
+            let Some(prev) = cache.checkout_snapshot(dataset, version - 1).await? else {
+                return Ok(false);
+            };
+            Ok(!merge_affects_index(
+                prev, fragments, schema, segment, false,
+            ))
+        }
+        _ => Ok(false),
+    }
+}
+
+struct RecoveredWatermark {
+    segment_watermark: u64,
+    /// Uncompacted fragments freshly scanned at `V_pub` that retain
+    /// `pub_watermark` (`tx.read_version`) even when `(build_version, V_pub)`
+    /// could not be proven globally clean.
+    freshly_scanned_pub_watermark: Option<(u64, RoaringBitmap)>,
+}
+
+async fn recover_min_merge_watermark(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    build_version: u64,
+    has_v0_fri: bool,
+    cache: &mut HistoryLookupCache,
+) -> Result<RecoveredWatermark> {
+    let default = RecoveredWatermark {
+        segment_watermark: build_version,
+        freshly_scanned_pub_watermark: None,
+    };
+    let current_version = dataset.manifest.version;
+    if build_version >= current_version {
+        return Ok(default);
+    }
+
+    // Fast check: if `segment.uuid` was published directly at `build_version + 1`
+    // with `read_version == build_version`, it was not a Core 12/14 `min()` merge.
+    if let Some(tx) = cache.read_transaction(dataset, build_version + 1).await?
+        && tx.read_version == build_version
+        && let Operation::CreateIndex { new_indices, .. } = &tx.operation
+        && new_indices.iter().any(|idx| idx.uuid == segment.uuid)
+    {
+        return Ok(default);
+    }
+
+    // Search backward from `current_version` down to `build_version + 1` for
+    // the CreateIndex commit `V_pub` that published `segment.uuid`.
+    let mut found: Option<(u64, u64, RoaringBitmap)> = None;
+    let mut scanned = 0usize;
+    let mut v = current_version;
+    while v > build_version && scanned < MAX_PUBLICATION_SCAN {
+        scanned += 1;
+        if let Some(tx) = cache.read_transaction(dataset, v).await?
+            && let Operation::CreateIndex {
+                new_indices,
+                removed_indices,
+            } = &tx.operation
+            && let Some(published) = new_indices.iter().find(|idx| idx.uuid == segment.uuid)
+        {
+            if tx.read_version < build_version || tx.read_version >= v {
+                return Ok(default);
+            }
+            let mut n_pub = published.fragment_bitmap.clone().unwrap_or_default();
+            for removed in removed_indices
+                .iter()
+                .filter(|r| r.name == segment.name && r.fields == segment.fields)
+            {
+                if let Some(removed_bm) = &removed.fragment_bitmap {
+                    n_pub -= removed_bm;
+                }
+            }
+            found = Some((v, tx.read_version, n_pub));
+            break;
+        }
+        v -= 1;
+    }
+
+    let Some((v_pub, pub_watermark, n_pub)) = found else {
+        return Ok(default);
+    };
+    if pub_watermark <= build_version {
+        return Ok(default);
+    }
+
+    // Check whether `(build_version, V_pub)` has complete retained history and
+    // zero potentially corrupting commits for `segment`.
+    let span = v_pub.saturating_sub(build_version).saturating_sub(1);
+    let mut history_clean = span <= MAX_HISTORY_CHECK;
+    if history_clean {
+        for u in (build_version + 1)..v_pub {
+            let Some(tx) = cache.read_transaction(dataset, u).await?.cloned() else {
+                history_clean = false;
+                break;
+            };
+            if !is_step4_history_commit_clean(dataset, segment, u, &tx, cache).await? {
+                history_clean = false;
+                break;
+            }
+        }
+    }
+
+    if history_clean {
+        return Ok(RecoveredWatermark {
+            segment_watermark: pub_watermark,
+            freshly_scanned_pub_watermark: None,
+        });
+    }
+
+    // `(build_version, V_pub)` is not globally clean. Without a v0 FRI, we can
+    // still safely grant `pub_watermark` to live fragments in `N_pub` that were
+    // freshly scanned at `V_pub` and remain uncompacted/unrewritten since `V_pub`.
+    let mut uncompacted_n_pub = RoaringBitmap::new();
+    if !has_v0_fri
+        && !n_pub.is_empty()
+        && let Some(pub_snapshot) = cache.checkout_snapshot(dataset, v_pub).await?
+    {
+        let live_fragments = dataset.fragments();
+        for frag_id in n_pub.iter() {
+            let id_u64 = u64::from(frag_id);
+            let Ok(pos) = live_fragments.binary_search_by_key(&id_u64, |fragment| fragment.id)
+            else {
+                continue;
+            };
+            let live_frag = &live_fragments[pos];
+            if let Some(pub_frag) = pub_snapshot.find_fragment(id_u64)
+                && pub_frag.physical_rows == live_frag.physical_rows
+                && pub_frag.created_at_version_meta == live_frag.created_at_version_meta
+            {
+                uncompacted_n_pub.insert(frag_id);
+            }
+        }
+    }
+
+    Ok(RecoveredWatermark {
+        segment_watermark: build_version,
+        freshly_scanned_pub_watermark: (!uncompacted_n_pub.is_empty())
+            .then_some((pub_watermark, uncompacted_n_pub)),
+    })
+}
+
+fn collect_stale_offsets(
+    created: &RowDatasetVersionSequence,
+    updated: &RowDatasetVersionSequence,
+    watermark: u64,
+    safe_update_versions: &HashSet<u64>,
+) -> RoaringBitmap {
+    let mut stale = RoaringBitmap::new();
+    let mut ci = 0usize;
+    let mut ui = 0usize;
+    let mut c_rem = created.runs.first().map_or(0, |run| run.len());
+    let mut u_rem = updated.runs.first().map_or(0, |run| run.len());
+    let mut pos = 0u32;
+
+    while ci < created.runs.len() && ui < updated.runs.len() {
+        if c_rem == 0 {
+            ci += 1;
+            if let Some(run) = created.runs.get(ci) {
+                c_rem = run.len();
+            }
+            continue;
+        }
+        if u_rem == 0 {
+            ui += 1;
+            if let Some(run) = updated.runs.get(ui) {
+                u_rem = run.len();
+            }
+            continue;
+        }
+        let step = c_rem.min(u_rem);
+        let c_ver = created.runs[ci].version();
+        let u_ver = updated.runs[ui].version();
+        let is_clean =
+            c_ver <= watermark && (u_ver <= watermark || safe_update_versions.contains(&u_ver));
+        let end = pos.saturating_add(step as u32);
+        if !is_clean {
+            stale.insert_range(pos..end);
+        }
+        pos = end;
+        c_rem -= step;
+        u_rem -= step;
+    }
+
+    stale
+}
+
+async fn compute_legacy_row_id_staleness(
+    dataset: &Dataset,
+    name: &str,
+) -> Result<LegacyRowIdIndexStaleness> {
+    // Step 1: Inspect the derived listing (`load_indices()` already applies v0
+    // FRI remapping so `fragment_bitmap` matches the exact live fragments
+    // served to queries).
+    let indices = dataset.load_indices().await?;
+    let has_v0_fri = indices
+        .iter()
+        .any(|idx| idx.name == FRAG_REUSE_INDEX_NAME && idx.index_version == 0);
+    let group: Vec<&IndexMetadata> = indices
+        .iter()
+        .filter(|idx| idx.name == name && legacy_row_id_coverage_requires_verification(idx))
+        .collect();
+    if group.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let live_fragments = dataset.fragments();
+    let mut cache = HistoryLookupCache::new();
+    let mut result = HashMap::new();
+
+    for segment in group {
+        let Some(claimed) = segment.effective_fragment_bitmap(dataset.fragment_bitmap()) else {
+            continue;
+        };
+        if claimed.is_empty() {
+            continue;
+        }
+
+        // Step 2: Local build version check (fail closed if remote/future).
+        let Some(build_version) = local_build_version(dataset, segment) else {
+            result.insert(
+                segment.uuid,
+                LegacyRowIdSegmentStaleness {
+                    withdrawn_fragments: claimed,
+                    stale_rows: HashMap::new(),
+                },
+            );
+            continue;
+        };
+
+        // Step 3: Zero-I/O fast path over inline manifest metadata.
+        let mut incomplete_frags = Vec::new();
+        let mut suspect_complete_frags = Vec::new();
+        for id in claimed.iter() {
+            let Ok(pos) =
+                live_fragments.binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+            else {
+                continue;
+            };
+            let fragment = &live_fragments[pos];
+            let Some(physical_rows) = fragment.physical_rows else {
+                incomplete_frags.push(id);
+                continue;
+            };
+            if physical_rows == 0 {
+                continue;
+            }
+            if u32::try_from(physical_rows).is_err() {
+                incomplete_frags.push(id);
+                continue;
+            }
+            let (Some(created), Some(updated)) = (
+                load_complete_inline_versions(&fragment.created_at_version_meta, physical_rows),
+                load_complete_inline_versions(
+                    &fragment.last_updated_at_version_meta,
+                    physical_rows,
+                ),
+            ) else {
+                incomplete_frags.push(id);
+                continue;
+            };
+            let clean = created
+                .runs
+                .iter()
+                .all(|run| run.version() <= build_version)
+                && updated
+                    .runs
+                    .iter()
+                    .all(|run| run.version() <= build_version);
+            if !clean {
+                suspect_complete_frags.push((id, physical_rows, created, updated));
+            }
+        }
+
+        if incomplete_frags.is_empty() && suspect_complete_frags.is_empty() {
+            continue;
+        }
+
+        // Step 4: Core 12/14 `optimize_indices` `min()` watermark recovery.
+        let recovered = if !suspect_complete_frags.is_empty() {
+            recover_min_merge_watermark(dataset, segment, build_version, has_v0_fri, &mut cache)
+                .await?
+        } else {
+            RecoveredWatermark {
+                segment_watermark: build_version,
+                freshly_scanned_pub_watermark: None,
+            }
+        };
+
+        let frag_watermark = |frag_id: u32| -> u64 {
+            if let Some((pub_wm, ref n_pub)) = recovered.freshly_scanned_pub_watermark
+                && n_pub.contains(frag_id)
+            {
+                pub_wm
+            } else {
+                recovered.segment_watermark
+            }
+        };
+
+        // Step 5: Healthy unrelated-column update proof for distinct suspect
+        // `last_updated_at` versions `v > frag_watermark`.
+        let mut suspect_versions = Vec::new();
+        let mut seen_versions = HashSet::new();
+        for (frag_id, _, _, updated) in &suspect_complete_frags {
+            let wm = frag_watermark(*frag_id);
+            for run in &updated.runs {
+                let v = run.version();
+                if v > wm && seen_versions.insert(v) {
+                    suspect_versions.push(v);
+                }
+            }
+        }
+        let mut safe_update_versions = HashSet::new();
+        for v in suspect_versions.into_iter().take(MAX_SAFE_UPDATE_LOOKUPS) {
+            if is_step5_safe_unrelated_update(dataset, segment, v, &mut cache).await? {
+                safe_update_versions.insert(v);
+            }
+        }
+
+        // Step 6: Exact per-row physical offset extraction & classification.
+        let mut seg_staleness = LegacyRowIdSegmentStaleness::default();
+        for id in incomplete_frags {
+            seg_staleness.withdrawn_fragments.insert(id);
+        }
+        let is_legacy_fts = segment_has_inverted_details(segment);
+        for (frag_id, physical_rows, created, updated) in suspect_complete_frags {
+            let wm = frag_watermark(frag_id);
+            let stale_offsets =
+                collect_stale_offsets(&created, &updated, wm, &safe_update_versions);
+            if stale_offsets.is_empty() {
+                continue;
+            }
+            let stale_len = stale_offsets.len();
+            let physical_u64 = physical_rows as u64;
+            if is_legacy_fts
+                || stale_len == physical_u64
+                || stale_len.saturating_mul(4) > physical_u64
+            {
+                seg_staleness.withdrawn_fragments.insert(frag_id);
+            } else {
+                seg_staleness.stale_rows.insert(frag_id, stale_offsets);
+            }
+        }
+
+        if !seg_staleness.is_clean() {
+            result.insert(segment.uuid, seg_staleness);
+        }
+    }
+
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_table::rowids::segment::U64Segment;
+    use lance_table::rowids::version::RowDatasetVersionRun;
+
+    fn seq_from_runs(runs: &[(u64, u64)]) -> RowDatasetVersionSequence {
+        let mut out = Vec::new();
+        let mut start = 0u64;
+        for &(len, version) in runs {
+            out.push(RowDatasetVersionRun {
+                span: U64Segment::Range(start..start + len),
+                version,
+            });
+            start += len;
+        }
+        RowDatasetVersionSequence { runs: out }
+    }
+
+    #[test]
+    fn test_collect_stale_offsets_aligned_rle() {
+        // 10 rows:
+        // [0..3): created=1, updated=1 (clean at w=2)
+        // [3..5): created=1, updated=4 (safe unrelated update v=4 -> clean)
+        // [5..7): created=1, updated=5 (unsafe update v=5 -> stale)
+        // [7..10): created=4, updated=4 (inserted at v=4 > w=2 -> stale even if 4 is in safe_updates!)
+        let created = seq_from_runs(&[(7, 1), (3, 4)]);
+        let updated = seq_from_runs(&[(3, 1), (2, 4), (2, 5), (3, 4)]);
+        let safe: HashSet<u64> = [4].into_iter().collect();
+
+        let stale = collect_stale_offsets(&created, &updated, 2, &safe);
+        let expected: RoaringBitmap = (5u32..10u32).collect();
+        assert_eq!(stale, expected);
+    }
+}

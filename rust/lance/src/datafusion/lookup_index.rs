@@ -119,6 +119,24 @@ pub async fn load_lookup_index(
             dataset.schema(),
         )?;
     }
+    if dataset.manifest().uses_stable_row_ids()
+        && segments
+            .iter()
+            .any(crate::index::provenance::legacy_row_id_coverage_requires_verification)
+    {
+        let staleness = dataset
+            .legacy_row_id_scalar_staleness(&metadata.name)
+            .await?;
+        for segment in &segments {
+            if let Some(seg_staleness) = staleness.get(&segment.uuid) {
+                for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                    if coverage.contains(frag_id) {
+                        *stale_rows.entry(frag_id).or_default() |= offsets;
+                    }
+                }
+            }
+        }
+    }
 
     let key_field = arrow_schema::Field::from(field);
     let measured_key_bytes = column_width::resolve(

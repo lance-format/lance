@@ -296,6 +296,9 @@ pub struct Dataset {
     /// Pin successful FTS coverage verification across planning and execution.
     /// A build's historical transaction may disappear while a query is running.
     pub(crate) fts_coverage_withdrawals: Arc<crate::index::provenance::FtsCoverageCache>,
+    /// Pin legacy row-ID-domain scalar/FTS staleness verification across
+    /// planning, visibility, and execution on this snapshot.
+    pub(crate) legacy_row_id_coverage: Arc<crate::index::provenance::LegacyRowIdCoverageCache>,
     /// The table and system columns filters resolve against, for `manifest`.
     pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
     /// Index metadata held in memory for an uncommitted staged dataset.
@@ -604,6 +607,7 @@ impl Dataset {
             index_cache,
             opened_vector_indices: Arc::default(),
             fts_coverage_withdrawals: Arc::default(),
+            legacy_row_id_coverage: Arc::default(),
             filter_schema: Default::default(),
             staged_indices: None,
         }
@@ -677,6 +681,7 @@ impl Dataset {
     fn reset_snapshot_caches(&mut self) {
         self.opened_vector_indices = Arc::default();
         self.fts_coverage_withdrawals = Arc::default();
+        self.legacy_row_id_coverage = Arc::default();
         self.filter_schema = Default::default();
     }
 

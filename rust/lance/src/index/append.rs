@@ -1887,7 +1887,7 @@ async fn merge_indices_impl<'a>(
             )
         };
     let unindexed = unindexed_rows.as_ref();
-    let refresh = if !first_is_vector_index
+    let mut refresh = if !first_is_vector_index
         && verified_fts_coverage.is_none()
         && unindexed.is_empty()
         && options.num_indices_to_merge.is_none()
@@ -1906,6 +1906,16 @@ async fn merge_indices_impl<'a>(
     } else {
         Vec::new()
     };
+    if !first_is_vector_index && dataset.manifest.uses_stable_row_ids() {
+        let legacy_stale = dataset
+            .legacy_row_id_stale_segments(&old_indices[0].name, old_indices)
+            .await?;
+        for seg in legacy_stale {
+            if !refresh.iter().any(|existing| existing.uuid == seg.uuid) {
+                refresh.push(seg);
+            }
+        }
+    }
     let mut copied_minor_version = None;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {

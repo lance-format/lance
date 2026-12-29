@@ -39,7 +39,10 @@ use super::field_dependencies::described_field_ids;
 use super::lifecycle::DerivedIndexListing;
 use super::loading::DatasetIndexInternalExt;
 use super::loading::recover_scalar_query_domain;
-use super::provenance::{plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates};
+use super::provenance::{
+    legacy_row_id_coverage_requires_verification, legacy_row_id_has_suspect_fragments,
+    plain_fts_coverage_requires_verification, plain_fts_rewrite_candidates,
+};
 use super::scalar::{IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY};
 use super::segment::{
     index_is_usable, index_type_is_known, segment_has_vector_details, unsupported_index_version,
@@ -647,6 +650,17 @@ async fn collect_manifest_statistics(
     } else {
         None
     };
+    let legacy_row_id_staleness = if check_plain_fts
+        && (options.include_segment_stats
+            || (options.include_coverage_gaps && reuse_coverage.is_some()))
+        && segments
+            .iter()
+            .any(|segment| legacy_row_id_coverage_requires_verification(segment))
+    {
+        Some(dataset.legacy_row_id_scalar_staleness(index_name).await?)
+    } else {
+        None
+    };
     for stored in segments {
         let segment_context = format!("{context}, segment {}", stored.uuid);
         let configuration = recorded_configuration(stored)
@@ -754,29 +768,54 @@ async fn collect_manifest_statistics(
         } else {
             registered
         };
+        let bitmap = if let Some(staleness) = legacy_row_id_staleness
+            .as_ref()
+            .and_then(|map| map.get(&stored.uuid))
+        {
+            bitmap.map(|coverage| coverage - &staleness.withdrawn_fragments)
+        } else if check_plain_fts
+            && legacy_row_id_staleness.is_none()
+            && legacy_row_id_has_suspect_fragments(dataset, stored)
+        {
+            None
+        } else {
+            bitmap
+        };
         if participates_in_domain_agreement {
             has_json |= is_json;
             json_domains.push(json_domain);
         }
         let counts = if let (Some(metadata), Some(bitmap)) = (coverage_metadata, &bitmap) {
             covered |= bitmap;
-            if !overlaid.is_empty() && !bitmap.is_empty() {
-                let scoped_metadata;
-                let metadata = if metadata.fragment_bitmap.as_ref() == Some(bitmap) {
-                    metadata
-                } else {
-                    scoped_metadata = IndexMetadata {
-                        fragment_bitmap: Some(bitmap.clone()),
-                        ..metadata.clone()
+            if !bitmap.is_empty() {
+                if !overlaid.is_empty() {
+                    let scoped_metadata;
+                    let metadata = if metadata.fragment_bitmap.as_ref() == Some(bitmap) {
+                        metadata
+                    } else {
+                        scoped_metadata = IndexMetadata {
+                            fragment_bitmap: Some(bitmap.clone()),
+                            ..metadata.clone()
+                        };
+                        &scoped_metadata
                     };
-                    &scoped_metadata
-                };
-                collect_overlay_stale_rows_for_segment(
-                    metadata,
-                    overlaid,
-                    &mut stale,
-                    dataset.schema(),
-                )?;
+                    collect_overlay_stale_rows_for_segment(
+                        metadata,
+                        overlaid,
+                        &mut stale,
+                        dataset.schema(),
+                    )?;
+                }
+                if let Some(seg_staleness) = legacy_row_id_staleness
+                    .as_ref()
+                    .and_then(|map| map.get(&stored.uuid))
+                {
+                    for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                        if bitmap.contains(frag_id) {
+                            *stale.entry(frag_id).or_default() |= offsets;
+                        }
+                    }
+                }
             }
             Some(fragments.sum_rows(bitmap, &segment_context)?)
         } else {
