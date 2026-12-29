@@ -1087,6 +1087,7 @@ pub mod tests {
                 FragmentRowCount::from(5),
                 Some(WriteParams {
                     enable_stable_row_ids: true,
+                    max_rows_per_file: 5,
                     ..Default::default()
                 }),
             )
