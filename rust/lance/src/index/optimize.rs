@@ -311,6 +311,14 @@ fn field_rules_out_vector_index(dataset: &Dataset, deltas: &[&IndexMetadata]) ->
     }
 }
 
+/// Pre-details indices without a file list need the same on-disk type
+/// detection as append. They cannot be assumed to be scalar.
+fn needs_legacy_selection(segments: &[&IndexMetadata]) -> bool {
+    segments
+        .iter()
+        .any(|s| s.fragment_bitmap.is_none() || (s.index_details.is_none() && s.files.is_none()))
+}
+
 /// A covered scalar group whose source bitmaps are sufficient for the usual
 /// no-op decision. Plain stable-ID FTS and historical JSON verify coverage
 /// separately; carried FTS fields also have their own rescan decision.
@@ -960,7 +968,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // A single-task fallback and an upgrade can still consume the full
         // candidate list. Ordinary scalar plans check their actual inputs below.
         let local = matches!(execution, OptimizeExecution::Local);
-        let missing_coverage = segments.iter().any(|s| s.fragment_bitmap.is_none());
+        let legacy_selection = needs_legacy_selection(&segments);
         let reason = if zone_unverifiable {
             Some("could not verify segment coverage".to_string())
         } else {
@@ -968,7 +976,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
                 dataset,
                 &segments,
                 tagged_history,
-                local && (tagged || missing_coverage || consolidate::is_consolidation(options)),
+                local && (tagged || legacy_selection || consolidate::is_consolidation(options)),
             )
             .await?
         };
@@ -1039,7 +1047,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             )?;
             continue;
         }
-        if tagged || (vector && (!bounded || !can_merge)) || (!vector && missing_coverage) {
+        if tagged || (vector && (!bounded || !can_merge)) || (!vector && legacy_selection) {
             plan_unsplit_index(
                 &mut plan,
                 dataset,
@@ -1718,7 +1726,7 @@ async fn pack_split_index(
 
 impl OptimizeIndexTask {
     /// Decode the exact scalar inputs once. Upgrades, tagged histories and
-    /// pre-coverage segments still carry candidates for single-task maintenance.
+    /// legacy segments still carry candidates for single-task maintenance.
     fn scalar_selection<'a>(
         &'a self,
         sources: &[&'a IndexMetadata],
@@ -1727,7 +1735,7 @@ impl OptimizeIndexTask {
         if tagged
             || segment_has_vector_details(&self.reference)
             || (self.rebuild && self.num_indices_to_merge.is_none())
-            || sources.iter().any(|s| s.fragment_bitmap.is_none())
+            || needs_legacy_selection(sources)
         {
             return Ok(None);
         }

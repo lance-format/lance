@@ -1158,11 +1158,8 @@ async fn test_two_zone_maps_on_one_column_share_the_finer_seed() {
     }
 }
 
-/// A bounded optimize over two incompatible segments falls back to one
-/// rebuild through the metadata-aware builder. A scanned fragment keeps its
-/// configured boundaries up to its deleted tail, a fully seed-covered deleted
-/// fragment keeps its physical zones, and fragments outside the request get no
-/// zones. The committed coverage is exactly the request.
+/// A split rebuild keeps physical zone boundaries across a scanned fragment
+/// with a deleted tail and a fragment rebuilt entirely from seeds.
 #[tokio::test]
 async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
     let dir = TempStrDir::default();
@@ -1207,24 +1204,28 @@ async fn test_rebuild_keeps_boundaries_past_a_deleted_tail() {
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
-    assert_eq!(plan.tasks.len(), 1);
-    assert_eq!(plan.tasks[0].old_segments.len(), 3);
-    assert!(plan.tasks[0].fragments.is_empty());
+    // Different zone sizes only require a rebuild within the same output.
+    assert!(plan.tasks.is_empty());
+    assert!(plan.merges.is_empty());
+
+    let options = OptimizeOptions::merge(2).max_rows_per_task(Some(ROWS_PER_FILE as u64));
+    let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    assert!(plan.tasks.iter().all(|task| task.rebuild));
+    assert_eq!(plan.tasks[0].fragments, [1]);
+    assert_eq!(plan.tasks[1].fragments, [2]);
     let (_, reports) = with_reports(async {
         dataset.optimize_indices(&options).await.unwrap();
     })
     .await;
-    let report = reports.last().unwrap();
-    assert_eq!(
-        (
-            report.partial_fragments.clone(),
-            report.scanned_fragments.clone(),
-            report.reused_fragments.clone(),
-            report.masked,
-        ),
-        (vec![], vec![1], vec![2], true),
-        "{report:?}"
-    );
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.partial_fragments.is_empty()));
+    assert_eq!(reports[0].scanned_fragments, [1]);
+    assert!(reports[0].masked);
+    assert_eq!(reports[1].reused_fragments, [2]);
+    assert_eq!(reports[1].scanned_rows, 0);
     let segments = index_metadata(&dataset, "val").await;
     assert_eq!(segments.len(), 2);
     let merged = segments
