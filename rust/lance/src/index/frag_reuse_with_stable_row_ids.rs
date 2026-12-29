@@ -15,7 +15,9 @@ use prost_types::Any;
 
 use super::scalar::IndexDetails;
 use super::segment::{index_details_have_reader, index_is_usable, unsupported_index_version};
-use super::vector::{VectorIndexParams, vector_build_stores_row_addrs};
+use super::vector::{
+    VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams, vector_build_stores_row_addrs,
+};
 use crate::Dataset;
 
 pub mod history;
@@ -129,11 +131,26 @@ pub fn validate_stable_row_id_user_indices(
         return Ok(());
     }
     let listed = list_incompatible(&incompatible);
+    let vector_hint = if incompatible.iter().any(|(index, _)| {
+        !index.results_are_row_addrs()
+            && index
+                .index_details
+                .as_ref()
+                .is_some_and(|details| IndexDetails(details.clone()).is_vector())
+    }) {
+        format!(
+            " For fresh vector builds, set `{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY}` to \
+             \"true\" and use a non-legacy index file version without precomputed IVF \
+             partitions, shuffle buffers or partition artifacts to store row addresses."
+        )
+    } else {
+        String::new()
+    };
     Err(Error::invalid_input(format!(
         "Cannot commit version {version}: the dataset uses stable row IDs and carries a \
          fragment reuse index, which is applied to every index as row-address moves, so each \
          index must be one this build of Lance can confirm stores row addresses and applies \
-         the fragment reuse index. These indices cannot be confirmed: {listed}"
+         the fragment reuse index. These indices cannot be confirmed: {listed}.{vector_hint}"
     )))
 }
 
@@ -200,11 +217,27 @@ pub fn ensure_vector_build_allowed_with_frag_reuse(
         "Cannot create a vector index on column `{column}`: the dataset uses stable row IDs \
          and carries a fragment reuse index, which would be applied to the index as \
          row-address moves, and this vector build would store stable row IDs (vector builds \
-         on stable row IDs do by default, and the legacy index file version and precomputed \
-         IVF partitions, shuffle buffers or partition artifacts always do). On such a \
-         dataset only indices that store row addresses and apply the fragment reuse index \
-         can be created"
+         on stable row IDs do unless `{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY}` is set to \
+         \"true\", and the legacy index file version and precomputed IVF partitions, shuffle \
+         buffers or partition artifacts always do even when it is set). On such a dataset \
+         only indices that store row addresses and apply the fragment reuse index can be \
+         created"
     )))
+}
+
+/// Refuses, before training, a vector build that would store stable row IDs,
+/// loading the dataset's index metadata only when the dataset uses stable row
+/// IDs and the build would store row IDs.
+pub(crate) async fn ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+    dataset: &Dataset,
+    params: &VectorIndexParams,
+    column: &str,
+) -> Result<()> {
+    if !dataset.manifest.uses_stable_row_ids() || vector_build_stores_row_addrs(dataset, params) {
+        return Ok(());
+    }
+    let existing_indices = super::loading::load_all_indices(dataset).await?;
+    ensure_vector_build_allowed_with_frag_reuse(dataset, &existing_indices, params, column)
 }
 
 /// Only meaningful where [`has_frag_reuse_with_stable_row_ids`] holds.
@@ -260,6 +293,8 @@ pub mod tests {
     use lance_datagen::{Dimension, array, gen_batch};
     use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::optimize::OptimizeOptions;
+    use lance_index::progress::IndexBuildProgress;
     use lance_index::scalar::btree::BTREE_INDEX_VERSION;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_index::vector::ivf::IvfBuildParams;
@@ -289,6 +324,8 @@ pub mod tests {
         loading::{DatasetIndexInternalExt, load_all_indices},
     };
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    lance_testing::define_stage_event_progress!(RecordingProgress, IndexBuildProgress, Result<()>);
 
     fn index_with(name: &str, details: Option<Any>, index_version: i32) -> IndexMetadata {
         IndexMetadata {
@@ -505,6 +542,17 @@ pub mod tests {
             ),
             (vec![frag_reuse_entry(2)], "index_version 2"),
             (vec![frag_reuse_entry(0), zone_map, bitmap], "`bitmap`"),
+            (
+                vec![
+                    frag_reuse_entry(0),
+                    index_with(
+                        "vec_idx",
+                        details(&pb::VectorIndexDetails::default()),
+                        VECTOR_ROW_ADDR_DOMAIN_VERSION as i32 - 1,
+                    ),
+                ],
+                VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY,
+            ),
         ] {
             let error = validate_frag_reuse_with_stable_row_ids(&manifest, &indices).unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
@@ -970,7 +1018,181 @@ pub mod tests {
             .unwrap();
 
         let result = create_index(&mut dataset, "vec", index_type, &params).await;
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
         assert_rejected(result, "Cannot create a vector index on column `vec`");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_vector_definition_training_is_refused_before_training_under_frag_reuse(
+        #[values(None, Some(20))] max_rows_per_task: Option<u64>,
+        #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
+    ) {
+        let mut dataset = stable_row_id_dataset("memory://").await;
+        opt_into_row_addr_domain(&mut dataset).await;
+        dataset
+            .create_index_builder(
+                &["vec"],
+                IndexType::IvfFlat,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            )
+            .name("vec_idx".to_string())
+            .train(false)
+            .await
+            .unwrap();
+        let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
+        commit_new_indices(&mut dataset, vec![frag_reuse])
+            .await
+            .unwrap();
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "false")])
+            .await
+            .unwrap();
+
+        let progress = Arc::new(RecordingProgress::default());
+        let options = OptimizeOptions::default()
+            .max_rows_per_task(max_rows_per_task)
+            .max_rows_per_segment(max_rows_per_segment)
+            .progress(progress.clone());
+        let result = dataset.optimize_indices(&options).await;
+        assert!(
+            progress.recorded_events().is_empty(),
+            "an incompatible definition must be rejected before training starts"
+        );
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_vector_definition_with_too_few_vectors_stays_noop_under_frag_reuse(
+        #[values(None, Some(20))] max_rows_per_task: Option<u64>,
+        #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
+    ) {
+        let mut dataset = gen_batch()
+            .col("i", array::step::<Int32Type>())
+            .col("category", array::cycle_utf8_literals(&["a", "b"]))
+            .col("vec", array::rand_vec::<Float32Type>(Dimension::from(4)))
+            .into_dataset_with_params(
+                "memory://",
+                FragmentCount::from(1),
+                FragmentRowCount::from(5),
+                Some(WriteParams {
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        opt_into_row_addr_domain(&mut dataset).await;
+        dataset
+            .create_index_builder(
+                &["vec"],
+                IndexType::IvfPq,
+                &VectorIndexParams::ivf_pq(2, 8, 2, MetricType::L2, 50),
+            )
+            .name("vec_idx".to_string())
+            .train(false)
+            .await
+            .unwrap();
+        let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
+        commit_new_indices(&mut dataset, vec![frag_reuse])
+            .await
+            .unwrap();
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "false")])
+            .await
+            .unwrap();
+
+        let version = dataset.version().version;
+        let progress = Arc::new(RecordingProgress::default());
+        let options = OptimizeOptions::default()
+            .max_rows_per_task(max_rows_per_task)
+            .max_rows_per_segment(max_rows_per_segment)
+            .progress(progress.clone());
+        dataset.optimize_indices(&options).await.unwrap();
+        assert!(progress.recorded_events().is_empty());
+        assert_eq!(dataset.version().version, version);
+    }
+
+    #[tokio::test]
+    async fn test_vector_index_segment_builder_is_refused_before_training_under_frag_reuse() {
+        let mut dataset = stable_row_id_dataset("memory://").await;
+        let frag_reuse = empty_frag_reuse_index(&dataset, RoaringBitmap::new()).await;
+        commit_new_indices(&mut dataset, vec![frag_reuse])
+            .await
+            .unwrap();
+
+        let progress = Arc::new(RecordingProgress::default());
+        let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        let result = dataset
+            .index_segment_builder(&["vec"], IndexType::IvfFlat, &params)
+            .progress(progress.clone())
+            .execute()
+            .await;
+        assert!(
+            progress.recorded_events().is_empty(),
+            "an incompatible segment build must be rejected before training starts"
+        );
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
+    }
+
+    #[tokio::test]
+    async fn test_initialize_vector_index_is_refused_before_building_under_frag_reuse() {
+        let source_dir = TempStrDir::default();
+        let target_dir = TempStrDir::default();
+        let mut source = stable_row_id_dataset(source_dir.as_str()).await;
+        opt_into_row_addr_domain(&mut source).await;
+        create_ivf_flat(&mut source).await;
+
+        let mut target = stable_row_id_dataset(target_dir.as_str()).await;
+        let frag_reuse = empty_frag_reuse_index(&target, RoaringBitmap::new()).await;
+        commit_new_indices(&mut target, vec![frag_reuse])
+            .await
+            .unwrap();
+        let version = target.version().version;
+        let before_indices = load_all_indices(&target).await.unwrap();
+        let indices_path = std::path::Path::new(target_dir.as_str()).join("_indices");
+        let list_index_dirs = || -> Vec<String> {
+            let mut entries = std::fs::read_dir(&indices_path)
+                .map(|dir| {
+                    dir.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            entries.sort();
+            entries
+        };
+        let before_dirs = list_index_dirs();
+
+        let result = target.initialize_index(&source, "vec_idx").await;
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
+        target.checkout_latest().await.unwrap();
+        assert_eq!(target.version().version, version);
+        assert_eq!(
+            load_all_indices(&target).await.unwrap().len(),
+            before_indices.len()
+        );
+        assert_eq!(list_index_dirs(), before_dirs);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1296,7 +1518,11 @@ pub mod tests {
     #[case::built_before_compaction(false)]
     #[case::built_after_compaction(true)]
     #[tokio::test]
-    async fn test_address_vector_index_applies_frag_reuse(#[case] is_built_after_compaction: bool) {
+    async fn test_address_vector_index_applies_frag_reuse(
+        #[case] is_built_after_compaction: bool,
+        #[values(None, Some(20))] max_rows_per_task: Option<u64>,
+        #[values(None, Some(20))] max_rows_per_segment: Option<u64>,
+    ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         opt_into_row_addr_domain(&mut dataset).await;
         if !is_built_after_compaction {
@@ -1342,13 +1568,41 @@ pub mod tests {
                 .iter()
                 .all(|index| index.results_are_row_addrs())
         );
+
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "false")])
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+        let progress = Arc::new(RecordingProgress::default());
+        let options = OptimizeOptions::retrain()
+            .max_rows_per_task(max_rows_per_task)
+            .max_rows_per_segment(max_rows_per_segment)
+            .progress(progress.clone());
+        let result = dataset.optimize_indices(&options).await;
+        assert!(
+            progress.recorded_events().is_empty(),
+            "an incompatible retrain must be rejected before training starts"
+        );
+        let message = result.as_ref().unwrap_err().to_string();
+        assert!(
+            message.contains(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY),
+            "{message}"
+        );
+        assert_rejected(result, "Cannot create a vector index on column `vec`");
+        dataset.checkout_latest().await.unwrap();
+        assert_eq!(dataset.version().version, version);
+        assert_eq!(
+            segment_uuids(&dataset.load_indices().await.unwrap()),
+            segment_uuids(&indices)
+        );
+
         dataset.delete("i = 41").await.unwrap();
 
         // k exceeds the 50 live rows (60 minus the 10 deleted), so both scans
         // return every row.
         let query = Float32Array::from(vec![0.5; 4]);
-        let nearest = |use_index: bool| {
-            let dataset = dataset.clone();
+        let nearest = |dataset: Dataset, use_index: bool| {
             let query = query.clone();
             async move {
                 let mut scanner = dataset.scan();
@@ -1374,11 +1628,76 @@ pub mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        let flat = nearest(false).await;
+        let flat = nearest(dataset.clone(), false).await;
         assert_eq!(flat.len(), 50);
         assert!(flat.iter().any(|(i, _)| *i >= 40), "{flat:?}");
         assert!(flat.iter().all(|(i, _)| *i != 41), "{flat:?}");
-        assert_eq!(nearest(true).await, flat);
+        assert_eq!(nearest(dataset.clone(), true).await, flat);
+
+        opt_into_row_addr_domain(&mut dataset).await;
+        dataset.optimize_indices(&options).await.unwrap();
+        assert!(
+            dataset
+                .load_indices_by_name("vec_idx")
+                .await
+                .unwrap()
+                .iter()
+                .all(|index| index.results_are_row_addrs())
+        );
+        assert_eq!(nearest(dataset.clone(), true).await, flat);
+    }
+
+    #[tokio::test]
+    async fn test_vector_optimize_preserves_retrain_false_and_non_fri_retrain() {
+        // Counterexample 1: with pending FRI and the config key turned off,
+        // delta optimization (`retrain=False`) preserves the existing address
+        // domain and succeeds.
+        let mut dataset = stable_row_id_dataset("memory://").await;
+        opt_into_row_addr_domain(&mut dataset).await;
+        create_ivf_flat(&mut dataset).await;
+        dataset.delete("i % 7 = 0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 1_000,
+                defer_index_remap: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "false")])
+            .await
+            .unwrap();
+        dataset.append(five_rows(), None).await.unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            dataset
+                .load_indices_by_name("vec_idx")
+                .await
+                .unwrap()
+                .iter()
+                .all(|index| index.results_are_row_addrs())
+        );
+
+        // Counterexample 2: without a pending FRI, `retrain=True` with the
+        // config key off is not rejected.
+        let mut no_fri = stable_row_id_dataset("memory://").await;
+        opt_into_row_addr_domain(&mut no_fri).await;
+        create_ivf_flat(&mut no_fri).await;
+        no_fri
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "false")])
+            .await
+            .unwrap();
+        no_fri
+            .optimize_indices(&OptimizeOptions::retrain())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

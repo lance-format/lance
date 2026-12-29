@@ -3183,6 +3183,13 @@ pub async fn initialize_vector_index(
         }
     };
 
+    super::frag_reuse_with_stable_row_ids::ensure_vector_build_allowed_with_frag_reuse_for_dataset(
+        target_dataset,
+        &params,
+        column_name,
+    )
+    .await?;
+
     let new_uuid = Uuid::new_v4();
     let frag_reuse_index = target_dataset
         .open_frag_reuse_index(&NoOpMetricsCollector)
