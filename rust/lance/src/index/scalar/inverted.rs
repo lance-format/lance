@@ -2290,6 +2290,29 @@ pub(crate) async fn load_segment_training_params(
         .map_err(open_error)
 }
 
+/// Read the `TokenSetFormat` recorded in `metadata.lance` for a partitioned
+/// FTS segment.
+///
+/// Returns `Ok(None)` only when `metadata.lance` cannot be opened and a legacy
+/// root `tokens.lance` file is readable (unpartitioned `<= v0.34.0` layout);
+/// all other I/O or decode errors propagate so transient metadata failures
+/// never silently downgrade a partitioned `v0` Arrow segment to FST.
+pub(crate) async fn read_partitioned_token_set_format(
+    store: &dyn IndexStore,
+) -> Result<Option<TokenSetFormat>> {
+    let Some(meta) = read_fts_segment_metadata(store).await? else {
+        return Ok(None);
+    };
+    let token_set_format = meta
+        .base_schema
+        .metadata
+        .get(TOKEN_SET_FORMAT_KEY)
+        .map(|name| TokenSetFormat::from_str(name))
+        .transpose()?
+        .unwrap_or(TokenSetFormat::Arrow);
+    Ok(Some(token_set_format))
+}
+
 /// Whether `build_from_rows` should preserve a partitioned version-0
 /// `TokenSetFormat::Arrow` layout (e.g. Lance v0.36.0) so older readers that
 /// only understand Arrow token tables remain able to query the rebuilt segment.
@@ -2311,20 +2334,10 @@ async fn should_preserve_partitioned_v0_arrow_layout(
     let store = LanceIndexStore::from_dataset_for_existing(dataset, reference)
         .await
         .map_err(open_error)?;
-    let Ok(reader) = store.open_index_file(METADATA_FILE).await else {
-        // Unpartitioned <=v0.34.0 single-file segments have no METADATA_FILE
-        // and upgrade to the modern partitioned layout when rebuilt.
-        return Ok(false);
-    };
-    let token_set_format = reader
-        .schema()
-        .metadata
-        .get(TOKEN_SET_FORMAT_KEY)
-        .map(|name| TokenSetFormat::from_str(name))
-        .transpose()
+    Ok(read_partitioned_token_set_format(&store)
+        .await
         .map_err(open_error)?
-        .unwrap_or(TokenSetFormat::Arrow);
-    Ok(token_set_format == TokenSetFormat::Arrow)
+        == Some(TokenSetFormat::Arrow))
 }
 
 /// Train an FTS delta or rebuild directly from rows without loading any postings.

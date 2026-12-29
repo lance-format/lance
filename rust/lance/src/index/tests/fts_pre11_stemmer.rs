@@ -19,7 +19,7 @@ use lance_index::scalar::inverted::builder::InvertedIndexBuilder;
 use lance_index::scalar::inverted::query::{FtsQuery, MultiMatchQuery};
 use lance_index::scalar::inverted::{
     FtsSearchMemory, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedListFormatVersion, METADATA_FILE,
-    TOKEN_SET_FORMAT_KEY, TokenSetFormat,
+    TOKEN_SET_FORMAT_KEY, TOKENS_FILE, TokenSetFormat,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
@@ -46,7 +46,7 @@ use crate::index::scalar::inverted::{
     index_has_legacy_pre_frostem_stemmed_segments, inferred_legacy_posting_format_version,
     is_legacy_pre_frostem_stemmed_segment, legacy_pre_frostem_query_warned_for_test,
     maybe_preserve_legacy_posting_format_provenance,
-    raw_inverted_details_missing_posting_format_version,
+    raw_inverted_details_missing_posting_format_version, read_partitioned_token_set_format,
 };
 use crate::index::scalar::{
     AdmittedFtsSnapshot, open_inverted_index_partitions, open_scalar_index,
@@ -1169,6 +1169,58 @@ async fn test_partitioned_v0_and_v2_remap_and_promote_preserve_legacy_provenance
     let after_second = ds.load_indices().await.unwrap();
     assert_eq!(after_second.len(), 1);
     assert_eq!(after_second[0].uuid, rebuilt[0].uuid);
+
+    // 2d. Metadata I/O failure propagation: read_partitioned_token_set_format must only
+    // return Ok(None) when root tokens.lance is readable (unpartitioned <=v0.34.0 layout);
+    // missing or unreadable metadata.lance without root tokens.lance must propagate Err so
+    // transient metadata I/O failures never silently downgrade a v0 Arrow segment to FST.
+    assert_eq!(
+        read_partitioned_token_set_format(&rebuilt_store)
+            .await
+            .unwrap(),
+        Some(TokenSetFormat::Arrow)
+    );
+    let empty_store = LanceIndexStore::from_dataset_for_new(&ds, &Uuid::new_v4()).unwrap();
+    assert!(
+        read_partitioned_token_set_format(&empty_store)
+            .await
+            .is_err(),
+        "missing metadata.lance without root tokens.lance must propagate error"
+    );
+    let corrupt_uuid = Uuid::new_v4();
+    let corrupt_dir = std::path::Path::new(dir.as_str())
+        .join("_indices")
+        .join(corrupt_uuid.to_string());
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join(METADATA_FILE), b"not-a-lance-file").unwrap();
+    let corrupt_store = LanceIndexStore::from_dataset_for_new(&ds, &corrupt_uuid).unwrap();
+    assert!(
+        read_partitioned_token_set_format(&corrupt_store)
+            .await
+            .is_err(),
+        "unreadable metadata.lance without root tokens.lance must propagate error"
+    );
+    let legacy_uuid = Uuid::new_v4();
+    let legacy_store = LanceIndexStore::from_dataset_for_new(&ds, &legacy_uuid).unwrap();
+    let tok_schema = Arc::new(Schema::new(vec![Field::new("t", DataType::Utf8, false)]));
+    let mut tok_writer = legacy_store
+        .new_index_file(TOKENS_FILE, tok_schema.clone())
+        .await
+        .unwrap();
+    tok_writer
+        .write_record_batch(
+            RecordBatch::try_new(tok_schema, vec![Arc::new(StringArray::from(vec!["a"]))]).unwrap(),
+        )
+        .await
+        .unwrap();
+    tok_writer.finish().await.unwrap();
+    assert_eq!(
+        read_partitioned_token_set_format(&legacy_store)
+            .await
+            .unwrap(),
+        None,
+        "unpartitioned layout with readable root tokens.lance must return Ok(None)"
+    );
 }
 
 #[tokio::test]
