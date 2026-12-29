@@ -160,15 +160,15 @@ fn target_field(
         (
             DataType::FixedSizeList(input_item, input_size),
             DataType::FixedSizeList(table_item, table_size),
-        ) if input_size == table_size => DataType::FixedSizeList(
-            Arc::new(target_container_child(
-                input_item,
-                table_item,
-                convert_dictionaries,
-                encode_json,
-            )?),
-            *input_size,
-        ),
+        ) if input_size == table_size => {
+            // Only struct items have their names stored in the table schema.
+            let converted = if matches!(table_item.data_type(), DataType::Struct(_)) {
+                target_container_child(input_item, table_item, convert_dictionaries, encode_json)
+            } else {
+                target_field(input_item, table_item, convert_dictionaries, encode_json)
+            }?;
+            DataType::FixedSizeList(Arc::new(converted), *input_size)
+        }
         (DataType::Map(input_entries, sorted), DataType::Map(table_entries, _)) => DataType::Map(
             Arc::new(target_container_child(
                 input_entries,
@@ -621,6 +621,28 @@ mod tests {
     use arrow_buffer::OffsetBuffer;
     use lance_core::datatypes::SchemaCompareOptions;
     use rstest::rstest;
+
+    #[test]
+    fn primitive_fixed_size_list_names_need_no_conversion() {
+        let input = ArrowSchema::new(vec![ArrowField::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("element", DataType::Int32, true)),
+                2,
+            ),
+            true,
+        )]);
+        let table = Schema::try_from(&input).unwrap();
+        let DataType::FixedSizeList(item, _) = table.fields[0].data_type() else {
+            panic!("expected a fixed-size list");
+        };
+        assert_eq!(item.name(), "item");
+        assert!(TableRepresentation::try_new(&input, &table, ConcreteFileVersion::V2_3).is_none());
+        Schema::try_from(&input)
+            .unwrap()
+            .check_compatible(&table, &SchemaCompareOptions::default())
+            .unwrap();
+    }
 
     #[test]
     fn renames_list_item_without_copying_values() {
