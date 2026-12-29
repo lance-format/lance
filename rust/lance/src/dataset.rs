@@ -3987,6 +3987,14 @@ impl Dataset {
                 target_path
             })
             .collect::<Vec<_>>();
+        // A source can register the clone target as one of its data bases.
+        // Those destinations predate this attempt and stay source-owned even
+        // when a copy rewrites one of them under the same name.
+        let existing_targets = if initial_history_lock.is_some() {
+            InitialHistoryLock::existing_destinations(&copy_targets)?
+        } else {
+            HashSet::new()
+        };
         let copy_futures = plan
             .paths
             .iter()
@@ -4023,7 +4031,9 @@ impl Dataset {
             .collect::<Result<Vec<_>>>()
         {
             if let Some(lock) = &initial_history_lock
-                && let Err(cleanup) = lock.discard_unpublished_copies(&copy_targets).await
+                && let Err(cleanup) = lock
+                    .discard_unpublished_copies(&copy_targets, &existing_targets)
+                    .await
             {
                 tracing::warn!(%cleanup, "Failed to remove copied files after a failed deep clone");
             }
@@ -4069,7 +4079,9 @@ impl Dataset {
                 if !matches!(error.find_root(), Error::Timeout { .. })
                     && !error.is_commit_status_unknown()
                     && let Some(lock) = &cleanup_guard
-                    && let Err(cleanup) = lock.discard_unpublished_copies(&copy_targets).await
+                    && let Err(cleanup) = lock
+                        .discard_unpublished_copies(&copy_targets, &existing_targets)
+                        .await
                 {
                     tracing::warn!(%cleanup, "Failed to remove copied files after a failed deep clone");
                 }

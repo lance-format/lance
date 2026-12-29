@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -285,19 +286,44 @@ impl InitialHistoryLock {
         .await
     }
 
+    /// Snapshot destinations that already exist before the copy attempt.
+    ///
+    /// A source can register the clone target as one of its data bases while
+    /// keeping its manifest elsewhere. Those names belong to the source even
+    /// when a copy overwrites one of them, so they must never be reclaimed.
+    /// Call this while holding the publication lock, before any copy starts.
+    pub fn existing_destinations(files: &[ObjectPath]) -> Result<HashSet<PathBuf>> {
+        let mut existing = HashSet::new();
+        for file in files {
+            let path = path_to_filesystem(file)?;
+            if fs::symlink_metadata(&path).is_ok() {
+                existing.insert(path);
+            }
+        }
+        Ok(existing)
+    }
+
     /// Remove the copies this clone made when no manifest has been attached.
     ///
     /// The initial history lock is the ownership check for those names: only a
     /// native local target holds it, so no other clone can publish while the
-    /// files are removed. Resume clones keep their copies for the retry.
-    pub async fn discard_unpublished_copies(&self, files: &[ObjectPath]) -> Result<()> {
+    /// files are removed. `existing` names files that predate this attempt and
+    /// are source-owned. Resume clones keep their copies for the retry.
+    pub async fn discard_unpublished_copies(
+        &self,
+        files: &[ObjectPath],
+        existing: &HashSet<PathBuf>,
+    ) -> Result<()> {
         if self.clone_snapshot.is_some() {
             return Ok(());
         }
-        let paths = files
-            .iter()
-            .map(lance_io::local::path_to_filesystem)
-            .collect::<Result<Vec<_>>>()?;
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let path = path_to_filesystem(file)?;
+            if !existing.contains(&path) {
+                paths.push(path);
+            }
+        }
         self.with_blocking(move |lock| {
             if has_attached_manifest(&lock.directory)? {
                 return Ok(());
@@ -775,6 +801,9 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let files = std::slice::from_ref(&to);
+        let existing = InitialHistoryLock::existing_destinations(files).unwrap();
+        assert!(existing.is_empty(), "this attempt creates the destination");
         InitialHistoryLock::copy_file(Some(&lock), &source, &from, &store, &to)
             .await
             .unwrap();
@@ -782,20 +811,20 @@ mod tests {
 
         let manifest = lock.directory.join("1.manifest");
         fs::write(&manifest, b"manifest").unwrap();
-        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+        lock.discard_unpublished_copies(files, &existing)
             .await
             .unwrap();
         assert!(local_file.exists(), "a visible manifest owns the copies");
 
         fs::remove_file(&manifest).unwrap();
-        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+        lock.discard_unpublished_copies(files, &existing)
             .await
             .unwrap();
         assert!(
             !local_file.exists(),
             "an unpublished clone reclaims its copies"
         );
-        lock.discard_unpublished_copies(std::slice::from_ref(&to))
+        lock.discard_unpublished_copies(files, &existing)
             .await
             .unwrap();
         // The publication lock is exclusive: release it before a resume clone
@@ -816,7 +845,7 @@ mod tests {
             .await
             .unwrap();
         resumed
-            .discard_unpublished_copies(std::slice::from_ref(&to))
+            .discard_unpublished_copies(files, &existing)
             .await
             .unwrap();
         assert!(local_file.exists(), "resume receipts vouch for the copies");
