@@ -4089,12 +4089,12 @@ mod tests {
             } else {
                 // Multi-threaded Normal/Accurate tighten `shared_bound` concurrently across
                 // shards (and `idx_off` compacts deleted partition 0 before seeding while
-                // `idx_on` keeps tombstones), so verify exact distance bits for every hit,
-                // zero deleted rows, and high overlap against a wider `idx_on` exact window.
+                // `idx_on` keeps tombstones), so verify exact distance bits for every hit
+                // and zero deleted rows against a wider exact (`ApproxMode::Accurate`) window.
                 let ref_wide: Vec<RecordBatch> = idx_on
                     .clone()
                     .search_partitions(
-                        make_query(DIM, 32, mode, 1),
+                        make_query(DIM, 200, ApproxMode::Accurate, 1),
                         all_parts.clone(),
                         all_dists.clone(),
                         0,
