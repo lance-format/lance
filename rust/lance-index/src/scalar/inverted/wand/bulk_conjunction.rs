@@ -876,6 +876,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // bucket bound (ignoring NaN, which never satisfies `<= limit`).
         let mut freq_bound_lut: Option<([f32; FREQ_LUT_BUCKETS], f32)> = None;
         let mut wide_state: Option<WideState> = None;
+        // A narrow pair can finish without opening wide windows. Only look
+        // up the global impacts once a local top-k can actually use them.
+        let can_stop_at_max = !ALLOW_WIDE
+            && !HAS_GROUP
+            && num_lists == 2
+            && self.wide_window_mode == WideWindowMode::Auto
+            && self.shared_and_admitted()
+            && phrase_slop.is_none()
+            && params.limit.is_some()
+            && params.wand_factor == 1.0
+            && self.lead.iter().all(|posting| {
+                posting.query_weight > 0.0
+                    && matches!(&posting.list, QueryPosting::Compressed(list)
+                        if list.blocks.len() > 1 && list.impacts.is_some())
+            });
+        let mut pair_max = None;
         // Exclusive limit on the first clause's partial score for the current
         // window: scores at or below it cannot beat the floor. Recomputed only
         // when the floor or the followers' block maxes change.
@@ -911,6 +927,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             let window_started_with_floor = self.threshold > 0.0;
             let mut prepared = None;
             if window_started_with_floor {
+                if can_stop_at_max
+                    && !self.floor_mode.is_inclusive()
+                    && let Some(kth) = candidates.kth_score_if_full()
+                {
+                    // For two terms, window_bm25_score does one f32 addition.
+                    // It is monotone in both inputs even when it rounds down.
+                    // Only the full local heap can rule out later ties.
+                    let upper = *pair_max.get_or_insert_with(|| {
+                        self.lead[0].global_upper_bound(&self.scorer)
+                            + self.lead[1].global_upper_bound(&self.scorer)
+                    });
+                    if upper.is_finite() && kth >= upper {
+                        break;
+                    }
+                }
                 if !HAS_GROUP && self.up_to.is_none_or(|up_to| target > up_to) {
                     debug_assert!(target <= u32::MAX as u64);
                     prepared = self.prepare_bulk_narrow_window(target as u32);

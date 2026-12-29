@@ -952,6 +952,92 @@ fn bulk_and_activates_frequencies_and_bounds_after_heap_fills(
     assert!(scored.load(Ordering::Relaxed) > 0);
 }
 
+#[rstest]
+#[case::top_ten(10, Some(10), false)]
+#[case::top_hundred(10, Some(100), false)]
+#[case::many_maxima(100, Some(100), false)]
+#[case::unbounded(100, None, false)]
+#[case::last_block_wins(9, Some(10), false)]
+#[case::shared_tie(9, Some(10), true)]
+fn bulk_and_stops_only_at_a_local_maximum(
+    #[case] early_maxima: u32,
+    #[case] limit: Option<usize>,
+    #[case] shared_max: bool,
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+) {
+    let num_docs = 3_072;
+    let mut docs = DocSet::default();
+    for id in 0..num_docs {
+        docs.append(id as u64, 32);
+    }
+    let scorer = MemBM25Scorer::new(32 * num_docs as u64, num_docs, Default::default());
+    // Choose weights whose maximum sum rounds down to the actual f32 score.
+    let max_weight = scorer.doc_weight(10, 32);
+    let max_score = max_weight + 0.15 * max_weight;
+    assert!(f64::from(max_score) < f64::from(max_weight) + f64::from(0.15 * max_weight));
+
+    // The follower is three times as dense as the lead. In the tail each
+    // block still has both maxima, but only the last match attains both.
+    let last = num_docs as u32 - 3;
+    let clause = |term: u32, step, weight| {
+        let ids = (0..num_docs as u32).step_by(step).collect::<Vec<_>>();
+        let freqs = ids
+            .iter()
+            .map(|&id| {
+                if id < early_maxima * 3 || id == last || id % 48 == term * 3 {
+                    10
+                } else {
+                    1
+                }
+            })
+            .collect();
+        let lengths = vec![32; ids.len()];
+        let list =
+            generate_impact_posting_list_with_freqs_and_block_size(ids, freqs, lengths, block_size);
+        PostingIterator::with_query_weight(format!("t{term}"), term, term, weight, list, num_docs)
+    };
+    let run = |wide| {
+        let floor = Arc::new(AtomicU32::new(if shared_max {
+            max_score.to_bits()
+        } else {
+            0
+        }));
+        let postings = [clause(0, 3, 1.0), clause(1, 1, 0.15)];
+        let mut wand = Wand::new(Operator::And, postings.into_iter(), &docs, scorer.clone())
+            .with_bulk_and_mode(BulkAndMode::Auto)
+            .with_bulk_and_wide(wide)
+            .with_shared_threshold(floor.clone());
+        let hits = wand
+            .search(
+                &FtsSearchParams::default().with_limit(limit),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.document, hit.score.to_bits(), hit.freqs))
+            .collect::<Vec<_>>();
+        assert_eq!(wand.bulk_and_searches, 1);
+        assert_eq!(wand.and_window_stats.wide_windows, 0);
+        (
+            hits,
+            floor.load(Ordering::Relaxed),
+            wand.and_window_stats.windows_sliced,
+        )
+    };
+
+    let (auto, floor, windows) = run(WideOverride::Auto);
+    let (narrow, expected_floor, all_windows) = run(WideOverride::Off);
+    assert_eq!(auto.len(), limit.unwrap_or(num_docs / 3));
+    assert_eq!(auto, narrow);
+    assert_eq!(floor, expected_floor);
+    let fills_early = limit.is_some_and(|k| k <= early_maxima as usize);
+    assert_eq!(
+        auto.iter().any(|hit| hit.0 == u64::from(last)),
+        !fills_early
+    );
+    assert_eq!(windows < all_windows, fills_early);
+}
+
 /// The floor turns positive in the middle of the first window, where only
 /// the per-candidate prune refreshes the score limit. The second window
 /// has the same floor and the same follower block max, so the frequency
