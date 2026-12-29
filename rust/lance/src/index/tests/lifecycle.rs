@@ -3,7 +3,7 @@
 
 use super::support::*;
 use super::*;
-use crate::dataset::FeatureChange;
+use crate::dataset::{CommitBuilder, FeatureChange};
 
 #[tokio::test]
 async fn test_drop_index() {
@@ -3459,15 +3459,7 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
 /// never published beside a suffix-layout entry.
 #[tokio::test]
 async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
-    let mut dataset = write_btree_table(
-        "memory://",
-        &["a", "c"],
-        Some(WriteParams {
-            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
-            ..Default::default()
-        }),
-    )
-    .await;
+    let mut dataset = write_btree_table("memory://", &["a", "c"], None).await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
     let plain = |keyed: i32| {
@@ -3492,8 +3484,11 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
             Feature::CoveredIndexMetadata.test_mask()
         )
     );
-    dataset
-        .apply_commit(retried, &Default::default(), &Default::default())
+    dataset = CommitBuilder::new(Arc::new(dataset))
+        .with_feature_change(FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+        ]))
+        .execute(retried)
         .await
         .unwrap();
     let covering =

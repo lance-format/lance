@@ -191,10 +191,13 @@ mod tests {
     use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchIterator, record_batch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_index::{IndexType, scalar::InvertedIndexParams};
+    use mock_instant::thread_local::MockClock;
     use rstest::rstest;
 
     use super::*;
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
+    use crate::index::DatasetIndexExt;
 
     fn change(edition: Option<&str>, enable: &[&str], disable: &[&str]) -> FeatureChange {
         FeatureChange::parse(edition, enable, disable).unwrap()
@@ -514,6 +517,7 @@ mod tests {
             "{error}"
         );
 
+        MockClock::advance_system_time(std::time::Duration::from_secs(1));
         dataset
             .cleanup_old_versions(chrono::TimeDelta::zero(), Some(true), None)
             .await
