@@ -246,12 +246,7 @@ impl ExportedProvider {
         runtime: Runtime,
     ) -> object_store::Result<Self> {
         let handle = runtime.handle().clone();
-        Self::build(
-            name.into(),
-            provider,
-            handle,
-            RuntimeHolder::new(Some(runtime)),
-        )
+        Self::build(name.into(), provider, handle, RuntimeHolder::owned(runtime))
     }
 
     /// Export `provider`, which runs its operations on the existing runtime of `handle`.
@@ -303,7 +298,7 @@ impl ExportedProvider {
         provider: impl ExportProvider,
         handle: Handle,
     ) -> object_store::Result<Self> {
-        Self::build(name.into(), provider, handle, RuntimeHolder::new(None))
+        Self::build(name.into(), provider, handle, RuntimeHolder::shared())
     }
 
     /// `runtime` holds the runtime of `handle` when the provider owns it.
@@ -377,21 +372,28 @@ impl fmt::Debug for ExportedProvider {
     }
 }
 
-/// Lives while any provider, store or body stream reference exists, keeping the provider's
-/// runtime alive when the provider owns it. Dropping it cancels every running operation, also
-/// on a runtime the provider shares with its caller, which keeps running.
-struct RuntimeHolder {
-    runtime: Option<Runtime>,
-    // Dropped with the holder, which resolves `released`.
-    _release: oneshot::Sender<()>,
-    released: Shared<oneshot::Receiver<()>>,
+/// Lives while any provider, store or body stream reference exists. Dropping it cancels every
+/// running operation.
+enum RuntimeHolder {
+    /// A runtime the provider owns, kept alive by the holder; shutting it down when the holder
+    /// is dropped cancels the operations still running on it.
+    Owned(Option<Runtime>),
+    /// A runtime the provider shares with its caller, which keeps running after the holder is
+    /// dropped. Dropping the holder drops `_release`, which resolves `released`.
+    Shared {
+        _release: oneshot::Sender<()>,
+        released: Shared<oneshot::Receiver<()>>,
+    },
 }
 
 impl RuntimeHolder {
-    fn new(runtime: Option<Runtime>) -> Self {
+    fn owned(runtime: Runtime) -> Self {
+        Self::Owned(Some(runtime))
+    }
+
+    fn shared() -> Self {
         let (release, released) = oneshot::channel();
-        Self {
-            runtime,
+        Self::Shared {
             _release: release,
             released: released.shared(),
         }
@@ -399,6 +401,9 @@ impl RuntimeHolder {
 
     /// End `operation` as cancelled once the last provider, store and body stream reference is
     /// released.
+    ///
+    /// An owned runtime cancels its operations itself when it shuts down, so only operations on
+    /// a shared runtime are wrapped.
     fn cancel_on_release<T, F>(
         &self,
         operation: F,
@@ -407,14 +412,19 @@ impl RuntimeHolder {
         T: Send + 'static,
         F: Future<Output = Result<T, ExportError>> + Send + 'static,
     {
-        let released = self.released.clone();
-        async move {
-            match future::select(Box::pin(operation), released).await {
-                Either::Left((outcome, _)) => outcome,
-                Either::Right(_) => Err(ExportError::new(
-                    ErrorKind::Cancelled,
-                    "the provider and its stores were released",
-                )),
+        match self {
+            Self::Owned(_) => Either::Left(operation),
+            Self::Shared { released, .. } => {
+                let released = released.clone();
+                Either::Right(async move {
+                    match future::select(Box::pin(operation), released).await {
+                        Either::Left((outcome, _)) => outcome,
+                        Either::Right(_) => Err(ExportError::new(
+                            ErrorKind::Cancelled,
+                            "the provider and its stores were released",
+                        )),
+                    }
+                })
             }
         }
     }
@@ -422,7 +432,9 @@ impl RuntimeHolder {
 
 impl Drop for RuntimeHolder {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
+        if let Self::Owned(runtime) = self
+            && let Some(runtime) = runtime.take()
+        {
             // The last reference may be released on any thread, including a worker of some
             // other runtime, where a blocking shutdown would panic. Tasks still running are
             // dropped, and their completion guards report them as cancelled.
