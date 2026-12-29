@@ -653,6 +653,18 @@ impl Scanner {
                 "FTS index requires at least one segment",
             ));
         }
+        if self
+            .dataset
+            .fts_segments_have_legacy_withdrawals(&segments)
+            .await?
+        {
+            return Err(Error::not_supported(format!(
+                "fts_global_statistics does not support legacy row-ID-domain FTS index '{}' \
+                 with withdrawn fragment coverage; rebuild the index before exporting \
+                 distributed BM25 statistics",
+                segments[0].name
+            )));
+        }
         load_segment_details(&self.dataset, &column, &segments).await?;
 
         let params = query.params();
@@ -3356,22 +3368,12 @@ impl Scanner {
         // BM25 / BM25F statistics are never double-counted with withdrawn
         // fragments (whether withdrawn due to real corruption or an exhausted
         // history verification budget).
-        if self.dataset.manifest.uses_stable_row_ids() {
-            for segment in &segments {
-                if !segment.can_follow_stable_row_ids() {
-                    continue;
-                }
-                let staleness = self
-                    .dataset
-                    .legacy_row_id_scalar_staleness(&segment.name)
-                    .await?;
-                if staleness
-                    .get(&segment.uuid)
-                    .is_some_and(|s| !s.withdrawn_fragments.is_empty())
-                {
-                    return Ok(FtsOverlayPlan::FullScan);
-                }
-            }
+        if self
+            .dataset
+            .fts_segments_have_legacy_withdrawals(&segments)
+            .await?
+        {
+            return Ok(FtsOverlayPlan::FullScan);
         }
 
         if !has_overlays {
@@ -3459,8 +3461,6 @@ impl Scanner {
 
         match fts_query {
             FtsQuery::Match(match_query) => {
-                let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
-
                 let column = match_query
                     .column
                     .as_ref()
@@ -3471,6 +3471,36 @@ impl Scanner {
                 let document_granularity = match_query.document_granularity.ok_or_else(|| {
                     Error::internal("FTS Match query granularity was not resolved".to_string())
                 })?;
+                if matches!(
+                    self.fts_overlay_plan(&column, document_granularity, self.dataset.fragments())
+                        .await?,
+                    FtsOverlayPlan::FullScan
+                ) {
+                    if self.fast_search || self.dataset.fragments().is_empty() {
+                        return Ok(Arc::new(EmptyExec::new(fts_schema(
+                            document_granularity,
+                            FtsIdentityDomain::RowAddr,
+                        ))));
+                    }
+                    let all_frags = self.dataset.fragments().to_vec();
+                    let params = q.params();
+                    let flat_plan = self
+                        .plan_flat_match_query_with_segments(
+                            all_frags,
+                            IndexVisibility::from_physical_rows(
+                                self.dataset.clone(),
+                                HashMap::new(),
+                            ),
+                            match_query,
+                            &params,
+                            FlatMatchFilter::AtEmission(PreFilterSource::FilteredRowIds(input)),
+                            None,
+                            Some(Vec::new()),
+                        )
+                        .await?;
+                    return Self::combine_fts_leaf_plans(None, Some(flat_plan), &params);
+                }
+                let schema = Arc::new((input.schema()).try_with_column(SCORE_FIELD.clone())?);
                 let resolved =
                     resolve_fts_field(self.dataset.schema(), &column, document_granularity)?;
                 let scan_column = if resolved.has_lists() {

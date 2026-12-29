@@ -13,27 +13,35 @@ use std::sync::Arc;
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
-use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+    RecordBatchIterator, StringArray,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
+use lance_arrow::FixedSizeListArrayExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::bitmap::BITMAP_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::btree::BTREE_ROW_ID_DOMAIN_VERSION;
-use lance_index::scalar::inverted::InvertedIndexParams;
-use lance_index::scalar::inverted::query::{FtsQuery, PhraseQuery};
+use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
+use lance_index::scalar::inverted::{DocumentGranularity, InvertedIndexParams};
 use lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION;
 use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
+use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
+use lance_linalg::distance::MetricType;
 use lance_table::format::overlay::OverlayCoverage;
+use prost::Message;
 use roaring::RoaringBitmap;
 
 use super::dataset_overlay_index_masking::commit_overlay;
-use crate::Dataset;
 use crate::datafusion::lookup_index::load_lookup_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::scanner::ScalarIndexPolicy;
+use crate::dataset::retrieval::{CheckedIndexedBm25, resolve_fts_target};
+use crate::dataset::scanner::{QueryFilter, ScalarIndexPolicy};
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode};
 use crate::dataset::{MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WriteParams};
 use crate::index::DatasetIndexExt;
@@ -41,6 +49,7 @@ use crate::index::frag_reuse_reader::tests::{persist_fixture, persist_fixture_wi
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::optimize::{commit_optimize_indices, plan_optimize_indices};
 use crate::index::provenance::legacy_row_id_has_suspect_fragments;
+use crate::{Dataset, Error};
 
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
     std::fs::create_dir_all(dst).unwrap();
@@ -2089,6 +2098,330 @@ async fn test_legacy_inverted_unrelated_update_preserves_ranking() {
             &healthy_case,
             "withdrawn legacy FTS must retain custom lower_case(false) tokenizer",
         );
+    }
+}
+
+/// Build an SRID dataset with a 2D vector column `"vec"` and a genuine legacy
+/// `_rowid`-domain Inverted v3 index on `"text"`.
+async fn build_srid_with_vector_and_legacy_inverted_index(
+    dir: &std::path::Path,
+    texts: &[&str],
+    vectors: &[f32],
+    max_rows_per_file: usize,
+    params: &InvertedIndexParams,
+) -> (Dataset, u64) {
+    let n = texts.len() as i32;
+    let ids: Vec<i32> = (0..n).collect();
+    let ks: Vec<i32> = (0..n).collect();
+    let gs: Vec<i32> = (0..n).collect();
+    let vec_arr =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vectors.to_vec()), 2).unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("k", DataType::Int32, true),
+        ArrowField::new("g", DataType::Int32, false),
+        ArrowField::new("text", DataType::Utf8, true),
+        ArrowField::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                2,
+            ),
+            false,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(ids)) as ArrayRef,
+            Arc::new(Int32Array::from(ks)),
+            Arc::new(Int32Array::from(gs)),
+            Arc::new(StringArray::from(texts.to_vec())),
+            Arc::new(vec_arr),
+        ],
+    )
+    .unwrap();
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        dir.to_str().unwrap(),
+        Some(srid_write_params(max_rows_per_file)),
+    )
+    .await
+    .unwrap();
+
+    let legacy_src_dir = TempStrDir::default();
+    let mut legacy_src = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        legacy_src_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: texts.len().max(1),
+            enable_stable_row_ids: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    legacy_src
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            params,
+            false,
+        )
+        .await
+        .unwrap();
+    let mut saved_indices = legacy_src
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    assert!(!saved_indices[0].results_are_row_addrs());
+
+    let idx_uuid = saved_indices[0].uuid.to_string();
+    copy_dir_recursive(
+        &std::path::Path::new(legacy_src_dir.as_str())
+            .join("_indices")
+            .join(&idx_uuid),
+        &dir.join("_indices").join(&idx_uuid),
+    );
+    let build_version = dataset.manifest.version;
+    let srid_frag_bitmap = dataset.fragment_bitmap().as_ref().clone();
+    for idx in &mut saved_indices {
+        if idx.name == "text_idx" {
+            idx.dataset_version = build_version;
+            idx.fragment_bitmap = Some(srid_frag_bitmap.clone());
+        }
+    }
+    let published_text_idx = saved_indices
+        .iter()
+        .find(|idx| idx.name == "text_idx")
+        .unwrap()
+        .clone();
+    let create_tx = Transaction::new(
+        build_version,
+        Operation::CreateIndex {
+            new_indices: vec![published_text_idx],
+            removed_indices: vec![],
+        },
+        None,
+    );
+    persist_fixture_with_transaction(&mut dataset, saved_indices, Some(to_format_tx(&create_tx)))
+        .await;
+    (dataset, build_version)
+}
+
+fn flat_l2_vector_query(k: usize) -> Query {
+    Query {
+        column: "vec".to_string(),
+        key: Arc::new(Float32Array::from(vec![0.0f32, 0.0f32])),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: None,
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(MetricType::L2),
+        use_index: false,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    }
+}
+
+/// Verifies that vector-prefiltered FTS `Match` reranking (`fts_rerank`) and
+/// distributed BM25 export/import/target resolution handle both complete and
+/// partial legacy FTS withdrawal without double-counting or leaking stale
+/// indexed corpus statistics.
+#[tokio::test]
+async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
+    let texts = [
+        "alpha alpha",
+        "beta filler filler filler filler filler",
+        "alpha",
+    ];
+    // Distances from [0, 0]: id=0 -> 0.0, id=1 -> 1.0, id=2 -> 100.0.
+    let vectors = [0.0f32, 0.0, 1.0, 0.0, 10.0, 0.0];
+    let match_query = FullTextSearchQuery::new("alpha beta".into()).limit(Some(3));
+    let exact_match_query = FullTextSearchQuery::new_query(FtsQuery::Match(
+        MatchQuery::new("alpha beta".into())
+            .with_column(Some("text".into()))
+            .with_fuzziness(Some(0)),
+    ))
+    .limit(Some(3));
+    let params = InvertedIndexParams::default().with_position(true);
+
+    for (label, max_rows_per_file, predicate) in [
+        ("complete withdrawal", 1000usize, "id < 3"),
+        ("partial withdrawal", 2usize, "id = 2"),
+    ] {
+        let dir = TempStrDir::default();
+        let (mut ds, build_version) = build_srid_with_vector_and_legacy_inverted_index(
+            std::path::Path::new(dir.as_str()),
+            &texts,
+            &vectors,
+            max_rows_per_file,
+            &params,
+        )
+        .await;
+
+        let healthy_match = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            healthy_match.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "{label}: healthy baseline must rank id=0 first"
+        );
+
+        // Before withdrawal, distributed BM25 export and checked import succeed.
+        let mut healthy_stats_scan = ds.scan();
+        healthy_stats_scan
+            .full_text_search(exact_match_query.clone())
+            .unwrap();
+        let healthy_stats_bytes = healthy_stats_scan.fts_global_statistics().await.unwrap();
+        CheckedIndexedBm25::try_from_bytes(
+            Arc::new(ds.clone()),
+            "text_idx",
+            &exact_match_query,
+            &healthy_stats_bytes,
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(dir.as_str()),
+            &mut ds,
+            "text_idx",
+            build_version,
+            predicate,
+            "g",
+            "42",
+        )
+        .await;
+
+        // 1. Vector-prefiltered Match rerank with k=3 (all 3 rows selected):
+        // must score the whole corpus once and preserve `[0, 1, 2]` + exact scores.
+        let rerank_all = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(3)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_fts_id_scores_eq(&rerank_all, &healthy_match, &format!("{label} rerank k=3"));
+
+        // 2. Vector-prefiltered Match rerank with k=2 (only id=0,1 selected):
+        // must still collect whole-corpus stats before restricting to vector candidates.
+        let rerank_top2 = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(match_query.clone())
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        let expected_top2: Vec<(i32, f32)> = healthy_match
+            .iter()
+            .copied()
+            .filter(|(id, _)| *id < 2)
+            .collect();
+        assert_fts_id_scores_eq(
+            &rerank_top2,
+            &expected_top2,
+            &format!("{label} rerank k=2 whole-corpus stats"),
+        );
+
+        // 3. Distributed BM25 export must fail closed on withdrawn legacy segments.
+        let mut withdrawn_stats_scan = ds.scan();
+        withdrawn_stats_scan
+            .full_text_search(exact_match_query.clone())
+            .unwrap();
+        let export_err = withdrawn_stats_scan
+            .fts_global_statistics()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(export_err, Error::NotSupported { .. }),
+            "{label}: expected NotSupported on fts_global_statistics, got {export_err}"
+        );
+
+        // 4. Checked BM25 import must also fail closed even if a caller supplies
+        // a payload matching the post-update dataset version and segment UUIDs.
+        let mut retagged_proto =
+            crate::pb::FtsGlobalStatisticsProto::decode(healthy_stats_bytes.as_slice()).unwrap();
+        retagged_proto.dataset_version = ds.version_id();
+        let retagged_bytes = retagged_proto.encode_to_vec();
+        let import_err = CheckedIndexedBm25::try_from_bytes(
+            Arc::new(ds.clone()),
+            "text_idx",
+            &exact_match_query,
+            &retagged_bytes,
+            1024 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(import_err, Error::NotSupported { .. }),
+            "{label}: expected NotSupported on CheckedIndexedBm25::try_from_bytes, got {import_err}"
+        );
+
+        // 5. Direct retrieval target resolution: segment-only fails closed;
+        // full-table forces full flat fallback with zero opened legacy segments.
+        let seg_uuid = ds.load_indices_by_name("text_idx").await.unwrap()[0].uuid;
+        let seg_only_err = resolve_fts_target(
+            &Arc::new(ds.clone()),
+            "text",
+            DocumentGranularity::Row,
+            Some("text_idx"),
+            Some(&[seg_uuid]),
+            None,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(seg_only_err, Error::NotSupported { .. }),
+            "{label}: expected NotSupported on segment-only resolve_fts_target, got {seg_only_err}"
+        );
+
+        let full_target = resolve_fts_target(
+            &Arc::new(ds.clone()),
+            "text",
+            DocumentGranularity::Row,
+            Some("text_idx"),
+            None,
+            None,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(
+            full_target.force_full_flat && full_target.segments.is_empty(),
+            "{label}: full-table resolve_fts_target must force full flat fallback with no legacy segments"
+        );
+        assert_eq!(full_target.uncovered_fragments.len(), ds.fragments().len());
     }
 }
 

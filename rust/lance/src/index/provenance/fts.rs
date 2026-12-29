@@ -350,6 +350,31 @@ impl Dataset {
     ) -> Result<RoaringBitmap> {
         self.verify_fts_coverage_inner(segments, true).await
     }
+
+    /// Returns `true` if any legacy row-ID-domain FTS segment in `segments`
+    /// has query-time withdrawn fragments whose stale postings or immutable
+    /// corpus statistics may still reside on disk.
+    pub(crate) async fn fts_segments_have_legacy_withdrawals(
+        &self,
+        segments: &[IndexMetadata],
+    ) -> Result<bool> {
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(false);
+        }
+        for segment in segments {
+            if !segment.can_follow_stable_row_ids() {
+                continue;
+            }
+            let staleness = self.legacy_row_id_scalar_staleness(&segment.name).await?;
+            if staleness
+                .get(&segment.uuid)
+                .is_some_and(|s| !s.withdrawn_fragments.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// Find live fragments that must be scanned despite a plain FTS segment's claim.
