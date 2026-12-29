@@ -21,6 +21,8 @@ pub mod bitmap_builder;
 mod encoded_array;
 mod index;
 mod mask;
+#[doc(hidden)]
+pub mod merged_group;
 mod offsets;
 #[doc(hidden)]
 pub mod prepared;
