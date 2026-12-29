@@ -275,6 +275,30 @@ impl TableSession {
         self.store_registry.clone()
     }
 
+    /// Derive a session with a different [`StorageRegistry`] and the same cache handles.
+    ///
+    /// This keeps weak cache references in cached indices valid while the parent
+    /// session lives. The registry must resolve each URI to the same logical
+    /// dataset. For unrelated stores, use separate sessions or scope the caches
+    /// with [`Self::with_cache_identity`].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance_table_runtime::session::TableSession;
+    /// use lance_io::storage::StorageRegistry;
+    ///
+    /// let parent = TableSession::default();
+    /// let registry = Arc::new(StorageRegistry::default());
+    /// let child = parent.with_store_registry(registry.clone());
+    /// assert!(Arc::ptr_eq(&child.store_registry(), &registry));
+    /// ```
+    pub fn with_store_registry(&self, store_registry: Arc<StorageRegistry>) -> Self {
+        Self {
+            store_registry,
+            ..self.clone()
+        }
+    }
+
     /// Supply the temporary storage used for operations requiring an immutable snapshot.
     ///
     /// ```

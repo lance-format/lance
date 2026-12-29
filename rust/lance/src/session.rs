@@ -698,6 +698,30 @@ impl Session {
         self.table_session.store_registry()
     }
 
+    /// Derive a session with a different [`StorageRegistry`] and the same cache handles.
+    ///
+    /// This keeps weak cache references in cached indices valid while the parent
+    /// session lives. The registry must resolve each URI to the same logical
+    /// dataset. For unrelated stores, use separate sessions or scope the caches
+    /// with [`Self::with_cache_identity`].
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use lance::session::Session;
+    /// use lance_io::storage::StorageRegistry;
+    ///
+    /// let parent = Session::default();
+    /// let registry = Arc::new(StorageRegistry::default());
+    /// let child = parent.with_store_registry(registry.clone());
+    /// assert!(Arc::ptr_eq(&child.store_registry(), &registry));
+    /// ```
+    pub fn with_store_registry(&self, store_registry: Arc<StorageRegistry>) -> Self {
+        Self {
+            table_session: Arc::new(self.table_session.with_store_registry(store_registry)),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn metadata_cache(&self) -> &GlobalMetadataCache {
         self.table_session.metadata_cache()
     }
@@ -843,7 +867,7 @@ impl Default for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lance_core::cache::{CacheKey, UnsizedCacheKey};
+    use lance_core::cache::{CacheKey, UnsizedCacheKey, WeakLanceCache};
     use lance_core::deepsize::Context;
     use lance_index::vector::VectorIndex;
     #[cfg(feature = "metrics")]
@@ -863,6 +887,30 @@ mod tests {
 
         fn type_name() -> &'static str {
             "Test"
+        }
+    }
+
+    #[tokio::test]
+    async fn with_store_registry_preserves_weak_caches() {
+        let parent = Session::default().with_cache_identity(Some("snapshot"));
+        let original = parent.store_registry();
+        let registry = Arc::new(StorageRegistry::default());
+        let child = parent.with_store_registry(registry.clone());
+        assert!(Arc::ptr_eq(&child.store_registry(), &registry));
+        assert!(Arc::ptr_eq(&parent.store_registry(), &original));
+
+        let index = WeakLanceCache::from(&child.index_cache.0);
+        let metadata = WeakLanceCache::from(child.file_metadata_cache());
+        drop(child);
+
+        for (weak, cache) in [
+            (index, parent.table_session.index_cache()),
+            (metadata, parent.file_metadata_cache()),
+        ] {
+            let key = TestKey("entry");
+            let value = Arc::new(vec![1, 2, 3]);
+            cache.insert_with_key(&key, value.clone()).await;
+            assert_eq!(weak.get_with_key(&key).await, Some(value));
         }
     }
 
