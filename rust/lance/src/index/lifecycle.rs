@@ -1138,7 +1138,14 @@ impl Dataset {
         &self,
         name: &str,
     ) -> Result<Vec<lance_table::format::Fragment>> {
-        let mut indices = self.load_indices_by_name(name).await?;
+        let mut indices: Vec<_> = self
+            .load_indices()
+            .await?
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_maintenance_coverage(&mut indices).await?;
         for index in &mut indices {
             if let Some(is_bloom_filter) = self.legacy_json_verification_uses_projected_bloom(index)
             {

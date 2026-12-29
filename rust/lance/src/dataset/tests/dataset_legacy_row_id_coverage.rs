@@ -1493,6 +1493,88 @@ async fn test_legacy_inverted_v0_staleness_and_optimize_repair() {
         .unwrap();
     assert_eq!(healthy_fts.num_rows(), n as usize);
 
+    // Unrelated-column Spark empty-field UPDATE on healthy legacy Inverted v3:
+    // reads stay 100% exact via query-time withdrawal, while `merge(1)` and
+    // default `optimize_indices()` stay strict no-ops (no bit-18 writer fence).
+    {
+        let unrelated_dir = TempStrDir::default();
+        copy_dir_recursive(
+            std::path::Path::new(dir.as_str()),
+            std::path::Path::new(unrelated_dir.as_str()),
+        );
+        let mut unrelated_ds = Dataset::open(unrelated_dir.as_str()).await.unwrap();
+        apply_legacy_spark_empty_field_update(
+            std::path::Path::new(unrelated_dir.as_str()),
+            &mut unrelated_ds,
+            "text_idx",
+            build_version,
+            "id < 3",
+            "g",
+            "42",
+        )
+        .await;
+        let unrelated_fts = unrelated_ds
+            .scan()
+            .full_text_search(FullTextSearchQuery::new("ordinary".into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(unrelated_fts.num_rows(), n as usize);
+        assert_filter_parity(&unrelated_ds, &["contains_tokens(text, 'ordinary')"]).await;
+        let staleness = unrelated_ds
+            .legacy_row_id_scalar_staleness("text_idx")
+            .await
+            .unwrap();
+        assert!(!staleness.is_empty());
+        assert!(staleness.values().all(|s| !s.confirmed_damaged));
+        assert!(
+            plan_optimize_indices(&unrelated_ds, &OptimizeOptions::default())
+                .await
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
+        assert!(
+            plan_optimize_indices(&unrelated_ds, &OptimizeOptions::merge(1))
+                .await
+                .unwrap()
+                .tasks
+                .is_empty(),
+            "OptimizeOptions::merge(1) must NOT rebuild legacy Inverted v3 after unrelated Spark UPDATE"
+        );
+        let version_before = unrelated_ds.manifest.version;
+        let flags_before = unrelated_ds.manifest.writer_feature_flags;
+        let uuid_before = unrelated_ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|i| i.name == "text_idx")
+            .unwrap()
+            .uuid;
+        unrelated_ds
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        unrelated_ds
+            .optimize_indices(&OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        assert_eq!(unrelated_ds.manifest.version, version_before);
+        assert_eq!(unrelated_ds.manifest.writer_feature_flags, flags_before);
+        let after_seg = unrelated_ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|i| i.name == "text_idx")
+            .unwrap()
+            .clone();
+        assert_eq!(after_seg.uuid, uuid_before);
+        assert!(!after_seg.results_are_row_addrs());
+    }
+
     // Simulate Spark MERGE INTO adding rows containing "needle_token".
     dataset.delete("id < 2").await.unwrap();
     let merged = make_kv_batch(

@@ -298,11 +298,10 @@ impl Dataset {
             .cloned()
     }
 
-    /// Restrict claims to verified coverage and return the fragments that need a scan.
-    /// Keep the definition and tokenizer even if no postings can be reused.
-    pub(crate) async fn verify_fts_coverage(
+    async fn verify_fts_coverage_inner(
         &self,
         segments: &mut [IndexMetadata],
+        confirmed_legacy_only: bool,
     ) -> Result<RoaringBitmap> {
         let mut withdrawn = RoaringBitmap::new();
         if self.manifest.uses_stable_row_ids() {
@@ -317,13 +316,39 @@ impl Dataset {
                     withdrawn |= &*coverage & removed;
                     *coverage -= removed;
                 } else if segment_has_inverted_details(segment) {
-                    withdrawn |= self
-                        .apply_legacy_row_id_withdrawals(std::slice::from_mut(segment))
-                        .await?;
+                    withdrawn |= if confirmed_legacy_only {
+                        self.apply_confirmed_legacy_row_id_withdrawals(std::slice::from_mut(
+                            segment,
+                        ))
+                        .await?
+                    } else {
+                        self.apply_legacy_row_id_withdrawals(std::slice::from_mut(segment))
+                            .await?
+                    };
                 }
             }
         }
         Ok(withdrawn)
+    }
+
+    /// Restrict claims to verified coverage and return the fragments that need a scan.
+    /// Keep the definition and tokenizer even if no postings can be reused.
+    pub(crate) async fn verify_fts_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, false).await
+    }
+
+    /// Maintenance-time FTS coverage verification: preserves address-domain FTS
+    /// withdrawals while restricting legacy row-ID-domain Inverted withdrawals
+    /// to `confirmed_damaged` segments so `OptimizeOptions::merge(1)` never
+    /// triggers a false bit-18 writer fence on healthy/unverified v0..v3 FTS.
+    pub(crate) async fn verify_fts_maintenance_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, true).await
     }
 }
 
