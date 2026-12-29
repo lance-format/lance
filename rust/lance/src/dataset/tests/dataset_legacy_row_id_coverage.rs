@@ -2642,6 +2642,27 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
             "pre-update partially indexed top-1 must select id=0"
         );
 
+        let before_partial_fast_all3 = extract_fts_id_scores(
+            &ds.scan()
+                .fast_search()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(3)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_partial_fast_all3
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "fast_search must retain flat vector-rerank semantics and include unindexed candidate id=2"
+        );
+
         apply_legacy_spark_empty_field_update(
             std::path::Path::new(partial_dir.as_str()),
             &mut ds,
@@ -2675,6 +2696,18 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
                 .await
                 .unwrap(),
         );
+        let after_partial_fast_all3 = extract_fts_id_scores(
+            &ds.scan()
+                .fast_search()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(3)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
         assert_eq!(
             before_partial_all, after_partial_all,
             "unrelated g-only update on partially indexed table must preserve exact rerank order and BM25 scores"
@@ -2682,6 +2715,10 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
         assert_eq!(
             before_partial_top1, after_partial_top1,
             "unrelated g-only update on partially indexed table must preserve top-1 id and BM25 score"
+        );
+        assert_eq!(
+            before_partial_fast_all3, after_partial_fast_all3,
+            "fast_search vector rerank must retain flat execution and exact parity across withdrawal"
         );
     }
 
@@ -2809,6 +2846,68 @@ async fn test_legacy_inverted_rerank_and_distributed_bm25_on_withdrawal() {
         assert_eq!(
             before_tie_scan_top1, after_tie_scan_top1,
             "post-update scanner limit(1) on equal-score tie must keep id=1"
+        );
+    }
+
+    // 9. Live `RowLevel` DataOverlay on an indexed text column must not
+    // double-count the overlaid document into BM25 statistics during vector
+    // reranking.
+    {
+        let overlay_dir = TempStrDir::default();
+        let overlay_texts = ["beta delta", "alpha alpha", "alpha delta"];
+        let overlay_vectors = [0.0f32, 0.0, 1.0, 0.0, 10.0, 0.0];
+        let (ds, _build_version) = build_srid_with_vector_and_legacy_inverted_index(
+            std::path::Path::new(overlay_dir.as_str()),
+            &overlay_texts,
+            &overlay_vectors,
+            1000,
+            &params,
+        )
+        .await;
+
+        let before_overlay = extract_fts_id_scores(
+            &ds.scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_overlay.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0],
+            "precondition: id=0 ('beta delta') must outrank id=1"
+        );
+
+        let text_field_id = ds.schema().field("text").unwrap().id;
+        let overlaid = commit_overlay(
+            ds,
+            "live_ov_rerank_text",
+            0,
+            &[text_field_id],
+            OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+            vec![Arc::new(StringArray::from(vec!["beta delta"])) as ArrayRef],
+        )
+        .await;
+
+        let after_overlay = extract_fts_id_scores(
+            &overlaid
+                .scan()
+                .full_text_search(FullTextSearchQuery::new("alpha beta".into()).limit(Some(1)))
+                .unwrap()
+                .prefilter(true)
+                .filter_query(QueryFilter::Vector(flat_l2_vector_query(2)))
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            before_overlay, after_overlay,
+            "same-value RowLevel text overlay must not double-count id=0 or flip rerank top-1"
         );
     }
 }

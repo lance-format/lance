@@ -3577,21 +3577,12 @@ impl Scanner {
                 let overlay_plan = self
                     .fts_overlay_plan(&column, document_granularity, self.dataset.fragments())
                     .await?;
-                let (stale_rows, preset_segments, force_whole_corpus_flat) = match overlay_plan {
-                    FtsOverlayPlan::FullScan => (
-                        IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new()),
-                        None,
-                        true,
-                    ),
-                    FtsOverlayPlan::Unchanged(segments) => (
-                        IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new()),
-                        segments,
-                        false,
-                    ),
-                    FtsOverlayPlan::RowLevel {
-                        stale_rows,
-                        segments,
-                    } => (stale_rows, Some(segments), false),
+                let (preset_segments, force_whole_corpus_flat) = match overlay_plan {
+                    // Whole-corpus live flat scan for withdrawn legacy segments
+                    // and live row-level text overlays so stale indexed postings
+                    // and replacement overlay rows are never double-counted.
+                    FtsOverlayPlan::FullScan | FtsOverlayPlan::RowLevel { .. } => (None, true),
+                    FtsOverlayPlan::Unchanged(segments) => (segments, false),
                 };
 
                 let all_unindexed = match &index {
@@ -3604,13 +3595,27 @@ impl Scanner {
                     && !self.dataset.fragments().is_empty()
                     && all_unindexed.len() == self.dataset.fragments().len();
 
+                let input_with_row_addr = if input.schema().column_with_name(ROW_ADDR).is_none() {
+                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
+                        as Arc<dyn ExecutionPlan>
+                } else {
+                    input
+                };
+
+                // Vector-prefiltered FTS reranking retains its flat execution
+                // semantics regardless of `self.fast_search` (see
+                // `Scanner::with_fts_index_name`).
                 if force_whole_corpus_flat || all_fragments_unindexed {
-                    if self.fast_search || self.dataset.fragments().is_empty() {
+                    if self.dataset.fragments().is_empty() {
                         return Ok(Arc::new(EmptyExec::new(fts_schema(
                             document_granularity,
                             FtsIdentityDomain::RowAddr,
                         ))));
                     }
+                    let mut shares =
+                        SharedRerankInputExec::shares(input_with_row_addr, 2).into_iter();
+                    let vector_for_join = shares.next().expect("2 rerank shares");
+                    let vector_for_flat = shares.next().expect("2 rerank shares");
                     let all_frags = self.dataset.fragments().to_vec();
                     let flat_plan = self
                         .plan_flat_match_query_with_segments(
@@ -3621,41 +3626,53 @@ impl Scanner {
                             ),
                             match_query,
                             &unbounded_params,
-                            FlatMatchFilter::AtEmission(PreFilterSource::None),
+                            FlatMatchFilter::AtEmission(PreFilterSource::FilteredRowIds(
+                                vector_for_flat,
+                            )),
                             None,
                             Some(Vec::new()),
                         )
                         .await?;
-                    return self
-                        .rank_fts_candidates_with_vector_tiebreak(input, flat_plan, &params);
+                    return self.rank_fts_candidates_with_vector_tiebreak(
+                        vector_for_join,
+                        flat_plan,
+                        &params,
+                    );
                 }
 
-                // Partially indexed or row-level overlay table: count every
-                // corpus document exactly once across the indexed segments and
-                // disjoint unindexed/stale residual via `SharedFtsScorer`, then
-                // join with vector candidates for BM25 + vector tie-breaking.
-                if index.is_some() && (!all_unindexed.is_empty() || !stale_rows.is_empty()) {
+                // Partially indexed table (with no stale text overlays): count
+                // every corpus document once across the indexed segments and
+                // disjoint unindexed fragments via `SharedFtsScorer`, while
+                // restricting both indexed and flat hit emission to the shared
+                // vector candidates.
+                if index.is_some() && !all_unindexed.is_empty() {
                     if self.dataset.fragments().is_empty() {
                         return Ok(Arc::new(EmptyExec::new(fts_schema(
                             document_granularity,
                             FtsIdentityDomain::RowAddr,
                         ))));
                     }
+                    let empty_stale =
+                        IndexVisibility::from_physical_rows(self.dataset.clone(), HashMap::new());
                     let masks = PreFilterMasks::from_visibility(
-                        &stale_rows,
+                        &empty_stale,
                         overlay_domain,
                         self.external_row_mask.clone(),
                     )
                     .await?;
-                    let shared_scorer =
-                        (!self.fast_search).then(|| Arc::new(SharedFtsScorer::new()));
+                    let mut shares =
+                        SharedRerankInputExec::shares(input_with_row_addr, 3).into_iter();
+                    let vector_for_join = shares.next().expect("3 rerank shares");
+                    let vector_for_match = shares.next().expect("3 rerank shares");
+                    let vector_for_flat = shares.next().expect("3 rerank shares");
+                    let shared_scorer = Arc::new(SharedFtsScorer::new());
                     let mut match_exec = match &preset_segments {
                         Some(segments) => {
                             MatchQueryExec::new_with_segments_and_document_granularity(
                                 self.dataset.clone(),
                                 match_query.clone(),
                                 unbounded_params.clone(),
-                                PreFilterSource::None,
+                                PreFilterSource::FilteredRowIds(vector_for_match),
                                 segments.clone(),
                                 document_granularity,
                             )
@@ -3664,55 +3681,51 @@ impl Scanner {
                             self.dataset.clone(),
                             match_query.clone(),
                             unbounded_params.clone(),
-                            PreFilterSource::None,
+                            PreFilterSource::FilteredRowIds(vector_for_match),
                             document_granularity,
                         ),
                     };
                     if let Some(index_name) = self.fts_index_name() {
                         match_exec = match_exec.with_index_name(index_name)?;
                     }
-                    if let Some(shared_scorer) = &shared_scorer {
-                        match_exec = match_exec.with_shared_scorer(shared_scorer.clone());
-                    }
-                    match_exec = match_exec.with_masks(masks);
+                    match_exec = match_exec
+                        .with_shared_scorer(shared_scorer.clone())
+                        .with_masks(masks);
                     let match_plan: Arc<dyn ExecutionPlan> = Arc::new(match_exec);
+                    let flat_plan = self
+                        .plan_flat_match_query_with_segments(
+                            all_unindexed,
+                            empty_stale,
+                            match_query,
+                            &unbounded_params,
+                            FlatMatchFilter::AtEmission(PreFilterSource::FilteredRowIds(
+                                vector_for_flat,
+                            )),
+                            Some(shared_scorer.clone()),
+                            preset_segments,
+                        )
+                        .await?;
+                    let union_plan = UnionExec::try_new(vec![match_plan, flat_plan])?;
+                    let coalesced = Arc::new(RepartitionExec::try_new(
+                        union_plan,
+                        Partitioning::RoundRobinBatch(1),
+                    )?);
                     let fts_plan: Arc<dyn ExecutionPlan> =
-                        if let Some(shared_scorer) = shared_scorer {
-                            let flat_plan = self
-                                .plan_flat_match_query_with_segments(
-                                    all_unindexed,
-                                    stale_rows,
-                                    match_query,
-                                    &unbounded_params,
-                                    FlatMatchFilter::AtEmission(PreFilterSource::None),
-                                    Some(shared_scorer.clone()),
-                                    preset_segments,
-                                )
-                                .await?;
-                            let union_plan = UnionExec::try_new(vec![match_plan, flat_plan])?;
-                            let coalesced = Arc::new(RepartitionExec::try_new(
-                                union_plan,
-                                Partitioning::RoundRobinBatch(1),
-                            )?);
-                            Arc::new(SharedFtsScorerExec::new(coalesced, shared_scorer))
-                        } else {
-                            match_plan
-                        };
-                    return self.rank_fts_candidates_with_vector_tiebreak(input, fts_plan, &params);
+                        Arc::new(SharedFtsScorerExec::new(coalesced, shared_scorer));
+                    return self.rank_fts_candidates_with_vector_tiebreak(
+                        vector_for_join,
+                        fts_plan,
+                        &params,
+                    );
                 }
 
                 // Fully indexed healthy table (O(k) fast path using exact
                 // indexed corpus statistics without double-counting candidates)
                 // or unindexed table (no index segments).
                 let fully_indexed = index.is_some();
-                let input_with_row_addr = if input.schema().column_with_name(ROW_ADDR).is_none() {
-                    Arc::new(AddRowAddrExec::try_new(input, self.dataset.clone(), 0)?)
-                        as Arc<dyn ExecutionPlan>
-                } else {
-                    input
-                };
-                let (vector_for_join, vector_for_flat) =
-                    SharedRerankInputExec::pair(input_with_row_addr);
+                let mut shares = SharedRerankInputExec::shares(input_with_row_addr, 2).into_iter();
+                let vector_for_join = shares.next().expect("2 rerank shares");
+                let vector_for_flat = shares.next().expect("2 rerank shares");
                 let schema =
                     Arc::new((vector_for_flat.schema()).try_with_column(SCORE_FIELD.clone())?);
                 let resolved =

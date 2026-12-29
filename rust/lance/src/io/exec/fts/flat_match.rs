@@ -1461,9 +1461,10 @@ pub(crate) struct SharedRerankInputExec {
 }
 
 impl SharedRerankInputExec {
-    pub(crate) fn pair(
+    pub(crate) fn shares(
         input: Arc<dyn ExecutionPlan>,
-    ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
+        count: usize,
+    ) -> Vec<Arc<dyn ExecutionPlan>> {
         let input: Arc<dyn ExecutionPlan> = if input.output_partitioning().partition_count() > 1 {
             Arc::new(CoalescePartitionsExec::new(input))
         } else {
@@ -1476,18 +1477,15 @@ impl SharedRerankInputExec {
             Boundedness::Bounded,
         ));
         let state = Arc::new(SharedRerankState::default());
-        (
-            Arc::new(Self {
-                input: input.clone(),
-                state: state.clone(),
-                properties: properties.clone(),
-            }),
-            Arc::new(Self {
-                input,
-                state,
-                properties,
-            }),
-        )
+        (0..count)
+            .map(|_| {
+                Arc::new(Self {
+                    input: input.clone(),
+                    state: state.clone(),
+                    properties: properties.clone(),
+                }) as Arc<dyn ExecutionPlan>
+            })
+            .collect()
     }
 }
 
