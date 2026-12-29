@@ -391,6 +391,7 @@ def test_upsert_unindexed_baseline(benchmark, narrow: Target, num_rows: int) -> 
 # in-place updater interleaves or rewrites a whole column file.
 ROW_FRACTIONS = [0.001, 0.01, 0.1, 1.0]
 FRACTION_IDS = ["0.1pct", "1pct", "10pct", "100pct"]
+WIDE_VALUE_COLUMNS = [f.name for f in WIDE_SCHEMA if f.name != "id_int"]
 
 # Isolates the two pressures a partial-column update can exert: field count
 # (scalar columns, cheap per field) and byte volume (the vector column).
@@ -478,10 +479,7 @@ def test_upsert_wide_full_schema(
     benchmark, wide: Target, fraction: float, plan: str
 ) -> None:
     """Full-schema baseline for the partial-column benchmarks above."""
-    row_indices = wide_row_indices(fraction)
-    source = wide_source(
-        row_indices, [f.name for f in WIDE_SCHEMA if f.name != "id_int"]
-    )
+    source = wide_source(wide_row_indices(fraction), WIDE_VALUE_COLUMNS)
     run(
         benchmark,
         wide,
@@ -745,6 +743,24 @@ def test_io_mem_upsert_ratio(
     source = narrow_source(existing_rows(num_rows))
     job = upsert(key, source, use_index=uses_index(plan))
     io_mem_benchmark(job, narrow.dataset, setup=lambda: narrow.reset())
+
+
+@pytest.mark.io_memory_benchmark()
+@pytest.mark.parametrize("plan", PLANS)
+def test_io_mem_conditional_update(io_mem_benchmark, wide: Target, plan: str) -> None:
+    """Read one old scalar while replacing wide rows, including their vectors."""
+    source = wide_source(wide_row_indices(0.01), WIDE_VALUE_COLUMNS)
+
+    def job(dataset: lance.LanceDataset) -> ExecuteResult:
+        return (
+            dataset.merge_insert("id_int")
+            .when_matched_update_all(condition="source.scalar_0 > target.scalar_0")
+            .use_index(uses_index(plan))
+            .execute(source)
+        )
+
+    stats = io_mem_benchmark(job, wide.dataset, setup=wide.reset)
+    assert stats["num_updated_rows"] == source.num_rows
 
 
 @pytest.mark.io_memory_benchmark()
