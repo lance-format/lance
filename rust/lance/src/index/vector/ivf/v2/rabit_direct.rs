@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt8Type, UInt64Type};
-use arrow_array::{Float32Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, Float32Array, RecordBatch, UInt32Array};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, stream};
@@ -36,7 +36,8 @@ use lance_index::vector::bq::transform::{
 use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::graph::OrderedNode;
 use lance_index::vector::storage::{
-    RabitRawQueryContext, ResidentColumnStore, ResidentColumns, TranslatedRowAddresses, VectorStore,
+    DistanceCalculatorOptions, QueryResidual, RabitRawQueryContext, ResidentColumnStore,
+    ResidentColumns, TranslatedRowAddresses, VectorStore,
 };
 use lance_index::vector::{ApproxMode, Query, VECTOR_RESULT_SCHEMA};
 use lance_io::read_budget::Reservation;
@@ -174,12 +175,11 @@ fn loaded_part_held_bytes(
         .saturating_mul(row_bytes)
 }
 
-fn full_partition_batch(entry: &PartitionEntry<FlatIndex, RabitQuantizer>) -> Result<RecordBatch> {
-    entry
-        .storage
-        .to_batches()?
-        .next()
-        .ok_or_else(|| Error::internal("full partition entry contained no batch"))
+fn empty_query_array() -> Arc<dyn Array> {
+    thread_local! {
+        static EMPTY: Arc<dyn Array> = Arc::new(Float32Array::from(Vec::<f32>::new()));
+    }
+    EMPTY.with(Arc::clone)
 }
 
 enum CodeSource {
@@ -189,24 +189,10 @@ enum CodeSource {
     SignPlane(Arc<PlaneBatch>),
     /// Full partition entry cached in `index.index_cache` (`caches_partition_codes() == false`).
     /// FRI remapping and deleted-row compaction have already been applied.
-    FullPartition {
-        _entry: Arc<PartitionEntry<FlatIndex, RabitQuantizer>>,
-        batch: RecordBatch,
-    },
+    FullPartition(Arc<PartitionEntry<FlatIndex, RabitQuantizer>>),
     /// Full sign plane (Plane 0: `_rowid`, `_rabit_codes`, `add/scale/error_factors`) cached in
     /// `index.raw_cache` (`caches_partition_codes() == false`, `ApproxMode::Fast` cold miss).
     FullSignPlane(Arc<PlaneBatch>),
-}
-
-impl CodeSource {
-    fn batch(&self) -> &RecordBatch {
-        match self {
-            Self::Partition(codes) => &codes.0,
-            Self::SignPlane(plane) => &plane.0,
-            Self::FullPartition { batch, .. } => batch,
-            Self::FullSignPlane(plane) => &plane.0,
-        }
-    }
 }
 
 struct LoadedDirectPart {
@@ -266,7 +252,7 @@ impl LoadedDirectPart {
 
     fn has_tombstones(&self) -> bool {
         match &self.codes {
-            CodeSource::FullPartition { .. } => false,
+            CodeSource::FullPartition(_) => false,
             CodeSource::Partition(_) | CodeSource::SignPlane(_) | CodeSource::FullSignPlane(_) => {
                 self.translated_row_ids.is_some()
             }
@@ -356,26 +342,6 @@ fn batch_factor_slices<'a>(
     })
 }
 
-fn factor_slices_for_part<'a>(
-    part: &'a LoadedDirectPart,
-    resident: Option<&'a ResidentColumnStore>,
-) -> Result<ResidentSlices<'a>> {
-    match &part.codes {
-        CodeSource::Partition(_) | CodeSource::SignPlane(_) => {
-            let store = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
-            resident_slices(
-                store,
-                part.row_range.clone(),
-                part.translated_row_ids.as_deref(),
-            )
-        }
-        CodeSource::FullPartition { batch, .. } => batch_factor_slices(batch, None),
-        CodeSource::FullSignPlane(plane) => {
-            batch_factor_slices(&plane.0, part.translated_row_ids.as_deref())
-        }
-    }
-}
-
 struct CodeSlices<'a> {
     sign: &'a [u8],
     ex: Option<&'a [u8]>,
@@ -408,6 +374,7 @@ fn code_slices(batch: &RecordBatch, need_ex: bool) -> Result<CodeSlices<'_>> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_calculator_with_dist<'a>(
     index: &'a RabitIndex,
     raw_query: &'a RabitRawQueryContext,
@@ -416,11 +383,58 @@ fn make_calculator_with_dist<'a>(
     resident: Option<&'a ResidentColumnStore>,
     approx_mode: ApproxMode,
     need_ex: bool,
+    f32_scratch: &'a mut Vec<f32>,
 ) -> Result<(RabitDistCalculator<'a>, &'a [u64], bool)> {
-    let slices = factor_slices_for_part(part, resident)?;
-    let codes = code_slices(part.codes.batch(), need_ex)?;
     let rotated_centroid =
         rotated_partition_centroid_slice(index.rq_search_cache.as_deref(), part.partition_id);
+    if let CodeSource::FullPartition(entry) = &part.codes {
+        let row_ids = entry
+            .storage
+            .row_ids_slice()
+            .ok_or_else(|| Error::internal("full partition storage missing row_ids slice"))?;
+        let calc = entry.storage.dist_calculator_with_scratch(
+            empty_query_array(),
+            dist_q_c,
+            Some(QueryResidual::RabitRawQuery {
+                rotated_centroid,
+                query: Some(raw_query),
+            }),
+            f32_scratch,
+            DistanceCalculatorOptions { approx_mode },
+        );
+        return Ok((calc, row_ids, false));
+    }
+
+    let (slices, batch) = match &part.codes {
+        CodeSource::Partition(codes) => {
+            let store = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
+            (
+                resident_slices(
+                    store,
+                    part.row_range.clone(),
+                    part.translated_row_ids.as_deref(),
+                )?,
+                &codes.0,
+            )
+        }
+        CodeSource::SignPlane(plane) => {
+            let store = resident.ok_or_else(|| Error::internal("resident store unloaded"))?;
+            (
+                resident_slices(
+                    store,
+                    part.row_range.clone(),
+                    part.translated_row_ids.as_deref(),
+                )?,
+                &plane.0,
+            )
+        }
+        CodeSource::FullSignPlane(plane) => (
+            batch_factor_slices(&plane.0, part.translated_row_ids.as_deref())?,
+            &plane.0,
+        ),
+        CodeSource::FullPartition(_) => unreachable!(),
+    };
+    let codes = code_slices(batch, need_ex)?;
     let calc = RabitDistCalculator::from_native_raw_query(
         index.storage.metadata(),
         index.distance_type,
@@ -440,6 +454,7 @@ fn make_calculator_with_dist<'a>(
     Ok((calc, slices.row_ids, part.has_tombstones()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_calculator<'a>(
     index: &'a RabitIndex,
     raw_query: &'a RabitRawQueryContext,
@@ -447,6 +462,7 @@ fn make_calculator<'a>(
     resident: Option<&'a ResidentColumnStore>,
     approx_mode: ApproxMode,
     need_ex: bool,
+    f32_scratch: &'a mut Vec<f32>,
 ) -> Result<(RabitDistCalculator<'a>, &'a [u64], bool)> {
     make_calculator_with_dist(
         index,
@@ -456,6 +472,7 @@ fn make_calculator<'a>(
         resident,
         approx_mode,
         need_ex,
+        f32_scratch,
     )
 }
 
@@ -514,20 +531,15 @@ fn try_load_direct_part_immediate(
 
     if allow_full {
         let full_key = IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(partition_id);
-        if let Some(entry) = index.index_cache.try_get_immediate_with_key(&full_key)
-            && let Ok(batch) = full_partition_batch(&entry)
-        {
-            let num_rows = batch.num_rows();
+        if let Some(entry) = index.index_cache.try_get_immediate_with_key(&full_key) {
+            let num_rows = entry.storage.len();
             return Some(LoadedDirectPart::new(
                 index,
                 partition_id,
                 dist_q_c,
                 row_range,
                 num_rows,
-                CodeSource::FullPartition {
-                    _entry: entry,
-                    batch,
-                },
+                CodeSource::FullPartition(entry),
                 None,
                 None,
             ));
@@ -611,18 +623,14 @@ async fn try_load_resident_full_part(
     let Some(entry) = index.index_cache.get_resident_with_key(&full_key).await else {
         return Ok(None);
     };
-    let batch = full_partition_batch(&entry)?;
-    let num_rows = batch.num_rows();
+    let num_rows = entry.storage.len();
     Ok(Some(LoadedDirectPart::new(
         index,
         partition_id,
         dist_q_c,
         row_range,
         num_rows,
-        CodeSource::FullPartition {
-            _entry: entry,
-            batch,
-        },
+        CodeSource::FullPartition(entry),
         None,
         None,
     )))
@@ -816,18 +824,14 @@ async fn load_direct_part(
     let (entry, reservation) = index
         .load_partition_with_reservation(partition_id, true, metrics)
         .await?;
-    let batch = full_partition_batch(&entry)?;
-    let num_rows = batch.num_rows();
+    let num_rows = entry.storage.len();
     Ok(LoadedDirectPart::new(
         index,
         partition_id,
         dist_q_c,
         row_range,
         num_rows,
-        CodeSource::FullPartition {
-            _entry: entry,
-            batch,
-        },
+        CodeSource::FullPartition(entry),
         None,
         reservation,
     ))
@@ -1181,13 +1185,21 @@ async fn score_direct_parts(
         let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
         let resident = resident_handle.loaded_store();
         with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+            let mut f32_scratch = Vec::new();
             for part in &loaded_parts {
                 let n = part.num_rows;
                 if n == 0 {
                     continue;
                 }
-                let (calc, row_ids, has_tombstones) =
-                    make_calculator(index, raw_query, part, resident, approx_mode, need_ex)?;
+                let (calc, row_ids, has_tombstones) = make_calculator(
+                    index,
+                    raw_query,
+                    part,
+                    resident,
+                    approx_mode,
+                    need_ex,
+                    &mut f32_scratch,
+                )?;
                 calc.accumulate_topk_range_with_scratch(
                     0..n,
                     heap_capacity,
@@ -1218,6 +1230,7 @@ async fn score_direct_parts(
             let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
             let resident = res_clone.loaded_store();
             with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                let mut f32_scratch = Vec::new();
                 for part in &loaded_parts {
                     let n = part.num_rows;
                     if n == 0 {
@@ -1230,6 +1243,7 @@ async fn score_direct_parts(
                         resident,
                         approx_mode,
                         need_ex,
+                        &mut f32_scratch,
                     )?;
                     calc.accumulate_topk_range_with_scratch(
                         0..n,
@@ -1274,8 +1288,16 @@ async fn score_direct_parts(
             let _search_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::Search);
             let resident = resident_handle.loaded_store();
             with_tl_u8_scratch(|u8_scratch| -> Result<()> {
-                let (calc, row_ids, has_tombstones) =
-                    make_calculator(index, raw_query, first_part, resident, approx_mode, need_ex)?;
+                let mut f32_scratch = Vec::new();
+                let (calc, row_ids, has_tombstones) = make_calculator(
+                    index,
+                    raw_query,
+                    first_part,
+                    resident,
+                    approx_mode,
+                    need_ex,
+                    &mut f32_scratch,
+                )?;
                 calc.accumulate_topk_range_with_scratch(
                     0..end,
                     heap_capacity,
@@ -1375,6 +1397,7 @@ async fn score_direct_parts(
                 let _search_timer = IndexTimer::new(metrics_clone.as_ref(), IndexTiming::Search);
                 let store = res_clone.loaded_store();
                 with_tl_u8_scratch(|u8_scratch| -> Result<()> {
+                    let mut f32_scratch = Vec::new();
                     for (part_idx, row_range) in group {
                         let part = &parts_clone[part_idx];
                         if part.num_rows == 0 || row_range.is_empty() {
@@ -1387,6 +1410,7 @@ async fn score_direct_parts(
                             store,
                             approx_mode,
                             need_ex,
+                            &mut f32_scratch,
                         )?;
                         calc.accumulate_topk_range_with_scratch(
                             row_range,
@@ -1674,6 +1698,7 @@ pub(super) async fn search_rabit_direct_batch(
                         continue;
                     }
                     let rq = &rqs[qi];
+                    let mut f32_scratch = Vec::new();
                     for &(pid, dist_q_c) in probes {
                         let part = parts_map.get(&pid).ok_or_else(|| {
                             Error::internal(format!("missing preloaded partition {pid}"))
@@ -1690,6 +1715,7 @@ pub(super) async fn search_rabit_direct_batch(
                             store,
                             approx_mode,
                             need_ex,
+                            &mut f32_scratch,
                         )?;
                         calc.accumulate_topk_range_with_scratch(
                             0..n,
@@ -2864,15 +2890,11 @@ mod tests {
             .await
             .unwrap()
             .0;
-        let p0_batch = full_partition_batch(&part0_entry).unwrap();
-        let p1_batch = full_partition_batch(&part1_entry).unwrap();
-        let p0_addrs: Vec<u64> = p0_batch[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .to_vec();
-        let p1_half_addrs: Vec<u64> = p1_batch[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
+        let p0_addrs: Vec<u64> = part0_entry.storage.row_ids_slice().unwrap().to_vec();
+        let p1_half_addrs: Vec<u64> = part1_entry
+            .storage
+            .row_ids_slice()
+            .unwrap()
             .iter()
             .step_by(2)
             .copied()
@@ -3942,30 +3964,22 @@ mod tests {
             .await
             .unwrap();
         let rabit_inspect = idx_inspect.as_any().downcast_ref::<RabitIndex>().unwrap();
-        let p0_batch = full_partition_batch(
-            &rabit_inspect
-                .load_partition_with_reservation(0, false, &NoOpMetricsCollector)
-                .await
-                .unwrap()
-                .0,
-        )
-        .unwrap();
-        let p1_batch = full_partition_batch(
-            &rabit_inspect
-                .load_partition_with_reservation(1, false, &NoOpMetricsCollector)
-                .await
-                .unwrap()
-                .0,
-        )
-        .unwrap();
-        let mut to_delete: Vec<u64> = p0_batch[ROW_ID]
-            .as_primitive::<UInt64Type>()
-            .values()
-            .to_vec();
+        let p0_entry = rabit_inspect
+            .load_partition_with_reservation(0, false, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .0;
+        let p1_entry = rabit_inspect
+            .load_partition_with_reservation(1, false, &NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .0;
+        let mut to_delete: Vec<u64> = p0_entry.storage.row_ids_slice().unwrap().to_vec();
         to_delete.extend(
-            p1_batch[ROW_ID]
-                .as_primitive::<UInt64Type>()
-                .values()
+            p1_entry
+                .storage
+                .row_ids_slice()
+                .unwrap()
                 .iter()
                 .step_by(2)
                 .copied(),
