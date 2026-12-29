@@ -2179,7 +2179,8 @@ mod test {
             return (0, vec![u32::MAX; BitPacker4x::BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
+        // 128 deltas of at most 24 bits still sum to less than u32::MAX.
+        let mask = mask_for_width(width.min(24));
         let mut rng = XorShift::new(seed);
         let mut current = 17u32;
         let values = (0..BitPacker4x::BLOCK_LEN)
@@ -2197,7 +2198,7 @@ mod test {
         let external = ExternalBitPacker4x::new();
 
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let values = raw_bitpacker4x_case(width, seed);
                 assert_eq!(ours.num_bits(&values), external.num_bits(&values));
 
@@ -2224,7 +2225,7 @@ mod test {
         let external = ExternalBitPacker4x::new();
 
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = sorted_bitpacker4x_case(width, seed);
                 assert_eq!(
                     ours.num_bits_sorted(initial, &values),

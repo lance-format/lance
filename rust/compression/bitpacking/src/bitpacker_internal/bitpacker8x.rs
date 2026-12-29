@@ -709,6 +709,9 @@ mod tests {
     use crate::bitpacker_internal::BitPacker;
     use bitpacking::{BitPacker as ExternalBitPacker, BitPacker8x as ExternalBitPacker8x};
 
+    /// `BLOCK_LEN` deltas of this width still sum to less than `u32::MAX`.
+    const MAX_DELTA_WIDTH: u8 = 23;
+
     fn mask_for_width(width: u8) -> u32 {
         match width {
             0 => 0,
@@ -743,7 +746,7 @@ mod tests {
             return (0, vec![u32::MAX; BitPacker8x::BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
+        let mask = mask_for_width(width.min(MAX_DELTA_WIDTH));
         let mut state = seed;
         let mut current = 17u32;
         let values = (0..BitPacker8x::BLOCK_LEN)
@@ -759,7 +762,7 @@ mod tests {
     }
 
     fn strictly_sorted_values(width: u8, seed: u64) -> (Option<u32>, Vec<u32>) {
-        let mask = mask_for_width(width).min(127);
+        let mask = mask_for_width(width.min(MAX_DELTA_WIDTH));
         let mut state = seed;
         let mut current = 0u32;
         let values = (0..BitPacker8x::BLOCK_LEN)
@@ -780,7 +783,7 @@ mod tests {
 
     fn assert_raw_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let values = raw_values(width, seed);
                 assert_eq!(ours.num_bits(&values), external.num_bits(&values));
 
@@ -802,7 +805,7 @@ mod tests {
 
     fn assert_sorted_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
         for width in 0..=32 {
-            for seed in [0, 1, 2, 123456789] {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = sorted_values(width, seed);
                 assert_eq!(
                     ours.num_bits_sorted(initial, &values),
@@ -829,8 +832,8 @@ mod tests {
     }
 
     fn assert_strictly_sorted_compatible(ours: BitPacker8x, external: ExternalBitPacker8x) {
-        for width in 0..=16 {
-            for seed in [0, 1, 2, 123456789] {
+        for width in 0..=MAX_DELTA_WIDTH {
+            for seed in [0, 1, 2, 3] {
                 let (initial, values) = strictly_sorted_values(width, seed);
                 let num_bits = external.num_bits_strictly_sorted(initial, &values);
                 assert_eq!(ours.num_bits_strictly_sorted(initial, &values), num_bits);
@@ -864,6 +867,11 @@ mod tests {
     #[test]
     fn bitpacker8x_sorted_compatible_with_external_bitpacking() {
         assert_sorted_compatible(BitPacker8x::new(), ExternalBitPacker8x::new());
+    }
+
+    #[test]
+    fn bitpacker8x_strictly_sorted_compatible_with_external_bitpacking() {
+        assert_strictly_sorted_compatible(BitPacker8x::new(), ExternalBitPacker8x::new());
     }
 
     #[test]

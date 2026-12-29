@@ -656,6 +656,10 @@ mod tests {
     use super::{BLOCK_LEN, BitPacker4x};
     use crate::bitpacker_internal::BitPacker;
     use bitpacking::{BitPacker as ExternalBitPacker, BitPacker4x as ExternalBitPacker4x};
+    use rstest::rstest;
+
+    /// `BLOCK_LEN` deltas of this width still sum to less than `u32::MAX`.
+    const MAX_DELTA_WIDTH: u8 = 24;
 
     fn mask_for_width(width: u8) -> u32 {
         match width {
@@ -667,8 +671,14 @@ mod tests {
 
     fn raw_values(width: u8) -> Vec<u32> {
         let mask = mask_for_width(width);
+        let mut state = 123456789u64;
         (0..BLOCK_LEN)
-            .map(|idx| ((idx * 17 + 3) as u32) & mask)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u32 & mask
+            })
             .collect()
     }
 
@@ -680,12 +690,12 @@ mod tests {
             return (0, vec![u32::MAX; BLOCK_LEN]);
         }
 
-        let mask = mask_for_width(width).min(127);
         let initial = 11u32;
         let mut current = initial;
-        let values = (0..BLOCK_LEN)
-            .map(|idx| {
-                current += (idx as u32 * 7 + 1) & mask;
+        let values = raw_values(width.min(MAX_DELTA_WIDTH))
+            .into_iter()
+            .map(|delta| {
+                current += delta;
                 current
             })
             .collect();
@@ -693,14 +703,13 @@ mod tests {
     }
 
     fn strictly_sorted_values(width: u8) -> (Option<u32>, Vec<u32>) {
-        let mask = mask_for_width(width).min(127);
         let mut current = 0u32;
-        let values = (0..BLOCK_LEN)
-            .map(|idx| {
-                if idx == 0 {
-                    current = 0;
-                } else {
-                    current += 1 + ((idx as u32 * 5) & mask);
+        let values = raw_values(width)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, delta)| {
+                if idx > 0 {
+                    current += 1 + delta;
                 }
                 current
             })
@@ -754,19 +763,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn scalar_backend_matches_external_strictly_sorted_bitpacker4x() {
-        let scalar = BitPacker4x::new_scalar();
+    #[rstest]
+    #[case::detected(BitPacker4x::new())]
+    #[case::scalar(BitPacker4x::new_scalar())]
+    fn strictly_sorted_matches_external_bitpacker4x(#[case] ours: BitPacker4x) {
         let external = ExternalBitPacker4x::new();
 
-        for width in 0..=16 {
+        for width in 0..=MAX_DELTA_WIDTH {
             let (initial, values) = strictly_sorted_values(width);
             let num_bits = external.num_bits_strictly_sorted(initial, &values);
-            assert_eq!(scalar.num_bits_strictly_sorted(initial, &values), num_bits);
+            assert_eq!(ours.num_bits_strictly_sorted(initial, &values), num_bits);
 
             let mut actual = vec![0u8; BitPacker4x::compressed_block_size(num_bits)];
-            let actual_len =
-                scalar.compress_strictly_sorted(initial, &values, &mut actual, num_bits);
+            let actual_len = ours.compress_strictly_sorted(initial, &values, &mut actual, num_bits);
 
             let mut expected = vec![0u8; ExternalBitPacker4x::compressed_block_size(num_bits)];
             let expected_len =
@@ -777,7 +786,7 @@ mod tests {
 
             let mut decoded = vec![0u32; BLOCK_LEN];
             assert_eq!(
-                scalar.decompress_strictly_sorted(initial, &actual, &mut decoded, num_bits),
+                ours.decompress_strictly_sorted(initial, &actual, &mut decoded, num_bits),
                 actual_len
             );
             assert_eq!(decoded, values);
