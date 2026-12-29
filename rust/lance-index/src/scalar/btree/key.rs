@@ -13,7 +13,7 @@ use arrow_schema::{DataType, SortOptions};
 use datafusion_common::ScalarValue;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
-use lance_table::feature_flags::FLAG_BTREE_KEY_LAYOUT;
+use lance_table::feature_flags::Feature;
 use lance_table::format::{IndexMetadata, Manifest};
 
 use super::arrow_row::{ArrowRowV1, KeyBytes, next_prefix};
@@ -62,7 +62,7 @@ pub struct EncodedRange {
 /// };
 /// use lance_index::pbold::{BTreeIndexDetails, BTreeKeyLayout as KeyLayoutProto};
 /// use lance_index::scalar::btree::key::{BTreeKeyLayout, EncodedRange};
-/// use lance_table::feature_flags::FLAG_BTREE_KEY_LAYOUT;
+/// # use lance_table::feature_flags::Feature;
 /// use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest};
 ///
 /// # fn main() -> lance_core::Result<()> {
@@ -76,7 +76,8 @@ pub struct EncodedRange {
 ///     DataStorageFormat::default(),
 ///     HashMap::new(),
 /// );
-/// manifest.writer_feature_flags |= FLAG_BTREE_KEY_LAYOUT;
+/// # // No writer sets the feature yet.
+/// # *manifest.writer_feature_word_mut() |= Feature::BtreeKeyLayout.test_mask();
 /// let details = BTreeIndexDetails {
 ///     key_layout: Some(KeyLayoutProto {
 ///         encoding: Some(KeyEncoding {
@@ -175,11 +176,10 @@ impl BTreeKeyLayout {
         let schema = &manifest.schema;
         let unusable = |problem: String| unusable(index, schema, problem);
 
-        if manifest.writer_feature_flags & FLAG_BTREE_KEY_LAYOUT == 0 {
-            return Err(unusable(format!(
-                "the manifest's writer feature flags {:#x} lack FLAG_BTREE_KEY_LAYOUT",
-                manifest.writer_feature_flags
-            )));
+        if !manifest.feature_set().contains(Feature::BtreeKeyLayout) {
+            return Err(unusable(
+                "the manifest's writer feature flags lack FLAG_BTREE_KEY_LAYOUT".to_string(),
+            ));
         }
         if !u32::try_from(index.index_version).is_ok_and(|v| v >= BTREE_KEY_LAYOUT_VERSION) {
             return Err(unusable(format!(
@@ -445,7 +445,7 @@ mod tests {
             DataStorageFormat::default(),
             HashMap::new(),
         );
-        manifest.writer_feature_flags |= FLAG_BTREE_KEY_LAYOUT;
+        *manifest.writer_feature_word_mut() |= Feature::BtreeKeyLayout.test_mask();
         manifest
     }
 
@@ -585,7 +585,7 @@ mod tests {
     fn layout_is_unusable_without_the_writer_flag() {
         let index = index(vec![TENANT, NAME], Some(layout_proto(&OPTIONS[..2])));
         let mut manifest = manifest();
-        manifest.writer_feature_flags &= !FLAG_BTREE_KEY_LAYOUT;
+        *manifest.writer_feature_word_mut() &= !Feature::BtreeKeyLayout.test_mask();
         let error = BTreeKeyLayout::try_new(&index, &manifest).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
         let keys = "BTree index 'tenant_name' with keys [0: 'tenant' Int64, 1: 'name' Utf8]";
@@ -649,7 +649,7 @@ mod tests {
             index.index_details = None;
         }
         let mut manifest = manifest();
-        manifest.writer_feature_flags = 0;
+        *manifest.writer_feature_word_mut() = 0;
         assert!(
             BTreeKeyLayout::try_new(&index, &manifest)
                 .unwrap()

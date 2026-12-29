@@ -448,7 +448,7 @@ mod tests {
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
-    use lance_table::feature_flags::FLAG_DELETION_FILES;
+    use lance_table::feature_flags::Feature;
     use lance_table::io::deletion::relative_deletion_file_path;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use rstest::rstest;
@@ -2038,7 +2038,7 @@ mod tests {
                 .all(|f| f.deletion_file.is_none())
         );
         assert_eq!(
-            latest.manifest.reader_feature_flags & FLAG_DELETION_FILES,
+            latest.manifest.reader_feature_word() & Feature::DeletionFiles.test_mask(),
             0
         );
         assert_eq!(

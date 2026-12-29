@@ -17,7 +17,7 @@ use lance_arrow::RecordBatchExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::{IndexCriteria, IndexType, scalar::ScalarIndexParams};
-use lance_table::feature_flags::{FLAG_NON_REUSABLE_FIELD_IDS, FLAG_STABLE_ROW_IDS};
+use lance_table::feature_flags::Feature;
 use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
 use lance_table::rowids::read_row_ids;
 
@@ -418,11 +418,11 @@ async fn test_deep_clone_repairs_legacy_schema_without_activation() {
     cloned.validate().await.unwrap();
     assert!(!cloned.manifest.uses_non_reusable_field_ids());
     assert_eq!(
-        cloned.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        cloned.manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert_eq!(
-        cloned.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        cloned.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
 }
@@ -437,11 +437,11 @@ async fn test_non_reusable_field_id_migration_repairs_legacy_schema_before_activ
     dataset.validate().await.unwrap();
     assert!(dataset.manifest.uses_non_reusable_field_ids());
     assert_eq!(
-        dataset.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
 
@@ -1084,11 +1084,11 @@ async fn test_new_datasets_use_legacy_field_ids_until_explicit_migration() {
     assert!(!dataset.manifest.uses_non_reusable_field_ids());
     assert_eq!(dataset.manifest.max_allocated_field_id, None);
     assert_eq!(
-        dataset.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert_eq!(
-        dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     let created_version = dataset.version().version;
@@ -1098,11 +1098,11 @@ async fn test_new_datasets_use_legacy_field_ids_until_explicit_migration() {
     assert!(dataset.manifest.uses_non_reusable_field_ids());
     assert_eq!(dataset.manifest.max_allocated_field_id, Some(0));
     assert_eq!(
-        dataset.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        dataset.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     let activation_version = dataset.version().version;
@@ -1150,7 +1150,8 @@ async fn test_non_reusable_field_id_restore_boundary_and_high_water_mark() {
     activation_snapshot.restore().await.unwrap();
     assert_eq!(activation_snapshot.manifest.max_allocated_field_id, Some(1));
     assert_eq!(
-        activation_snapshot.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        activation_snapshot.manifest.reader_feature_word()
+            & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert!(activation_snapshot.schema().field("new_field").is_none());
@@ -1204,11 +1205,11 @@ async fn test_shallow_clone_preserves_non_reusable_field_id_state() {
         dataset.manifest.max_allocated_field_id
     );
     assert_eq!(
-        cloned.manifest.reader_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        cloned.manifest.reader_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
     assert_ne!(
-        cloned.manifest.writer_feature_flags & FLAG_NON_REUSABLE_FIELD_IDS,
+        cloned.manifest.writer_feature_word() & Feature::NonReusableFieldIds.test_mask(),
         0
     );
 }
@@ -1601,12 +1602,12 @@ async fn test_migrate_to_stable_row_ids_basic() {
 
     // FLAG_STABLE_ROW_IDS must be set in both reader and writer flags.
     assert_ne!(
-        dataset.manifest.reader_feature_flags & FLAG_STABLE_ROW_IDS,
+        dataset.manifest.reader_feature_word() & Feature::StableRowIds.test_mask(),
         0,
         "reader_feature_flags should have FLAG_STABLE_ROW_IDS"
     );
     assert_ne!(
-        dataset.manifest.writer_feature_flags & FLAG_STABLE_ROW_IDS,
+        dataset.manifest.writer_feature_word() & Feature::StableRowIds.test_mask(),
         0,
         "writer_feature_flags should have FLAG_STABLE_ROW_IDS"
     );

@@ -13,6 +13,7 @@ use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{OldIndexDataFilter, TrainingCriteria};
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::feature_flags::Feature;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -334,9 +335,10 @@ fn visit_overlay_sources<'a>(
 }
 
 pub(in crate::index) fn has_overlay_files(dataset: &Dataset) -> bool {
-    dataset.manifest.reader_feature_flags
-        & lance_table::feature_flags::FLAG_UNSTABLE_DATA_OVERLAY_FILES
-        != 0
+    dataset
+        .manifest
+        .feature_set()
+        .contains(Feature::UnstableDataOverlayFiles)
 }
 
 /// Select whole source owners. The fragment list passed to a build remains
@@ -349,9 +351,10 @@ pub(in crate::index) fn overlay_owners<'a>(
     if !has_overlay_files(dataset)
         || segments.iter().any(|s| {
             s.index_details.is_none()
-                || (dataset.manifest.reader_feature_flags
-                    & lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS
-                    != 0
+                || (dataset
+                    .manifest
+                    .feature_set()
+                    .contains(Feature::FragReuseWithStableRowIds)
                     && crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse(s))
         })
     {

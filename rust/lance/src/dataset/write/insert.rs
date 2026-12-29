@@ -319,7 +319,7 @@ mod test {
     use lance_arrow::BLOB_META_KEY;
     use lance_core::{Error, utils::tempfile::TempStrDir};
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
+    use lance_table::feature_flags::Feature;
     use lance_table::io::commit::{RenameCommitHandler, commit_handler_from_url};
     use lance_table::transaction::Operation;
     use rstest::rstest;
@@ -414,7 +414,7 @@ mod test {
             default_version.resolve()
         );
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
 
@@ -442,14 +442,14 @@ mod test {
         let expected_flags = if default_version == target_version {
             0
         } else {
-            FLAG_MIXED_DATA_FILE_VERSIONS
+            Feature::MixedDataFileVersions.test_mask()
         };
         assert_eq!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             expected_flags
         );
         assert_eq!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             expected_flags
         );
         let dataset = InsertBuilder::new(Arc::new(dataset))
@@ -564,11 +564,11 @@ mod test {
             ConcreteFileVersion::V2_0
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(
@@ -641,11 +641,11 @@ mod test {
             ConcreteFileVersion::V2_0
         );
         assert_ne!(
-            dataset.manifest.reader_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_ne!(
-            dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS,
+            dataset.manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
             0
         );
         assert_eq!(

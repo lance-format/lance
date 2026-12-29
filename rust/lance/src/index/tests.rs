@@ -55,9 +55,7 @@ use lance_io::{
     assert_io_eq, assert_io_lt, storage::BackendWrapper, utils::tracking_store::IoStats,
 };
 use lance_linalg::distance::{DistanceType, MetricType};
-use lance_table::feature_flags::{
-    FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
-};
+use lance_table::feature_flags::Feature;
 use lance_testing::datagen::generate_random_array;
 use roaring::RoaringBitmap;
 use rstest::rstest;

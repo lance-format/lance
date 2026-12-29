@@ -1062,8 +1062,10 @@ pub mod tests {
         };
         indices.push(fri.clone());
         let mut manifest = dataset.manifest.as_ref().clone();
-        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+        *manifest.reader_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+        *manifest.writer_feature_word_mut() |=
+            lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
         manifest.fragments = destinations.into();
         let location = dataset.manifest_location().clone();
         dataset
@@ -1259,9 +1261,9 @@ pub mod tests {
             .await
             .unwrap();
             assert_eq!(restored_indices, expected_indices);
-            let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-            assert_ne!(target.manifest.reader_feature_flags & flag, 0);
-            assert_ne!(target.manifest.writer_feature_flags & flag, 0);
+            let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+            assert_ne!(target.manifest.reader_feature_word() & flag, 0);
+            assert_ne!(target.manifest.writer_feature_word() & flag, 0);
             assert_eq!(target.count_rows(None).await.unwrap(), 8);
             for value in 0..8 {
                 assert_eq!(
@@ -1303,9 +1305,9 @@ pub mod tests {
             .as_ref()
             .clone();
         let mut manifest = dataset.manifest.as_ref().clone();
-        let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        manifest.reader_feature_flags &= !flag;
-        manifest.writer_feature_flags &= !flag;
+        let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
+        *manifest.reader_feature_word_mut() &= !flag;
+        *manifest.writer_feature_word_mut() &= !flag;
         let error = crate::dataset::write_manifest_file(
             &dataset.table_state.storage,
             dataset.table_state.commit_handler.as_ref(),
@@ -1428,13 +1430,13 @@ pub mod tests {
                     .unwrap();
                 assert_eq!(fri.index_version, 0);
                 assert_eq!(
-                    dataset.manifest.reader_feature_flags
-                        & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
+                    dataset.manifest.reader_feature_word()
+                        & lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask(),
                     0
                 );
                 assert_eq!(
-                    dataset.manifest.writer_feature_flags
-                        & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
+                    dataset.manifest.writer_feature_word()
+                        & lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask(),
                     0
                 );
                 assert_eq!(dataset.count_rows(Some("i = 2".into())).await.unwrap(), 1);
@@ -1690,13 +1692,13 @@ pub mod tests {
                         .unwrap();
                     assert_eq!(fri.index_version, 0);
                     assert_eq!(
-                        snapshot.manifest.reader_feature_flags
-                            & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
+                        snapshot.manifest.reader_feature_word()
+                            & lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask(),
                         0
                     );
                     assert_eq!(
-                        snapshot.manifest.writer_feature_flags
-                            & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX,
+                        snapshot.manifest.writer_feature_word()
+                            & lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask(),
                         0
                     );
                     assert!(
@@ -3122,18 +3124,18 @@ pub mod tests {
         // Installed by writing the manifest directly: the commit chokepoint
         // (correctly) refuses a hand-built tagged entry, and no writer of this
         // version can produce an index_version-2 entry.
-        let flag = lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+        let flag = lance_table::feature_flags::Feature::FragmentReuseIndex.test_mask();
         let mut indices = dataset.load_indices().await.unwrap().as_ref().clone();
         indices.push(fri.clone());
         {
             let manifest = Arc::make_mut(&mut dataset.manifest);
-            manifest.reader_feature_flags |= flag;
-            manifest.writer_feature_flags |= flag;
+            *manifest.reader_feature_word_mut() |= flag;
+            *manifest.writer_feature_word_mut() |= flag;
         }
         persist_fixture(&mut dataset, indices).await;
         let version = dataset.manifest.version;
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
-        assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
+        assert_eq!(dataset.manifest.writer_feature_word() & flag, flag);
         let error = dataset
             .apply_commit(
                 Transaction::new(
@@ -3186,8 +3188,8 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(dataset.manifest.version, version + 1);
-        assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
-        assert_eq!(dataset.manifest.writer_feature_flags & flag, flag);
+        assert_eq!(dataset.manifest.reader_feature_word() & flag, flag);
+        assert_eq!(dataset.manifest.writer_feature_word() & flag, flag);
 
         let indices = lance_table::io::manifest::read_manifest_indexes(
             &dataset.table_state.storage,

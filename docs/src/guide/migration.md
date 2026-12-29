@@ -28,6 +28,14 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* **Rust:** `Manifest::reader_feature_flags` and `Manifest::writer_feature_flags` are no
+  longer public fields. Read a feature with
+  `manifest.feature_set().contains(Feature::StableRowIds)`. Deprecated methods with the
+  old names still return the raw integers, and nothing replaces assigning them. The
+  `apply_*_flag` helpers and `apply_index_minor_versions` now return a `Result`; add `?`
+  to calls. Decoding a manifest whose reader and writer flags contradict each other now
+  fails, where only opening the table did before. Python and Java APIs are unchanged.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in
