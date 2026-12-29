@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_expr::Expr;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion_expr::{Expr, Operator};
 use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_expr::expressions::BinaryExpr;
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{Field, OnMissing, Projection, format_field_path_minimal};
 use lance_core::utils::io_stats::IoStatsRecorder;
@@ -26,6 +26,7 @@ use lance_table_runtime::fragment::read_defaults::{self, fragment_readahead_for_
 use crate::Dataset;
 use crate::io::exec::FragmentIdColumn;
 
+use super::dynamic_filter::remap_physical_expr_columns;
 use super::public_blob_v2_binary_projection_schema;
 #[cfg(test)]
 use super::row_stream;
@@ -194,6 +195,17 @@ pub struct FilteredReadOptions {
     /// the index result does not cover all fragments or is not exact.
     pub full_filter: Option<Expr>,
     pub(super) physical_filters: Vec<(Expr, Arc<dyn PhysicalExpr>)>,
+    /// Advisory dynamic filters pushed down from parent operators (e.g. `HashJoinExec`,
+    /// `SortExec` TopK). Evaluated post-projection on the node's output schema and used
+    /// for execute-time whole-fragment pruning; never encoded on the protobuf wire.
+    pub(super) pushed_dynamic_filters: Vec<Arc<dyn PhysicalExpr>>,
+    /// True when a static physical filter was pushed down after planning so execute-time
+    /// fragment pruning can still eliminate non-matching fragments without `ScalarIndexExec`.
+    pub(super) has_pushed_static_filter: bool,
+    /// Scanner scalar-index policy threaded into execute-time fragment pruning.
+    pub(crate) use_scalar_index: bool,
+    /// Scanner ignored scalar index names threaded into execute-time fragment pruning.
+    pub(crate) ignored_scalar_index_names: Arc<HashSet<String>>,
     /// The threading mode to use for the scan
     pub threading_mode: FilteredReadThreadingMode,
     /// The size of the I/O buffer to use for the scan
@@ -288,6 +300,10 @@ impl FilteredReadOptions {
             refine_filter: None,
             full_filter: None,
             physical_filters: Vec::new(),
+            pushed_dynamic_filters: Vec::new(),
+            has_pushed_static_filter: false,
+            use_scalar_index: true,
+            ignored_scalar_index_names: Arc::new(HashSet::new()),
             io_buffer_size_bytes: None,
             materialization_readahead_bytes: None,
             only_indexed_fragments: false,
@@ -302,6 +318,12 @@ impl FilteredReadOptions {
     pub(crate) fn with_row_stream_io_stats(mut self, io_stats: Arc<dyn IoStatsRecorder>) -> Self {
         self.scoped_io_stats = Some(io_stats);
         self
+    }
+
+    pub(super) fn has_any_filter(&self) -> bool {
+        self.full_filter.is_some()
+            || self.refine_filter.is_some()
+            || !self.pushed_dynamic_filters.is_empty()
     }
 
     pub(super) fn with_fragment_id_schema(&self, schema: SchemaRef) -> SchemaRef {
@@ -502,6 +524,7 @@ impl FilteredReadOptions {
             ));
         }
         self.physical_filters.clear();
+        self.has_pushed_static_filter = false;
         self.refine_filter = refine_filter;
         self.full_filter = full_filter;
         Ok(self)
@@ -512,9 +535,87 @@ impl FilteredReadOptions {
         // This infallible setter does not validate the refine/full pairing, so
         // statistics must check for refine filters even without a full filter.
         self.physical_filters.clear();
+        self.has_pushed_static_filter = false;
         self.refine_filter = filter_plan.refine_expr;
         self.full_filter = filter_plan.full_expr;
         self
+    }
+
+    /// Merge a wire-safe static filter pushed down by DataFusion into `full_filter`
+    /// (and `refine_filter` when an index input is present), preserving any
+    /// session-bound `physical_filters` under the merged logical expression keys.
+    pub(super) fn merge_pushed_static_filter(
+        &mut self,
+        pushed_logical: Expr,
+        pushed_physical: Arc<dyn PhysicalExpr>,
+        has_index_input: bool,
+    ) -> Result<()> {
+        let old_full = self.full_filter.take();
+        let old_refine = self.refine_filter.take();
+        let old_physical_filters = std::mem::take(&mut self.physical_filters);
+
+        let find_old_phys = |expr: &Expr| -> Option<Arc<dyn PhysicalExpr>> {
+            old_physical_filters
+                .iter()
+                .find(|(planned, _)| planned == expr)
+                .map(|(_, phys)| phys.clone())
+        };
+
+        let new_full = match &old_full {
+            Some(old) => old.clone().and(pushed_logical.clone()),
+            None => pushed_logical.clone(),
+        };
+        let new_refine = if has_index_input {
+            Some(match &old_refine {
+                Some(old) => old.clone().and(pushed_logical),
+                None => pushed_logical,
+            })
+        } else {
+            None
+        };
+
+        let mut new_physical_filters = Vec::new();
+        if let Some(old_full_expr) = &old_full
+            && let Some(old_full_phys) = find_old_phys(old_full_expr)
+        {
+            let read_proj = self.projection.clone().union_columns(
+                filter_read_columns(&new_full, &self.projection),
+                OnMissing::Error,
+            )?;
+            let read_schema = public_blob_v2_binary_projection_schema(&read_proj);
+            let combined = Arc::new(BinaryExpr::new(
+                remap_physical_expr_columns(old_full_phys, &read_schema)?,
+                Operator::And,
+                remap_physical_expr_columns(pushed_physical.clone(), &read_schema)?,
+            )) as Arc<dyn PhysicalExpr>;
+            new_physical_filters.push((new_full.clone(), combined));
+        }
+
+        if let Some(new_refine_expr) = &new_refine
+            && let Some(old_refine_expr) = &old_refine
+            && let Some(old_refine_phys) = find_old_phys(old_refine_expr)
+            && !new_physical_filters
+                .iter()
+                .any(|(planned, _)| planned == new_refine_expr)
+        {
+            let read_proj = self.projection.clone().union_columns(
+                filter_read_columns(new_refine_expr, &self.projection),
+                OnMissing::Error,
+            )?;
+            let read_schema = public_blob_v2_binary_projection_schema(&read_proj);
+            let combined = Arc::new(BinaryExpr::new(
+                remap_physical_expr_columns(old_refine_phys, &read_schema)?,
+                Operator::And,
+                remap_physical_expr_columns(pushed_physical, &read_schema)?,
+            )) as Arc<dyn PhysicalExpr>;
+            new_physical_filters.push((new_refine_expr.clone(), combined));
+        }
+
+        self.full_filter = Some(new_full);
+        self.refine_filter = new_refine;
+        self.physical_filters = new_physical_filters;
+        self.has_pushed_static_filter = true;
+        Ok(())
     }
 
     /// Plan configured filters with the supplied DataFusion session.
@@ -575,13 +676,14 @@ impl FilteredReadOptions {
     /// the row address.
     pub fn with_projection(mut self, projection: Projection) -> Self {
         self.physical_filters.clear();
+        self.pushed_dynamic_filters.clear();
         self.projection = projection;
         self
     }
 
     /// [`Self::with_projection`], keeping the filters planned by
-    /// [`Self::with_physical_filters`] (and their session bindings) rebound to
-    /// the new projection.
+    /// [`Self::with_physical_filters`] (and their session bindings) and any
+    /// pushed dynamic filters rebound to the new projection.
     pub(crate) fn with_projection_keeping_filters(
         mut self,
         projection: Projection,
@@ -593,18 +695,15 @@ impl FilteredReadOptions {
                 OnMissing::Error,
             )?;
             let schema = public_blob_v2_binary_projection_schema(&projection);
-            *physical_filter = physical_filter
-                .clone()
-                .transform(|expr| {
-                    let Some(column) = expr.downcast_ref::<Column>() else {
-                        return Ok(Transformed::no(expr));
-                    };
-                    let index = schema.index_of(column.name())?;
-                    Ok(Transformed::yes(
-                        Arc::new(Column::new(column.name(), index)) as Arc<dyn PhysicalExpr>,
-                    ))
-                })?
-                .data;
+            *physical_filter = remap_physical_expr_columns(physical_filter.clone(), &schema)?;
+        }
+        if !self.pushed_dynamic_filters.is_empty() {
+            let output_schema = self
+                .with_fragment_id_schema(public_blob_v2_binary_projection_schema(&self.projection));
+            for dynamic_filter in &mut self.pushed_dynamic_filters {
+                *dynamic_filter =
+                    remap_physical_expr_columns(dynamic_filter.clone(), &output_schema)?;
+            }
         }
         Ok(self)
     }

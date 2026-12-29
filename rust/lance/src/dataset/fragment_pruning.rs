@@ -41,6 +41,17 @@ struct PruningIndices {
     scoped: Option<ScopedPruningIndices>,
 }
 
+pub struct CachedPruningIndices {
+    all_columns_loaded: bool,
+    columns: HashSet<String>,
+    indices: PruningIndices,
+}
+
+enum PruningIndexSource<'a> {
+    Lazy(&'a LazyPruningIndices<'a>),
+    Loaded(&'a PruningIndices),
+}
+
 struct LazyPruningIndices<'a> {
     filter: &'a Expr,
     ignored_names: &'a HashSet<String>,
@@ -117,11 +128,75 @@ impl Dataset {
         let candidates = self
             .evaluate_fragment_filter(
                 &expr,
-                use_scalar_index.then_some(&indices),
+                use_scalar_index.then_some(PruningIndexSource::Lazy(&indices)),
                 all_fragments.as_ref(),
             )
             .await?;
         Ok((candidates, indices.loaded.into_inner().map(|i| i.listing)))
+    }
+
+    pub(crate) async fn candidate_fragment_ids_for_expr_cached(
+        &self,
+        expr: &Expr,
+        use_scalar_index: bool,
+        ignored_names: &HashSet<String>,
+        cache: &mut Option<CachedPruningIndices>,
+    ) -> Result<RoaringBitmap> {
+        let all_fragments = self.table_view().current_fragment_bitmap();
+        if all_fragments.is_empty()
+            || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+        {
+            return Ok(all_fragments.into_owned());
+        }
+
+        let schema = self.scan().filterable_schema()?;
+        let df_schema = DFSchema::try_from(schema.clone())?;
+        if expr.get_type(&df_schema)? != DataType::Boolean {
+            return Err(Error::invalid_input(format!(
+                "The filter {expr} does not return a boolean"
+            )));
+        }
+        let expr = Planner::new(schema).optimize_expr(expr.clone())?;
+
+        let needs_scalar_indices = use_scalar_index
+            && expr
+                .column_refs()
+                .iter()
+                .any(|column| column.name != ROW_ADDR);
+        if !needs_scalar_indices {
+            return self
+                .evaluate_fragment_filter(&expr, None, all_fragments.as_ref())
+                .await;
+        }
+
+        let needed_columns: HashSet<String> = expr
+            .column_refs()
+            .into_iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let reuse_cache = cache.as_ref().is_some_and(|cached| {
+            cached.all_columns_loaded || needed_columns.is_subset(&cached.columns)
+        });
+        if !reuse_cache {
+            let indices = self
+                .fragment_pruning_index_info(&expr, ignored_names)
+                .await?;
+            *cache = Some(CachedPruningIndices {
+                all_columns_loaded: ignored_names.is_empty(),
+                columns: needed_columns,
+                indices,
+            });
+        }
+        let loaded = &cache
+            .as_ref()
+            .expect("pruning index cache populated above")
+            .indices;
+        self.evaluate_fragment_filter(
+            &expr,
+            Some(PruningIndexSource::Loaded(loaded)),
+            all_fragments.as_ref(),
+        )
+        .await
     }
 
     async fn fragment_pruning_index_info(
@@ -161,7 +236,7 @@ impl Dataset {
     async fn evaluate_fragment_filter(
         &self,
         expr: &Expr,
-        indices: Option<&LazyPruningIndices<'_>>,
+        indices: Option<PruningIndexSource<'async_recursion>>,
         all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
         let columns = expr.column_refs();
@@ -172,7 +247,14 @@ impl Dataset {
                 match binary.op {
                     Operator::And => {
                         let left = self
-                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .evaluate_fragment_filter(
+                                &binary.left,
+                                indices.as_ref().map(|src| match src {
+                                    PruningIndexSource::Lazy(l) => PruningIndexSource::Lazy(l),
+                                    PruningIndexSource::Loaded(l) => PruningIndexSource::Loaded(l),
+                                }),
+                                all_fragments,
+                            )
                             .await?;
                         if left.is_empty() {
                             return Ok(left);
@@ -184,7 +266,14 @@ impl Dataset {
                     }
                     Operator::Or => {
                         let left = self
-                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .evaluate_fragment_filter(
+                                &binary.left,
+                                indices.as_ref().map(|src| match src {
+                                    PruningIndexSource::Lazy(l) => PruningIndexSource::Lazy(l),
+                                    PruningIndexSource::Loaded(l) => PruningIndexSource::Loaded(l),
+                                }),
+                                all_fragments,
+                            )
                             .await?;
                         if &left == all_fragments {
                             return Ok(left);
@@ -212,12 +301,16 @@ impl Dataset {
         let Some(indices) = indices else {
             return Ok(all_fragments.clone());
         };
-        let indices = indices
-            .loaded
-            .get_or_try_init(|| {
-                self.fragment_pruning_index_info(indices.filter, indices.ignored_names)
-            })
-            .await?;
+        let indices = match indices {
+            PruningIndexSource::Lazy(lazy) => {
+                lazy.loaded
+                    .get_or_try_init(|| {
+                        self.fragment_pruning_index_info(lazy.filter, lazy.ignored_names)
+                    })
+                    .await?
+            }
+            PruningIndexSource::Loaded(loaded) => loaded,
+        };
         let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };

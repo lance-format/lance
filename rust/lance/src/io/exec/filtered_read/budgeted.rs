@@ -167,7 +167,9 @@ impl FilteredReadStream {
                 let opener = opener.clone();
                 SpawnedTask::spawn(capture_compute_concurrency(
                     async move {
-                        let fragment = opener.open(scoped_fragment).await?;
+                        let Some(fragment) = opener.open(scoped_fragment).await? else {
+                            return Ok::<_, Error>(futures::stream::empty().boxed());
+                        };
                         if let Some(units) = fragment.window_units(scan.clone()).await? {
                             return Ok::<_, Error>(units);
                         }
@@ -279,8 +281,12 @@ impl FilteredReadStream {
             let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
                 .map(|scoped_fragment| opener.open(scoped_fragment))
                 .buffered(readahead)
+                .try_filter_map(|opened| futures::future::ready(Ok(opened)))
                 .try_collect()
                 .await?;
+            if fragments.is_empty() {
+                return Ok::<_, Error>(futures::stream::iter(Vec::new()).flatten());
+            }
             let (mut rows, mut estimate) = (0, ReadEstimates::default());
             for fragment in &fragments {
                 let (fragment_rows, fragment_estimate) =
@@ -549,10 +555,13 @@ impl RowStreamRead {
                 .as_ref()
                 .map(|r| r.end),
             materialization_context: self.materialization_context.clone(),
+            dynamic_pruner: None,
+            pushed_dynamic_filter: None,
         };
         let fragments: Vec<Arc<OpenedFragmentRead>> = futures::stream::iter(scoped_fragments)
             .map(|scoped_fragment| opener.open(scoped_fragment))
             .buffered(fragment_readahead)
+            .try_filter_map(|opened| futures::future::ready(Ok(opened)))
             .try_collect()
             .await?;
         let (mut rows, mut estimate) = (0u64, ReadEstimates::default());
