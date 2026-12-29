@@ -953,6 +953,21 @@ pub async fn read_segment_content_digest_with_filter(
     segment_dir: &lance_io::storage::Path,
     row_filter: Option<&OldIndexDataFilter>,
 ) -> Result<SegmentContentDigest> {
+    read_segment_content_digest_with_config(
+        storage,
+        segment_dir,
+        row_filter,
+        MergeMemoryConfig::from_env_and_cgroup(),
+    )
+    .await
+}
+
+async fn read_segment_content_digest_with_config(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+    row_filter: Option<&OldIndexDataFilter>,
+    memory_config: MergeMemoryConfig,
+) -> Result<SegmentContentDigest> {
     let reader = open_aux_reader(storage, segment_dir).await?;
     let file_schema = reader.schema().clone();
     let identity_column = crate::vector::storage::file_identity_column(&file_schema);
@@ -1021,6 +1036,18 @@ pub async fn read_segment_content_digest_with_filter(
         schema: file_schema.clone(),
         column_indices: (0..file_schema.fields.len() as u32).collect(),
     };
+    // A fixed row count would allocate `rows * row_bytes` per batch, which is
+    // hundreds of megabytes for wide vectors at 64k rows. Bound the batch by
+    // the same chunk budget the merge writer uses, keeping the row cap for
+    // narrow payloads.
+    let arrow_schema: ArrowSchema = reader.schema().as_ref().into();
+    let read_batch_rows = byte_bounded_batch_rows(
+        estimate_schema_row_bytes(&arrow_schema),
+        memory_config.chunk_target_bytes,
+        CONTENT_READ_BATCH_SIZE,
+        1,
+    );
+    let readahead = memory_config.stream_readahead;
 
     // Keep the true partition ordinal: empty partitions must not shift the
     // identity of the non-empty ones that follow.
@@ -1049,8 +1076,8 @@ pub async fn read_segment_content_digest_with_filter(
             let mut stream = reader
                 .read_stream_projected(
                     params,
-                    CONTENT_READ_BATCH_SIZE,
-                    4,
+                    read_batch_rows,
+                    readahead,
                     projection.clone(),
                     lance_encoding::decoder::FilterExpression::no_filter(),
                 )
@@ -3422,6 +3449,66 @@ mod tests {
         assert_eq!(
             actual, expected,
             "merge must preserve each retained row's logical payload"
+        );
+    }
+
+    /// A tight chunk budget must split the digest stream into many batches
+    /// without changing the result. The reference is the filtered merge's
+    /// physical output, so a batch boundary that assigned rows or partition
+    /// ordinals to the wrong batch would change the digest.
+    #[tokio::test]
+    async fn test_flat_content_digest_byte_bounded_batches() {
+        let store = Storage::memory();
+        let source_dir = Path::from("byte-bound/source");
+        let source_aux = source_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let total_rows = 1_000u32;
+        write_flat_partial_aux(
+            &store,
+            &source_aux,
+            4,
+            &[total_rows],
+            0,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_2,
+        )
+        .await
+        .unwrap();
+
+        let keep = (0u64..total_rows as u64).filter(|id| id % 3 != 0);
+        let expected_kept = keep.clone().count() as u64;
+        let filters = vec![OldIndexDataFilter::RowIds(
+            lance_select::RowAddrTreeMap::from_iter(keep),
+        )];
+
+        // ~24 B/row against a 4 KiB budget yields a few hundred rows per batch,
+        // so this partition is deliberately split into several reads.
+        let mut config = MergeMemoryConfig::for_memory_limit(None, 512, Some(1));
+        config.chunk_target_bytes = 4096;
+        config.stream_readahead = 1;
+        let actual =
+            read_segment_content_digest_with_config(&store, &source_dir, Some(&filters[0]), config)
+                .await
+                .unwrap();
+        assert_eq!(actual.num_rows, expected_kept);
+
+        let output_dir = Path::from("byte-bound/output");
+        merge_partial_vector_auxiliary_files_with_config(
+            &store,
+            &[source_aux],
+            &output_dir,
+            Some(filters.as_slice()),
+            crate::progress::noop_progress(),
+            false,
+            MergeMemoryConfig::for_memory_limit(None, 512, Some(1)),
+        )
+        .await
+        .unwrap();
+        let reference = read_segment_content_digest(&store, &output_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            actual, reference,
+            "byte-bounded batching must not change the digest"
         );
     }
 
