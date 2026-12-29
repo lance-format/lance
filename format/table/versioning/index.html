@@ -750,7 +750,7 @@ they should return an "unsupported" error on any read or write operation.</p>
 <td><code>FLAG_INDEX_MINOR_VERSIONS</code></td>
 <td>No</td>
 <td>Yes</td>
-<td>The table records index <a href="../../index/#minor-version">minor versions</a> (<code>IndexMetadata.minor_version</code>). Set only on request, never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Readers ignore minor versions.</td>
+<td>The table records index <a href="../../index/#minor-version">minor versions</a> (<code>IndexMetadata.minor_version</code>). Set on request, and also whenever a table with stable row IDs holds a full text search or vector segment that stores physical row addresses; never cleared. Writers that do not record minor versions could leave a stale value on a rewritten segment. Lance 15 writers would also corrupt those address-domain segments (see <a href="../../index/#minor-version">Minor version</a>). Readers ignore minor versions.</td>
 </tr>
 <tr>
 <td><code>2^26</code></td>

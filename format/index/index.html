@@ -1069,11 +1069,20 @@ segments with other details current.</p>
 <p>A segment is <strong>behind</strong> when its minor version is lower than the latest one the writer
 produces for its <code>version</code> and details. An engine may rebuild a behind segment, keeping its
 <code>version</code> and details, and should bound how much it rebuilds at a time.</p>
-<p>Recording minor versions is opt-in per table, because it refuses older writers. A table
-opts in by setting <code>FLAG_INDEX_MINOR_VERSIONS</code> (<code>1 &lt;&lt; 25</code>) in <code>writer_feature_flags</code>,
-which refuses writers that do not record minor versions. A writer sets the flag only when
-the application asks for it, and does not clear it. In a manifest without the flag,
+<p>A table records minor versions when <code>FLAG_INDEX_MINOR_VERSIONS</code> (<code>1 &lt;&lt; 25</code>) is set in
+<code>writer_feature_flags</code>, which refuses writers that do not record minor versions. A writer
+sets the flag when the application asks for it, and also in every commit that leaves a
+table with stable row IDs holding a full text search or vector segment that stores
+physical row addresses. A writer does not clear the flag. In a manifest without the flag,
 writers leave <code>minor_version</code> absent and maintenance does not use it.</p>
+<p>The second condition does not concern minor versions. Lance 15 writers accept
+<code>FLAG_ROW_ADDR_INDICES</code> (<code>1 &lt;&lt; 18</code>), but treat full text search and vector segments as
+storing stable row IDs at every index version. On such a table they extend a segment's
+<code>fragment_bitmap</code> to rewritten fragments without remapping the addresses it stores, so
+queries silently lose those rows. Lance 15 writers refuse <code>FLAG_INDEX_MINOR_VERSIONS</code>
+and Lance 16 writers accept it, so the flag keeps Lance 15 writers out of the table
+without spending a new feature bit. A commit that sets the flag for this reason records
+the minor versions of the segments it writes, as any commit to a table with the flag does.</p>
 <h2 id="handling-deleted-and-invalidated-rows">Handling deleted and invalidated rows<a class="headerlink" href="#handling-deleted-and-invalidated-rows" title="Permanent link">&para;</a></h2>
 <p>Since index segments are immutable, they may contain references to rows that have been deleted
 or updated. These should be filtered out during query execution.</p>
