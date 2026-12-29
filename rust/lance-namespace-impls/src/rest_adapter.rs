@@ -3912,6 +3912,32 @@ mod tests {
             Bytes::from(buffer)
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_merge_insert_update_only_into_declared_table_round_trip() {
+            use lance_namespace::LanceNamespace;
+
+            let fixture = RestServerFixture::new().await;
+            let id = Some(vec!["reserved".to_string()]);
+            let mut declare = DeclareTableRequest::new();
+            declare.id = id.clone();
+            fixture.namespace.declare_table(declare).await.unwrap();
+
+            let mut merge = MergeInsertIntoTableRequest::new();
+            merge.id = id;
+            merge.on = Some(vec!["id".to_string()]);
+            merge.when_matched_update_all = Some(true);
+            merge.when_not_matched_insert_all = Some(false);
+            let response = fixture
+                .namespace
+                .merge_insert_into_table(merge, create_test_arrow_data())
+                .await
+                .unwrap();
+            assert_eq!(response.num_inserted_rows, Some(0));
+            assert_eq!(response.num_updated_rows, Some(0));
+            assert_eq!(response.num_deleted_rows, Some(0));
+            assert_eq!(response.version, Some(1));
+        }
+
         /// A composite match key survives the round trip through the REST client and the
         /// adapter's query string, which repeats `on` once per column.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
