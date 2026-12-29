@@ -45,6 +45,18 @@ To recover, upgrade the writers, then rebuild the index with its original option
   `.use_index_join(false)` in Rust or `.use_index_join(False)` in Python to keep
   the legacy index probe available.
 
+  **More files from small upserts on tables with stable row IDs.** An IndexJoin
+  merge that can both update and insert writes updated and inserted rows to
+  separate data files, which bounds how much it buffers. A small upsert that
+  previously wrote one file can now write two. Compact the table as usual, or use
+  the same `use_index_join` option to keep a single file.
+
+  **Staged merges that spill row lineage no longer rebase.** On tables with
+  `lance.row_lineage.spill` enabled, an indexed merge in a staged transaction can
+  now spill the lineage of updated rows, as an unindexed merge already could. The
+  transaction then conflicts with a concurrent commit instead of rebasing over
+  it. The same `use_index_join` option keeps the previous behavior.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word

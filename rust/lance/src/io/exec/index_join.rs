@@ -34,14 +34,15 @@ use datafusion_physical_expr::EquivalenceProperties;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::{
-    ROW_ADDR, ROW_ID, Result,
-    datatypes::escape_field_path_for_project,
+    ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result,
+    datatypes::{Projection, escape_field_path_for_project},
     utils::{address::RowAddress, deletion::DeletionVector},
 };
 use lance_index::metrics::MetricsCollector;
 use lance_io::scheduler::ScanStats;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
-use lance_table::format::{Fragment, RowDatasetVersionSequence};
+use lance_table::format::Fragment;
+use lance_table_runtime::{TakeOptions, TakeSelection};
 use roaring::RoaringBitmap;
 use rustc_hash::FxBuildHasher;
 use tokio::sync::OnceCell;
@@ -53,10 +54,7 @@ use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::datafusion::lookup_index::LookupIndex;
 use crate::dataset::fragment::FileFragment;
-use crate::dataset::rowids::{
-    RowVersionKind, load_row_version_sequence, resolve_row_ids, row_addrs_to_row_ids,
-    translate_addr_treemap_to_row_ids,
-};
+use crate::dataset::rowids::resolve_row_ids;
 use crate::dataset::scanner::Scanner;
 use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::index::prefilter::DatasetPreFilter;
@@ -288,6 +286,7 @@ impl ExecutionPlan for IndexJoinExec {
         let memory_pool = context.memory_pool().clone();
         let analysis = context.session_config().get_extension::<AnalysisScope>();
         let input = self.input.clone();
+        let has_stable_row_ids = self.spec.key.dataset().manifest.uses_stable_row_ids();
         let joiner = BatchJoiner {
             spec: self.spec.clone(),
             input_key: self.input_key,
@@ -298,6 +297,11 @@ impl ExecutionPlan for IndexJoinExec {
             index_matches: MetricBuilder::new(&self.metrics).counter("index_matches", partition),
             matched_rows: MetricBuilder::new(&self.metrics).counter("matched_rows", partition),
             join_time: MetricBuilder::new(&self.metrics).subset_time("join_time", partition),
+            index_candidates: MetricBuilder::new(&self.metrics)
+                .counter("index_candidates", partition),
+            lineage_take_time: has_stable_row_ids.then(|| {
+                MetricBuilder::new(&self.metrics).subset_time("lineage_take_time", partition)
+            }),
             send_wait: Time::new(),
         };
         MetricBuilder::new(&self.metrics)
@@ -359,8 +363,9 @@ struct Prepared {
 /// [`LookupIndex::coverage`] and overlay-stale rows may not.
 #[derive(Debug)]
 enum LookupFilter {
-    /// For an index that reports row ids: the rows blocked, or `None` when
-    /// nothing is.
+    /// Resolve stable IDs before checking coverage and overlay staleness.
+    StableRowIds { resolution_time: Time },
+    /// On tables without stable IDs, the rows blocked, or `None` when nothing is.
     RowIds(Option<Arc<RowAddrMask>>),
     /// For an index that reports row addresses.
     RowAddrs(AddressFilter),
@@ -447,14 +452,11 @@ struct FragmentStates {
     /// Fragment id to its position in `dataset.fragments()` and `slots`.
     positions: HashMap<u32, usize>,
     slots: Vec<FragmentSlot>,
-    /// What the cached created-at runs hold, reserved from the memory pool.
-    reservation: MemoryReservation,
 }
 
 #[derive(Debug, Default)]
 struct FragmentSlot {
     rows: OnceCell<Arc<LoadedFragment>>,
-    created_at: OnceCell<Option<Arc<CreatedAtRuns>>>,
 }
 
 #[derive(Debug)]
@@ -463,43 +465,8 @@ struct LoadedFragment {
     deletion_vector: Option<Arc<DeletionVector>>,
 }
 
-/// A fragment's created-at versions as runs, searchable by row offset.
-#[derive(Debug)]
-struct CreatedAtRuns {
-    /// The offset one past each run's last row.
-    ends: Vec<u64>,
-    versions: Vec<u64>,
-}
-
-impl CreatedAtRuns {
-    /// The most bytes the runs of a sequence of `runs` runs hold.
-    fn bytes(runs: usize) -> usize {
-        runs * 2 * std::mem::size_of::<u64>()
-    }
-
-    fn new(sequence: &RowDatasetVersionSequence) -> Self {
-        // Sized exactly, as `bytes` reserved.
-        let mut runs = Self {
-            ends: Vec::with_capacity(sequence.runs.len()),
-            versions: Vec::with_capacity(sequence.runs.len()),
-        };
-        let mut end = 0;
-        for run in sequence.runs.iter().filter(|run| !run.span.is_empty()) {
-            end += run.span.len() as u64;
-            runs.ends.push(end);
-            runs.versions.push(run.version);
-        }
-        runs
-    }
-
-    fn version_at(&self, offset: u32) -> Option<u64> {
-        let run = self.ends.partition_point(|&end| end <= u64::from(offset));
-        self.versions.get(run).copied()
-    }
-}
-
 impl FragmentStates {
-    fn new(dataset: Arc<Dataset>, memory_pool: &Arc<dyn MemoryPool>) -> Self {
+    fn new(dataset: Arc<Dataset>) -> Self {
         let positions = dataset
             .fragments()
             .iter()
@@ -513,8 +480,6 @@ impl FragmentStates {
             dataset,
             positions,
             slots,
-            reservation: MemoryConsumer::new("IndexJoinExec created-at versions")
-                .register(memory_pool),
         }
     }
 
@@ -559,49 +524,6 @@ impl FragmentStates {
                     })
                     .await?;
                 Ok::<_, lance_core::Error>((id, loaded.clone()))
-            })
-            .buffer_unordered(self.dataset.table_state.storage.io_parallelism())
-            .try_collect()
-            .await
-    }
-
-    /// The created-at runs of each fragment in `ids`, `None` for a fragment
-    /// without row version metadata. `unknown` names an id that is not live.
-    async fn created_at(
-        &self,
-        ids: &RoaringBitmap,
-        unknown: impl Fn(u32) -> lance_core::Error,
-    ) -> Result<HashMap<u32, Option<Arc<CreatedAtRuns>>>> {
-        let positions = ids
-            .iter()
-            .map(|id| {
-                let position = self.positions.get(&id).ok_or_else(|| unknown(id))?;
-                Ok((id, *position))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        futures::stream::iter(positions)
-            .map(|(id, position)| async move {
-                let (fragment, slot) = self.get(position);
-                let runs = slot
-                    .created_at
-                    .get_or_try_init(|| async {
-                        let sequence = Box::pin(load_row_version_sequence(
-                            &self.dataset,
-                            fragment,
-                            RowVersionKind::CreatedAt,
-                        ))
-                        .await?;
-                        let Some(sequence) = sequence else {
-                            return Ok(None);
-                        };
-                        // Kept for the rest of the join, so charged to the
-                        // pool before it is built.
-                        self.reservation
-                            .try_grow(CreatedAtRuns::bytes(sequence.runs.len()))?;
-                        Ok::<_, lance_core::Error>(Some(Arc::new(CreatedAtRuns::new(&sequence))))
-                    })
-                    .await?;
-                Ok::<_, lance_core::Error>((id, runs.clone()))
             })
             .buffer_unordered(self.dataset.table_state.storage.io_parallelism())
             .try_collect()
@@ -733,9 +655,16 @@ impl Prepared {
         partition: usize,
     ) -> DFResult<Self> {
         let spec = &joiner.spec;
-        let fragments = FragmentStates::new(spec.provider.dataset(), memory_pool);
+        let fragments = FragmentStates::new(spec.provider.dataset());
         let lookup_filter = if spec.key.index.results_are_row_addresses() {
             LookupFilter::RowAddrs(AddressFilter::new(&fragments, spec.key.clone()))
+        } else if fragments.dataset.manifest.uses_stable_row_ids() {
+            // A restricted stable-ID mask would read the lineage of every
+            // covered fragment even when the source probes only a few keys.
+            LookupFilter::StableRowIds {
+                resolution_time: MetricBuilder::new(metrics)
+                    .subset_time("row_id_resolution_time", partition),
+            }
         } else {
             LookupFilter::RowIds(Self::row_id_mask(spec).await?)
         };
@@ -821,11 +750,7 @@ impl Prepared {
         let stale_block = if spec.key.stale_rows.is_empty() {
             None
         } else {
-            let mut stale = stale_row_addrs(spec);
-            if dataset.manifest.uses_stable_row_ids() {
-                stale = translate_addr_treemap_to_row_ids(&dataset, &stale).await?;
-            }
-            Some(RowAddrMask::from_block(stale))
+            Some(RowAddrMask::from_block(stale_row_addrs(spec)))
         };
         Ok(match (deletion_mask, stale_block) {
             (None, None) => None,
@@ -1128,6 +1053,16 @@ fn batch_ranges(
     })
 }
 
+/// Live matches in lookup order. The uncovered scan and legacy stable-ID
+/// indices already supply IDs. Address indices can defer reading them until
+/// the output projection needs them.
+#[derive(Default)]
+struct Matches {
+    input_rows: Vec<u32>,
+    row_addrs: Vec<u64>,
+    row_ids: Option<Vec<u64>>,
+}
+
 struct BatchJoiner {
     spec: Arc<IndexJoinSpec>,
     input_key: usize,
@@ -1138,10 +1073,25 @@ struct BatchJoiner {
     // Match pairs count repeated probes, including duplicate source keys.
     index_matches: Count,
     matched_rows: Count,
+    // Raw index postings. Those missing from `index_matches` were deleted,
+    // moved out of coverage or stale.
+    index_candidates: Count,
+    lineage_take_time: Option<Time>,
     /// Time spent joining, as the structured merge analysis reports it.
     join_time: Time,
     /// Time spent waiting for the consumer to take output.
     send_wait: Time,
+}
+
+// A missing match can turn an update into an insert. Validate both the
+// lookup and the resolver before pairing their results by position.
+fn check_posting_count(postings: usize, column: &str, values: usize) -> Result<()> {
+    if values != postings {
+        return Err(lance_core::Error::internal(format!(
+            "index join: {values} {column} for {postings} index postings"
+        )));
+    }
+    Ok(())
 }
 
 impl BatchJoiner {
@@ -1211,41 +1161,43 @@ impl BatchJoiner {
             input_rows.extend_from_slice(found.column(0).as_primitive::<UInt32Type>().values());
             rows.extend_from_slice(found.column(1).as_primitive::<UInt64Type>().values());
             if rows.len() >= self.batch_size {
-                let (input_rows, targets) = self
+                let matches = self
                     .resolve(
                         std::mem::take(&mut input_rows),
                         std::mem::take(&mut rows),
                         prepared,
                     )
                     .await?;
-                self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
+                self.send_matches(&probe, matches, &mut matched, output)
                     .await?;
             }
         }
         drop(lookups);
-        let (input_rows, targets) = self.resolve(input_rows, rows, prepared).await?;
-        self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
+        let matches = self.resolve(input_rows, rows, prepared).await?;
+        self.send_matches(&probe, matches, &mut matched, output)
             .await?;
 
         if let Some(uncovered) = &prepared.uncovered {
             let encoded = uncovered
                 .converter
                 .convert_columns(std::slice::from_ref(&keys))?;
-            let mut input_rows = Vec::new();
-            let mut targets = Vec::new();
+            let keep_ids = self.spec.key.dataset().manifest.uses_stable_row_ids()
+                && self.spec.output_columns.contains(&TargetColumn::RowId);
+            let mut matches = Matches::default();
             for row in 0..batch.num_rows() {
                 if keys.is_null(row) {
                     continue;
                 }
-                for target in uncovered.get(encoded.row(row)) {
-                    input_rows.push(row as u32);
-                    targets.push(target);
-                    if targets.len() >= self.batch_size {
+                for (id, addr) in uncovered.get(encoded.row(row)) {
+                    matches.input_rows.push(row as u32);
+                    matches.row_addrs.push(addr);
+                    if keep_ids {
+                        matches.row_ids.get_or_insert_default().push(id);
+                    }
+                    if matches.input_rows.len() >= self.batch_size {
                         self.send_matches(
                             &probe,
-                            prepared,
-                            std::mem::take(&mut input_rows),
-                            std::mem::take(&mut targets),
+                            std::mem::take(&mut matches),
                             &mut matched,
                             output,
                         )
@@ -1253,7 +1205,7 @@ impl BatchJoiner {
                     }
                 }
             }
-            self.send_matches(&probe, prepared, input_rows, targets, &mut matched, output)
+            self.send_matches(&probe, matches, &mut matched, output)
                 .await?;
         }
 
@@ -1261,93 +1213,98 @@ impl BatchJoiner {
             let unmatched = (0..batch.num_rows() as u32)
                 .filter(|&row| !matched[row as usize])
                 .collect::<Vec<_>>();
-            for unmatched in unmatched.chunks(self.batch_size) {
-                let targets = vec![None; unmatched.len()];
-                self.send(
-                    output,
-                    self.build_output(batch, &keys, unmatched, &targets, None)?,
-                )
-                .await?;
+            if !unmatched.is_empty() {
+                let input = UInt32Array::from(unmatched);
+                self.send(output, self.build_output(batch, &input, None, None, None)?)
+                    .await?;
             }
         }
         Ok(())
     }
 
-    /// Drop the matches the lookup filter blocks and give each remaining one
-    /// its `(row id, row address)`.
+    /// Resolve index hits to live physical addresses before marking matches.
     async fn resolve(
         &self,
         input_rows: Vec<u32>,
         rows: Vec<u64>,
         prepared: &mut Prepared,
-    ) -> Result<(Vec<u32>, Vec<(u64, u64)>)> {
-        let (input_rows, rows) = match &prepared.lookup_filter {
-            LookupFilter::RowIds(mask) => input_rows
-                .into_iter()
-                .zip(rows)
-                .filter(|(_, row)| mask.as_ref().is_none_or(|mask| mask.selected(*row)))
-                .unzip(),
+    ) -> Result<Matches> {
+        check_posting_count(rows.len(), "source positions", input_rows.len())?;
+        if rows.is_empty() {
+            return Ok(Matches::default());
+        }
+        self.index_candidates.add(rows.len());
+        let mut matches = Matches::default();
+        match &prepared.lookup_filter {
+            LookupFilter::StableRowIds { resolution_time } => {
+                // Deleted IDs resolve to None. An update can also move a live
+                // ID outside coverage, where the uncovered scan handles it.
+                let key = &self.spec.key;
+                let addrs = {
+                    let _timer = resolution_time.timer();
+                    resolve_row_ids(key.dataset(), &rows, true).await?
+                }
+                .ok_or_else(|| {
+                    lance_core::Error::internal("index join: missing stable row ID resolver")
+                })?;
+                check_posting_count(rows.len(), "resolved addresses", addrs.len())?;
+                // Compact both owned buffers in lookup order. The write position
+                // never passes the read position, even for repeated IDs.
+                let mut inputs = input_rows;
+                let mut ids = rows;
+                let mut addresses = Vec::with_capacity(addrs.len());
+                for (read, addr) in addrs.into_iter().enumerate() {
+                    let Some(addr) = addr else { continue };
+                    let fragment = addr.fragment_id();
+                    if key.coverage.contains(fragment)
+                        && !key
+                            .stale_rows
+                            .get(&fragment)
+                            .is_some_and(|offsets| offsets.contains(addr.row_offset()))
+                    {
+                        let write = addresses.len();
+                        if write != read {
+                            inputs[write] = inputs[read];
+                            ids[write] = ids[read];
+                        }
+                        addresses.push(addr.into());
+                    }
+                }
+                inputs.truncate(addresses.len());
+                ids.truncate(addresses.len());
+                matches = Matches {
+                    input_rows: inputs,
+                    row_addrs: addresses,
+                    row_ids: Some(ids),
+                };
+            }
+            LookupFilter::RowIds(mask) => {
+                (matches.input_rows, matches.row_addrs) = input_rows
+                    .into_iter()
+                    .zip(rows)
+                    .filter(|(_, row)| mask.as_ref().is_none_or(|mask| mask.selected(*row)))
+                    .unzip();
+            }
             LookupFilter::RowAddrs(filter) => {
-                filter
+                (matches.input_rows, matches.row_addrs) = filter
                     .retain(&prepared.fragments, input_rows, rows, |addr, reason| {
                         self.unknown_row_error(addr, reason)
                     })
-                    .await?
+                    .await?;
             }
-        };
-
-        let dataset = &prepared.fragments.dataset;
-        let (input_rows, targets): (Vec<u32>, Vec<(u64, u64)>) = if !dataset
-            .manifest
-            .uses_stable_row_ids()
-        {
-            (input_rows, rows.into_iter().map(|row| (row, row)).collect())
-        } else if !self.spec.key.index.results_are_row_addresses() {
-            // Translate only the ids this batch matched, reading the row-id
-            // lineage of just the fragments they live in, rather than building
-            // an index of the whole table. A deleted id resolves to no address
-            // and stays a miss.
-            let addrs = resolve_row_ids(dataset, &rows, true)
-                .await?
-                .ok_or_else(|| {
-                    lance_core::Error::internal(
-                        "index join: stable row ids without a row id resolver".to_string(),
-                    )
-                })?;
-            input_rows
-                .into_iter()
-                .zip(addrs)
-                .zip(rows)
-                .filter_map(|((input, addr), id)| addr.map(|addr| (input, (id, u64::from(addr)))))
-                .unzip()
-        } else {
-            // The filter kept only live, undeleted rows, so an address with no
-            // row id means the index and the table disagree.
-            let row_ids =
-                row_addrs_to_row_ids(dataset, rows.iter().map(|&addr| Some(addr))).await?;
-            let mut targets = Vec::with_capacity(rows.len());
-            for (row_id, &addr) in row_ids.into_iter().zip(&rows) {
-                let Some(row_id) = row_id else {
-                    return Err(
-                        self.unknown_row_error(RowAddress::from(addr), "no row id at that offset")
-                    );
-                };
-                targets.push((row_id, addr));
-            }
-            (input_rows, targets)
-        };
-        self.index_matches.add(targets.len());
+        }
+        self.index_matches.add(matches.row_addrs.len());
         if let Some((mapped, mapped_rows)) = &mut prepared.mapped
-            && !targets.is_empty()
+            && !matches.row_addrs.is_empty()
         {
             // DistinctRowAddrs budgets one insertion per candidate, so pass
             // it a set even when many input rows matched the same target.
-            let mut addresses = targets.iter().map(|&(_, addr)| addr).collect::<Vec<_>>();
+            let mut addresses = matches.row_addrs.clone();
             addresses.sort_unstable();
             addresses.dedup();
             mapped_rows.add(mapped.retain_unseen(&UInt64Array::from(addresses))?.len());
         }
-        Ok((input_rows, targets))
+        Ok(matches)
     }
 
     /// Send `batch` downstream, timing any wait for the consumer.
@@ -1372,124 +1329,132 @@ impl BatchJoiner {
     async fn send_matches(
         &self,
         probe: &ProbeBatch<'_>,
-        prepared: &Prepared,
-        input_rows: Vec<u32>,
-        targets: Vec<(u64, u64)>,
+        matches: Matches,
         matched: &mut [bool],
         output: &Sender<DFResult<RecordBatch>>,
     ) -> Result<()> {
-        let batch = &probe.input;
-        let keys = batch.column(self.input_key);
-        self.matched_rows.add(input_rows.len());
-        for &row in &input_rows {
+        if matches.input_rows.is_empty() {
+            return Ok(());
+        }
+        self.matched_rows.add(matches.input_rows.len());
+        for &row in &matches.input_rows {
             matched[row as usize] = true;
         }
-        let sizes = input_rows
+        let input = UInt32Array::from(matches.input_rows);
+        let addresses = UInt64Array::from(matches.row_addrs);
+        let dataset = self.spec.key.dataset();
+        let mut ids = matches.row_ids.map(UInt64Array::from);
+        if !dataset.manifest.uses_stable_row_ids() {
+            ids = Some(addresses.clone());
+        }
+        let mut projection = Projection::empty(dataset.manifest.clone());
+        projection.with_row_id =
+            ids.is_none() && self.spec.output_columns.contains(&TargetColumn::RowId);
+        projection.with_row_created_at_version = self
+            .spec
+            .output_columns
+            .contains(&TargetColumn::RowCreatedAtVersion);
+
+        // Read only the missing system columns. The physical take preserves
+        // order and duplicates and supports sparse reads of spilled lineage.
+        let mut created_at = None;
+        if !projection.is_empty() {
+            let timer = self.lineage_take_time.as_ref().map(Time::timer);
+            let lineage = dataset
+                .table_view()
+                .take_physical_with_io_stats(
+                    TakeSelection::RowAddresses(addresses.values()),
+                    &projection,
+                    false,
+                    TakeOptions {
+                        ignore_deletions: true,
+                        ..Default::default()
+                    },
+                    self.index_metrics.io_stats().map(|io| io.recorder()),
+                )
+                .await?
+                .ok_or_else(|| {
+                    lance_core::Error::internal("index join: missing matched lineage")
+                })?;
+            drop(timer);
+            let column = |name| -> Result<UInt64Array> {
+                let values = column_u64(&lineage, name)?;
+                if values.len() != addresses.len() || values.null_count() != 0 {
+                    return Err(lance_core::Error::internal(format!(
+                        "index join: expected {} live values for {name}, got {} rows with {} nulls",
+                        addresses.len(),
+                        values.len(),
+                        values.null_count()
+                    )));
+                }
+                Ok(values.clone())
+            };
+            if projection.with_row_id {
+                ids = Some(column(ROW_ID)?);
+            }
+            if projection.with_row_created_at_version {
+                created_at = Some(column(ROW_CREATED_AT_VERSION)?);
+            }
+        }
+
+        let sizes = input
+            .values()
             .iter()
             .copied()
             .map(|row| probe.row_bytes[row as usize]);
         for range in batch_ranges(sizes, self.batch_size) {
-            let input_rows = &input_rows[range.clone()];
-            let targets = &targets[range];
-            let created_at = if self
-                .spec
-                .output_columns
-                .contains(&TargetColumn::RowCreatedAtVersion)
-            {
-                Some(
-                    self.created_at_versions(targets, &prepared.fragments)
-                        .await?,
-                )
-            } else {
-                None
-            };
-            let targets = targets.iter().copied().map(Some).collect::<Vec<_>>();
-            self.send(
-                output,
-                self.build_output(batch, keys, input_rows, &targets, created_at.as_deref())?,
-            )
-            .await?;
+            let (start, len) = (range.start, range.len());
+            let batch = self.build_output(
+                &probe.input,
+                &input.slice(start, len),
+                Some(addresses.slice(start, len)),
+                ids.as_ref().map(|values| values.slice(start, len)),
+                created_at.as_ref().map(|values| values.slice(start, len)),
+            )?;
+            self.send(output, batch).await?;
         }
         Ok(())
     }
 
-    /// The created-at version of each target row, as a scan of the table
-    /// reports it: the fragment's created-at sequence at the row's physical
-    /// offset, or 1 when the fragment stores none. Only the fragments these
-    /// rows live in are read.
-    async fn created_at_versions(
-        &self,
-        targets: &[(u64, u64)],
-        fragments: &FragmentStates,
-    ) -> Result<Vec<u64>> {
-        let ids = targets
-            .iter()
-            .map(|&(_, addr)| RowAddress::from(addr).fragment_id())
-            .collect::<RoaringBitmap>();
-        let runs = fragments
-            .created_at(&ids, |id| {
-                self.unknown_row_error(
-                    RowAddress::new_from_parts(id, 0),
-                    "fragment is not in the table",
-                )
-            })
-            .await?;
-        targets
-            .iter()
-            .map(|&(_, addr)| {
-                let addr = RowAddress::from(addr);
-                match &runs[&addr.fragment_id()] {
-                    Some(runs) => runs.version_at(addr.row_offset()).ok_or_else(|| {
-                        self.unknown_row_error(addr, "no created-at version at that offset")
-                    }),
-                    None => Ok(1),
-                }
-            })
-            .collect()
-    }
-
-    /// Output rows pairing input row `input_rows[i]` with table row
-    /// `targets[i]`, given as `(row id, row address)`, or with nulls.
-    /// `created_at` holds each target's created-at version when the output
-    /// carries it; unmatched rows pass `None` and get nulls.
+    /// Unmatched outer rows have no target address and get null target columns.
     fn build_output(
         &self,
         batch: &RecordBatch,
-        keys: &ArrayRef,
-        input_rows: &[u32],
-        targets: &[Option<(u64, u64)>],
-        created_at: Option<&[u64]>,
+        input_rows: &UInt32Array,
+        addresses: Option<UInt64Array>,
+        ids: Option<UInt64Array>,
+        created_at: Option<UInt64Array>,
     ) -> Result<RecordBatch> {
-        let input_rows = UInt32Array::from(input_rows.to_vec());
-        let target_rows = input_rows
-            .iter()
-            .zip(targets)
-            .map(|(row, target)| target.as_ref().and(row))
-            .collect::<UInt32Array>();
         let mut columns = Vec::with_capacity(self.schema.fields().len());
         for column in &self.spec.output_columns {
-            columns.push(match column {
-                TargetColumn::Key => take(keys.as_ref(), &target_rows, None)?,
+            let values: ArrayRef = match column {
+                TargetColumn::Key => {
+                    let keys = batch.column(self.input_key);
+                    if addresses.is_some() {
+                        take(keys.as_ref(), input_rows, None)?
+                    } else {
+                        arrow_array::new_null_array(keys.data_type(), input_rows.len())
+                    }
+                }
                 TargetColumn::RowId => Arc::new(
-                    targets
-                        .iter()
-                        .map(|target| target.map(|(row_id, _)| row_id))
-                        .collect::<UInt64Array>(),
-                ) as ArrayRef,
+                    ids.clone()
+                        .unwrap_or_else(|| UInt64Array::new_null(input_rows.len())),
+                ),
                 TargetColumn::RowAddr => Arc::new(
-                    targets
-                        .iter()
-                        .map(|target| target.map(|(_, row_addr)| row_addr))
-                        .collect::<UInt64Array>(),
-                ) as ArrayRef,
-                TargetColumn::RowCreatedAtVersion => match created_at {
-                    Some(versions) => Arc::new(UInt64Array::from(versions.to_vec())) as ArrayRef,
-                    None => arrow_array::new_null_array(&DataType::UInt64, targets.len()),
-                },
-            });
+                    addresses
+                        .clone()
+                        .unwrap_or_else(|| UInt64Array::new_null(input_rows.len())),
+                ),
+                TargetColumn::RowCreatedAtVersion => Arc::new(
+                    created_at
+                        .clone()
+                        .unwrap_or_else(|| UInt64Array::new_null(input_rows.len())),
+                ),
+            };
+            columns.push(values);
         }
         for column in batch.columns() {
-            columns.push(take(column.as_ref(), &input_rows, None)?);
+            columns.push(take(column.as_ref(), input_rows, None)?);
         }
         if self.spec.target_side == JoinSide::Right {
             // Reorder only array handles, including for null-extended rows.
@@ -1505,7 +1470,7 @@ mod tests {
     use lance_datagen::array;
 
     use datafusion::datasource::memory::MemorySourceConfig;
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     use datafusion::prelude::{SessionConfig, SessionContext};
 
@@ -1514,6 +1479,19 @@ mod tests {
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::short(1)]
+    #[case::long(3)]
+    fn test_index_join_rejects_misaligned_postings(#[case] actual: usize) {
+        let error = check_posting_count(2, "resolved addresses", actual).unwrap_err();
+        assert!(matches!(error, lance_core::Error::Internal { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{actual} resolved addresses for 2 index postings"))
+        );
+    }
 
     fn addr(fragment_id: u32, offset: u32) -> u64 {
         u64::from(RowAddress::new_from_parts(fragment_id, offset))
@@ -1540,6 +1518,27 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        assert_eq!(key.column, "id");
+        assert_eq!(key.index_name, "id_idx");
+        assert_eq!(key.segments, 1);
+        assert_eq!(
+            key.coverage,
+            dataset
+                .fragments()
+                .iter()
+                .map(|f| f.id as u32)
+                .collect::<RoaringBitmap>()
+        );
+        assert!(key.stale_rows.is_empty());
+        assert!(
+            key.index
+                .lookup(
+                    arrow_array::new_empty_array(&arrow_schema::DataType::Int64),
+                    &lance_index::metrics::NoOpMetricsCollector
+                )
+                .is_ok()
+        );
+        assert!(key.measured_key_bytes.is_none_or(|width| width > 0.0));
         key.coverage = coverage;
         key.stale_rows = stale_rows;
         Arc::new(key)
@@ -1627,13 +1626,9 @@ mod tests {
                     .map(|((s, k), a)| (s, k, a)),
             );
         }
-        // Outside structured analysis the distinct count is unknown, even for a hit.
-        assert!(
-            join.metrics()
-                .unwrap()
-                .sum_by_name(MAPPED_ROWS_METRIC)
-                .is_none()
-        );
+        let metrics = join.metrics().unwrap();
+        assert!(metrics.sum_by_name(MAPPED_ROWS_METRIC).is_none());
+        assert!(metrics.sum_by_name("index_candidates").is_some());
         // Index hits can arrive in any order.
         actual.sort_unstable();
         assert_eq!(actual, expected);
@@ -1763,6 +1758,9 @@ mod tests {
         let value = |name| metrics.sum_by_name(name).unwrap().as_usize();
         assert_eq!(value(MAPPED_ROWS_METRIC), 2);
         assert_eq!(value("indexed_rows"), 10);
+        // The fixture indexes both fragments but only trusts the first.
+        // Hits for 11 and 12 are rejected and recovered by the uncovered map.
+        assert_eq!(value("index_candidates"), 1028);
         assert_eq!(value("index_matches"), 1026);
         assert_eq!(value("matched_rows"), 1028);
         assert_eq!(value("uncovered_rows"), 10);
@@ -1796,8 +1794,7 @@ mod tests {
             HashMap::from([(0, RoaringBitmap::from_iter([4]))]),
         )
         .await;
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let fragments = FragmentStates::new(Arc::new(dataset), &pool);
+        let fragments = FragmentStates::new(Arc::new(dataset));
         let filter = AddressFilter::new(&fragments, key);
 
         let rows = vec![
@@ -1867,15 +1864,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_created_at_runs_version_at() {
-        let versions = [1, 1, 3, 3, 3, 2, 5];
-        let runs = CreatedAtRuns::new(&RowDatasetVersionSequence::from_versions(&versions));
-        for (offset, &version) in versions.iter().enumerate() {
-            assert_eq!(runs.version_at(offset as u32), Some(version));
-        }
-        assert_eq!(runs.version_at(versions.len() as u32), None);
     }
 }

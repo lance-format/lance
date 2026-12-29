@@ -41,6 +41,7 @@ use super::ledger::{
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::utils::CapturedRowIds;
+use crate::dataset::write::merge_insert::analysis::AnalysisScope;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
     MERGE_SOURCE_SENTINEL, WhenMatched, canonical_source_schema, resolve_target_bases,
@@ -901,6 +902,13 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 
         // Validate the budget before executing the input or writing any files.
         let spill_budget = self.params.carried_lineage_spill_budget(&self.dataset)?;
+        let has_stable_row_ids = self.dataset.manifest.uses_stable_row_ids();
+        let captured_segments = (has_stable_row_ids
+            && context
+                .session_config()
+                .get_extension::<AnalysisScope>()
+                .is_some())
+        .then(|| MetricBuilder::new(&self.metrics).gauge("captured_row_id_segments", partition));
 
         // Execute the input plan to get the merge data stream
         let input_stream = self.input.execute(partition, context)?;
@@ -949,7 +957,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let mut ledger = MergeLedger::rewrite_rows(
             self.params.on.clone(),
             self.params.source_dedupe_behavior,
-            self.dataset.manifest.uses_stable_row_ids(),
+            has_stable_row_ids,
             metrics.clone(),
         );
         // Inserted keys only reach the transaction when the ON columns are the
@@ -962,16 +970,16 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .as_ref()
             .and_then(|context| context.preserve_row_lineage_below);
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
-        let stable = self.dataset.manifest.uses_stable_row_ids();
-        let stable_index_join =
-            stable && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
+        let is_stable_index_join =
+            has_stable_row_ids && self.input.exists(|node| Ok(node.is::<IndexJoinExec>()))?;
         // Index joins can interleave inserts and updates across batches. Drain
-        // both concurrently so inserts do not queue behind all the updates.
-        let mixed = self.params.insert_not_matched
+        // both concurrently so inserts do not queue behind all the updates. The
+        // cost is at least one file each, however small the merge.
+        let may_update_and_insert = self.params.insert_not_matched
             && matches!(self.params.when_matched, WhenMatched::UpdateAll);
         let separate_streams = spill_budget.is_some()
-            || (self.staged_context.is_some() && stable)
-            || (stable_index_join && mixed);
+            || (self.staged_context.is_some() && has_stable_row_ids)
+            || (is_stable_index_join && may_update_and_insert);
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
@@ -980,7 +988,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, ledger.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
-        } else if stable_index_join {
+        } else if is_stable_index_join {
             (
                 vec![self.create_streaming_write_stream(input_stream, ledger.clone())?],
                 None,
@@ -1071,6 +1079,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     created_at,
                 } = captured_row_ids
                 {
+                    // Rechunking can split segments at file boundaries. Measure the
+                    // sequence the ledger actually built before handing it off.
+                    if let Some(segments) = captured_segments {
+                        segments.set(row_ids.segments().len());
+                    }
                     let target = if separate_streams {
                         &mut updated_fragments[..]
                     } else {

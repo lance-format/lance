@@ -39,6 +39,9 @@ Datasets
 ``merge_insert_unindexed_tail``
     ``merge_insert_narrow`` layout where 10% of the rows were appended after
     the index was built, so the probe must union an unindexed scan.
+
+``merge_insert_unindexed_half``
+    Half of the narrow target is unindexed, exceeding the IndexJoin map limit.
 """
 
 from __future__ import annotations
@@ -78,7 +81,7 @@ FRAGS_ROWS_PER_FRAGMENT = 1_000
 UNINDEXED_TAIL_ROWS = NARROW_NUM_ROWS // 10
 
 # `merge_insert_unindexed_half` indexes only its first half. The unindexed keys
-# are too many for the index join to hold in memory, so it falls back to a scan.
+# exceed the IndexJoin map limit, so the legacy probe scans the unindexed half.
 UNINDEXED_HALF_INDEXED_ROWS = NARROW_NUM_ROWS // 2
 
 # `merge_insert_deleted` deletes every Nth row, which puts a deletion file on
@@ -390,26 +393,25 @@ def gen_merge_insert_deleted() -> lance.LanceDataset:
     return ds
 
 
-def gen_merge_insert_unindexed_tail() -> lance.LanceDataset:
-    """Narrow layout where the last 10% of rows are not covered by the index."""
-    name = "merge_insert_unindexed_tail"
+def _gen_partially_indexed(
+    name: str, indexed_rows: int, unindexed_rows: int
+) -> lance.LanceDataset:
     dataset_uri = get_dataset_uri(name)
-    expected_rows = NARROW_NUM_ROWS + UNINDEXED_TAIL_ROWS
-    if _already_generated(dataset_uri, expected_rows):
+    if _already_generated(dataset_uri, indexed_rows + unindexed_rows):
         LOGGER.info("Dataset %s already exists, skipping", name)
         return lance.dataset(dataset_uri)
 
     _gen(
         name,
-        _narrow_data(NARROW_NUM_ROWS),
+        _narrow_data(indexed_rows),
         NARROW_SCHEMA,
-        NARROW_NUM_ROWS,
+        indexed_rows,
         NARROW_ROWS_PER_FRAGMENT,
         NARROW_INDEXED_COLUMNS,
     )
-    LOGGER.info("Appending %d unindexed rows to %s", UNINDEXED_TAIL_ROWS, name)
+    LOGGER.info("Appending %d unindexed rows to %s", unindexed_rows, name)
     ds = lance.write_dataset(
-        _narrow_data(UNINDEXED_TAIL_ROWS, offset=NARROW_NUM_ROWS),
+        _narrow_data(unindexed_rows, offset=indexed_rows),
         dataset_uri,
         schema=NARROW_SCHEMA,
         mode="append",
@@ -417,35 +419,22 @@ def gen_merge_insert_unindexed_tail() -> lance.LanceDataset:
     )
     _tag_base(ds)
     return ds
+
+
+def gen_merge_insert_unindexed_tail() -> lance.LanceDataset:
+    """Narrow layout with a tail appended after indexing."""
+    return _gen_partially_indexed(
+        "merge_insert_unindexed_tail", NARROW_NUM_ROWS, UNINDEXED_TAIL_ROWS
+    )
 
 
 def gen_merge_insert_unindexed_half() -> lance.LanceDataset:
     """Narrow layout where only the first half of the rows is indexed."""
-    name = "merge_insert_unindexed_half"
-    dataset_uri = get_dataset_uri(name)
-    if _already_generated(dataset_uri, NARROW_NUM_ROWS):
-        LOGGER.info("Dataset %s already exists, skipping", name)
-        return lance.dataset(dataset_uri)
-
-    _gen(
-        name,
-        _narrow_data(UNINDEXED_HALF_INDEXED_ROWS),
-        NARROW_SCHEMA,
+    return _gen_partially_indexed(
+        "merge_insert_unindexed_half",
         UNINDEXED_HALF_INDEXED_ROWS,
-        NARROW_ROWS_PER_FRAGMENT,
-        NARROW_INDEXED_COLUMNS,
+        NARROW_NUM_ROWS - UNINDEXED_HALF_INDEXED_ROWS,
     )
-    unindexed_rows = NARROW_NUM_ROWS - UNINDEXED_HALF_INDEXED_ROWS
-    LOGGER.info("Appending %d unindexed rows to %s", unindexed_rows, name)
-    ds = lance.write_dataset(
-        _narrow_data(unindexed_rows, offset=UNINDEXED_HALF_INDEXED_ROWS),
-        dataset_uri,
-        schema=NARROW_SCHEMA,
-        mode="append",
-        max_rows_per_file=NARROW_ROWS_PER_FRAGMENT,
-    )
-    _tag_base(ds)
-    return ds
 
 
 def gen_merge_insert() -> None:

@@ -1836,7 +1836,11 @@ async fn test_staged_merge_insert_pk_anti_join_conflicts_with_append() {
 #[rstest]
 #[tokio::test]
 async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
-    #[values(false, true)] use_index: bool,
+    // The hash join, the legacy index probe and the index join.
+    #[values((false, false), (true, false), (true, true))] (use_index, use_index_join): (
+        bool,
+        bool,
+    ),
     #[values(false, true)] spill: bool,
 ) {
     let dir = TempStrDir::default();
@@ -1890,6 +1894,7 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
         .merge_insert(["id"])
         .unwrap()
         .use_index(use_index)
+        .use_index_join(use_index_join)
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
         .execute_batches(vec![kv_batch(
@@ -1910,6 +1915,7 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
         .merge_insert(["id"])
         .unwrap()
         .use_index(use_index)
+        .use_index_join(use_index_join)
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
         .execute_batches(vec![kv_batch(
@@ -1929,9 +1935,10 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
         .unwrap();
     let after_racer = racer.commit().await.unwrap();
 
-    if spill && !use_index {
-        // The unindexed v2 write path spills carried row lineage into RowIdMeta::Column,
-        // which pins the base version across concurrent commits.
+    if spill && (use_index_join || !use_index) {
+        // The hash and index joins spill carried row lineage into RowIdMeta::Column,
+        // which pins the base version across concurrent commits. The legacy index
+        // probe keeps it inline.
         let err = tx
             .commit_with()
             .with_max_retries(0)

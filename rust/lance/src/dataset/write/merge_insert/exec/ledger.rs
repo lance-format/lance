@@ -420,8 +420,6 @@ impl MergeLedger {
         } else {
             None
         };
-        // Capturing sparse IDs individually can create a sequence segment per row.
-        let mut update_ids = Vec::new();
         let mut selection = RowSelection::default();
         for row_idx in 0..batch.num_rows() {
             match columns.action(row_idx)? {
@@ -458,7 +456,6 @@ impl MergeLedger {
                                 selection.inserts.push(row_idx as u32);
                                 continue;
                             }
-                            update_ids.push(id);
                         }
                     }
                     self.metrics.num_updated_rows.add(1);
@@ -494,8 +491,25 @@ impl MergeLedger {
                 Action::Fail => return Err(create_matched_row_error(batch, row_idx, &self.on)),
             }
         }
-        if !update_ids.is_empty() {
-            self.captured_row_ids.capture(&update_ids)?;
+        // Capture once per batch to avoid a sequence segment per sparse ID.
+        // Selection indices are strictly increasing, so the endpoints tell us
+        // whether we can borrow a contiguous run directly from Arrow.
+        let updates = &selection.updates;
+        if let (Some(ids), Some(&first), Some(&last)) = (row_ids, updates.first(), updates.last()) {
+            if columns.row_addr.null_count() == 0 && (last - first) as usize == updates.len() - 1 {
+                self.captured_row_ids
+                    .capture(&ids.values()[first as usize..=last as usize])?;
+            } else {
+                let mut selected = Vec::with_capacity(updates.len());
+                for &row in updates {
+                    if columns.row_addr.is_valid(row as usize) {
+                        selected.push(ids.value(row as usize));
+                    }
+                }
+                if !selected.is_empty() {
+                    self.captured_row_ids.capture(&selected)?;
+                }
+            }
         }
         Ok(selection)
     }
@@ -941,14 +955,9 @@ mod tests {
 
         apply(&mut ledger, &batch).unwrap();
         let captured = ledger.finish().captured_row_ids;
-        assert_eq!(
-            captured
-                .row_id_sequence()
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>(),
-            vec![9, 4]
-        );
+        let ids = captured.row_id_sequence().unwrap();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), vec![9, 4]);
+        assert_eq!(ids.segments().len(), 1, "capture sparse updates together");
         assert_eq!(
             captured
                 .created_at_sequence()
