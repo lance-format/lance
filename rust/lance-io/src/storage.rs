@@ -2732,6 +2732,13 @@ impl Storage {
         Ok(())
     }
 
+    /// Whether callers must submit one key at a time to isolate delete failures.
+    /// OpenDAL reports one result for the entire batch, even on partial failure.
+    #[doc(hidden)]
+    pub fn requires_single_key_delete_for_isolation(&self) -> bool {
+        self.opendal_path_encoding
+    }
+
     /// Delete every location in `locations`, using the backend's bulk delete when it
     /// has one.
     ///

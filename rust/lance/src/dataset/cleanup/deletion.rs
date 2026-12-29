@@ -1106,28 +1106,18 @@ impl<'a> CleanupTask<'a> {
             return Ok(());
         }
 
-        // Split the chunk into bulk-request-sized sub-batches. The chunk is sized at
-        // `concurrency * BULK_DELETE_BATCH_FILES`, so this yields at most `concurrency`
-        // sub-batches.
-        // A backend may split a stream into multiple requests without polling the caller again.
-        let batch_size = if execution.fence.is_some() {
+        // A fence must be checked before each request. Payload cleanup also needs
+        // to know which key was denied before it can count an isolated failure.
+        let isolate_payloads =
+            payload_limit.is_some() && store.requires_single_key_delete_for_isolation();
+        let batch_size = if execution.fence.is_some() || isolate_payloads {
             1
         } else {
             BULK_DELETE_BATCH_FILES
         };
-        let mut sub_batches = Vec::with_capacity(bulk.len().div_ceil(batch_size));
-        let mut current = Vec::with_capacity(batch_size);
-        for file in bulk {
-            current.push(file);
-            if current.len() == batch_size {
-                sub_batches.push(std::mem::take(&mut current));
-            }
-        }
-        if !current.is_empty() {
-            sub_batches.push(current);
-        }
 
-        stream::iter(sub_batches)
+        stream::iter(bulk)
+            .chunks(batch_size)
             .map(|files| {
                 let execution = Arc::clone(&execution);
                 async move {
@@ -1144,7 +1134,7 @@ impl<'a> CleanupTask<'a> {
                 }
             })
             .buffer_unordered(concurrency)
-            .try_collect::<Vec<_>>()
+            .try_collect::<()>()
             .await?;
 
         Ok(())

@@ -4,6 +4,13 @@
 //! Cleanup tests for deletion.
 
 use super::*;
+#[cfg(feature = "aws")]
+use lance_io::utils::testing::{TestBackendWrapper, memory_backend};
+#[cfg(feature = "aws")]
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_string_contains, method, path_regex},
+};
 
 #[tokio::test]
 async fn explain_cleanup_does_not_delete_files() {
@@ -790,6 +797,113 @@ async fn local_payload_permission_denied_counts_as_one_failure() -> Result<()> {
     assert_eq!(result?.failed_deletes, u64::from(!writable));
     assert_eq!(denied.exists(), !writable);
     assert!(!descriptor.exists());
+    Ok(())
+}
+
+#[cfg(feature = "aws")]
+#[rstest]
+#[case::isolated(403, "AccessDenied", 1)]
+#[case::over_limit(403, "AccessDenied", 0)]
+#[case::unavailable(503, "ServiceUnavailable", 1)]
+#[tokio::test]
+async fn opendal_payload_delete(
+    #[case] status: u16,
+    #[case] code: &str,
+    #[case] limit: u64,
+) -> Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"/denied\.blob$"))
+        .respond_with(ResponseTemplate::new(status).set_body_string(format!(
+            "<Error><Code>{code}</Code><Message>{code}</Message></Error>"
+        )))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&server)
+        .await;
+    let should_continue = status == 403 && limit == 1;
+    Mock::given(method("POST"))
+        .and(body_string_contains("dead.lance"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<DeleteResult/>"))
+        .expect(u64::from(should_continue))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_string_contains(".blob"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<DeleteResult><Error><Key>table/data/dead/denied.blob</Key><Code>{code}</Code><Message>{code}</Message></Error></DeleteResult>"
+        )))
+        .mount(&server)
+        .await;
+
+    // Keep dataset IO in memory and route deletes through the OpenDAL S3 adapter.
+    let memory = memory_backend();
+    let wrapper = TestBackendWrapper::new(move |backend| {
+        Arc::new(BulkDeleteStore {
+            inner: memory.clone(),
+            observations: Arc::new(BulkDeleteObservations {
+                request_store: Some(backend),
+                ..BulkDeleteObservations::new()
+            }),
+            latency: Duration::ZERO,
+        })
+    });
+    let options = HashMap::from([
+        ("use_opendal".into(), "true".into()),
+        ("endpoint".into(), server.uri()),
+        ("region".into(), "us-east-1".into()),
+        ("skip_signature".into(), "true".into()),
+        ("disable_config_load".into(), "true".into()),
+        ("client_max_retries".into(), "0".into()),
+        // The throttle layer would otherwise split delete streams into single requests.
+        ("lance_aimd_max_retries".into(), "0".into()),
+    ]);
+    let dataset = InsertBuilder::new("s3://cleanup-test/table")
+        .with_params(&WriteParams {
+            store_params: Some(StorageParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                backend_wrappers: vec![Arc::new(wrapper)],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .execute(vec![arrow_array::record_batch!(("i", Int32, [1]))?])
+        .await?;
+    let store = &dataset.table_state.storage;
+    let descriptor = dataset.data_dir().join("dead.lance");
+    let dir = dataset.data_dir().join("dead");
+    store.put(&descriptor, b"d").await?;
+    // Reach the bulk threshold for the subsequent descriptor step.
+    for i in 1..BULK_DELETE_MIN_FILES {
+        store
+            .put(&dataset.data_dir().join(format!("{i}.lance")), b"d")
+            .await?;
+    }
+    for name in ["a.blob", "denied.blob", "b.blob"] {
+        store.put(&dir.child(name), b"x").await?;
+    }
+    let result = dataset
+        .cleanup(expire_below(1, true))
+        .with_max_isolated_payload_delete_failures(limit)
+        .execute()
+        .await;
+    if should_continue {
+        assert_eq!(result?.failed_deletes, 1);
+        assert!(!store.exists(&dir.child("a.blob")).await?);
+        assert!(!store.exists(&dir.child("b.blob")).await?);
+        assert!(!store.exists(&descriptor).await?);
+    } else {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Cleanup { .. }));
+        assert_contains!(error.to_string(), "payload batch delete failed");
+        assert!(store.exists(&descriptor).await?);
+    }
+    assert!(store.exists(&dir.child("denied.blob")).await?);
     Ok(())
 }
 
