@@ -1451,7 +1451,7 @@ struct SharedRerankState {
 /// Shares one execution of a single-partition vector-candidate plan between
 /// flat BM25 scoring and vector-order tie-break joining in `fts_rerank`.
 #[derive(Debug)]
-pub(crate) struct SharedRerankInputExec {
+pub struct SharedRerankInputExec {
     input: Arc<dyn ExecutionPlan>,
     state: Arc<SharedRerankState>,
     properties: Arc<PlanProperties>,
