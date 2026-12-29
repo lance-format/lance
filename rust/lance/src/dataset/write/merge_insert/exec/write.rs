@@ -31,7 +31,7 @@ use lance_table::feature_flags::managed_blobs_enabled;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
-use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions, write_deletions};
+use lance_table_runtime::write::{DeletionWriteOptions, write_deletions};
 
 use super::WriteInputLayout;
 use super::add_source_skipped_duplicates;
@@ -40,6 +40,7 @@ use super::ledger::{
 };
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
+use crate::dataset::utils::CapturedRowIds;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
 use crate::dataset::write::merge_insert::{
     MERGE_SOURCE_SENTINEL, WhenMatched, canonical_source_schema, resolve_target_bases,
@@ -547,8 +548,8 @@ impl FullSchemaMergeInsertExec {
     async fn place_updated_lineage(
         dataset: &Dataset,
         fragments: &mut [Fragment],
-        row_ids: &RowIdSequence,
-        created_at: Option<&RowDatasetVersionSequence>,
+        row_ids: RowIdSequence,
+        created_at: Option<RowDatasetVersionSequence>,
         spill_budget: Option<usize>,
         allow_partial: bool,
     ) -> lance_core::Result<()> {
@@ -565,12 +566,13 @@ impl FullSchemaMergeInsertExec {
                     })
             })
             .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences([row_ids.clone()], sizes.iter().copied(), allow_partial)
-            .map_err(|error| {
+        let row_ids = rechunk_sequences([row_ids], sizes.iter().copied(), allow_partial).map_err(
+            |error| {
                 Error::internal(format!(
                     "Captured row ids do not match merge insert output: {error}"
                 ))
-            })?;
+            },
+        )?;
         let Some(limit) = spill_budget else {
             for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
@@ -581,7 +583,7 @@ impl FullSchemaMergeInsertExec {
             Error::internal("Missing captured created-at versions for merge insert spill")
         })?;
         let created_at =
-            rechunk_version_sequences([created_at.clone()], sizes, false).map_err(|error| {
+            rechunk_version_sequences([created_at], sizes, false).map_err(|error| {
                 Error::internal(format!(
                     "Captured created-at versions do not match merge insert output: {error}"
                 ))
@@ -1049,7 +1051,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             } else {
                 (Vec::new(), groups.into_iter().next().unwrap_or_default())
             };
-            let finish_result: lance_core::Result<(LedgerOutcome, DeletionArtifacts)> = async {
+            let finish_result: lance_core::Result<_> = async {
                 // The writers have dropped their streams, and the splitter drops
                 // its ledger before its last senders, so no stream can end
                 // while the ledger is still shared.
@@ -1059,9 +1061,16 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                     })?
                     .into_inner()
                     .map_err(|e| Error::internal(format!("Failed to take merge ledger: {e}")))?;
-                let outcome = ledger.finish();
-                let captured = &outcome.captured_row_ids;
-                if let Some(row_ids) = captured.row_id_sequence() {
+                let LedgerOutcome {
+                    removed_row_addrs,
+                    inserted_rows_filter,
+                    captured_row_ids,
+                } = ledger.finish();
+                if let CapturedRowIds::SequenceStyle {
+                    row_ids,
+                    created_at,
+                } = captured_row_ids
+                {
                     let target = if separate_streams {
                         &mut updated_fragments[..]
                     } else {
@@ -1071,7 +1080,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         &dataset,
                         target,
                         row_ids,
-                        captured.created_at_sequence(),
+                        created_at,
                         spill_budget,
                         allow_partial_lineage,
                     )
@@ -1081,16 +1090,16 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 // Step 3: Apply deletions to existing fragments
                 let deletions = write_deletions(
                     dataset.table_view(),
-                    &outcome.removed_row_addrs,
+                    &removed_row_addrs,
                     deletion_write_options
                         .as_ref()
                         .unwrap_or(&DeletionWriteOptions::default()),
                 )
                 .await?;
-                Ok((outcome, deletions))
+                Ok((removed_row_addrs, inserted_rows_filter, deletions))
             }
             .await;
-            let (outcome, deletions) = match finish_result {
+            let (removed_row_addrs, inserted_rows_filter, deletions) = match finish_result {
                 Ok(finished) => finished,
                 Err(error) => {
                     // The new data files are not committed; remove them (including
@@ -1118,8 +1127,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             let total_bytes_written = updated_bytes + inserted_bytes;
             let total_files_written = updated_files + inserted_files;
 
-            let inserted_rows_filter = outcome
-                .inserted_rows_filter
+            let inserted_rows_filter = inserted_rows_filter
                 .as_ref()
                 .map(KeyExistenceFilter::from_bloom_filter);
 
@@ -1144,7 +1152,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         fields_for_preserving_frag_bitmap: all_preserving_field_ids(
                             dataset.schema(),
                         ),
-                        affected_rows: Some(RowAddrTreeMap::from(outcome.removed_row_addrs)),
+                        affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
                     },
                     inserted_rows_filter,
                     condition_target_columns: Vec::new(),
@@ -1411,7 +1419,7 @@ mod tests {
             ])
             .await
             .unwrap();
-        let row_ids = RowIdSequence::from(&[10, 3, 99][..]);
+        let row_ids = &[10, 3, 99][..];
         let created_at = RowDatasetVersionSequence::from_versions(&[1, 2, 4]);
         let max_size = write_row_ids(&RowIdSequence::from(&[10, 3][..]))
             .len()
@@ -1427,8 +1435,8 @@ mod tests {
         FullSchemaMergeInsertExec::place_updated_lineage(
             &dataset,
             &mut fragments,
-            &row_ids,
-            Some(&created_at),
+            row_ids.into(),
+            Some(created_at),
             Some(limit),
             false,
         )
@@ -1473,8 +1481,8 @@ mod tests {
         let error = FullSchemaMergeInsertExec::place_updated_lineage(
             &dataset,
             &mut fragments,
-            &row_ids,
-            Some(&too_few),
+            row_ids.into(),
+            Some(too_few),
             Some(0),
             false,
         )
