@@ -1035,7 +1035,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             fragments.retain(|fragment| !covered.contains(fragment.id as u32));
             fragments
         } else {
-            dataset.unindexed_fragments(&name).await?
+            dataset.maintenance_unindexed_fragments(&name).await?
         };
         let options = match &fragment_rows {
             Some(rows) => Cow::Owned(

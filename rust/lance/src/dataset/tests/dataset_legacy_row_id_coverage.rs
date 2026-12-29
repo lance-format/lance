@@ -7,6 +7,7 @@
 //! or `UPDATE` writers (including after eager compaction and during
 //! `optimize_indices()` repair with 0 new rows).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
@@ -2491,7 +2492,17 @@ async fn apply_legacy_spark_empty_field_update(
         } => (removed_fragment_ids, updated_fragments, new_fragments),
         other => panic!("expected Operation::Update, got {other:?}"),
     };
-    let moved_frag_ids: Vec<u32> = new_fragments.iter().map(|f| f.id as u32).collect();
+    let existing_frag_ids: HashSet<u64> = dataset.fragments().iter().map(|f| f.id).collect();
+    let moved_frag_ids: Vec<u32> = tmp_updated
+        .fragments()
+        .iter()
+        .filter(|f| !existing_frag_ids.contains(&f.id))
+        .map(|f| f.id as u32)
+        .collect();
+    assert!(
+        !moved_frag_ids.is_empty(),
+        "precondition: UpdateBuilder must assign at least one new committed fragment ID"
+    );
     let spark_tx = Transaction::new(
         read_ver,
         Operation::Update {
@@ -2546,7 +2557,8 @@ async fn apply_legacy_spark_empty_field_update(
 ///    Spark 0.8.0/0.9.0 writer compatibility (`ENT-5368`).
 /// 2. Indexed-column Spark `UPDATE SET k = 999`: keeps 100% exact reads before
 ///    and after compaction via conservative fallback without an automatic
-///    unverified fence, and repairs cleanly under explicit `retrain: true`.
+///    unverified fence (including under `OptimizeOptions::merge(1)`), and
+///    repairs cleanly under explicit `create_index(..., replace=true)`.
 #[tokio::test]
 async fn test_spark_empty_field_list_update_unrelated_vs_indexed_no_false_fence() {
     let n = 20i32;
@@ -2622,10 +2634,20 @@ async fn test_spark_empty_field_list_update_unrelated_vs_indexed_no_false_fence(
             plan.tasks.is_empty(),
             "empty-field Spark unrelated UPDATE must NOT schedule automatic rebuild / writer fence"
         );
+        let merge_plan = plan_optimize_indices(&ds, &OptimizeOptions::merge(1))
+            .await
+            .unwrap();
+        assert!(
+            merge_plan.tasks.is_empty(),
+            "OptimizeOptions::merge(1) must NOT treat query-only withdrawal as unindexed data"
+        );
         let version_before = ds.manifest.version;
         let flags_before = ds.manifest.writer_feature_flags;
         let uuid_before = ds.load_indices_by_name("k_idx").await.unwrap()[0].uuid;
         ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        ds.optimize_indices(&OptimizeOptions::merge(1))
             .await
             .unwrap();
         assert_eq!(ds.manifest.version, version_before);
@@ -2708,12 +2730,22 @@ async fn test_spark_empty_field_list_update_unrelated_vs_indexed_no_false_fence(
                 .tasks
                 .is_empty()
         );
+        assert!(
+            plan_optimize_indices(&ds, &OptimizeOptions::merge(1))
+                .await
+                .unwrap()
+                .tasks
+                .is_empty()
+        );
 
-        // Explicit `retrain: true` repairs and upgrades to address-domain v1.
-        ds.optimize_indices(&OptimizeOptions {
-            retrain: true,
-            ..Default::default()
-        })
+        // Explicit `create_index(..., replace=true)` repairs and upgrades to address-domain v1.
+        ds.create_index(
+            &["k"],
+            IndexType::BTree,
+            Some("k_idx".into()),
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+            true,
+        )
         .await
         .unwrap();
         assert!(ds.load_indices_by_name("k_idx").await.unwrap()[0].results_are_row_addrs());

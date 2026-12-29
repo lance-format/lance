@@ -178,12 +178,10 @@ impl Dataset {
         .cloned()
     }
 
-    /// Subtract query-time withdrawn fragments from any eligible legacy
-    /// row-ID-domain segment in `segments` and return the union of removed
-    /// fragment IDs. Does not mutate cached `load_indices()` listings.
-    pub(crate) async fn apply_legacy_row_id_withdrawals(
+    async fn apply_legacy_row_id_withdrawals_inner(
         &self,
         segments: &mut [IndexMetadata],
+        confirmed_only: bool,
     ) -> Result<RoaringBitmap> {
         let mut withdrawn = RoaringBitmap::new();
         if !self.manifest.uses_stable_row_ids() {
@@ -195,6 +193,7 @@ impl Dataset {
             }
             let staleness = self.legacy_row_id_scalar_staleness(&segment.name).await?;
             if let Some(seg_staleness) = staleness.get(&segment.uuid)
+                && (!confirmed_only || seg_staleness.confirmed_damaged)
                 && !seg_staleness.withdrawn_fragments.is_empty()
                 && let Some(coverage) = &mut segment.fragment_bitmap
             {
@@ -203,6 +202,29 @@ impl Dataset {
             }
         }
         Ok(withdrawn)
+    }
+
+    /// Subtract query-time withdrawn fragments from any eligible legacy
+    /// row-ID-domain segment in `segments` and return the union of removed
+    /// fragment IDs. Does not mutate cached `load_indices()` listings.
+    pub(crate) async fn apply_legacy_row_id_withdrawals(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.apply_legacy_row_id_withdrawals_inner(segments, false)
+            .await
+    }
+
+    /// Subtract withdrawn fragments ONLY for legacy row-ID-domain segments with
+    /// positive evidence of damage (`confirmed_damaged`), so maintenance
+    /// planning (`OptimizeOptions::merge(1)`, etc.) never converts healthy or
+    /// unverified v0 segments into bit-18 address-domain segments.
+    pub(crate) async fn apply_confirmed_legacy_row_id_withdrawals(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.apply_legacy_row_id_withdrawals_inner(segments, true)
+            .await
     }
 
     /// Return the subset of `segments` that are legacy row-ID-domain segments
@@ -782,7 +804,7 @@ async fn classify_step5_version(
                 return Ok(Step5VersionClass::ConfirmedDamaging);
             }
             if fields_for_preserving_frag_bitmap.is_empty() {
-                // Legacy Spark 0.8.0/0.9.0 position-delta UPDATEs omit both
+                // Legacy Spark 0.8.0/0.9.0 position-delta UPDATE statements omit both
                 // `fields_modified` and `fields_for_preserving_frag_bitmap`
                 // even for unrelated-column updates. Fail closed on reads
                 // without declaring positive indexed-column damage (avoiding
