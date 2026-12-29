@@ -661,18 +661,24 @@ mod http {
     pub struct MeteringHttpConnector {
         base: String,
         inner: Transport,
+        observe_attempts: bool,
     }
 
     impl MeteringHttpConnector {
         pub fn new(base: String) -> Self {
-            Self::with_transport(base, Transport::new(None))
+            Self {
+                base,
+                inner: Transport::new(None),
+                observe_attempts: true,
+            }
         }
 
-        /// Meter the clients `transport` opens, and not object_store's default ones.
-        pub(crate) fn with_transport(base: String, transport: Transport) -> Self {
+        /// AIMD already observes each dispatch and correlates it with multipart body reads.
+        pub(crate) fn under_aimd(base: String, transport: Transport) -> Self {
             Self {
                 base,
                 inner: transport,
+                observe_attempts: false,
             }
         }
     }
@@ -683,6 +689,7 @@ mod http {
             Ok(HttpClient::new(MeteringHttpService {
                 base: self.base.clone(),
                 inner: client,
+                observe_attempts: self.observe_attempts,
             }))
         }
     }
@@ -691,12 +698,19 @@ mod http {
     struct MeteringHttpService {
         base: String,
         inner: HttpClient,
+        observe_attempts: bool,
     }
 
     #[lance_derive::async_trait]
     impl HttpService for MeteringHttpService {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-            let response = self.inner.execute(req).await?;
+            let response = if self.observe_attempts {
+                crate::storage::copy_diagnostics::execute_http_attempt(&self.inner, req)
+                    .await
+                    .1?
+            } else {
+                self.inner.execute(req).await?
+            };
             let status = response.status().as_u16();
             // Each attempt that object_store may retry is recorded with its
             // numeric status. Throttles (429 / 503) are a distinct, narrower
@@ -753,6 +767,81 @@ mod http {
                 .unwrap()
         }
 
+        #[rstest::rstest]
+        #[case::standalone(false)]
+        #[case::native(true)]
+        #[tokio::test]
+        async fn observed_head_has_one_attempt(#[case] native: bool) {
+            use crate::storage::copy_diagnostics::{
+                CopyDiagnostics, CopyOperation, CopyOperationEvent as Event,
+            };
+            use crate::storage::throttle::{AimdThrottleState, cloud_http_connector};
+            use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+            let server = MockServer::start().await;
+            Mock::given(matchers::method("HEAD"))
+                .respond_with(
+                    ResponseTemplate::new(200).insert_header("x-goog-request-id", "fake-id"),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            let options = ClientOptions::new().with_allow_http(true);
+            let client = if native {
+                let state = AimdThrottleState::new(Default::default()).unwrap();
+                cloud_http_connector(Some(&state), "gs".into(), Transport::new(None))
+                    .connect(&options)
+            } else {
+                MeteringHttpConnector::new("gs".into()).connect(&options)
+            }
+            .unwrap();
+            let head = || {
+                ::http::Request::head(server.uri())
+                    .body(HttpRequestBody::empty())
+                    .unwrap()
+            };
+            let (diagnostics, events) = CopyDiagnostics::recording();
+            let (outer, outer_events) = CopyDiagnostics::recording();
+            let request = outer.run(
+                CopyOperation::NativeCopy,
+                diagnostics.run(CopyOperation::SourceMetadata, client.execute(head())),
+            );
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            let attempts = || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|op| match op.event {
+                        Event::Poll | Event::Wake | Event::Submitted | Event::Returned { .. } => {
+                            None
+                        }
+                        _ => Some(op.event.clone()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let [Event::HttpDispatch { attempt }] = attempts()[..] else {
+                panic!("expected one in-flight HEAD")
+            };
+            assert_eq!(request.await.unwrap().status(), 200);
+            assert!(!outer_events.lock().unwrap().iter().any(|op| matches!(
+                op.event,
+                Event::HttpDispatch { .. } | Event::HttpResponse { .. } | Event::HttpError { .. }
+            )));
+            assert_eq!(client.execute(head()).await.unwrap().status(), 200);
+            assert_eq!(
+                attempts(),
+                [
+                    Event::HttpDispatch { attempt },
+                    Event::HttpResponse {
+                        attempt,
+                        status: 200,
+                        request_id: Some("fake-id".into())
+                    }
+                ]
+            );
+        }
+
         fn metric_count(
             metrics: &[(metrics::Key, DebugValue)],
             name: &str,
@@ -803,6 +892,7 @@ mod http {
                         let service = MeteringHttpService {
                             base: base.into(),
                             inner: HttpClient::new(StaticStatusService { status }),
+                            observe_attempts: true,
                         };
                         service.call(request()).await.unwrap();
                     }

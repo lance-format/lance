@@ -2,11 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::storage::copy_diagnostics::{
-    CopyOperationEvent, credential_lock_acquired, record_current,
+    CopyOperationEvent, credential_lock_acquired, next_credential_cache_id, record_current,
 };
 use std::error::Error as _;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
 #[cfg(test)]
@@ -877,10 +876,7 @@ impl AwsCredentialAdapter {
     ) -> Self {
         Self {
             inner: provider,
-            cache_id: {
-                static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
-                NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
-            },
+            cache_id: next_credential_cache_id(),
             credentials: RwLock::new(None),
             refresh_lock: Mutex::new(()),
             credentials_refresh_offset,
