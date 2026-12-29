@@ -4552,13 +4552,14 @@ async fn load_compound_partition(
             (visibility, Some(projection))
         } else {
             let visibility =
-                match documents.immediate_visibility(mask.clone(), materialize_selected) {
+                match documents.immediate_visibility(mask.clone(), materialize_selected, None) {
                     Some(visibility) => visibility,
                     None => {
                         documents
                             .visibility_with_io_stats(
                                 mask.clone(),
                                 materialize_selected,
+                                None,
                                 io_stats.clone(),
                             )
                             .await?

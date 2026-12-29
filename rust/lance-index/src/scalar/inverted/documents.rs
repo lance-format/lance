@@ -18,7 +18,7 @@ use super::search_memory::{FtsSearchMemory, PostingAllocations, reserve_bytes};
 use arc_swap::ArcSwapWeak;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion_execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
@@ -605,6 +605,14 @@ pub(super) struct ResidentAddressProjection {
     projection: Arc<VersionAddressProjection>,
     addresses: ResidentAddressValues,
     projection_cache: Option<ProjectionCacheBinding>,
+    /// True when acquired under a finite query memory pool; suppresses lazy
+    /// allocation of unreserved `live_row_coverage` while still allowing
+    /// zero-allocation reuse of already-cached coverage.
+    budgeted_query: bool,
+}
+
+fn is_finite_memory_pool(pool: &Arc<dyn MemoryPool>) -> bool {
+    !matches!(pool.memory_limit(), MemoryLimit::Infinite)
 }
 
 #[derive(Debug, Clone)]
@@ -1588,7 +1596,7 @@ impl VersionAddressProjection {
         self: &Arc<Self>,
         shared_addresses: Option<Arc<UInt64Array>>,
     ) -> Option<ResidentAddressProjection> {
-        self.resident_with_reservation(shared_addresses, None, None)
+        self.resident_with_reservation(shared_addresses, None, None, false)
     }
 
     fn resident_with_reservation(
@@ -1596,6 +1604,7 @@ impl VersionAddressProjection {
         shared_addresses: Option<Arc<UInt64Array>>,
         reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
         projection_cache: Option<ProjectionCacheBinding>,
+        budgeted_query: bool,
     ) -> Option<ResidentAddressProjection> {
         match &self.addresses {
             AddressValues::Shared { len } => {
@@ -1608,18 +1617,25 @@ impl VersionAddressProjection {
                         _reservation: reservation,
                     },
                     projection_cache,
+                    budgeted_query,
                 })
             }
             AddressValues::Owned(values) => Some(ResidentAddressProjection {
                 projection: self.clone(),
                 addresses: ResidentAddressValues::Owned(values.clone()),
                 projection_cache,
+                budgeted_query,
             }),
         }
     }
 }
 
 impl ResidentAddressProjection {
+    /// Mark this query-scoped projection handle as running under a finite
+    /// query memory budget so lazy unreserved coverage construction is skipped.
+    pub(super) fn mark_budgeted(&mut self) {
+        self.budgeted_query = true;
+    }
     /// True when this projection already has query-level memory accounting
     /// (either permanently `Owned` in `OnceCell` or carrying an active
     /// `MemoryReservation`). Cache-backed `Shared` projections without a live
@@ -1844,17 +1860,19 @@ impl ResidentAddressProjection {
     }
 
     /// Return whether `mask` selects every live document stored in this
-    /// partition, lazily populating `live_row_coverage` only when `mask` can
-    /// plausibly cover the whole partition.
+    /// partition. Reuses already-cached `live_row_coverage` with zero
+    /// allocation, and lazily builds it only when `allow_lazy_build` is true
+    /// (unbudgeted queries) and `mask` can plausibly cover the whole partition.
     async fn mask_selects_all_live(
         &self,
         mask: &RowAddrMask,
         distinct_row_per_doc: bool,
+        allow_lazy_build: bool,
     ) -> Result<bool> {
         if let Some(coverage) = self.projection.live_row_coverage.get() {
             return Ok(mask.selects_all(coverage));
         }
-        if !self.mask_may_select_all_live(mask, distinct_row_per_doc) {
+        if !allow_lazy_build || !self.mask_may_select_all_live(mask, distinct_row_per_doc) {
             return Ok(false);
         }
         let coverage = self.live_row_coverage().await?;
@@ -3954,6 +3972,7 @@ impl PartitionDocuments {
             shared_addresses,
             shared_reservation,
             self.projection_cache_binding(),
+            false,
         )
     }
 
@@ -3996,10 +4015,12 @@ impl PartitionDocuments {
             return None;
         }
         let resident = match &projection.addresses {
-            AddressValues::Owned(_) => projection.resident_with_reservation(None, None, None)?,
+            AddressValues::Owned(_) => {
+                projection.resident_with_reservation(None, None, None, false)?
+            }
             AddressValues::Shared { .. } => {
                 let values = self.shared_addresses.load().upgrade()?;
-                projection.resident_with_reservation(Some(values), None, None)?
+                projection.resident_with_reservation(Some(values), None, None, false)?
             }
         };
         let ordered = resident.try_ordered_row_addresses().ok()?;
@@ -4024,9 +4045,15 @@ impl PartitionDocuments {
         let Some(projection) = self.current_projection() else {
             return Ok(None);
         };
+        let budgeted_query = memory_pool.is_some_and(is_finite_memory_pool);
         match &projection.addresses {
             AddressValues::Owned(_) => Ok(projection
-                .resident_with_reservation(None, None, self.projection_cache_binding())
+                .resident_with_reservation(
+                    None,
+                    None,
+                    self.projection_cache_binding(),
+                    budgeted_query,
+                )
                 .map(|proj| (proj, None))),
             AddressValues::Shared { .. } => {
                 let Some(values) = self.shared_addresses.load().upgrade() else {
@@ -4045,6 +4072,7 @@ impl PartitionDocuments {
                         Some(values),
                         reservation.clone(),
                         self.projection_cache_binding(),
+                        budgeted_query,
                     )
                     .map(|proj| (proj, reservation)))
             }
@@ -4087,8 +4115,13 @@ impl PartitionDocuments {
         } else {
             None
         };
-        self.address_projection_with_pool_reservation(memory_pool.zip(reservation), io_stats)
-            .await
+        let (mut projection, reservation) = self
+            .address_projection_with_pool_reservation(memory_pool.zip(reservation), io_stats)
+            .await?;
+        if memory_pool.is_some_and(is_finite_memory_pool) {
+            projection.mark_budgeted();
+        }
+        Ok((projection, reservation))
     }
 
     pub(super) async fn address_projection_with_pool_reservation(
@@ -4132,6 +4165,9 @@ impl PartitionDocuments {
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
         let cache_backed = self.use_physical_cache && index_cache.is_enabled();
+        let budgeted_query = pool_reservation
+            .as_ref()
+            .is_some_and(|(pool, _)| is_finite_memory_pool(pool));
         // Re-check residency using the ALREADY-ACQUIRED `pool_reservation` so a
         // cold-to-warm race never calls `try_grow` a second time on the same pool:
         // if another pool warmed the array, bind our existing reservation; if the
@@ -4150,6 +4186,7 @@ impl PartitionDocuments {
                         None,
                         None,
                         self.projection_cache_binding(),
+                        budgeted_query,
                     ) {
                         return Ok((proj, None));
                     }
@@ -4167,6 +4204,7 @@ impl PartitionDocuments {
                             Some(values),
                             chosen.clone(),
                             self.projection_cache_binding(),
+                            budgeted_query,
                         ) {
                             return Ok((proj, chosen));
                         }
@@ -4280,6 +4318,7 @@ impl PartitionDocuments {
                 Some(row_ids),
                 shared_reservation.clone(),
                 self.projection_cache_binding(),
+                budgeted_query,
             )
             .ok_or_else(|| {
                 Error::internal(format!(
@@ -4290,13 +4329,17 @@ impl PartitionDocuments {
         Ok((resident, shared_reservation))
     }
 
+    fn has_payload_budget(&self) -> bool {
+        index_payload_budget(self.store.as_ref()).is_some()
+    }
+
     #[cfg(test)]
     pub(crate) async fn visibility(
         &self,
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
     ) -> Result<DocVisibility> {
-        self.visibility_with_io_stats(mask, materialize_selected, None)
+        self.visibility_with_io_stats(mask, materialize_selected, None, None)
             .await
     }
 
@@ -4304,9 +4347,12 @@ impl PartitionDocuments {
         &self,
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
+        memory: Option<&FtsSearchMemory>,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<DocVisibility> {
-        if let Some(visibility) = self.immediate_visibility(mask.clone(), materialize_selected) {
+        if let Some(visibility) =
+            self.immediate_visibility(mask.clone(), materialize_selected, memory)
+        {
             return Ok(visibility);
         }
 
@@ -4316,9 +4362,10 @@ impl PartitionDocuments {
         let all_slots_live = self.remapper.is_none()
             && self.batch_remapper.is_none()
             && projection.projection.live_docs.is_none();
+        let allow_lazy_coverage = !self.has_payload_budget() && memory.is_none();
         if mask.is_select_all()
             || projection
-                .mask_selects_all_live(&mask, self.coordinate_rank == 0)
+                .mask_selects_all_live(&mask, self.coordinate_rank == 0, allow_lazy_coverage)
                 .await?
         {
             return if all_slots_live {
@@ -4353,9 +4400,10 @@ impl PartitionDocuments {
         let all_slots_live = self.remapper.is_none()
             && self.batch_remapper.is_none()
             && projection.projection.live_docs.is_none();
+        let allow_lazy_coverage = !self.has_payload_budget() && !projection.budgeted_query;
         if mask.is_select_all()
             || projection
-                .mask_selects_all_live(&mask, self.coordinate_rank == 0)
+                .mask_selects_all_live(&mask, self.coordinate_rank == 0, allow_lazy_coverage)
                 .await?
         {
             return if all_slots_live {
@@ -4386,6 +4434,7 @@ impl PartitionDocuments {
         &self,
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
+        memory: Option<&FtsSearchMemory>,
     ) -> Option<DocVisibility> {
         if mask.max_len() == Some(0) {
             return Some(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
@@ -4418,7 +4467,9 @@ impl PartitionDocuments {
         if mask.is_select_all() || cached_coverage_verdict == Some(true) {
             return Some(DocVisibility::Selected(projection.live_doc_ids()));
         }
+        let allow_lazy_coverage = !self.has_payload_budget() && memory.is_none();
         if cached_coverage_verdict.is_none()
+            && allow_lazy_coverage
             && projection.mask_may_select_all_live(&mask, self.coordinate_rank == 0)
         {
             // Defer once to the async path to compute and cache
@@ -5256,9 +5307,11 @@ mod tests {
 
     use arrow_array::{ArrayRef, RecordBatch};
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
     use lance_core::cache::{LanceCache, QuickCacheBackend};
     use lance_core::utils::tempfile::TempObjDir;
     use lance_derive::async_trait;
+    use lance_file::version::ConcreteFileVersion;
     use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
     use roaring::RoaringTreemap;
@@ -6523,7 +6576,7 @@ mod tests {
         assert!(documents.query_ready());
         assert_eq!(documents.cached_lengths().unwrap().total_tokens(), 10);
         assert!(matches!(
-            documents.immediate_visibility(Arc::new(RowAddrMask::all_rows()), false),
+            documents.immediate_visibility(Arc::new(RowAddrMask::all_rows()), false, None),
             Some(DocVisibility::All)
         ));
         assert!(matches!(
@@ -7531,17 +7584,17 @@ mod tests {
         ])));
         let empty_mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::new()));
         assert!(
-            docs.immediate_visibility(selective_mask.clone(), true)
+            docs.immediate_visibility(selective_mask.clone(), true, None)
                 .is_none()
         );
         // Still true: early return bypassed resident_address_projection() / any_live().
         assert!(docs.shared_address_reservations.has_entries_flag());
         assert!(matches!(
-            docs.immediate_visibility(empty_mask, true),
+            docs.immediate_visibility(empty_mask, true, None),
             Some(DocVisibility::Selected(_))
         ));
         assert!(matches!(
-            docs.immediate_visibility(selective_mask, false),
+            docs.immediate_visibility(selective_mask, false, None),
             Some(DocVisibility::Filtered { .. })
         ));
         assert!(!docs.shared_address_reservations.has_entries_flag());
@@ -7549,7 +7602,7 @@ mod tests {
         drop(reloaded);
 
         // 6. Owned (remapped) projection stays projection_resident() == true even without cache,
-        //    and immediate_visibility(all_rows, true) still returns Selected(live_doc_ids).
+        //    and immediate_visibility(all_rows, true, None) still returns Selected(live_doc_ids).
         let remapper = Arc::new(TestRemapper {
             mapping: HashMap::from([(10, Some(100)), (20, Some(200)), (30, Some(300))]),
         });
@@ -7566,7 +7619,7 @@ mod tests {
         assert!(owned.projection_resident());
         assert!(!owned.has_resident_ordered_unremapped_addresses());
         assert!(matches!(
-            owned.immediate_visibility(Arc::new(RowAddrMask::all_rows()), true),
+            owned.immediate_visibility(Arc::new(RowAddrMask::all_rows()), true, None),
             Some(DocVisibility::Selected(_))
         ));
     }
@@ -7598,7 +7651,7 @@ mod tests {
 
         // Before coverage is cached, immediate_visibility defers once to async loading.
         assert!(
-            docs.immediate_visibility(full_frag_mask.clone(), false)
+            docs.immediate_visibility(full_frag_mask.clone(), false, None)
                 .is_none()
         );
         let vis = docs
@@ -7609,7 +7662,7 @@ mod tests {
         assert_eq!(counts.address_rows.load(Ordering::Relaxed), 5);
         // Subsequent checks resolve synchronously without reloading addresses.
         assert!(matches!(
-            docs.immediate_visibility(full_frag_mask.clone(), false),
+            docs.immediate_visibility(full_frag_mask.clone(), false, None),
             Some(DocVisibility::All)
         ));
 
@@ -7620,7 +7673,7 @@ mod tests {
         partial_covering.insert(addr(2, 0));
         let partial_covering_mask = Arc::new(RowAddrMask::from_allowed(partial_covering));
         assert!(matches!(
-            docs.immediate_visibility(partial_covering_mask.clone(), false),
+            docs.immediate_visibility(partial_covering_mask.clone(), false, None),
             Some(DocVisibility::All)
         ));
 
@@ -7630,7 +7683,7 @@ mod tests {
         other_frag_blocked.insert(addr(0, 99));
         let other_block_mask = Arc::new(RowAddrMask::from_block(other_frag_blocked));
         assert!(matches!(
-            docs.immediate_visibility(other_block_mask, false),
+            docs.immediate_visibility(other_block_mask, false, None),
             Some(DocVisibility::All)
         ));
 
@@ -7700,7 +7753,7 @@ mod tests {
         cache.clear().await;
         assert!(docs.address_buffer_handle().upgrade().is_none());
         assert!(matches!(
-            docs.immediate_visibility(full_frag_mask, false),
+            docs.immediate_visibility(full_frag_mask, false, None),
             Some(DocVisibility::All)
         ));
         assert_eq!(counts.address_rows.load(Ordering::Relaxed), 5);
@@ -7744,7 +7797,7 @@ mod tests {
             "promoting a covering mask must skip building the reverse lookup"
         );
         assert!(matches!(
-            docs.immediate_visibility(covering.clone(), true),
+            docs.immediate_visibility(covering.clone(), true, None),
             Some(DocVisibility::Selected(_))
         ));
 
@@ -7754,7 +7807,7 @@ mod tests {
         let rebound = docs.with_store(store, None);
         for mask in [Arc::new(RowAddrMask::all_rows()), covering] {
             let Some(DocVisibility::Selected(sel)) =
-                rebound.immediate_visibility(mask.clone(), false)
+                rebound.immediate_visibility(mask.clone(), false, None)
             else {
                 panic!(
                     "rebound projection with dead slots must stay Selected in immediate_visibility"
@@ -7945,7 +7998,7 @@ mod tests {
         let mut frag3 = RowAddrTreeMap::new();
         frag3.insert_fragment(3);
         assert!(matches!(
-            prewarmed.immediate_visibility(Arc::new(RowAddrMask::from_allowed(frag3)), false),
+            prewarmed.immediate_visibility(Arc::new(RowAddrMask::from_allowed(frag3)), false, None),
             Some(DocVisibility::All)
         ));
 
@@ -8047,7 +8100,7 @@ mod tests {
         cache.clear().await;
         assert!(docs.current_projection().is_none());
         assert!(
-            docs.immediate_visibility(covering_mask.clone(), false)
+            docs.immediate_visibility(covering_mask.clone(), false, None)
                 .is_none()
         );
 
@@ -8060,7 +8113,7 @@ mod tests {
             "post-eviction prewarm() must repopulate live_row_coverage"
         );
         assert!(matches!(
-            docs.immediate_visibility(covering_mask.clone(), false),
+            docs.immediate_visibility(covering_mask.clone(), false, None),
             Some(DocVisibility::All)
         ));
         assert_eq!(cache.size_bytes().await, prewarmed_cache_bytes);
@@ -8092,9 +8145,216 @@ mod tests {
             "prewarm() must heal missing live_row_coverage on a resident projection"
         );
         assert!(matches!(
-            docs.immediate_visibility(covering_mask, false),
+            docs.immediate_visibility(covering_mask, false, None),
             Some(DocVisibility::All)
         ));
         assert_eq!(cache.size_bytes().await, prewarmed_cache_bytes);
+    }
+
+    #[tokio::test]
+    async fn partition_coverage_preserves_bounded_memory_admission() {
+        const N: usize = 4096;
+        let (_directory, store, _cache) = test_store();
+        let row_addrs: Vec<u64> = (0..N as u32)
+            .map(|fragment| u64::from(RowAddress::new_from_parts(fragment, 0)))
+            .collect();
+        write_documents(
+            store.as_ref(),
+            "coverage_pool.lance",
+            UInt64Array::from(row_addrs.clone()),
+            UInt32Array::from(vec![1; N]),
+            Some("4096"),
+        )
+        .await;
+
+        let mut allowed = RowAddrTreeMap::new();
+        for fragment in 0..N as u32 {
+            allowed.insert_fragment(fragment);
+        }
+        let covering_mask = Arc::new(RowAddrMask::from_allowed(allowed));
+
+        // 1. Finite GreedyMemoryPool sized exactly to the 8N address projection:
+        //    visibility_with_projection must NOT allocate unreserved live_row_coverage
+        //    and must keep exact DocVisibility::Filtered.
+        let docs = open_documents(
+            store.clone(),
+            "coverage_pool.lance",
+            &LanceCache::no_cache(),
+            None,
+        )
+        .await
+        .unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * N));
+        let (projection, _guard) = docs
+            .address_projection_for_search(Some(&pool), None)
+            .await
+            .unwrap();
+        assert_eq!(pool.reserved(), 8 * N);
+        let before = projection.projection.deep_size_of();
+        let vis = docs
+            .visibility_with_projection(
+                projection.clone(),
+                covering_mask.clone(),
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(vis, DocVisibility::Filtered { .. }),
+            "finite-pool query without cached coverage must stay Filtered"
+        );
+        assert!(vis.selected(DocId::new(0)));
+        assert!(vis.selected(DocId::new((N - 1) as u32)));
+        assert!(
+            projection.projection.live_row_coverage.get().is_none(),
+            "finite-pool query must not lazily build unreserved live_row_coverage"
+        );
+        assert_eq!(projection.projection.deep_size_of(), before);
+        assert_eq!(pool.reserved(), 8 * N);
+        drop(vis);
+
+        // 2. Bounded FtsSearchMemory on visibility_with_io_stats / immediate_visibility
+        //    also skips lazy live_row_coverage allocation and keeps exact filtering.
+        let search_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let search_memory = FtsSearchMemory::for_pool(&search_pool).unwrap();
+        let immediate =
+            docs.immediate_visibility(covering_mask.clone(), false, Some(&search_memory));
+        assert!(
+            matches!(immediate, Some(DocVisibility::Filtered { .. })),
+            "budgeted immediate_visibility must not defer to build unreserved coverage"
+        );
+        let vis = docs
+            .visibility_with_io_stats(covering_mask.clone(), false, Some(&search_memory), None)
+            .await
+            .unwrap();
+        assert!(matches!(vis, DocVisibility::Filtered { .. }));
+        assert!(projection.projection.live_row_coverage.get().is_none());
+        assert_eq!(projection.projection.deep_size_of(), before);
+        drop(vis);
+        drop(immediate);
+        drop(projection);
+        drop(_guard);
+        assert_eq!(pool.reserved(), 0);
+
+        // 3. UnboundedMemoryPool (default DataFusion TaskContext) is not budgeted and
+        //    still promotes visibility_with_projection to DocVisibility::All.
+        let unbounded_pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let (unbounded_proj, _unbounded_guard) = docs
+            .address_projection_for_search(Some(&unbounded_pool), None)
+            .await
+            .unwrap();
+        let vis = docs
+            .visibility_with_projection(
+                unbounded_proj.clone(),
+                covering_mask.clone(),
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            vis.is_all(),
+            "UnboundedMemoryPool must still promote to DocVisibility::All"
+        );
+        assert!(unbounded_proj.projection.live_row_coverage.get().is_some());
+
+        // 4. Once live_row_coverage is already cached (e.g. via prewarm), even a finite
+        //    pool reuses it with zero extra allocation and promotes to DocVisibility::All.
+        let before_cached = unbounded_proj.projection.deep_size_of();
+        let (budgeted_cached_proj, _cached_guard) = docs
+            .address_projection_for_search(Some(&pool), None)
+            .await
+            .unwrap();
+        assert_eq!(pool.reserved(), 8 * N);
+        let vis = docs
+            .visibility_with_projection(
+                budgeted_cached_proj.clone(),
+                covering_mask.clone(),
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            vis.is_all(),
+            "already-cached coverage should promote under a finite pool with zero allocation"
+        );
+        assert_eq!(
+            budgeted_cached_proj.projection.deep_size_of(),
+            before_cached
+        );
+        assert_eq!(pool.reserved(), 8 * N);
+        drop(budgeted_cached_proj);
+        drop(_cached_guard);
+        drop(unbounded_proj);
+        drop(_unbounded_guard);
+        assert_eq!(pool.reserved(), 0);
+
+        // 5. Admitted PayloadReadBudget store (#13105) suppresses lazy coverage across
+        //    all visibility entry points even without passing FtsSearchMemory explicitly.
+        let v22_store = LanceIndexStore::with_format_version(
+            Arc::new(Storage::memory()),
+            Path::from(""),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        write_documents(
+            &v22_store,
+            "coverage_pool.lance",
+            UInt64Array::from(row_addrs),
+            UInt32Array::from(vec![1; N]),
+            Some("4096"),
+        )
+        .await;
+        let admitted_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let admitted_store: Arc<dyn IndexStore> = Arc::new(
+            v22_store.with_payload_read_budget(FtsSearchMemory::for_pool(&admitted_pool).unwrap()),
+        );
+        let admitted_docs = open_documents(
+            admitted_store,
+            "coverage_pool.lance",
+            &LanceCache::no_cache(),
+            None,
+        )
+        .await
+        .unwrap();
+        let vis = admitted_docs
+            .visibility(covering_mask.clone(), false)
+            .await
+            .unwrap();
+        assert!(
+            matches!(vis, DocVisibility::Filtered { .. }),
+            "PayloadReadBudget store must not lazily allocate unreserved coverage"
+        );
+        assert!(
+            admitted_docs
+                .current_projection()
+                .unwrap()
+                .live_row_coverage
+                .get()
+                .is_none()
+        );
+        assert!(matches!(
+            admitted_docs.immediate_visibility(covering_mask.clone(), false, None),
+            Some(DocVisibility::Filtered { .. })
+        ));
+        let admitted_proj = admitted_docs.address_projection().await.unwrap();
+        let vis = admitted_docs
+            .visibility_with_projection(admitted_proj, covering_mask, false, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(vis, DocVisibility::Filtered { .. }));
+        assert!(
+            admitted_docs
+                .current_projection()
+                .unwrap()
+                .live_row_coverage
+                .get()
+                .is_none()
+        );
     }
 }

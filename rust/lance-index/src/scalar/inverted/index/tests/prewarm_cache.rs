@@ -2921,7 +2921,7 @@ async fn test_allowed_rows_and_scoped_prefilter_promote_to_doc_visibility_all() 
         let effective = view.restrict_mask(Arc::new(RowAddrMask::all_rows()));
         assert!(
             matches!(
-                docs.immediate_visibility(effective, false),
+                docs.immediate_visibility(effective, false, None),
                 Some(DocVisibility::All)
             ),
             "full-fragment allowed_rows view must promote to DocVisibility::All"
@@ -2949,7 +2949,7 @@ async fn test_allowed_rows_and_scoped_prefilter_promote_to_doc_visibility_all() 
         let effective = view.restrict_mask(scoped_mask.clone());
         assert!(
             matches!(
-                docs.immediate_visibility(effective, false),
+                docs.immediate_visibility(effective, false, None),
                 Some(DocVisibility::All)
             ),
             "scoped worker prefilter covering all live partition rows must promote to DocVisibility::All"
@@ -2985,7 +2985,7 @@ async fn test_allowed_rows_and_scoped_prefilter_promote_to_doc_visibility_all() 
         let effective = pruned_view.restrict_mask(Arc::new(RowAddrMask::all_rows()));
         assert!(
             !matches!(
-                docs.immediate_visibility(effective, false),
+                docs.immediate_visibility(effective, false, None),
                 Some(DocVisibility::All)
             ),
             "pruned allowed_rows view must not promote to DocVisibility::All"

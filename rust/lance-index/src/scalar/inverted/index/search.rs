@@ -2115,12 +2115,15 @@ impl InvertedIndex {
                                 } else {
                                     None
                                 };
-                                let (address_projection, addr_reservation) = documents
+                                let (mut address_projection, addr_reservation) = documents
                                     .address_projection_for_search(
                                         memory_pool.as_ref(),
                                         metrics.io_stats().map(|stats| stats.recorder()),
                                     )
                                     .await?;
+                                if memory.is_some() {
+                                    address_projection.mark_budgeted();
+                                }
                                 if let (Some(cursor), Some(shared_kth)) =
                                     (after, cursor_tie_kth.as_ref())
                                     && cursor_hull_pruned(
@@ -3484,15 +3487,18 @@ impl InvertedIndex {
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)
                                 });
-                            let visibility = match documents
-                                .immediate_visibility(mask.clone(), materialize_selected)
-                            {
+                            let visibility = match documents.immediate_visibility(
+                                mask.clone(),
+                                materialize_selected,
+                                memory.as_deref(),
+                            ) {
                                 Some(visibility) => visibility,
                                 None => {
                                     documents
                                         .visibility_with_io_stats(
                                             mask.clone(),
                                             materialize_selected,
+                                            memory.as_deref(),
                                             metrics.io_stats().map(|stats| stats.recorder()),
                                         )
                                         .await?
