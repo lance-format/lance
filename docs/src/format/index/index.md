@@ -361,8 +361,8 @@ when the segment also stores 42 and leaves 42 unmapped.
 
 A nonempty map requires `FLAG_LOCAL_FRAGMENT_ALIASES` (`2^20`) in both reader
 and writer [feature flags](../table/versioning.md#feature-flags). Both bits
-are set while any retained segment has a nonempty map, including when
-`fragment_bitmap` is empty, and cleared when none do.
+are required while any retained segment has a nonempty map, including when
+`fragment_bitmap` is empty.
 
 A reader must translate every fragment ID it decodes from a segment's files
 through the segment's map before applying fragment reuse. A reader that cannot
@@ -419,18 +419,21 @@ produces for its `version` and details. An engine may rebuild a behind segment, 
 
 A table records minor versions when `FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) is set in
 `writer_feature_flags`, which refuses writers that do not record minor versions. A writer
-sets the flag when the application asks for it, and also in every commit that leaves a
-table with stable row IDs holding a full text search or vector segment that stores
-physical row addresses. A writer does not clear the flag. In a manifest without the flag,
-writers leave `minor_version` absent and maintenance does not use it.
+sets the flag when the application asks for it. Enabling stable row IDs or
+`FLAG_ROW_ADDR_INDICES` also sets it. A writer does not clear the flag. In a manifest
+without the flag, writers leave `minor_version` absent and maintenance does not use it.
 
-The second condition does not concern minor versions. Lance 15 writers accept
+A table with stable row IDs must also have the flag to hold a full text search or vector
+segment that stores physical row addresses. If a table from an older writer already holds
+one, the next commit sets the flag.
+
+That rule does not concern minor versions. Lance 15 writers accept
 `FLAG_ROW_ADDR_INDICES` (`1 << 18`), but treat full text search and vector segments as
 storing stable row IDs at every index version. On such a table they extend a segment's
 `fragment_bitmap` to rewritten fragments without remapping the addresses it stores, so
 queries silently lose those rows. Lance 15 writers refuse `FLAG_INDEX_MINOR_VERSIONS`
 and Lance 16 writers accept it, so the flag keeps Lance 15 writers out of the table
-without spending a new feature bit. A commit that sets the flag for this reason records
+without spending a new feature bit. A commit that sets the flag for this reason also records
 the minor versions of the segments it writes, as any commit to a table with the flag does.
 
 ## Handling deleted and invalidated rows
