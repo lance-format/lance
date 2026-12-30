@@ -215,7 +215,7 @@ impl<'a> ByteWindow<'a> {
         Ok((self.rem_in_slice() < need).then_some(need))
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_packed_header<const COMPLETE: bool>(
         &self,
     ) -> Result<std::result::Result<(u8, usize), CursorStep>> {
@@ -287,7 +287,12 @@ impl PositionDeltaCore {
     ) -> Result<CursorStep> {
         let (num_bits, needed) = match win.read_packed_header::<COMPLETE>()? {
             Ok(hdr) => hdr,
-            Err(step) => return Ok(step),
+            Err(step) => {
+                if COMPLETE {
+                    unreachable!("COMPLETE=true never returns CursorStep from read_packed_header");
+                }
+                return Ok(step);
+            }
         };
         if !COMPLETE && win.rem_in_slice() < needed {
             return Ok(CursorStep::NeedBytes(needed));
@@ -380,7 +385,14 @@ impl PositionDeltaCore {
         while *count >= BLOCK_SIZE && self.remaining_full_groups > 0 {
             let (_, needed) = match win.read_packed_header::<COMPLETE>()? {
                 Ok(hdr) => hdr,
-                Err(step) => return Ok(step),
+                Err(step) => {
+                    if COMPLETE {
+                        unreachable!(
+                            "COMPLETE=true never returns CursorStep from read_packed_header"
+                        );
+                    }
+                    return Ok(step);
+                }
             };
             self.remaining_full_groups -= 1;
             *count -= BLOCK_SIZE;
@@ -391,14 +403,14 @@ impl PositionDeltaCore {
             }
         }
         if *count > 0 && self.remaining_full_groups > 0 {
-            return match self.load_next_group::<COMPLETE>(win)? {
-                CursorStep::Done => {
-                    self.group_pos = *count;
-                    *count = 0;
-                    Ok(CursorStep::Done)
-                }
-                step => Ok(step),
-            };
+            let step = self.load_next_group::<COMPLETE>(win)?;
+            if !COMPLETE && step != CursorStep::Done {
+                return Ok(step);
+            }
+            debug_assert_eq!(step, CursorStep::Done);
+            self.group_pos = *count;
+            *count = 0;
+            return Ok(CursorStep::Done);
         }
         if *count > 0 {
             return self.skip_varints::<COMPLETE>(win, count);
@@ -426,10 +438,11 @@ impl PositionDeltaCore {
                 self.group_pos += take;
                 *count -= take;
             } else if self.remaining_full_groups > 0 {
-                match self.load_next_group::<COMPLETE>(win)? {
-                    CursorStep::Done => {}
-                    step => return Ok(step),
+                let step = self.load_next_group::<COMPLETE>(win)?;
+                if !COMPLETE && step != CursorStep::Done {
+                    return Ok(step);
                 }
+                debug_assert_eq!(step, CursorStep::Done);
             } else {
                 return self.copy_varints::<COMPLETE>(win, count, dst);
             }
@@ -1078,29 +1091,23 @@ impl<'a> TokenRemapDriver<'a> {
 
             if is_removed {
                 if let Some(core) = pos_core.as_deref_mut() {
-                    match core.skip_available::<COMPLETE>(win, &mut rem)? {
-                        CursorStep::Done => {}
-                        step => {
-                            if !COMPLETE {
-                                *active_doc = Some((true, 0, freq, rem));
-                            }
-                            return Ok(step);
-                        }
+                    let step = core.skip_available::<COMPLETE>(win, &mut rem)?;
+                    if !COMPLETE && step != CursorStep::Done {
+                        *active_doc = Some((true, 0, freq, rem));
+                        return Ok(step);
                     }
+                    debug_assert_eq!(step, CursorStep::Done);
                 }
             } else {
                 if let (Some(core), Some(pb)) =
                     (pos_core.as_deref_mut(), self.pending_pos_builder.as_mut())
                 {
-                    match core.copy_available::<COMPLETE>(win, &mut rem, pb)? {
-                        CursorStep::Done => {}
-                        step => {
-                            if !COMPLETE {
-                                *active_doc = Some((false, remapped_doc_id, freq, rem));
-                            }
-                            return Ok(step);
-                        }
+                    let step = core.copy_available::<COMPLETE>(win, &mut rem, pb)?;
+                    if !COMPLETE && step != CursorStep::Done {
+                        *active_doc = Some((false, remapped_doc_id, freq, rem));
+                        return Ok(step);
                     }
+                    debug_assert_eq!(step, CursorStep::Done);
                 }
                 self.scratch.pending_doc_ids.push(remapped_doc_id);
                 self.scratch.pending_freqs.push(freq);
@@ -5134,12 +5141,12 @@ mod tests {
                     let positions = if doc_id == 0 {
                         // 1 delta in 128..=255
                         vec![200u32]
-                    } else if doc_id <= 16 {
-                        // 15 docs * 64 + 1 doc * 63 = 1,023 deltas, all in 128..=255
-                        // so groups 0..7 are 8 x 8-bit packed groups (1,032 bytes total).
-                        let n = if doc_id < 16 { 64 } else { 63 };
-                        let deltas: Vec<u32> =
-                            (0..n).map(|k| 128 + ((doc_id * 7 + k) % 128)).collect();
+                    } else if doc_id == 1 {
+                        // Single deleted doc with 1,023 deltas in 128..=255 so
+                        // groups 0..7 are 8 x 8-bit packed groups (1,032 bytes total),
+                        // forcing `CursorStep::SkipBytes(129)` + `PendingDocState`
+                        // resume inside `TokenRemapDriver::process_general_block_step`.
+                        let deltas: Vec<u32> = (0..1023u32).map(|k| 128 + (k % 128)).collect();
                         make_positions_from_deltas(&deltas)
                     } else {
                         // Surviving docs in block 0, block 1 (aligned), block 2 (partial),
@@ -5165,12 +5172,12 @@ mod tests {
                 .unwrap();
             let src_batch = src_batch_builder.finish().unwrap();
 
-            // Delete docs 1..=16 (1,023 deltas in block 0) AND several docs in block 2,
-            // while leaving block 1 completely intact to also exercise non-aligned
-            // cross-block carry + output-block flush + final remainder flush.
-            let mut removed: Vec<u32> = (1..=16u32).collect();
+            // Delete doc 1 (single 1,023-position doc triggering `SkipBytes` across
+            // byte 1,024 in block 0) plus docs 5, 11 in block 0 and several docs in
+            // block 2, leaving block 1 intact to exercise non-aligned cross-block
+            // carry, output-block flush, and unconditional final remainder flush.
             let b2 = (block_size * 2) as u32;
-            removed.extend_from_slice(&[b2 + 3, b2 + 19, b2 + 77]);
+            let removed = vec![1u32, 5, 11, b2 + 3, b2 + 19, b2 + 77];
             let mut surviving_docs = docs.clone();
             let actual_removed =
                 surviving_docs.retain_in_place(|row_id| !removed.contains(&(row_id as u32)));
@@ -5319,29 +5326,36 @@ mod tests {
             }
         }
 
-        // Subcase B: Codec conversion (VarintDocDelta <-> PackedDelta) across
-        // both aligned (0-delete) and partial-delete blocks under a 1,024-byte window.
+        // Subcase B: Codec conversion (PackedDelta -> VarintDocDelta AND legacy
+        // VarintDocDelta -> PackedDelta) with partial deletes across forced
+        // 1,024-byte windows, verified across all 3 remap entrypoints against
+        // independent `PostingListBuilder::remap` ground truth.
         let block_size = BLOCK_SIZE;
         let num_docs = block_size * 2 + 23;
         let mut docs = DocSet::default();
         for i in 0..num_docs {
-            docs.append(i as u64, 500);
+            docs.append(i as u64, 500 + (i as u32 % 41));
         }
-        let mut src_builder = PostingListBuilder::new(true);
-        for doc_id in 0..num_docs as u32 {
-            let deltas: Vec<u32> = (0..18u32)
-                .map(|k| 130 + ((doc_id * 11 + k * 23) % 300))
-                .collect();
-            src_builder.add(
-                doc_id,
-                PositionRecorder::Position(make_positions_from_deltas(&deltas).into()),
-            );
-        }
+        let make_codec_src_builder = || {
+            let mut b = PostingListBuilder::new(true);
+            for doc_id in 0..num_docs as u32 {
+                // Large 2-3 byte deltas ensure both packed and varint blocks
+                // exceed multiple 1,024-byte windows.
+                let deltas: Vec<u32> = (0..18u32)
+                    .map(|k| 130 + ((doc_id * 11 + k * 23) % 300))
+                    .collect();
+                b.add(
+                    doc_id,
+                    PositionRecorder::Position(make_positions_from_deltas(&deltas).into()),
+                );
+            }
+            b
+        };
         let format_version = InvertedListFormatVersion::V2;
         let schema =
             inverted_list_schema_for_version_with_block_size(true, format_version, block_size);
         let mut src_bb = PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
-        src_builder
+        make_codec_src_builder()
             .append_to_batch_with_docs(&docs, &mut src_bb, format_version)
             .unwrap();
         let src_batch = src_bb.finish().unwrap();
@@ -5354,14 +5368,34 @@ mod tests {
             .as_list::<i32>()
             .value(0);
         let packed_pos_offs = packed_pos_offs_val.as_primitive::<UInt32Type>().values();
+        assert!(packed_pos_offs[1] as usize > 2048);
 
-        // Keep block 0 aligned (0 deletes), delete inside block 1 so both
-        // aligned and general codec-conversion branches execute.
-        let removed = vec![block_size as u32 + 5, block_size as u32 + 40];
-        let mut surviving_docs = docs.clone();
-        let _ = surviving_docs.retain_in_place(|row_id| !removed.contains(&(row_id as u32)));
+        // Keep block 0 aligned (0 deletes), delete inside block 1 and block 2
+        // so both aligned codec-conversion and partial-delete multi-window
+        // recovery + cross-block carry + remainder flush execute.
+        let removed_p2v = vec![
+            block_size as u32 + 5,
+            block_size as u32 + 40,
+            (block_size * 2) as u32 + 3,
+        ];
+        let mut surviving_docs_p2v = docs.clone();
+        assert_eq!(
+            surviving_docs_p2v.retain_in_place(|row_id| !removed_p2v.contains(&(row_id as u32))),
+            removed_p2v
+        );
+        let mut ref_p2v_builder = make_codec_src_builder();
+        ref_p2v_builder.remap(&removed_p2v);
+        let ref_p2v_batch = ref_p2v_builder
+            .to_batch_with_docs(&surviving_docs_p2v, schema.clone())
+            .unwrap();
+        let ref_p2v = decode_batch_for_parity(
+            &ref_p2v_batch,
+            block_size,
+            format_version.posting_tail_codec(),
+            PositionStreamCodec::PackedDelta,
+        );
 
-        // Step 1: PackedDelta -> VarintDocDelta (windowed 1024B vs batched sync).
+        // Step 1: PackedDelta -> VarintDocDelta across all 3 entrypoints vs independent ref.
         let packed_reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
             bytes::Bytes::copy_from_slice(packed_pos_bytes),
         ));
@@ -5375,9 +5409,9 @@ mod tests {
             Some(PositionStreamCodec::VarintDocDelta),
             format_version.posting_tail_codec(),
             block_size,
-            &surviving_docs,
+            &surviving_docs_p2v,
             num_docs as u32,
-            &removed,
+            &removed_p2v,
             0,
         )
         .await
@@ -5387,6 +5421,26 @@ mod tests {
             win_reused, 1,
             "block 0 must take aligned codec-conversion path"
         );
+
+        let (mem_to_varint, mem_reused, _) = remap_oversized_token_singleton(
+            schema.clone(),
+            posting_blocks,
+            num_docs,
+            OversizedPosSource::InMemory(bytes::Bytes::copy_from_slice(packed_pos_bytes)),
+            Some(packed_pos_offs),
+            Some(PositionStreamCodec::PackedDelta),
+            Some(PositionStreamCodec::VarintDocDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs_p2v,
+            num_docs as u32,
+            &removed_p2v,
+            0,
+        )
+        .await
+        .unwrap();
+        let mem_to_varint = mem_to_varint.unwrap();
+        assert_eq!(mem_reused, 1);
 
         let mut sync_varint_bb =
             PostingListBatchBuilder::new(schema.clone(), true, format_version, 1);
@@ -5400,9 +5454,9 @@ mod tests {
             Some(PositionStreamCodec::VarintDocDelta),
             format_version.posting_tail_codec(),
             block_size,
-            &surviving_docs,
+            &surviving_docs_p2v,
             num_docs as u32,
-            &removed,
+            &removed_p2v,
             &mut sync_varint_bb,
             &mut scratch,
         )
@@ -5416,18 +5470,38 @@ mod tests {
             format_version.posting_tail_codec(),
             PositionStreamCodec::VarintDocDelta,
         );
-        let dec_sync_v = decode_batch_for_parity(
-            &sync_to_varint,
-            block_size,
-            format_version.posting_tail_codec(),
-            PositionStreamCodec::VarintDocDelta,
-        );
-        assert_eq!(dec_win_v.doc_ids, dec_sync_v.doc_ids);
-        assert_eq!(dec_win_v.freqs, dec_sync_v.freqs);
-        assert_eq!(dec_win_v.pos_offs, dec_sync_v.pos_offs);
-        assert_eq!(dec_win_v.positions, dec_sync_v.positions);
+        for (label, batch) in [
+            ("p2v_windowed", &win_to_varint),
+            ("p2v_in_memory", &mem_to_varint),
+            ("p2v_batched", &sync_to_varint),
+        ] {
+            let got = decode_batch_for_parity(
+                batch,
+                block_size,
+                format_version.posting_tail_codec(),
+                PositionStreamCodec::VarintDocDelta,
+            );
+            assert_eq!(got.len, ref_p2v.len, "{label}: len mismatch");
+            assert!(
+                (got.max_score - ref_p2v.max_score).abs() < 1e-6,
+                "{label}: max_score mismatch"
+            );
+            assert_eq!(got.doc_ids, ref_p2v.doc_ids, "{label}: doc_ids mismatch");
+            assert_eq!(got.freqs, ref_p2v.freqs, "{label}: freqs mismatch");
+            assert_eq!(
+                got.positions, ref_p2v.positions,
+                "{label}: positions mismatch"
+            );
+            assert_eq!(
+                got.pos_offs, dec_win_v.pos_offs,
+                "{label}: pos_offs mismatch across entrypoints"
+            );
+        }
 
-        // Step 2: VarintDocDelta -> PackedDelta (round-trip back via 1024B window).
+        // Step 2: Legacy VarintDocDelta -> PackedDelta WITH partial deletes across
+        // forced 1,024-byte windows (block 0 aligned, block 1 + remainder partial
+        // delete), verified across all 3 entrypoints against independent
+        // `PostingListBuilder::remap` ground truth.
         let v_blocks_val = win_to_varint[POSTING_COL].as_list::<i32>().value(0);
         let v_blocks = v_blocks_val.as_binary::<i64>();
         let v_pos_bytes = win_to_varint[COMPRESSED_POSITION_COL]
@@ -5438,11 +5512,43 @@ mod tests {
             .value(0);
         let v_pos_offs = v_pos_offs_val.as_primitive::<UInt32Type>().values();
         let v_len = dec_win_v.len as usize;
+        assert!(v_pos_offs[1] as usize > 2048);
+
+        // Delete inside block 1 and the final block of the varint-encoded token
+        // (leaving block 0 aligned so both aligned and partial-delete varint->packed
+        // branches + multi-window varint refill recovery execute).
+        let removed_v2p = vec![
+            block_size as u32 + 2,
+            block_size as u32 + 57,
+            (v_len - 2) as u32,
+        ];
+        let mut surviving_docs_v2p = surviving_docs_p2v.clone();
+        let v2p_removed_row_ids: Vec<u64> = removed_v2p
+            .iter()
+            .map(|&doc_id| surviving_docs_p2v.row_ids()[doc_id as usize])
+            .collect();
+        assert_eq!(
+            surviving_docs_v2p.retain_in_place(|row_id| !v2p_removed_row_ids.contains(&row_id)),
+            removed_v2p
+        );
+        let mut ref_v2p_builder = make_codec_src_builder();
+        ref_v2p_builder.remap(&removed_p2v);
+        ref_v2p_builder.remap(&removed_v2p);
+        let ref_v2p_batch = ref_v2p_builder
+            .to_batch_with_docs(&surviving_docs_v2p, schema.clone())
+            .unwrap();
+        let ref_v2p = decode_batch_for_parity(
+            &ref_v2p_batch,
+            block_size,
+            format_version.posting_tail_codec(),
+            PositionStreamCodec::PackedDelta,
+        );
+
         let varint_reader: Arc<dyn IndexBinaryReader> = Arc::new(TestSliceBinaryReader(
             bytes::Bytes::copy_from_slice(v_pos_bytes),
         ));
-        let (win_to_packed, rt_reused, _) = remap_oversized_token_singleton(
-            schema,
+        let (win_to_packed, win_v2p_reused, _) = remap_oversized_token_singleton(
+            schema.clone(),
             v_blocks,
             v_len,
             OversizedPosSource::Windowed(varint_reader, 1024),
@@ -5451,23 +5557,83 @@ mod tests {
             Some(PositionStreamCodec::PackedDelta),
             format_version.posting_tail_codec(),
             block_size,
-            &surviving_docs,
-            surviving_docs.len() as u32,
-            &[],
+            &surviving_docs_v2p,
+            surviving_docs_p2v.len() as u32,
+            &removed_v2p,
             0,
         )
         .await
         .unwrap();
         let win_to_packed = win_to_packed.unwrap();
-        assert_eq!(rt_reused, v_blocks.len());
-        let dec_rt = decode_batch_for_parity(
-            &win_to_packed,
-            block_size,
-            format_version.posting_tail_codec(),
-            PositionStreamCodec::PackedDelta,
+        assert_eq!(
+            win_v2p_reused, 1,
+            "block 0 must take aligned varint->packed conversion path"
         );
-        assert_eq!(dec_rt.doc_ids, dec_win_v.doc_ids);
-        assert_eq!(dec_rt.freqs, dec_win_v.freqs);
-        assert_eq!(dec_rt.positions, dec_win_v.positions);
+
+        let (mem_to_packed, mem_v2p_reused, _) = remap_oversized_token_singleton(
+            schema.clone(),
+            v_blocks,
+            v_len,
+            OversizedPosSource::InMemory(bytes::Bytes::copy_from_slice(v_pos_bytes)),
+            Some(v_pos_offs),
+            Some(PositionStreamCodec::VarintDocDelta),
+            Some(PositionStreamCodec::PackedDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs_v2p,
+            surviving_docs_p2v.len() as u32,
+            &removed_v2p,
+            0,
+        )
+        .await
+        .unwrap();
+        let mem_to_packed = mem_to_packed.unwrap();
+        assert_eq!(mem_v2p_reused, 1);
+
+        let mut sync_packed_bb = PostingListBatchBuilder::new(schema, true, format_version, 1);
+        let mut scratch_v2p = PostingRemapScratch::new(block_size);
+        let (_, sync_v2p_reused, _) = remap_token_into_builder(
+            v_blocks,
+            v_len,
+            Some(v_pos_bytes),
+            Some(v_pos_offs),
+            Some(PositionStreamCodec::VarintDocDelta),
+            Some(PositionStreamCodec::PackedDelta),
+            format_version.posting_tail_codec(),
+            block_size,
+            &surviving_docs_v2p,
+            surviving_docs_p2v.len() as u32,
+            &removed_v2p,
+            &mut sync_packed_bb,
+            &mut scratch_v2p,
+        )
+        .unwrap();
+        assert_eq!(sync_v2p_reused, 1);
+        let sync_to_packed = sync_packed_bb.finish().unwrap();
+
+        for (label, batch) in [
+            ("v2p_windowed", &win_to_packed),
+            ("v2p_in_memory", &mem_to_packed),
+            ("v2p_batched", &sync_to_packed),
+        ] {
+            let got = decode_batch_for_parity(
+                batch,
+                block_size,
+                format_version.posting_tail_codec(),
+                PositionStreamCodec::PackedDelta,
+            );
+            assert_eq!(got.len, ref_v2p.len, "{label}: len mismatch");
+            assert!(
+                (got.max_score - ref_v2p.max_score).abs() < 1e-6,
+                "{label}: max_score mismatch"
+            );
+            assert_eq!(got.doc_ids, ref_v2p.doc_ids, "{label}: doc_ids mismatch");
+            assert_eq!(got.freqs, ref_v2p.freqs, "{label}: freqs mismatch");
+            assert_eq!(got.pos_offs, ref_v2p.pos_offs, "{label}: pos_offs mismatch");
+            assert_eq!(
+                got.positions, ref_v2p.positions,
+                "{label}: positions mismatch"
+            );
+        }
     }
 }
