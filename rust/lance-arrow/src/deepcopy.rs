@@ -10,9 +10,10 @@ use arrow_array::types::{
     LargeUtf8Type, Utf8Type,
 };
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, GenericByteArray, GenericByteViewArray, GenericListArray,
-    ListArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, UInt64Array,
-    downcast_dictionary_array, make_array, new_empty_array,
+    Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericByteArray, GenericByteViewArray,
+    GenericListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, StructArray, UInt64Array, downcast_dictionary_array, make_array,
+    new_empty_array,
 };
 use arrow_buffer::{
     ArrowNativeType, BooleanBuffer, BooleanBufferBuilder, Buffer, MutableBuffer, NullBuffer,
@@ -367,27 +368,135 @@ pub fn deep_copy_array_sliced(array: &dyn Array) -> Arc<dyn Array> {
     make_array(data)
 }
 
-/// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays so
-/// sliced batches drop unreferenced dictionary values. Used by
+/// Like [`deep_copy_array_sliced`], but also compacts `Dictionary` arrays
+/// (including dictionaries nested inside `Struct`, `List`, `LargeList`, `Map`,
+/// and `FixedSizeList`) so sliced batches drop unreferenced dictionary values
+/// when doing so keeps the slice within `max_bytes`. Used by
 /// `rechunk_stream_by_size_deep_copy` where hard per-batch memory caps must not
-/// retain unreferenced dictionary entries, while [`deep_copy_array_sliced`]
-/// keeps dictionary values shared for callers like `split_accounted_batch`.
-pub(crate) fn deep_copy_array_sliced_compact_dictionaries(array: &dyn Array) -> Arc<dyn Array> {
-    if matches!(array.data_type(), DataType::Dictionary(_, _)) {
-        return deep_copy_dictionary_sliced(array);
+/// retain unreferenced dictionary entries, while avoiding duplicating compact
+/// shared dictionary value buffers that cannot be shrunk under `max_bytes`.
+pub(crate) fn deep_copy_array_sliced_compact_dictionaries(
+    array: &dyn Array,
+    max_bytes: usize,
+) -> Arc<dyn Array> {
+    if !data_type_needs_recursive_compaction(array.data_type()) {
+        return deep_copy_array_sliced(array);
     }
-    deep_copy_array_sliced(array)
+    match array.data_type() {
+        DataType::Dictionary(_, _) => deep_copy_dictionary_sliced(array, max_bytes),
+        DataType::Struct(fields) => {
+            let st = array.as_struct();
+            let nulls = copy_sliced_nulls(st.nulls());
+            if fields.is_empty() {
+                return Arc::new(StructArray::new_empty_fields(st.len(), nulls));
+            }
+            let children = st
+                .columns()
+                .iter()
+                .map(|col| {
+                    let aligned = if col.len() == st.len() {
+                        col.clone()
+                    } else {
+                        col.slice(st.offset(), st.len())
+                    };
+                    deep_copy_array_sliced_compact_dictionaries(aligned.as_ref(), max_bytes)
+                })
+                .collect();
+            Arc::new(StructArray::new(fields.clone(), children, nulls))
+        }
+        DataType::List(field) => {
+            compact_list_sliced::<i32>(array.as_list::<i32>(), field, max_bytes)
+        }
+        DataType::LargeList(field) => {
+            compact_list_sliced::<i64>(array.as_list::<i64>(), field, max_bytes)
+        }
+        DataType::Map(field, ordered) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let first = offsets[0] as usize;
+            let last = offsets[map.len()] as usize;
+            let rebased = OffsetBuffer::<i32>::from_lengths(map.offsets().lengths());
+            let entries = map.entries().slice(first, last - first);
+            let compacted = deep_copy_array_sliced_compact_dictionaries(&entries, max_bytes);
+            Arc::new(MapArray::new(
+                field.clone(),
+                rebased,
+                compacted.as_struct().clone(),
+                copy_sliced_nulls(map.nulls()),
+                *ordered,
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let start = fsl.offset().saturating_mul(width);
+            let len = fsl.len().saturating_mul(width);
+            let trimmed = fsl.values().slice(start, len);
+            let compacted =
+                deep_copy_array_sliced_compact_dictionaries(trimmed.as_ref(), max_bytes);
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                compacted,
+                copy_sliced_nulls(fsl.nulls()),
+            ))
+        }
+        _ => deep_copy_array_sliced(array),
+    }
 }
 
 pub(crate) fn deep_copy_batch_sliced_compact_dictionaries(
     batch: &RecordBatch,
+    max_bytes: usize,
 ) -> crate::Result<RecordBatch> {
     let arrays = batch
         .columns()
         .iter()
-        .map(|array| deep_copy_array_sliced_compact_dictionaries(array.as_ref()))
+        .map(|array| deep_copy_array_sliced_compact_dictionaries(array.as_ref(), max_bytes))
         .collect::<Vec<_>>();
     RecordBatch::try_new(batch.schema(), arrays)
+}
+
+fn data_type_needs_recursive_compaction(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, _) | DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_needs_recursive_compaction(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_needs_recursive_compaction(f.data_type())),
+        _ => false,
+    }
+}
+
+fn compact_list_sliced<O: OffsetSizeTrait>(
+    list: &GenericListArray<O>,
+    field: &Arc<arrow_schema::Field>,
+    max_bytes: usize,
+) -> Arc<dyn Array> {
+    let offsets = list.value_offsets();
+    let first = offsets[0].as_usize();
+    let last = offsets[list.len()].as_usize();
+    let rebased = OffsetBuffer::<O>::from_lengths(list.offsets().lengths());
+    let trimmed = list.values().slice(first, last - first);
+    let compacted = deep_copy_array_sliced_compact_dictionaries(trimmed.as_ref(), max_bytes);
+    Arc::new(GenericListArray::<O>::new(
+        field.clone(),
+        rebased,
+        compacted,
+        copy_sliced_nulls(list.nulls()),
+    ))
+}
+
+fn referenced_dict_values_bytes(values: &dyn Array, keep_indices: &[u64]) -> usize {
+    keep_indices.iter().fold(0usize, |acc, &idx| {
+        acc.saturating_add(crate::stream::element_materialized_bytes(
+            values,
+            idx as usize,
+        ))
+    })
 }
 
 fn copy_sliced_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
@@ -402,15 +511,16 @@ fn copy_sliced_nulls(nulls: Option<&NullBuffer>) -> Option<NullBuffer> {
     })
 }
 
-fn deep_copy_dictionary_sliced(array: &dyn Array) -> Arc<dyn Array> {
+fn deep_copy_dictionary_sliced(array: &dyn Array, max_bytes: usize) -> Arc<dyn Array> {
     downcast_dictionary_array!(
-        array => compact_dictionary_sliced(array),
+        array => compact_dictionary_sliced(array, max_bytes),
         _ => unreachable!("checked Dictionary data type"),
     )
 }
 
 fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     array: &DictionaryArray<K>,
+    max_bytes: usize,
 ) -> Arc<dyn Array> {
     let keys = array.keys();
     let mut remap: HashMap<usize, K::Native> = HashMap::new();
@@ -432,16 +542,47 @@ fn compact_dictionary_sliced<K: ArrowDictionaryKeyType>(
     }
 
     let nulls = copy_sliced_nulls(keys.nulls());
+    let retained_bytes = array.values().get_array_memory_size();
+    let referenced_bytes = referenced_dict_values_bytes(array.values().as_ref(), &keep_indices);
+    let reclaimable_bytes = retained_bytes.saturating_sub(referenced_bytes);
+    // Copying an oversized dictionary value set that still exceeds `max_bytes`
+    // cannot bring the slice within budget; only pay that transient copy when
+    // it reclaims > 75% of the retained values memory (`4 * referenced < retained`).
+    let unshrinkable_oversized =
+        referenced_bytes > max_bytes && referenced_bytes.saturating_mul(4) >= retained_bytes;
+
     if keep_indices.len() == array.values().len() {
-        // Every dictionary value is still referenced by this slice; skip key
-        // remapping / `take`, but still deep-copy/compact `values` so sliced
-        // `Utf8View`/`BinaryView`/byte arrays release unused parent buffers.
+        // Every dictionary value is still referenced by this slice. Share the
+        // values buffer zero-copy when either (a) copying would not reclaim
+        // material unused parent memory, or (b) the referenced values already
+        // exceed `max_bytes` without reclaiming > 75% of retained backing bytes
+        // (e.g. a `[256 MiB, 64 B].slice(0, 1)` parent). Otherwise compact so
+        // tiny slices over huge unused buffers release parent memory.
         let copied_keys =
             PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
-        let copied_values = deep_copy_array_sliced_compact_dictionaries(array.values().as_ref());
+        let no_material_slack =
+            reclaimable_bytes <= referenced_bytes.saturating_div(8).saturating_add(4096);
+        let copied_values = if unshrinkable_oversized || no_material_slack {
+            Arc::clone(array.values())
+        } else {
+            deep_copy_array_sliced_compact_dictionaries(array.values().as_ref(), max_bytes)
+        };
         return Arc::new(
             DictionaryArray::<K>::try_new(copied_keys, copied_values)
                 .expect("copied dictionary keys match copied values"),
+        );
+    }
+
+    // Even when only a subset of dictionary entries is referenced, if those
+    // referenced entries still exceed `max_bytes` and copying them would not
+    // reclaim > 75% of retained backing bytes, keep original keys and share
+    // `array.values()` zero-copy to avoid OOM duplication.
+    if unshrinkable_oversized {
+        let copied_keys =
+            PrimitiveArray::<K>::new(ScalarBuffer::from(keys.values().to_vec()), nulls);
+        return Arc::new(
+            DictionaryArray::<K>::try_new(copied_keys, Arc::clone(array.values()))
+                .expect("copied dictionary keys match shared values"),
         );
     }
 
@@ -1071,7 +1212,7 @@ mod tests {
 
         // Slice rows 1..5: [Some("tiny"), null key, valid key->null value, Some("tiny")]
         let sliced = dict.slice(1, 4);
-        let copied = super::deep_copy_array_sliced_compact_dictionaries(&sliced);
+        let copied = super::deep_copy_array_sliced_compact_dictionaries(&sliced, usize::MAX);
         assert!(
             copied.get_array_memory_size() < whole / 100,
             "compacted dictionary slice should drop unreferenced 1.6 MiB backing, got {} vs {whole}",

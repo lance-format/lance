@@ -7,9 +7,10 @@ use std::collections::VecDeque;
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 
+use arrow_array::{ArrayRef, downcast_dictionary_array};
 use arrow_schema::{ArrowError, DataType};
 
-use super::budgeted::PreparedRowBatch;
+use super::budgeted::{PreparedRowBatch, max_row_stream_coalesce_bytes};
 use super::*;
 
 /// Round a byte size up to Arrow's 64-byte `MutableBuffer` alignment boundary.
@@ -603,14 +604,564 @@ struct ChunkGatherState {
     new_fields_data: Option<RecordBatch>,
     carried_data: Option<RecordBatch>,
     all_indices: Vec<u32>,
-    chunks: VecDeque<(Range<usize>, u64)>,
+    /// Each entry is `(input_range_in_carried, index_range_in_all_indices, est_alloc_bytes)`.
+    chunks: VecDeque<(Range<usize>, Range<usize>, u64)>,
     total_chunks: usize,
     #[cfg(test)]
     gather_id: u64,
     #[cfg(test)]
     next_chunk_index: usize,
     batch_size_bytes: Option<u64>,
-    pending_splits: VecDeque<MaterializedBlobBatch>,
+    pending_splits: Option<BoxStream<'static, DataFusionResult<MaterializedBlobBatch>>>,
+}
+
+/// Per-column zero-copy restoration plan produced by
+/// `strip_array_dictionary_values` so `split_materialized_batch_stream` can
+/// size and deep-copy only row-proportional (splittable) buffers via
+/// `lance_arrow::stream::rechunk_stream_by_size_deep_copy` while sharing all
+/// dictionary value buffers zero-copy (`Arc::clone`) across emitted chunks.
+enum DictRestorePlan {
+    Keep,
+    Dict(ArrayRef),
+    Struct(Vec<Self>),
+    List(Box<Self>),
+    LargeList(Box<Self>),
+    ListView(Box<Self>),
+    LargeListView(Box<Self>),
+    Map(Box<Self>),
+    FixedSizeList(Box<Self>),
+}
+
+fn data_type_contains_dictionary(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => data_type_contains_dictionary(f.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|f| data_type_contains_dictionary(f.data_type())),
+        _ => false,
+    }
+}
+
+fn strip_array_dictionary_values(
+    array: &ArrayRef,
+    field: &Arc<arrow_schema::Field>,
+) -> (ArrayRef, Arc<arrow_schema::Field>, DictRestorePlan) {
+    if !data_type_contains_dictionary(array.data_type()) {
+        return (Arc::clone(array), Arc::clone(field), DictRestorePlan::Keep);
+    }
+    match array.data_type() {
+        DataType::Dictionary(key_type, _) => {
+            let (keys_arr, values_arr) = downcast_dictionary_array!(
+                array => (
+                    Arc::new(array.keys().clone()) as ArrayRef,
+                    Arc::clone(array.values()),
+                ),
+                _ => unreachable!("checked Dictionary data type"),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(field.name(), (**key_type).clone(), field.is_nullable())
+                    .with_metadata(field.metadata().clone()),
+            );
+            (keys_arr, new_field, DictRestorePlan::Dict(values_arr))
+        }
+        DataType::Struct(fields) => {
+            let st = array.as_struct();
+            let mut new_fields = Vec::with_capacity(fields.len());
+            let mut new_cols = Vec::with_capacity(fields.len());
+            let mut plans = Vec::with_capacity(fields.len());
+            for (child_field, col) in fields.iter().zip(st.columns().iter()) {
+                let aligned = if col.len() == st.len() {
+                    Arc::clone(col)
+                } else {
+                    col.slice(st.offset(), st.len())
+                };
+                let (stripped_col, stripped_field, plan) =
+                    strip_array_dictionary_values(&aligned, child_field);
+                new_fields.push(stripped_field);
+                new_cols.push(stripped_col);
+                plans.push(plan);
+            }
+            let new_fields = arrow_schema::Fields::from(new_fields);
+            let new_struct =
+                arrow_array::StructArray::new(new_fields.clone(), new_cols, st.nulls().cloned());
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::Struct(new_fields),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_struct),
+                new_field,
+                DictRestorePlan::Struct(plans),
+            )
+        }
+        DataType::List(child_field) => {
+            let list = array.as_list::<i32>();
+            let (stripped_vals, new_child, plan) =
+                strip_array_dictionary_values(list.values(), child_field);
+            let new_list = arrow_array::GenericListArray::<i32>::new(
+                Arc::clone(&new_child),
+                list.offsets().clone(),
+                stripped_vals,
+                list.nulls().cloned(),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::List(new_child),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_list),
+                new_field,
+                DictRestorePlan::List(Box::new(plan)),
+            )
+        }
+        DataType::LargeList(child_field) => {
+            let list = array.as_list::<i64>();
+            let (stripped_vals, new_child, plan) =
+                strip_array_dictionary_values(list.values(), child_field);
+            let new_list = arrow_array::GenericListArray::<i64>::new(
+                Arc::clone(&new_child),
+                list.offsets().clone(),
+                stripped_vals,
+                list.nulls().cloned(),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::LargeList(new_child),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_list),
+                new_field,
+                DictRestorePlan::LargeList(Box::new(plan)),
+            )
+        }
+        DataType::ListView(child_field) => {
+            let list = array.as_list_view::<i32>();
+            let (stripped_vals, new_child, plan) =
+                strip_array_dictionary_values(list.values(), child_field);
+            let new_list = arrow_array::GenericListViewArray::<i32>::new(
+                Arc::clone(&new_child),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                stripped_vals,
+                list.nulls().cloned(),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::ListView(new_child),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_list),
+                new_field,
+                DictRestorePlan::ListView(Box::new(plan)),
+            )
+        }
+        DataType::LargeListView(child_field) => {
+            let list = array.as_list_view::<i64>();
+            let (stripped_vals, new_child, plan) =
+                strip_array_dictionary_values(list.values(), child_field);
+            let new_list = arrow_array::GenericListViewArray::<i64>::new(
+                Arc::clone(&new_child),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                stripped_vals,
+                list.nulls().cloned(),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::LargeListView(new_child),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_list),
+                new_field,
+                DictRestorePlan::LargeListView(Box::new(plan)),
+            )
+        }
+        DataType::Map(entries_field, ordered) => {
+            let map = array.as_map();
+            let entries_arr: ArrayRef = Arc::new(map.entries().clone());
+            let (stripped_entries, new_entries_field, plan) =
+                strip_array_dictionary_values(&entries_arr, entries_field);
+            let new_map = arrow_array::MapArray::new(
+                Arc::clone(&new_entries_field),
+                map.offsets().clone(),
+                stripped_entries.as_struct().clone(),
+                map.nulls().cloned(),
+                *ordered,
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::Map(new_entries_field, *ordered),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_map),
+                new_field,
+                DictRestorePlan::Map(Box::new(plan)),
+            )
+        }
+        DataType::FixedSizeList(child_field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let trimmed = fsl.values().slice(
+                fsl.offset().saturating_mul(width),
+                fsl.len().saturating_mul(width),
+            );
+            let (stripped_vals, new_child, plan) =
+                strip_array_dictionary_values(&trimmed, child_field);
+            let new_fsl = arrow_array::FixedSizeListArray::new(
+                Arc::clone(&new_child),
+                *size,
+                stripped_vals,
+                fsl.nulls().cloned(),
+            );
+            let new_field = Arc::new(
+                arrow_schema::Field::new(
+                    field.name(),
+                    DataType::FixedSizeList(new_child, *size),
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone()),
+            );
+            (
+                Arc::new(new_fsl),
+                new_field,
+                DictRestorePlan::FixedSizeList(Box::new(plan)),
+            )
+        }
+        _ => (Arc::clone(array), Arc::clone(field), DictRestorePlan::Keep),
+    }
+}
+
+fn wrap_dictionary_keys(
+    keys: &ArrayRef,
+    key_type: &DataType,
+    values: &ArrayRef,
+) -> std::result::Result<ArrayRef, ArrowError> {
+    use arrow_array::types::{
+        Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    macro_rules! wrap {
+        ($kt:ty) => {{
+            let k = keys.as_primitive::<$kt>().clone();
+            Ok(Arc::new(arrow_array::DictionaryArray::<$kt>::try_new(
+                k,
+                Arc::clone(values),
+            )?) as ArrayRef)
+        }};
+    }
+    match key_type {
+        DataType::Int8 => wrap!(Int8Type),
+        DataType::Int16 => wrap!(Int16Type),
+        DataType::Int32 => wrap!(Int32Type),
+        DataType::Int64 => wrap!(Int64Type),
+        DataType::UInt8 => wrap!(UInt8Type),
+        DataType::UInt16 => wrap!(UInt16Type),
+        DataType::UInt32 => wrap!(UInt32Type),
+        DataType::UInt64 => wrap!(UInt64Type),
+        other => Err(ArrowError::InvalidArgumentError(format!(
+            "unsupported dictionary key type: {other}"
+        ))),
+    }
+}
+
+fn restore_array_dictionary_values(
+    array: &ArrayRef,
+    orig_field: &Arc<arrow_schema::Field>,
+    plan: &DictRestorePlan,
+) -> std::result::Result<ArrayRef, ArrowError> {
+    match (plan, orig_field.data_type()) {
+        (DictRestorePlan::Keep, _) => Ok(Arc::clone(array)),
+        (DictRestorePlan::Dict(values), DataType::Dictionary(key_type, _)) => {
+            wrap_dictionary_keys(array, key_type, values)
+        }
+        (DictRestorePlan::Struct(child_plans), DataType::Struct(orig_fields)) => {
+            let st = array.as_struct();
+            let mut restored_cols = Vec::with_capacity(orig_fields.len());
+            for ((col, child_field), child_plan) in st
+                .columns()
+                .iter()
+                .zip(orig_fields.iter())
+                .zip(child_plans.iter())
+            {
+                let aligned = if col.len() == st.len() {
+                    Arc::clone(col)
+                } else {
+                    col.slice(st.offset(), st.len())
+                };
+                restored_cols.push(restore_array_dictionary_values(
+                    &aligned,
+                    child_field,
+                    child_plan,
+                )?);
+            }
+            Ok(Arc::new(arrow_array::StructArray::new(
+                orig_fields.clone(),
+                restored_cols,
+                st.nulls().cloned(),
+            )))
+        }
+        (DictRestorePlan::List(inner_plan), DataType::List(orig_child)) => {
+            let list = array.as_list::<i32>();
+            let restored_vals =
+                restore_array_dictionary_values(list.values(), orig_child, inner_plan)?;
+            Ok(Arc::new(arrow_array::GenericListArray::<i32>::new(
+                Arc::clone(orig_child),
+                list.offsets().clone(),
+                restored_vals,
+                list.nulls().cloned(),
+            )))
+        }
+        (DictRestorePlan::LargeList(inner_plan), DataType::LargeList(orig_child)) => {
+            let list = array.as_list::<i64>();
+            let restored_vals =
+                restore_array_dictionary_values(list.values(), orig_child, inner_plan)?;
+            Ok(Arc::new(arrow_array::GenericListArray::<i64>::new(
+                Arc::clone(orig_child),
+                list.offsets().clone(),
+                restored_vals,
+                list.nulls().cloned(),
+            )))
+        }
+        (DictRestorePlan::ListView(inner_plan), DataType::ListView(orig_child)) => {
+            let list = array.as_list_view::<i32>();
+            let restored_vals =
+                restore_array_dictionary_values(list.values(), orig_child, inner_plan)?;
+            Ok(Arc::new(arrow_array::GenericListViewArray::<i32>::new(
+                Arc::clone(orig_child),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                restored_vals,
+                list.nulls().cloned(),
+            )))
+        }
+        (DictRestorePlan::LargeListView(inner_plan), DataType::LargeListView(orig_child)) => {
+            let list = array.as_list_view::<i64>();
+            let restored_vals =
+                restore_array_dictionary_values(list.values(), orig_child, inner_plan)?;
+            Ok(Arc::new(arrow_array::GenericListViewArray::<i64>::new(
+                Arc::clone(orig_child),
+                list.offsets().clone(),
+                list.sizes().clone(),
+                restored_vals,
+                list.nulls().cloned(),
+            )))
+        }
+        (DictRestorePlan::Map(inner_plan), DataType::Map(orig_entries_field, ordered)) => {
+            let map = array.as_map();
+            let entries_arr: ArrayRef = Arc::new(map.entries().clone());
+            let restored_entries =
+                restore_array_dictionary_values(&entries_arr, orig_entries_field, inner_plan)?;
+            Ok(Arc::new(arrow_array::MapArray::new(
+                Arc::clone(orig_entries_field),
+                map.offsets().clone(),
+                restored_entries.as_struct().clone(),
+                map.nulls().cloned(),
+                *ordered,
+            )))
+        }
+        (DictRestorePlan::FixedSizeList(inner_plan), DataType::FixedSizeList(orig_child, size)) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let trimmed = fsl.values().slice(
+                fsl.offset().saturating_mul(width),
+                fsl.len().saturating_mul(width),
+            );
+            let restored_vals = restore_array_dictionary_values(&trimmed, orig_child, inner_plan)?;
+            Ok(Arc::new(arrow_array::FixedSizeListArray::new(
+                Arc::clone(orig_child),
+                *size,
+                restored_vals,
+                fsl.nulls().cloned(),
+            )))
+        }
+        _ => Ok(Arc::clone(array)),
+    }
+}
+
+/// Lazily split an oversized `MaterializedBlobBatch` one chunk per poll by
+/// delegating all row-window sizing and deep-copy splitting to the shared
+/// `lance_arrow::stream::rechunk_stream_by_size_deep_copy` SSOT while
+/// preserving `split_by_bytes`'s shared-dictionary invariant:
+/// - Shared dictionary value buffers are excluded from the split threshold
+///   (by measuring `stripped_batch.get_array_memory_size()` after zero-copy
+///   dictionary-value detachment) so dictionary-heavy batches (e.g., 8 shared
+///   32 MiB values across 64 rows) never degenerate into per-row copies when
+///   collected.
+/// - For mixed batches that exceed `max_bytes` in splittable columns AND carry
+///   dictionary columns, dictionary values stay detached during splitting and
+///   are re-attached via `Arc::clone` on each emitted chunk, guaranteeing zero
+///   dictionary value duplication across sibling chunks.
+fn split_materialized_batch_stream(
+    input: MaterializedBlobBatch,
+    batch_size_bytes: Option<u64>,
+) -> BoxStream<'static, DataFusionResult<MaterializedBlobBatch>> {
+    let Some(budget) = batch_size_bytes else {
+        return futures::stream::once(future::ready(Ok(input))).boxed();
+    };
+    let (batch, reservations) = input.into_parts();
+    if batch.num_rows() == 0 {
+        drop(reservations);
+        return futures::stream::empty().boxed();
+    }
+    let max_bytes = usize::try_from(budget.saturating_mul(2)).unwrap_or(usize::MAX);
+    // An indivisible single-row batch passes through without copying, avoiding
+    // 2x OOM on oversized single rows.
+    if batch.num_rows() == 1 {
+        let passthrough = reservations.into_iter().fold(
+            MaterializedBlobBatch::unreserved(batch),
+            MaterializedBlobBatch::with_reservation,
+        );
+        return futures::stream::once(future::ready(Ok(passthrough))).boxed();
+    }
+
+    let orig_schema = batch.schema();
+    let has_dict = orig_schema
+        .fields()
+        .iter()
+        .any(|f| data_type_contains_dictionary(f.data_type()));
+    if !has_dict {
+        if batch.get_array_memory_size() <= max_bytes {
+            let passthrough = reservations.into_iter().fold(
+                MaterializedBlobBatch::unreserved(batch),
+                MaterializedBlobBatch::with_reservation,
+            );
+            return futures::stream::once(future::ready(Ok(passthrough))).boxed();
+        }
+        let single = futures::stream::once(future::ready(Ok::<_, DataFusionError>(batch)));
+        return lance_arrow::stream::rechunk_stream_by_size_deep_copy(
+            single,
+            orig_schema,
+            0,
+            max_bytes,
+        )
+        .map_ok(move |chunk| {
+            reservations.iter().cloned().fold(
+                MaterializedBlobBatch::unreserved(chunk),
+                MaterializedBlobBatch::with_reservation,
+            )
+        })
+        .boxed();
+    }
+
+    let mut stripped_fields = Vec::with_capacity(batch.num_columns());
+    let mut stripped_cols = Vec::with_capacity(batch.num_columns());
+    let mut plans = Vec::with_capacity(batch.num_columns());
+    for (col, field) in batch.columns().iter().zip(orig_schema.fields().iter()) {
+        let (stripped_col, stripped_field, plan) = strip_array_dictionary_values(col, field);
+        stripped_cols.push(stripped_col);
+        stripped_fields.push(stripped_field);
+        plans.push(plan);
+    }
+    let stripped_schema = Arc::new(ArrowSchema::new_with_metadata(
+        stripped_fields,
+        orig_schema.metadata().clone(),
+    ));
+    let stripped_batch = match RecordBatch::try_new_with_options(
+        stripped_schema.clone(),
+        stripped_cols,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    ) {
+        Ok(b) => b,
+        Err(e) => return futures::stream::once(future::ready(Err(e.into()))).boxed(),
+    };
+
+    // Row-proportional (non-dictionary) memory already fits in `max_bytes`:
+    // pass the original batch through zero-copy without splitting.
+    if stripped_batch.get_array_memory_size() <= max_bytes {
+        drop(stripped_batch);
+        drop(plans);
+        let passthrough = reservations.into_iter().fold(
+            MaterializedBlobBatch::unreserved(batch),
+            MaterializedBlobBatch::with_reservation,
+        );
+        return futures::stream::once(future::ready(Ok(passthrough))).boxed();
+    }
+    drop(batch);
+
+    let plans = Arc::new(plans);
+    let single = futures::stream::once(future::ready(Ok::<_, DataFusionError>(stripped_batch)));
+    lance_arrow::stream::rechunk_stream_by_size_deep_copy(single, stripped_schema, 0, max_bytes)
+        .and_then(move |chunk| {
+            let restored = (|| -> DataFusionResult<MaterializedBlobBatch> {
+                let mut cols = Vec::with_capacity(chunk.num_columns());
+                for ((col, orig_field), plan) in chunk
+                    .columns()
+                    .iter()
+                    .zip(orig_schema.fields().iter())
+                    .zip(plans.iter())
+                {
+                    cols.push(restore_array_dictionary_values(col, orig_field, plan)?);
+                }
+                let restored_batch = RecordBatch::try_new_with_options(
+                    orig_schema.clone(),
+                    cols,
+                    &RecordBatchOptions::new().with_row_count(Some(chunk.num_rows())),
+                )?;
+                Ok(reservations.iter().cloned().fold(
+                    MaterializedBlobBatch::unreserved(restored_batch),
+                    MaterializedBlobBatch::with_reservation,
+                ))
+            })();
+            future::ready(restored)
+        })
+        .boxed()
+}
+
+struct UnorderedWideCarriedState {
+    carried: Option<RecordBatch>,
+    payload: Option<RecordBatch>,
+    output_schema: SchemaRef,
+    indices: Vec<u32>,
+    runs: VecDeque<Range<usize>>,
+    reservations: Vec<Arc<dyn Send + Sync>>,
+    budget: Option<u64>,
+    pending_splits: Option<BoxStream<'static, DataFusionResult<MaterializedBlobBatch>>>,
+}
+
+/// Partition `0..indices.len()` into maximal contiguous ascending runs where
+/// `indices[k] == indices[k - 1] + 1`. Every run maps a contiguous payload
+/// slice to a contiguous carried-input slice with zero copies.
+fn contiguous_ascending_runs(indices: &[u32]) -> VecDeque<Range<usize>> {
+    let mut runs = VecDeque::new();
+    let mut start = 0usize;
+    while start < indices.len() {
+        let mut end = start + 1;
+        while end < indices.len() && indices[end - 1].checked_add(1) == Some(indices[end]) {
+            end += 1;
+        }
+        runs.push_back(start..end);
+        start = end;
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -808,19 +1359,18 @@ impl RowStreamRead {
             .boxed())
     }
 
-    async fn finalize_attached_batch(
+    async fn materialize_attached_batch(
         &self,
         attached: MaterializedBlobBatch,
-        batch_size_bytes: Option<u64>,
-    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
+    ) -> DataFusionResult<MaterializedBlobBatch> {
+        if let Some(output_schema) = &self.source.materialization_output_schema {
             let admission = self.materialization_context.admission(
                 self.scan_budget
                     .as_ref()
                     .map(|scan_budget| scan_budget.payload_reader().admission()),
             );
             let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
+            Ok(reservations.into_iter().fold(
                 crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
                     &self.dataset,
                     output_schema,
@@ -830,14 +1380,9 @@ impl RowStreamRead {
                 )
                 .await?,
                 MaterializedBlobBatch::with_reservation,
-            )
+            ))
         } else {
-            attached
-        };
-        if let Some(budget) = batch_size_bytes {
-            Ok(result.split_by_bytes((budget * 2) as usize)?)
-        } else {
-            Ok(vec![result])
+            Ok(attached)
         }
     }
 
@@ -858,14 +1403,39 @@ impl RowStreamRead {
             .file_reader_options
             .as_ref()
             .and_then(|o| o.batch_size_bytes);
-        let Some(scan_budget) = self.scan_budget.clone().filter(|_| max_multiplicity > 1) else {
+        let carried_bytes = if self.carried_schema.fields().is_empty() {
+            0
+        } else {
+            batch
+                .project_by_schema(&self.carried_schema)?
+                .get_array_memory_size()
+        };
+        let wide_carried = self
+            .scan_budget
+            .as_ref()
+            .is_some_and(|sb| carried_bytes > max_row_stream_coalesce_bytes(sb));
+        // For unique-key batches without wide carried filtering, keep the fast
+        // direct path (which already merges carried columns zero-copy when all
+        // keys are live).
+        let unique_needs_zero_copy_filter = if max_multiplicity <= 1 && wide_carried {
+            let keys = self.key_array(&batch, "input")?;
+            keys.null_count() > 0 || read_data.batch().num_rows() != batch.num_rows()
+        } else {
+            false
+        };
+        let Some(scan_budget) = self
+            .scan_budget
+            .clone()
+            .filter(|_| max_multiplicity > 1 || unique_needs_zero_copy_filter)
+        else {
             let attached = self.attach_columns(batch, read_data)?;
             let this = self;
             return Ok(futures::stream::once(async move {
-                let parts = this
-                    .finalize_attached_batch(attached, batch_size_bytes)
-                    .await?;
-                Ok::<_, DataFusionError>(futures::stream::iter(parts.into_iter().map(Ok)))
+                let materialized = this.materialize_attached_batch(attached).await?;
+                Ok::<_, DataFusionError>(split_materialized_batch_stream(
+                    materialized,
+                    batch_size_bytes,
+                ))
             })
             .try_flatten()
             .boxed());
@@ -880,12 +1450,35 @@ impl RowStreamRead {
             .enumerate()
             .map(|(index, key)| (*key, index as u32))
             .collect();
-        let (batch, keys) = if keys.null_count() > 0
+        let needs_filter = keys.null_count() > 0
             || keys
                 .values()
                 .iter()
-                .any(|key| !key_to_index.contains_key(key))
-        {
+                .any(|key| !key_to_index.contains_key(key));
+
+        // When carried columns are oversized and null/stale rows are present,
+        // avoid `filter_record_batch(&batch, &matched)` (which copies the full
+        // carried payload) for BOTH unique-key and repeated-key paths by
+        // slicing maximal contiguous live input runs zero-copy.
+        let (batch, live_runs, all_indices) = if needs_filter && wide_carried {
+            let mut runs: Vec<Range<usize>> = Vec::new();
+            let mut indices: Vec<u32> = Vec::new();
+            let mut run_start: Option<usize> = None;
+            for (row_idx, key_opt) in keys.iter().enumerate() {
+                if let Some(read_idx) = key_opt.and_then(|k| key_to_index.get(&k).copied()) {
+                    if run_start.is_none() {
+                        run_start = Some(row_idx);
+                    }
+                    indices.push(read_idx);
+                } else if let Some(start) = run_start.take() {
+                    runs.push(start..row_idx);
+                }
+            }
+            if let Some(start) = run_start {
+                runs.push(start..batch.num_rows());
+            }
+            (batch, runs, indices)
+        } else if needs_filter {
             let matched: BooleanArray = keys
                 .iter()
                 .map(|key| key.map(|key| key_to_index.contains_key(&key)))
@@ -893,15 +1486,22 @@ impl RowStreamRead {
             let filtered_keys = arrow::compute::filter(keys, &matched)?
                 .as_primitive::<UInt64Type>()
                 .clone();
-            (
-                arrow::compute::filter_record_batch(&batch, &matched)?,
-                filtered_keys,
-            )
+            let filtered_batch = arrow::compute::filter_record_batch(&batch, &matched)?;
+            let indices: Vec<u32> = filtered_keys
+                .values()
+                .iter()
+                .map(|key| key_to_index[key])
+                .collect();
+            let n = filtered_batch.num_rows();
+            let runs = if n > 0 { vec![0..n] } else { Vec::new() };
+            (filtered_batch, runs, indices)
         } else {
-            let cloned_keys = keys.clone();
-            (batch, cloned_keys)
+            let indices: Vec<u32> = keys.values().iter().map(|key| key_to_index[key]).collect();
+            let n = batch.num_rows();
+            let runs = if n > 0 { vec![0..n] } else { Vec::new() };
+            (batch, runs, indices)
         };
-        if batch.num_rows() == 0 {
+        if all_indices.is_empty() {
             drop(read_data);
             return Ok(
                 futures::stream::iter(vec![Ok(MaterializedBlobBatch::unreserved(
@@ -916,7 +1516,6 @@ impl RowStreamRead {
             .project_by_schema(&self.source.new_fields_schema)?;
         let unique_fetched_bytes = new_fields_data.get_array_memory_size() as u64;
         let carried_data = batch.project_by_schema(&self.carried_schema)?;
-        let all_indices: Vec<u32> = keys.values().iter().map(|key| key_to_index[key]).collect();
 
         let unit_bytes = scan_budget.unit_bytes().max(1);
         let base_bytes = chunk_base_overhead(new_fields_data.schema().as_ref());
@@ -940,50 +1539,59 @@ impl RowStreamRead {
             .map(|c| vec![0u64; c.buffers.len()])
             .collect();
         let mut scratch_buf: Vec<u64> = Vec::new();
-        let mut start = 0usize;
-        while start < all_indices.len() {
-            let mut end = start;
-            let mut sum_flat_bytes = 0u64;
-            for acc in &mut list_buf_acc {
-                acc.fill(0);
-            }
-            let mut chunk_est = base_bytes;
-            while end < all_indices.len() {
-                let u = all_indices[end] as usize;
-                let row_flat_bytes = unique_flat_row_bytes[u];
-                let next_len = (end - start + 1) as u64;
-                let null_bytes = nullable_cols.saturating_mul(next_len.div_ceil(8));
-                let mut list_bytes = 0u64;
-                for (col, acc) in list_cols.iter().zip(list_buf_acc.iter()) {
-                    scratch_buf.clear();
-                    scratch_buf.extend(
-                        col.buffers
-                            .iter()
-                            .zip(acc.iter())
-                            .map(|(b, &prev)| prev.saturating_add(b.row_amount[u])),
-                    );
-                    list_bytes =
-                        list_bytes.saturating_add(col.chunk_capacity_bytes(next_len, &scratch_buf));
+        let mut idx_cursor = 0usize;
+        for run in live_runs {
+            let run_len = run.len();
+            let mut run_offset = 0usize;
+            while run_offset < run_len {
+                let idx_start = idx_cursor + run_offset;
+                let mut idx_end = idx_start;
+                let idx_limit = idx_cursor + run_len;
+                let mut sum_flat_bytes = 0u64;
+                for acc in &mut list_buf_acc {
+                    acc.fill(0);
                 }
-                let next_total = base_bytes
-                    .saturating_add(sum_flat_bytes)
-                    .saturating_add(row_flat_bytes)
-                    .saturating_add(null_bytes)
-                    .saturating_add(list_bytes);
-                if end > start && next_total > unit_bytes {
-                    break;
-                }
-                sum_flat_bytes = sum_flat_bytes.saturating_add(row_flat_bytes);
-                for (col, acc) in list_cols.iter().zip(list_buf_acc.iter_mut()) {
-                    for (b, prev) in col.buffers.iter().zip(acc.iter_mut()) {
-                        *prev = prev.saturating_add(b.row_amount[u]);
+                let mut chunk_est = base_bytes;
+                while idx_end < idx_limit {
+                    let u = all_indices[idx_end] as usize;
+                    let row_flat_bytes = unique_flat_row_bytes[u];
+                    let next_len = (idx_end - idx_start + 1) as u64;
+                    let null_bytes = nullable_cols.saturating_mul(next_len.div_ceil(8));
+                    let mut list_bytes = 0u64;
+                    for (col, acc) in list_cols.iter().zip(list_buf_acc.iter()) {
+                        scratch_buf.clear();
+                        scratch_buf.extend(
+                            col.buffers
+                                .iter()
+                                .zip(acc.iter())
+                                .map(|(b, &prev)| prev.saturating_add(b.row_amount[u])),
+                        );
+                        list_bytes = list_bytes
+                            .saturating_add(col.chunk_capacity_bytes(next_len, &scratch_buf));
                     }
+                    let next_total = base_bytes
+                        .saturating_add(sum_flat_bytes)
+                        .saturating_add(row_flat_bytes)
+                        .saturating_add(null_bytes)
+                        .saturating_add(list_bytes);
+                    if idx_end > idx_start && next_total > unit_bytes {
+                        break;
+                    }
+                    sum_flat_bytes = sum_flat_bytes.saturating_add(row_flat_bytes);
+                    for (col, acc) in list_cols.iter().zip(list_buf_acc.iter_mut()) {
+                        for (b, prev) in col.buffers.iter().zip(acc.iter_mut()) {
+                            *prev = prev.saturating_add(b.row_amount[u]);
+                        }
+                    }
+                    chunk_est = next_total;
+                    idx_end += 1;
                 }
-                chunk_est = next_total;
-                end += 1;
+                let chunk_len = idx_end - idx_start;
+                let input_range = (run.start + run_offset)..(run.start + run_offset + chunk_len);
+                chunks.push_back((input_range, idx_start..idx_end, chunk_est));
+                run_offset += chunk_len;
             }
-            chunks.push_back((start..end, chunk_est));
-            start = end;
+            idx_cursor += run_len;
         }
         let total_chunks = chunks.len();
         #[cfg(test)]
@@ -1010,19 +1618,25 @@ impl RowStreamRead {
             #[cfg(test)]
             next_chunk_index: 0,
             batch_size_bytes,
-            pending_splits: VecDeque::new(),
+            pending_splits: None,
         };
         Ok(futures::stream::try_unfold(state, |mut st| async move {
             loop {
-                if let Some(next_batch) = st.pending_splits.pop_front() {
-                    return Ok::<_, DataFusionError>(Some((next_batch, st)));
+                if let Some(split_stream) = st.pending_splits.as_mut() {
+                    match split_stream.try_next().await? {
+                        Some(next_batch) => {
+                            return Ok::<_, DataFusionError>(Some((next_batch, st)));
+                        }
+                        None => st.pending_splits = None,
+                    }
                 }
-                let Some((range, est_alloc_bytes)) = st.chunks.pop_front() else {
+                let Some((input_range, idx_range, est_alloc_bytes)) = st.chunks.pop_front() else {
                     return Ok(None);
                 };
                 let is_last = st.chunks.is_empty();
-                let chunk_indices =
-                    UInt32Array::from_iter_values(st.all_indices[range.clone()].iter().copied());
+                let chunk_indices = UInt32Array::from_iter_values(
+                    st.all_indices[idx_range.clone()].iter().copied(),
+                );
                 let taken = {
                     let new_fields_data = st
                         .new_fields_data
@@ -1051,7 +1665,7 @@ impl RowStreamRead {
                     .carried_data
                     .as_ref()
                     .expect("chunk gather holds carried_data until final chunk")
-                    .slice(range.start, range.len());
+                    .slice(input_range.start, input_range.len());
                 let merged = carried_slice.merge_with_schema(
                     &taken,
                     st.row_stream.source.intermediate_output_schema.as_ref(),
@@ -1082,11 +1696,11 @@ impl RowStreamRead {
                     MaterializedBlobBatch::unreserved(merged)
                         .with_reservation(Arc::new(chunk_reservation))
                 };
-                let parts = st
-                    .row_stream
-                    .finalize_attached_batch(attached, st.batch_size_bytes)
-                    .await?;
-                st.pending_splits.extend(parts);
+                let materialized = st.row_stream.materialize_attached_batch(attached).await?;
+                st.pending_splits = Some(split_materialized_batch_stream(
+                    materialized,
+                    st.batch_size_bytes,
+                ));
             }
         })
         .boxed())
@@ -1117,6 +1731,10 @@ impl RowStreamRead {
         let carried = prepared
             .batch
             .project_by_schema(self.carried_schema.as_ref())?;
+        let wide_carried = carried.num_columns() > 0
+            && self.scan_budget.as_ref().is_some_and(|sb| {
+                carried.get_array_memory_size() > max_row_stream_coalesce_bytes(sb)
+            });
         let budget = self
             .source
             .read_options
@@ -1143,7 +1761,9 @@ impl RowStreamRead {
             .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, DataFusionError>)))
             .try_flatten()
             .and_then(move |part| {
-                let result = (|| {
+                let result: DataFusionResult<
+                    BoxStream<'static, DataFusionResult<MaterializedBlobBatch>>,
+                > = (|| {
                     let read_keys = self.key_array(part.batch(), "read")?;
                     let indices = read_keys
                         .values()
@@ -1159,6 +1779,69 @@ impl RowStreamRead {
                     let payload = part
                         .batch()
                         .project_by_schema(self.source.new_fields_schema.as_ref())?;
+                    if wide_carried {
+                        // Oversized carried input: never call `take_record_batch`
+                        // on `carried` (which duplicates Binary/List/Map/Struct
+                        // payloads). Lazily stream maximal contiguous ascending
+                        // runs via zero-copy `RecordBatch::slice`, preserving
+                        // payload alignment and reservation lifetime.
+                        let runs = contiguous_ascending_runs(&indices);
+                        let (_raw_batch, reservations) = part.into_parts();
+                        let state = UnorderedWideCarriedState {
+                            carried: Some(carried.clone()),
+                            payload: Some(payload),
+                            output_schema: self.output_schema.clone(),
+                            indices,
+                            runs,
+                            reservations,
+                            budget,
+                            pending_splits: None,
+                        };
+                        return Ok(futures::stream::try_unfold(state, |mut st| async move {
+                            loop {
+                                if let Some(split_stream) = st.pending_splits.as_mut() {
+                                    match split_stream.try_next().await? {
+                                        Some(next_batch) => {
+                                            return Ok::<_, DataFusionError>(Some((
+                                                next_batch, st,
+                                            )));
+                                        }
+                                        None => st.pending_splits = None,
+                                    }
+                                }
+                                let Some(pos_range) = st.runs.pop_front() else {
+                                    return Ok(None);
+                                };
+                                let is_last = st.runs.is_empty();
+                                let len = pos_range.len();
+                                let input_start = st.indices[pos_range.start] as usize;
+                                let carried_slice = st
+                                    .carried
+                                    .as_ref()
+                                    .expect("wide carried state holds carried until final run")
+                                    .slice(input_start, len);
+                                let payload_slice = st
+                                    .payload
+                                    .as_ref()
+                                    .expect("wide carried state holds payload until final run")
+                                    .slice(pos_range.start, len);
+                                let merged = carried_slice
+                                    .merge_with_schema(&payload_slice, st.output_schema.as_ref())?;
+                                let output = st.reservations.iter().cloned().fold(
+                                    MaterializedBlobBatch::unreserved(merged),
+                                    MaterializedBlobBatch::with_reservation,
+                                );
+                                if is_last {
+                                    st.carried = None;
+                                    st.payload = None;
+                                    st.reservations.clear();
+                                }
+                                st.pending_splits =
+                                    Some(split_materialized_batch_stream(output, st.budget));
+                            }
+                        })
+                        .boxed());
+                    }
                     let merged = if carried.num_columns() == 0 {
                         RecordBatch::try_new_with_options(
                             self.output_schema.clone(),
@@ -1173,15 +1856,10 @@ impl RowStreamRead {
                         carried.merge_with_schema(&payload, self.output_schema.as_ref())?
                     };
                     let output = part.with_batch(merged);
-                    if let Some(budget) = budget {
-                        Ok(output.split_by_bytes((budget * 2) as usize)?)
-                    } else {
-                        Ok(vec![output])
-                    }
+                    Ok(split_materialized_batch_stream(output, budget))
                 })();
                 future::ready(result)
             })
-            .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok)))
             .try_flatten()
             .boxed())
     }

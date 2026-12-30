@@ -1187,27 +1187,119 @@ struct PreparedBatchRead {
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
 }
 
+/// Maximum carried-input bytes allowed in a coalesced batch (`parts.len() >= 2`)
+/// or an in-place carried-column gather.
+///
+/// Dividing `unit_bytes` by `2 * ROW_STREAM_CONCURRENT_BATCHES` bounds both
+/// Arrow `concat_batches` transient 2x copy memory (`<= unit_bytes / 4`) and
+/// total coalesced carried memory across all concurrent prepared batches
+/// (`<= (5/8) * unit_bytes < unit_bytes`).
+pub(super) fn max_row_stream_coalesce_bytes(scan_budget: &ScanBudget) -> usize {
+    (scan_budget.unit_bytes() as usize / (2 * ROW_STREAM_CONCURRENT_BATCHES)).max(1)
+}
+
+/// Whether `field` or any nested child is a legacy blob or Blob v2 descriptor.
+fn field_holds_any_blob(field: &lance_core::datatypes::Field) -> bool {
+    crate::io::exec::utils::holds_a_blob(field)
+        || field.is_blob_v2()
+        || field.children.iter().any(field_holds_any_blob)
+}
+
+/// Fixed-width non-blob projection width in Arrow bytes/row, or `None` when
+/// any projected leaf is variable-width, dictionary-encoded, or blob-bearing.
+pub(super) fn fixed_width_projection_bytes_per_row(
+    projection: &lance_core::datatypes::Projection,
+    dataset_schema: &lance_core::datatypes::Schema,
+    has_materialization_output: bool,
+) -> Option<f64> {
+    if has_materialization_output {
+        return None;
+    }
+    let bare_schema = projection.to_bare_schema();
+    if bare_schema.fields.is_empty() {
+        return Some(8.0);
+    }
+    if bare_schema.fields.iter().any(field_holds_any_blob) {
+        return None;
+    }
+    let arrow_schema = ArrowSchema::from(&bare_schema);
+    if !arrow_schema
+        .fields()
+        .iter()
+        .all(|field| crate::io::exec::utils::schema_fixes_width(field.data_type()))
+    {
+        return None;
+    }
+    crate::io::exec::utils::estimated_bytes_per_row(
+        &arrow_schema,
+        dataset_schema,
+        &super::MeasuredWidths::default(),
+    )
+}
+
+#[derive(Clone, Copy)]
+enum InitialEstimateState {
+    /// Not yet resolved before pulling the first input batch.
+    Unresolved,
+    /// Zero-I/O fixed-width non-blob projection width (Arrow bytes/row).
+    FixedWidth(f64),
+    /// Conservative fragment estimate for variable-width / blob projections.
+    Estimated(Option<(u64, ReadEstimates)>),
+}
+
 struct BudgetedRowBatchState {
     row_stream: Arc<RowStreamRead>,
     input: SendableRecordBatchStream,
     input_exhausted: bool,
     pending_input: VecDeque<RecordBatch>,
     pending_rows: usize,
-    initial_estimate: Option<Option<(u64, ReadEstimates)>>,
+    pending_bytes: usize,
+    initial_estimate: InitialEstimateState,
     batch_target_rows: usize,
     scan_budget: ScanBudget,
     next_batch_index: u32,
 }
 
 impl BudgetedRowBatchState {
-    /// Pulls non-empty input batches until `pending_rows >= target` or input ends.
+    fn max_coalesce_bytes(&self) -> usize {
+        max_row_stream_coalesce_bytes(&self.scan_budget)
+    }
+
+    fn push_back_pending(&mut self, batch: RecordBatch) {
+        self.pending_rows += batch.num_rows();
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(batch.get_array_memory_size());
+        self.pending_input.push_back(batch);
+    }
+
+    fn push_front_pending(&mut self, batch: RecordBatch) {
+        self.pending_rows += batch.num_rows();
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_add(batch.get_array_memory_size());
+        self.pending_input.push_front(batch);
+    }
+
+    fn pop_front_pending(&mut self) -> Option<RecordBatch> {
+        let batch = self.pending_input.pop_front()?;
+        self.pending_rows -= batch.num_rows();
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(batch.get_array_memory_size());
+        Some(batch)
+    }
+
+    /// Pulls non-empty input batches until `pending_rows >= target`, input ends,
+    /// or at least one batch is buffered with `pending_bytes >= max_coalesce_bytes`.
     async fn fill_pending(&mut self, target: usize) -> DataFusionResult<()> {
+        let max_coalesce_bytes = self.max_coalesce_bytes();
         while self.pending_rows < target && !self.input_exhausted {
+            if self.pending_rows > 0 && self.pending_bytes >= max_coalesce_bytes {
+                break;
+            }
             match self.input.try_next().await? {
-                Some(batch) if batch.num_rows() > 0 => {
-                    self.pending_rows += batch.num_rows();
-                    self.pending_input.push_back(batch);
-                }
+                Some(batch) if batch.num_rows() > 0 => self.push_back_pending(batch),
                 Some(_) => {}
                 None => self.input_exhausted = true,
             }
@@ -1215,28 +1307,49 @@ impl BudgetedRowBatchState {
         Ok(())
     }
 
-    /// Takes up to `rows` rows from the front of `pending_input`.
+    /// Takes up to `rows` rows from the front of `pending_input` without ever
+    /// concatenating batches whose combined retained backing buffers exceed
+    /// `max_coalesce_bytes`. Oversized single batches emit individually with
+    /// zero `concat_batches` copy.
     fn take_pending(&mut self, rows: usize) -> DataFusionResult<Option<RecordBatch>> {
         if self.pending_rows == 0 || rows == 0 {
             return Ok(None);
         }
+        let max_coalesce_bytes = self.max_coalesce_bytes();
         let mut remaining = rows.min(self.pending_rows);
         let mut parts: Vec<RecordBatch> = Vec::new();
+        let mut acc_bytes: usize = 0;
         while remaining > 0 {
-            let Some(front) = self.pending_input.pop_front() else {
+            let Some(front_bytes) = self
+                .pending_input
+                .front()
+                .map(RecordBatch::get_array_memory_size)
+            else {
                 break;
             };
+            if !parts.is_empty() && acc_bytes.saturating_add(front_bytes) > max_coalesce_bytes {
+                break;
+            }
+            let front = self
+                .pending_input
+                .pop_front()
+                .expect("checked pending_input front");
+            self.pending_bytes = self.pending_bytes.saturating_sub(front_bytes);
             let n = front.num_rows();
             if n <= remaining {
                 self.pending_rows -= n;
                 remaining -= n;
+                acc_bytes = acc_bytes.saturating_add(front_bytes);
                 parts.push(front);
+                if acc_bytes >= max_coalesce_bytes {
+                    break;
+                }
             } else {
                 let head = front.slice(0, remaining);
                 let tail = front.slice(remaining, n - remaining);
-                self.pending_rows -= remaining;
+                self.pending_rows -= n;
+                self.push_front_pending(tail);
                 remaining = 0;
-                self.pending_input.push_front(tail);
                 parts.push(head);
             }
         }
@@ -1250,53 +1363,136 @@ impl BudgetedRowBatchState {
         }
     }
 
-    fn compute_target_rows(
-        &self,
-        initial_estimate: Option<(u64, ReadEstimates)>,
-        is_probe: bool,
-    ) -> usize {
+    fn compute_target_rows(&self, is_probe: bool) -> usize {
         let max_rows = self.batch_target_rows.max(1);
         let unit_bytes = self.scan_budget.unit_bytes() as f64;
-        if self.scan_budget.is_measured() {
-            let decoded_per_row = self.scan_budget.decoded_per_row().unwrap_or(0.0);
-            let initial_raw_per_row = initial_estimate.map_or(0.0, |(rows, est)| {
-                est.baseline.bytes as f64 / rows.max(1) as f64
-            });
-            let raw_per_row = self
-                .scan_budget
-                .requested_per_row()
-                .unwrap_or(initial_raw_per_row);
-            let mem_per_row = (raw_per_row + decoded_per_row).max(1.0);
-            (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize
-        } else if let Some((phys_rows, whole_est)) = initial_estimate {
-            let mem_per_row =
-                (self.scan_budget.memory(whole_est, phys_rows) / phys_rows.max(1) as f64).max(1.0);
-            let conservative = (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize;
-            if is_probe && self.scan_budget.should_cut_probe(whole_est, phys_rows) {
-                (read_budget::PROBE_UNIT_ROWS as usize)
-                    .min(conservative)
-                    .max(1)
-            } else {
-                conservative
+        match self.initial_estimate {
+            InitialEstimateState::FixedWidth(per_row) => {
+                if self.scan_budget.is_measured() {
+                    let decoded_per_row = self.scan_budget.decoded_per_row().unwrap_or(0.0);
+                    let raw_per_row = self.scan_budget.requested_per_row().unwrap_or(per_row);
+                    let mem_per_row = (raw_per_row + decoded_per_row).max(1.0);
+                    (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize
+                } else {
+                    (unit_bytes / (2.0 * per_row).max(1.0)).clamp(1.0, max_rows as f64) as usize
+                }
             }
-        } else {
-            max_rows
+            InitialEstimateState::Estimated(initial_estimate) => {
+                if self.scan_budget.is_measured() {
+                    let decoded_per_row = self.scan_budget.decoded_per_row().unwrap_or(0.0);
+                    let initial_raw_per_row = initial_estimate.map_or(0.0, |(rows, est)| {
+                        est.baseline.bytes as f64 / rows.max(1) as f64
+                    });
+                    let raw_per_row = self
+                        .scan_budget
+                        .requested_per_row()
+                        .unwrap_or(initial_raw_per_row);
+                    let mem_per_row = (raw_per_row + decoded_per_row).max(1.0);
+                    (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize
+                } else if let Some((phys_rows, whole_est)) = initial_estimate {
+                    let mem_per_row = (self.scan_budget.memory(whole_est, phys_rows)
+                        / phys_rows.max(1) as f64)
+                        .max(1.0);
+                    let conservative =
+                        (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize;
+                    if is_probe && self.scan_budget.should_cut_probe(whole_est, phys_rows) {
+                        (read_budget::PROBE_UNIT_ROWS as usize)
+                            .min(conservative)
+                            .max(1)
+                    } else {
+                        conservative
+                    }
+                } else {
+                    max_rows
+                }
+            }
+            InitialEstimateState::Unresolved => max_rows,
         }
     }
 }
 
+enum BatchFragmentHint {
+    /// Every key in `batch` is null, or (on physical-address keys) references
+    /// no existing non-empty fragment in the scan scope.
+    ProvablyDead,
+    /// First existing non-empty scoped fragment referenced by `batch`, if known
+    /// without loading a stable row-id index.
+    LiveOrUnknown(Option<u32>),
+}
+
 impl RowStreamRead {
+    /// Classifies an already-pulled input batch as either provably dead (zero
+    /// keys can match any live fragment) or potentially live with an optional
+    /// preferred physical fragment ID (strictly when keys are physical
+    /// addresses, matching `plan_batch`).
+    fn classify_batch_fragments(&self, batch: &RecordBatch) -> BatchFragmentHint {
+        let Ok(keys) = self.key_array(batch, "input") else {
+            return BatchFragmentHint::LiveOrUnknown(None);
+        };
+        if keys.null_count() == keys.len() {
+            return BatchFragmentHint::ProvablyDead;
+        }
+        if self.source.key_column != ROW_ADDR && self.dataset.manifest.uses_stable_row_ids() {
+            return BatchFragmentHint::LiveOrUnknown(None);
+        }
+        let scoped = self.source.read_options.fragments.is_some();
+        let mut found_unknown = false;
+        for key in keys.iter().flatten() {
+            let frag_id = lance_core::utils::address::RowAddress::from(key).fragment_id();
+            if scoped && !self.source.scoped_fragment_positions.contains_key(&frag_id) {
+                continue;
+            }
+            if let Some(fragment) = self.dataset.get_fragment(frag_id as usize) {
+                match fragment.metadata().physical_rows {
+                    Some(0) => continue,
+                    Some(_) => return BatchFragmentHint::LiveOrUnknown(Some(frag_id)),
+                    None => found_unknown = true,
+                }
+            }
+        }
+        if found_unknown {
+            BatchFragmentHint::LiveOrUnknown(None)
+        } else {
+            BatchFragmentHint::ProvablyDead
+        }
+    }
+
     /// Estimate a whole contiguous fragment for initial row-stream batch
     /// sizing without decoding sample rows.
-    async fn initial_fragment_estimate(&self, scan: &ScanBudget) -> Option<(u64, ReadEstimates)> {
-        let (fragment, physical_rows) =
+    async fn initial_fragment_estimate(
+        &self,
+        scan: &ScanBudget,
+        preferred_fragment_id: Option<u32>,
+    ) -> Option<(u64, ReadEstimates)> {
+        let preferred = preferred_fragment_id.and_then(|frag_id| {
+            let fragment = self.dataset.get_fragment(frag_id as usize)?;
+            let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
+            (rows > 0).then_some((fragment, rows))
+        });
+        let scoped = || {
+            self.source
+                .read_options
+                .fragments
+                .as_ref()?
+                .iter()
+                .find_map(|meta| {
+                    let rows = meta.physical_rows.unwrap_or(0) as u64;
+                    if rows == 0 {
+                        return None;
+                    }
+                    let fragment = self.dataset.get_fragment(meta.id as usize)?;
+                    Some((fragment, rows))
+                })
+        };
+        let (fragment, physical_rows) = preferred.or_else(scoped).or_else(|| {
             self.dataset
                 .get_fragments()
                 .into_iter()
                 .find_map(|fragment| {
                     let rows = fragment.metadata().physical_rows.unwrap_or(0) as u64;
                     (rows > 0).then_some((fragment, rows))
-                })?;
+                })
+        })?;
         let schema = crate::dataset::blob::blob_v2_descriptor_schema(
             &self.source.read_options.projection.to_bare_schema(),
         );
@@ -1438,32 +1634,64 @@ impl RowStreamRead {
             input_exhausted: false,
             pending_input: VecDeque::new(),
             pending_rows: 0,
-            initial_estimate: None,
+            pending_bytes: 0,
+            initial_estimate: InitialEstimateState::Unresolved,
             batch_target_rows: batch_target_rows.max(1),
             scan_budget,
             next_batch_index: 0,
         };
         futures::stream::try_unfold(state, |mut state| async move {
-            let initial_estimate = match state.initial_estimate {
-                Some(est) => est,
-                None => {
-                    let est = state
-                        .row_stream
-                        .initial_fragment_estimate(&state.scan_budget)
-                        .await;
-                    state.initial_estimate = Some(est);
-                    est
+            while matches!(state.initial_estimate, InitialEstimateState::Unresolved) {
+                state.fill_pending(1).await?;
+                if state.pending_rows == 0 && state.input_exhausted {
+                    return Ok::<_, DataFusionError>(None);
                 }
-            };
-            let needs_probe = initial_estimate
-                .is_some_and(|(_, est)| est.baseline.unknown_bytes > 0)
-                && !state.scan_budget.is_measured();
+                if let Some(per_row) = fixed_width_projection_bytes_per_row(
+                    &state.row_stream.source.read_options.projection,
+                    state.row_stream.dataset.schema(),
+                    state
+                        .row_stream
+                        .source
+                        .materialization_output_schema
+                        .is_some(),
+                ) {
+                    state.initial_estimate = InitialEstimateState::FixedWidth(per_row);
+                } else {
+                    match state
+                        .pending_input
+                        .front()
+                        .map(|batch| state.row_stream.classify_batch_fragments(batch))
+                        .unwrap_or(BatchFragmentHint::LiveOrUnknown(None))
+                    {
+                        BatchFragmentHint::ProvablyDead => {
+                            // Consume provably dead batches without opening any
+                            // fragment or running initial_fragment_estimate.
+                            let _ = state.pop_front_pending();
+                            continue;
+                        }
+                        BatchFragmentHint::LiveOrUnknown(preferred_fragment_id) => {
+                            let est = state
+                                .row_stream
+                                .initial_fragment_estimate(
+                                    &state.scan_budget,
+                                    preferred_fragment_id,
+                                )
+                                .await;
+                            state.initial_estimate = InitialEstimateState::Estimated(est);
+                        }
+                    }
+                }
+            }
+            let needs_probe = matches!(
+                state.initial_estimate,
+                InitialEstimateState::Estimated(Some((_, est))) if est.baseline.unknown_bytes > 0
+            ) && !state.scan_budget.is_measured();
             let mut probe = if needs_probe {
                 state.scan_budget.probe_or_wait().await
             } else {
                 None
             };
-            let target_rows = state.compute_target_rows(initial_estimate, probe.is_some());
+            let target_rows = state.compute_target_rows(probe.is_some());
             state.fill_pending(target_rows).await?;
             let Some(mut slice) = state.take_pending(target_rows)? else {
                 drop(probe);
@@ -1515,8 +1743,7 @@ impl RowStreamRead {
                             .min(slice.num_rows() - 1)
                             .max(1);
                         let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                        state.pending_rows += tail.num_rows();
-                        state.pending_input.push_front(tail);
+                        state.push_front_pending(tail);
                         slice = slice.slice(0, head_rows);
                         cut_live_probe = true;
                         continue;
@@ -1540,8 +1767,7 @@ impl RowStreamRead {
                         as usize;
                     let head_rows = (slice.num_rows() / pieces).max(1);
                     let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
-                    state.pending_rows += tail.num_rows();
-                    state.pending_input.push_front(tail);
+                    state.push_front_pending(tail);
                     slice = slice.slice(0, head_rows);
                     continue;
                 }
@@ -1716,5 +1942,132 @@ mod tests {
         let budget = dataset.session.read_budget().unwrap();
         assert_eq!(budget.reserved_bytes(), 0);
         assert_eq!(budget.waiting_readers(), 0);
+    }
+
+    #[test]
+    fn test_row_stream_blob_and_nested_schema_classification() {
+        use super::fixed_width_projection_bytes_per_row;
+        use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
+        use lance_core::datatypes::{OnMissing, Projection, Schema as LanceSchema};
+
+        let legacy_blob = crate::blob::blob_field("legacy_blob", true);
+        let blob_v2 = ArrowField::new(
+            "blob_v2",
+            DataType::Struct(Fields::from(vec![
+                ArrowField::new("kind", DataType::UInt8, false),
+                ArrowField::new("position", DataType::UInt64, false),
+                ArrowField::new("size", DataType::UInt64, false),
+                ArrowField::new("blob_id", DataType::UInt32, false),
+                ArrowField::new("blob_uri", DataType::Utf8, true),
+            ])),
+            true,
+        )
+        .with_metadata(std::collections::HashMap::from([(
+            lance_arrow::BLOB_META_KEY.to_string(),
+            "true".to_string(),
+        )]));
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "vec",
+                DataType::FixedSizeList(
+                    Arc::new(ArrowField::new("item", DataType::Float32, true)),
+                    128,
+                ),
+                false,
+            ),
+            ArrowField::new(
+                "fixed_struct",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, false),
+                    ArrowField::new("b", DataType::Float64, false),
+                ])),
+                false,
+            ),
+            ArrowField::new(
+                "var_struct",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, false),
+                    ArrowField::new("s", DataType::Utf8, true),
+                ])),
+                false,
+            ),
+            ArrowField::new(
+                "dict_col",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ),
+            ArrowField::new("text", DataType::Utf8, true),
+            legacy_blob.clone(),
+            blob_v2,
+            ArrowField::new(
+                "nested_blob",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("k", DataType::Int32, false),
+                    legacy_blob,
+                ])),
+                true,
+            ),
+        ]);
+        let lance_schema = Arc::new(LanceSchema::try_from(&arrow_schema).unwrap());
+
+        let proj_for = |cols: &[&str]| {
+            Projection::empty(lance_schema.clone())
+                .union_columns(cols.iter().copied(), OnMissing::Error)
+                .unwrap()
+        };
+
+        // Fixed-width non-blob projections return `Some(bytes_per_row)` without I/O.
+        let fixed_w = fixed_width_projection_bytes_per_row(
+            &proj_for(&["id", "vec"]),
+            lance_schema.as_ref(),
+            false,
+        );
+        assert!(
+            fixed_w.is_some_and(|w| (w - 516.0).abs() < 32.0),
+            "expected ~516 B/row for Int32 + FSL<f32,128>, got {fixed_w:?}"
+        );
+        assert!(
+            fixed_width_projection_bytes_per_row(
+                &proj_for(&["fixed_struct"]),
+                lance_schema.as_ref(),
+                false,
+            )
+            .is_some(),
+            "fixed-width struct must classify as fixed-width"
+        );
+        assert_eq!(
+            fixed_width_projection_bytes_per_row(
+                &Projection::empty(lance_schema.clone()),
+                lance_schema.as_ref(),
+                false,
+            ),
+            Some(8.0)
+        );
+
+        // Materialization output, variable-width, dictionary, legacy blob,
+        // Blob v2 descriptor, and nested blobs must return `None`.
+        assert!(
+            fixed_width_projection_bytes_per_row(&proj_for(&["id"]), lance_schema.as_ref(), true)
+                .is_none()
+        );
+        for col in [
+            "text",
+            "var_struct",
+            "dict_col",
+            "legacy_blob",
+            "blob_v2",
+            "nested_blob",
+        ] {
+            assert!(
+                fixed_width_projection_bytes_per_row(
+                    &proj_for(&[col]),
+                    lance_schema.as_ref(),
+                    false
+                )
+                .is_none(),
+                "column `{col}` must NOT classify as fixed-width"
+            );
+        }
     }
 }

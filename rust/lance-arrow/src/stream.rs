@@ -151,6 +151,29 @@ where
     )
 }
 
+fn single_row_materialized_bytes(batch: &RecordBatch, row: usize) -> usize {
+    batch.columns().iter().fold(0usize, |acc, col| {
+        let mut tracker = DictTracker::for_type(col.data_type());
+        acc.saturating_add(range_materialized_bytes_tracked(
+            col.as_ref(),
+            row,
+            row + 1,
+            &mut tracker,
+        ))
+    })
+}
+
+/// Returns `true` when copying a single indivisible row cannot bring it within
+/// `max_bytes` AND copying would not reclaim > 75% of the parent batch's
+/// retained backing memory (`4 * row_bytes >= batch_bytes`). Passing that row
+/// through as a zero-copy `RecordBatch::slice` avoids 2x OOM duplication on
+/// oversized rows inside multi-row batches (e.g. `[256 MiB, 64 B]`), while
+/// still compacting small rows or tiny slices backed by huge dead parents.
+fn should_pass_through_single_row(batch: &RecordBatch, row: usize, max_bytes: usize) -> bool {
+    let row_bytes = single_row_materialized_bytes(batch, row);
+    row_bytes > max_bytes && row_bytes.saturating_mul(4) >= batch.get_array_memory_size()
+}
+
 /// Extract a single next slice starting at `offset` within `max_bytes`.
 ///
 /// When `deep_copy` is true, pre-sizes the row window against post-copy
@@ -169,8 +192,11 @@ fn take_next_slice(
         } else {
             batch.slice(offset, remaining)
         };
-        let out = if deep_copy {
-            deep_copy_batch_sliced_compact_dictionaries(&slice)?
+        let out = if deep_copy
+            && remaining == 1
+            && !should_pass_through_single_row(batch, offset, max_bytes)
+        {
+            deep_copy_batch_sliced_compact_dictionaries(&slice, max_bytes)?
         } else {
             slice
         };
@@ -187,7 +213,11 @@ fn take_next_slice(
 
     let mut len = estimate_deep_copy_rows_for_budget(batch, offset, max_bytes).min(remaining);
     loop {
-        let copied = deep_copy_batch_sliced_compact_dictionaries(&batch.slice(offset, len))?;
+        if len == 1 && should_pass_through_single_row(batch, offset, max_bytes) {
+            return Ok((batch.slice(offset, 1), offset + 1));
+        }
+        let copied =
+            deep_copy_batch_sliced_compact_dictionaries(&batch.slice(offset, len), max_bytes)?;
         if len == 1 || copied.get_array_memory_size() <= max_bytes {
             return Ok((copied, offset + len));
         }
@@ -195,18 +225,108 @@ fn take_next_slice(
     }
 }
 
-fn byte_array_row_bytes<T: ByteArrayType>(array: &GenericByteArray<T>, row: usize) -> usize {
+fn byte_array_range_bytes<T: ByteArrayType>(
+    array: &GenericByteArray<T>,
+    start: usize,
+    end: usize,
+) -> usize {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return 0;
+    }
     let offsets = array.value_offsets();
-    let data_bytes = offsets[row + 1].as_usize() - offsets[row].as_usize();
-    data_bytes + std::mem::size_of::<T::Offset>() + 1
+    let data_bytes = offsets[end].as_usize() - offsets[start].as_usize();
+    data_bytes
+        .saturating_add(len.saturating_mul(std::mem::size_of::<T::Offset>()))
+        .saturating_add(len.div_ceil(8))
 }
 
-fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize {
+fn range_materialized_bytes(array: &dyn Array, start: usize, end: usize) -> usize {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return 0;
+    }
     match array.data_type() {
-        DataType::Utf8 => byte_array_row_bytes(array.as_bytes::<Utf8Type>(), row),
-        DataType::LargeUtf8 => byte_array_row_bytes(array.as_bytes::<LargeUtf8Type>(), row),
-        DataType::Binary => byte_array_row_bytes(array.as_bytes::<BinaryType>(), row),
-        DataType::LargeBinary => byte_array_row_bytes(array.as_bytes::<LargeBinaryType>(), row),
+        DataType::Utf8 => byte_array_range_bytes(array.as_bytes::<Utf8Type>(), start, end),
+        DataType::LargeUtf8 => {
+            byte_array_range_bytes(array.as_bytes::<LargeUtf8Type>(), start, end)
+        }
+        DataType::Binary => byte_array_range_bytes(array.as_bytes::<BinaryType>(), start, end),
+        DataType::LargeBinary => {
+            byte_array_range_bytes(array.as_bytes::<LargeBinaryType>(), start, end)
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes(list.values().as_ref(), child_start, child_end)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes(list.values().as_ref(), child_start, child_end)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes(map.entries(), child_start, child_end)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let base = fsl.offset();
+            range_materialized_bytes(
+                fsl.values().as_ref(),
+                base.saturating_add(start).saturating_mul(width),
+                base.saturating_add(end).saturating_mul(width),
+            )
+            .saturating_add(len.div_ceil(8))
+        }
+        DataType::Struct(_) => {
+            let st = array.as_struct();
+            st.columns().iter().fold(len.div_ceil(8), |acc, col| {
+                acc.saturating_add(range_materialized_bytes(col.as_ref(), start, end))
+            })
+        }
+        DataType::FixedSizeBinary(width) => len
+            .saturating_mul((*width).max(0) as usize)
+            .saturating_add(len.div_ceil(8)),
+        DataType::Boolean => len.div_ceil(8).saturating_mul(2),
+        dt if dt.primitive_width().is_some() => len
+            .saturating_mul(dt.primitive_width().unwrap())
+            .saturating_add(len.div_ceil(8)),
+        _ => (start..end).fold(0usize, |acc, row| {
+            acc.saturating_add(element_materialized_bytes(array, row))
+        }),
+    }
+}
+
+pub(crate) fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize {
+    match array.data_type() {
+        DataType::Utf8 => byte_array_range_bytes(array.as_bytes::<Utf8Type>(), row, row + 1),
+        DataType::LargeUtf8 => {
+            byte_array_range_bytes(array.as_bytes::<LargeUtf8Type>(), row, row + 1)
+        }
+        DataType::Binary => byte_array_range_bytes(array.as_bytes::<BinaryType>(), row, row + 1),
+        DataType::LargeBinary => {
+            byte_array_range_bytes(array.as_bytes::<LargeBinaryType>(), row, row + 1)
+        }
+        DataType::List(_)
+        | DataType::LargeList(_)
+        | DataType::Map(_, _)
+        | DataType::FixedSizeList(_, _)
+        | DataType::Struct(_) => range_materialized_bytes(array, row, row + 1),
         DataType::Utf8View => {
             let view = array.as_string_view();
             let payload = if view.is_valid(row) {
@@ -248,6 +368,178 @@ fn element_materialized_bytes(array: &dyn Array, row: usize) -> usize {
     }
 }
 
+enum DictTracker {
+    None,
+    Dict(HashSet<usize>),
+    Child(Box<DictTracker>),
+    Children(Vec<DictTracker>),
+}
+
+impl DictTracker {
+    fn for_type(dt: &DataType) -> Self {
+        match dt {
+            DataType::Dictionary(_, _) => Self::Dict(HashSet::new()),
+            DataType::List(f)
+            | DataType::LargeList(f)
+            | DataType::ListView(f)
+            | DataType::LargeListView(f)
+            | DataType::FixedSizeList(f, _)
+            | DataType::Map(f, _) => {
+                let inner = Self::for_type(f.data_type());
+                if matches!(inner, Self::None) {
+                    Self::None
+                } else {
+                    Self::Child(Box::new(inner))
+                }
+            }
+            DataType::Struct(fields) => {
+                let children: Vec<_> = fields
+                    .iter()
+                    .map(|f| Self::for_type(f.data_type()))
+                    .collect();
+                if children.iter().all(|c| matches!(c, Self::None)) {
+                    Self::None
+                } else {
+                    Self::Children(children)
+                }
+            }
+            _ => Self::None,
+        }
+    }
+}
+
+fn range_materialized_bytes_tracked(
+    array: &dyn Array,
+    start: usize,
+    end: usize,
+    tracker: &mut DictTracker,
+) -> usize {
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return 0;
+    }
+    if matches!(tracker, DictTracker::None) {
+        return range_materialized_bytes(array, start, end);
+    }
+    match (array.data_type(), tracker) {
+        (DataType::Dictionary(key_type, _), DictTracker::Dict(seen)) => {
+            let key_bytes = len
+                .saturating_mul(key_type.primitive_width().unwrap_or(8))
+                .saturating_add(len.div_ceil(8));
+            let added_value_bytes = downcast_dictionary_array!(
+                array => {
+                    let mut sum = 0usize;
+                    for row in start..end {
+                        if let Some(dict_idx) = array.key(row)
+                            && seen.insert(dict_idx)
+                        {
+                            sum = sum.saturating_add(element_materialized_bytes(
+                                array.values().as_ref(),
+                                dict_idx,
+                            ));
+                        }
+                    }
+                    sum
+                }
+                _ => 0,
+            );
+            key_bytes.saturating_add(added_value_bytes)
+        }
+        (DataType::List(_), DictTracker::Child(inner)) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes_tracked(list.values().as_ref(), child_start, child_end, inner)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        (DataType::LargeList(_), DictTracker::Child(inner)) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes_tracked(list.values().as_ref(), child_start, child_end, inner)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        (DataType::ListView(_), DictTracker::Child(inner)) => {
+            let list = array.as_list_view::<i32>();
+            let mut sum = len
+                .saturating_mul(std::mem::size_of::<i32>() * 2)
+                .saturating_add(len.div_ceil(8));
+            for row in start..end {
+                if list.is_valid(row) {
+                    let off = list.value_offset(row) as usize;
+                    let sz = list.value_size(row) as usize;
+                    sum = sum.saturating_add(range_materialized_bytes_tracked(
+                        list.values().as_ref(),
+                        off,
+                        off.saturating_add(sz),
+                        inner,
+                    ));
+                }
+            }
+            sum
+        }
+        (DataType::LargeListView(_), DictTracker::Child(inner)) => {
+            let list = array.as_list_view::<i64>();
+            let mut sum = len
+                .saturating_mul(std::mem::size_of::<i64>() * 2)
+                .saturating_add(len.div_ceil(8));
+            for row in start..end {
+                if list.is_valid(row) {
+                    let off = list.value_offset(row) as usize;
+                    let sz = list.value_size(row) as usize;
+                    sum = sum.saturating_add(range_materialized_bytes_tracked(
+                        list.values().as_ref(),
+                        off,
+                        off.saturating_add(sz),
+                        inner,
+                    ));
+                }
+            }
+            sum
+        }
+        (DataType::Map(_, _), DictTracker::Child(inner)) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let child_start = offsets[start].as_usize();
+            let child_end = offsets[end].as_usize();
+            range_materialized_bytes_tracked(map.entries(), child_start, child_end, inner)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+                .saturating_add(len.div_ceil(8))
+        }
+        (DataType::FixedSizeList(_, size), DictTracker::Child(inner)) => {
+            let fsl = array.as_fixed_size_list();
+            let width = (*size).max(0) as usize;
+            let base = fsl.offset();
+            range_materialized_bytes_tracked(
+                fsl.values().as_ref(),
+                base.saturating_add(start).saturating_mul(width),
+                base.saturating_add(end).saturating_mul(width),
+                inner,
+            )
+            .saturating_add(len.div_ceil(8))
+        }
+        (DataType::Struct(_), DictTracker::Children(children)) => {
+            let st = array.as_struct();
+            st.columns().iter().zip(children.iter_mut()).fold(
+                len.div_ceil(8),
+                |acc, (col, child_tracker)| {
+                    acc.saturating_add(range_materialized_bytes_tracked(
+                        col.as_ref(),
+                        start,
+                        end,
+                        child_tracker,
+                    ))
+                },
+            )
+        }
+        _ => range_materialized_bytes(array, start, end),
+    }
+}
+
 fn estimate_deep_copy_rows_for_budget(
     batch: &RecordBatch,
     start: usize,
@@ -255,10 +547,10 @@ fn estimate_deep_copy_rows_for_budget(
 ) -> usize {
     let num_rows = batch.num_rows();
     let num_cols = batch.num_columns();
-    let mut dict_seen: Vec<Option<HashSet<usize>>> = batch
+    let mut trackers: Vec<DictTracker> = batch
         .columns()
         .iter()
-        .map(|col| matches!(col.data_type(), DataType::Dictionary(_, _)).then(HashSet::new))
+        .map(|col| DictTracker::for_type(col.data_type()))
         .collect();
 
     // Reserve a small base overhead for Arrow buffer alignment per column.
@@ -267,27 +559,8 @@ fn estimate_deep_copy_rows_for_budget(
 
     for row in start..num_rows {
         let mut row_bytes = 0usize;
-        for (col_idx, col) in batch.columns().iter().enumerate() {
-            let col_bytes = if let Some(seen) = dict_seen[col_idx].as_mut() {
-                let DataType::Dictionary(key_type, _) = col.data_type() else {
-                    unreachable!();
-                };
-                let key_bytes = key_type.primitive_width().unwrap_or(8) + 1;
-                let added_value_bytes = downcast_dictionary_array!(
-                    col => {
-                        match col.key(row) {
-                            Some(dict_idx) if seen.insert(dict_idx) => {
-                                element_materialized_bytes(col.values().as_ref(), dict_idx)
-                            }
-                            _ => 0,
-                        }
-                    }
-                    _ => 0,
-                );
-                key_bytes + added_value_bytes
-            } else {
-                element_materialized_bytes(col.as_ref(), row)
-            };
+        for (col, tracker) in batch.columns().iter().zip(trackers.iter_mut()) {
+            let col_bytes = range_materialized_bytes_tracked(col.as_ref(), row, row + 1, tracker);
             row_bytes = row_bytes.saturating_add(col_bytes);
         }
 
@@ -832,6 +1105,337 @@ mod tests {
         let out_vals = out.values().as_string_view();
         for i in 0..out.len() {
             assert_eq!(out_vals.value(out.keys().value(i) as usize), "short");
+        }
+    }
+
+    #[test]
+    fn test_rechunk_deep_copy_bounds_skewed_nested_payloads() {
+        use arrow_array::builder::{
+            BinaryBuilder, FixedSizeListBuilder, GenericListBuilder, MapBuilder, StringBuilder,
+            UInt8Builder,
+        };
+        use arrow_array::cast::AsArray;
+        use arrow_array::{ArrayRef, Int32Array, StructArray};
+        use arrow_schema::Fields;
+        use futures::TryStreamExt;
+
+        // 4 leading 256 KiB rows + 60 tiny 32 B rows: average width is ~16 KiB,
+        // so naive average-width sizing would pick ~16 rows (~1 MiB) before
+        // copying. Exact nested per-row estimation must bound the first window
+        // to <= 2 rows under max_bytes = 512 KiB.
+        const HUGE_ROWS: usize = 4;
+        const TINY_ROWS: usize = 60;
+        const TOTAL_ROWS: usize = HUGE_ROWS + TINY_ROWS;
+        const HUGE_LEN: usize = 256 * 1024;
+        const TINY_LEN: usize = 32;
+        const MAX_BYTES: usize = 512 * 1024;
+
+        let mut list_builder = GenericListBuilder::<i32, _>::new(UInt8Builder::new());
+        let mut large_list_builder = GenericListBuilder::<i64, _>::new(UInt8Builder::new());
+        let mut map_builder = MapBuilder::new(None, StringBuilder::new(), BinaryBuilder::new());
+        let mut fsl_builder = FixedSizeListBuilder::new(BinaryBuilder::new(), 1);
+        let mut ids = Vec::with_capacity(TOTAL_ROWS);
+
+        for row in 0..TOTAL_ROWS {
+            ids.push(row as i32);
+            let len = if row < HUGE_ROWS { HUGE_LEN } else { TINY_LEN };
+            let fill = (row % 251) as u8;
+            list_builder.values().append_slice(&vec![fill; len]);
+            list_builder.append(true);
+
+            large_list_builder.values().append_slice(&vec![fill; len]);
+            large_list_builder.append(true);
+
+            map_builder.keys().append_value("k");
+            map_builder.values().append_value(vec![fill; len]);
+            map_builder.append(true).unwrap();
+
+            fsl_builder.values().append_value(vec![fill; len]);
+            fsl_builder.append(true);
+        }
+
+        let list_arr: ArrayRef = Arc::new(list_builder.finish());
+        let struct_arr: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![Field::new(
+                "payload",
+                list_arr.data_type().clone(),
+                true,
+            )]),
+            vec![list_arr],
+            None,
+        ));
+        let large_list_arr: ArrayRef = Arc::new(large_list_builder.finish());
+        let map_arr: ArrayRef = Arc::new(map_builder.finish());
+        let fsl_full: ArrayRef = Arc::new(fsl_builder.finish());
+
+        // Check each nested type independently, including a sliced FixedSizeList
+        // whose offset > 0 to verify offset-aware range sizing.
+        for (name, col, slice_offset, expected_rows, expected_first_max) in [
+            ("struct_list", struct_arr, 0usize, TOTAL_ROWS, 2usize),
+            ("large_list", large_list_arr, 0usize, TOTAL_ROWS, 2usize),
+            ("map", map_arr, 0usize, TOTAL_ROWS, 2usize),
+            (
+                "sliced_fsl",
+                fsl_full.slice(1, TOTAL_ROWS - 1),
+                1usize,
+                TOTAL_ROWS - 1,
+                2usize,
+            ),
+        ] {
+            let id_col: ArrayRef = Arc::new(Int32Array::from(ids[slice_offset..].to_vec()));
+            let batch = RecordBatch::try_from_iter([("id", id_col), (name, col)]).unwrap();
+
+            let est = estimate_deep_copy_rows_for_budget(&batch, 0, MAX_BYTES);
+            assert!(
+                est <= expected_first_max,
+                "{name}: expected pre-copy row estimate <= {expected_first_max}, got {est}"
+            );
+
+            let schema = batch.schema();
+            let chunks: Vec<RecordBatch> = block_on(
+                rechunk_stream_by_size_deep_copy(
+                    stream::iter([Ok::<_, ArrowError>(batch)]),
+                    schema,
+                    0,
+                    MAX_BYTES,
+                )
+                .try_collect(),
+            )
+            .unwrap();
+
+            let mut seen_ids = Vec::with_capacity(expected_rows);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                assert!(
+                    chunk.num_rows() == 1 || chunk.get_array_memory_size() <= MAX_BYTES,
+                    "{name}: chunk {idx} exceeded MAX_BYTES: {} > {MAX_BYTES} (rows={})",
+                    chunk.get_array_memory_size(),
+                    chunk.num_rows()
+                );
+                let col_ids = chunk
+                    .column(0)
+                    .as_primitive::<arrow_array::types::Int32Type>();
+                seen_ids.extend(col_ids.values().iter().copied());
+            }
+            assert_eq!(seen_ids, ids[slice_offset..], "{name}: row parity mismatch");
+        }
+    }
+
+    #[test]
+    fn test_rechunk_deep_copy_bounds_nested_struct_dictionary_skewed_and_shared() {
+        use arrow_array::builder::BinaryBuilder;
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::Int32Type;
+        use arrow_array::{
+            ArrayRef, BinaryArray, DictionaryArray, Int32Array, StringArray, StructArray,
+        };
+        use arrow_buffer::{Buffer, OffsetBuffer};
+        use arrow_schema::Fields;
+        use futures::TryStreamExt;
+
+        // 1. Skewed Struct<Dictionary, Binary>: 4 leading 256 KiB binary rows +
+        // 60 tiny 32 B rows alongside a 4-entry Dictionary inside a Struct.
+        // Pre-copy recursive DictTracker sizing must cap the first window at <= 2
+        // rows under max_bytes = 512 KiB (never average-width copying all 4 huge rows).
+        const HUGE_ROWS: usize = 4;
+        const TINY_ROWS: usize = 60;
+        const TOTAL_ROWS: usize = HUGE_ROWS + TINY_ROWS;
+        const HUGE_LEN: usize = 256 * 1024;
+        const TINY_LEN: usize = 32;
+        const MAX_BYTES: usize = 512 * 1024;
+
+        let dict_vals: ArrayRef =
+            Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "delta"]));
+        let dict_keys = Int32Array::from_iter_values((0..TOTAL_ROWS).map(|i| (i % 4) as i32));
+        let dict_col: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::try_new(dict_keys, dict_vals).unwrap());
+        let mut bin_builder =
+            BinaryBuilder::with_capacity(TOTAL_ROWS, HUGE_ROWS * HUGE_LEN + TINY_ROWS * TINY_LEN);
+        for row in 0..TOTAL_ROWS {
+            let len = if row < HUGE_ROWS { HUGE_LEN } else { TINY_LEN };
+            bin_builder.append_value(vec![(row % 251) as u8; len]);
+        }
+        let bin_col: ArrayRef = Arc::new(bin_builder.finish());
+        let struct_col: ArrayRef = Arc::new(StructArray::new(
+            Fields::from(vec![
+                Field::new("tag", dict_col.data_type().clone(), false),
+                Field::new("payload", DataType::Binary, false),
+            ]),
+            vec![dict_col, bin_col],
+            None,
+        ));
+        let ids: Vec<i32> = (0..TOTAL_ROWS as i32).collect();
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(ids.clone())) as ArrayRef),
+            ("nested", struct_col),
+        ])
+        .unwrap();
+
+        let est = estimate_deep_copy_rows_for_budget(&batch, 0, MAX_BYTES);
+        assert!(
+            est <= 2,
+            "Struct<Dictionary, Binary> pre-copy estimate must be <= 2, got {est}"
+        );
+        let schema = batch.schema();
+        let chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(batch)]),
+                schema,
+                0,
+                MAX_BYTES,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        let mut seen_ids = Vec::with_capacity(TOTAL_ROWS);
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert!(
+                chunk.num_rows() == 1 || chunk.get_array_memory_size() <= MAX_BYTES,
+                "nested struct dict chunk {idx} exceeded MAX_BYTES: {} > {MAX_BYTES}",
+                chunk.get_array_memory_size()
+            );
+            seen_ids.extend(
+                chunk
+                    .column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        assert_eq!(seen_ids, ids);
+
+        // 2. Oversized compact shared dictionary (both single-entry and 2-entry
+        // where each entry > max_bytes) shares its compact values buffer zero-copy.
+        const ENTRY_LEN: usize = 1024 * 1024;
+        let big_buf = Buffer::from_vec(vec![0x5Au8; ENTRY_LEN * 2]);
+        let two_entry_vals: ArrayRef = Arc::new(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, ENTRY_LEN as i32, (ENTRY_LEN * 2) as i32].into()),
+            big_buf,
+            None,
+        ));
+        let orig_ptr = two_entry_vals.to_data().buffers()[1].as_ptr() as usize;
+        let two_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(
+                Int32Array::from(vec![0, 1, 0, 1]),
+                two_entry_vals,
+            )
+            .unwrap(),
+        );
+        let big_batch = RecordBatch::try_from_iter([("d", two_dict)]).unwrap();
+        let big_schema = big_batch.schema();
+        let big_chunks: Vec<RecordBatch> = block_on(
+            rechunk_stream_by_size_deep_copy(
+                stream::iter([Ok::<_, ArrowError>(big_batch)]),
+                big_schema,
+                0,
+                256 * 1024,
+            )
+            .try_collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            big_chunks.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            4
+        );
+        for chunk in &big_chunks {
+            let d = chunk.column(0).as_dictionary::<Int32Type>();
+            assert_eq!(
+                d.values().to_data().buffers()[1].as_ptr() as usize,
+                orig_ptr,
+                "unshrinkable compact dictionary values must be shared zero-copy"
+            );
+        }
+
+        // 3. Sliced-parent oversized dictionary values (`[1 MiB, 64 B].slice(0, 1)`
+        // and `[64 B, 1 MiB].slice(1, 1)`) with negligible reclaimable bytes must
+        // ALSO share their backing buffer zero-copy instead of duplicating 1 MiB.
+        let mut sliced_parent_builder = BinaryBuilder::with_capacity(2, ENTRY_LEN + 64);
+        sliced_parent_builder.append_value(vec![0x11u8; ENTRY_LEN]);
+        sliced_parent_builder.append_value(vec![0x22u8; 64]);
+        let parent_a: ArrayRef = Arc::new(sliced_parent_builder.finish());
+        let parent_a_ptr = parent_a.to_data().buffers()[1].as_ptr() as usize;
+        let sliced_a = parent_a.slice(0, 1);
+
+        let mut sliced_parent_b = BinaryBuilder::with_capacity(2, ENTRY_LEN + 64);
+        sliced_parent_b.append_value(vec![0x33u8; 64]);
+        sliced_parent_b.append_value(vec![0x44u8; ENTRY_LEN]);
+        let parent_b: ArrayRef = Arc::new(sliced_parent_b.finish());
+        let parent_b_ptr = parent_b.to_data().buffers()[1].as_ptr() as usize;
+        let sliced_b = parent_b.slice(1, 1);
+
+        for (label, vals, expected_ptr) in [
+            ("head_slice", sliced_a, parent_a_ptr),
+            ("tail_slice", sliced_b, parent_b_ptr),
+        ] {
+            let dict: ArrayRef = Arc::new(
+                DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0, 0]), vals).unwrap(),
+            );
+            let b = RecordBatch::try_from_iter([("d", dict)]).unwrap();
+            let s = b.schema();
+            let chunks: Vec<RecordBatch> = block_on(
+                rechunk_stream_by_size_deep_copy(
+                    stream::iter([Ok::<_, ArrowError>(b)]),
+                    s,
+                    0,
+                    256 * 1024,
+                )
+                .try_collect(),
+            )
+            .unwrap();
+            assert_eq!(chunks.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+            for chunk in &chunks {
+                let d = chunk.column(0).as_dictionary::<Int32Type>();
+                assert_eq!(
+                    d.values().to_data().buffers()[1].as_ptr() as usize,
+                    expected_ptr,
+                    "{label}: sliced-parent oversized dictionary values must be shared zero-copy"
+                );
+            }
+        }
+
+        // 4. Indivisible oversized row inside a multi-row batch (`[1 MiB, 64 B]`
+        // and `[64 B, 1 MiB]` under cap 256 KiB): oversized row passes through
+        // zero-copy (exact source buffer pointer) while the 64 B row is compacted
+        // to release the 1 MiB parent buffer.
+        for (label, big_first) in [("big_first", true), ("small_first", false)] {
+            let mut bb = BinaryBuilder::with_capacity(2, ENTRY_LEN + 64);
+            if big_first {
+                bb.append_value(vec![0xAAu8; ENTRY_LEN]);
+                bb.append_value(vec![0xBBu8; 64]);
+            } else {
+                bb.append_value(vec![0xBBu8; 64]);
+                bb.append_value(vec![0xAAu8; ENTRY_LEN]);
+            }
+            let bin_arr: ArrayRef = Arc::new(bb.finish());
+            let src_ptr = bin_arr.to_data().buffers()[1].as_ptr() as usize;
+            let b = RecordBatch::try_from_iter([("bin", bin_arr)]).unwrap();
+            let s = b.schema();
+            let chunks: Vec<RecordBatch> = block_on(
+                rechunk_stream_by_size_deep_copy(
+                    stream::iter([Ok::<_, ArrowError>(b)]),
+                    s,
+                    0,
+                    256 * 1024,
+                )
+                .try_collect(),
+            )
+            .unwrap();
+            assert_eq!(chunks.len(), 2, "{label}: expected 2 single-row chunks");
+            let (big_chunk, small_chunk) = if big_first {
+                (&chunks[0], &chunks[1])
+            } else {
+                (&chunks[1], &chunks[0])
+            };
+            assert_eq!(
+                big_chunk.column(0).to_data().buffers()[1].as_ptr() as usize,
+                src_ptr,
+                "{label}: indivisible oversized row must pass through zero-copy"
+            );
+            assert!(
+                small_chunk.get_array_memory_size() <= 256 * 1024,
+                "{label}: small companion row must be compacted, got {}",
+                small_chunk.get_array_memory_size()
+            );
         }
     }
 }
