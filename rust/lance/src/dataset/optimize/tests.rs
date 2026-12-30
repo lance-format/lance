@@ -16,6 +16,7 @@ mod overlays;
 mod planning;
 mod progress;
 mod repack;
+mod rewrite_rebase;
 pub mod undeferrable_withdrawal;
 mod vector;
 use self::remapping::RemappedIndex;
@@ -507,9 +508,9 @@ async fn rows_found_through_index(dataset: &Dataset) -> usize {
 #[derive(Clone, Copy, Debug)]
 enum Race {
     Append,
-    /// Deletes rows from a fragment the rewrite is about to publish, so the
-    /// retry's conflict check rejects the rewrite.
-    Delete,
+    Delete(&'static str),
+    /// Remove the second source of `reclaim_fixture` to force a retryable conflict.
+    DeleteWholeFragment,
     BuildIndex,
     /// From another session, so the rebase reads its rewrite from the transaction file.
     CompactElsewhere {
@@ -582,8 +583,11 @@ impl CommitHandler for RaceBeforeRewrite {
                         .await
                         .unwrap();
                 }
-                Race::Delete => {
-                    handle.delete("i < 10").await.unwrap();
+                Race::Delete(predicate) => {
+                    handle.delete(predicate).await.unwrap();
+                }
+                Race::DeleteWholeFragment => {
+                    handle.delete("i >= 50 AND i < 100").await.unwrap();
                 }
                 Race::BuildIndex => {
                     let index = handle

@@ -4,8 +4,138 @@
 //! Compaction tests for the frag reuse contract area.
 
 use super::*;
+use crate::index::frag_reuse::decode_frag_reuse_ledger;
+use crate::index::frag_reuse_reader::tests::persist_fixture;
+use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+use lance_table::system_index::frag_reuse::history::HistoryFormat;
+use lance_table::system_index::frag_reuse::ledger::Mapping;
 use lance_table_runtime::optimize::commit::reserve_fragment_ids;
 use lance_table_runtime::optimize::execution::live_row_addrs;
+
+#[rstest]
+#[case::eager_delete(None, false)]
+#[case::eager_update(None, true)]
+#[case::tagged_delete(Some(HistoryFormat::Tagged), false)]
+#[case::v0_delete(Some(HistoryFormat::Legacy), false)]
+#[case::stable_v0_delete(Some(HistoryFormat::LegacyStableRowIds), false)]
+#[case::stable_v0_update(Some(HistoryFormat::LegacyStableRowIds), true)]
+#[tokio::test]
+async fn test_indexed_compaction_rebases_over_concurrent_row_changes(
+    #[case] history: Option<HistoryFormat>,
+    #[case] is_update: bool,
+) {
+    let stable_row_ids = history == Some(HistoryFormat::LegacyStableRowIds);
+    let mut dataset = indexed_dataset("memory://", BuiltinIndexType::BTree, stable_row_ids).await;
+    if history == Some(HistoryFormat::Tagged) {
+        let indices = load_all_indices(&dataset).await.unwrap().as_ref().clone();
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+        persist_fixture(&mut dataset, indices).await;
+    }
+    let original_index = stored_index(&dataset, "i_idx").await;
+    let options = CompactionOptions {
+        defer_index_remap: history.is_some(),
+        ..Default::default()
+    };
+    let result = plan_one_task(&dataset, &options).await;
+    let mut writer = dataset.clone();
+    let predicate = "i IN (5, 11)";
+    if is_update {
+        let updated = UpdateBuilder::new(Arc::new(writer))
+            .update_where(predicate)
+            .unwrap()
+            .set("i", "i + 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(updated.rows_updated, 2);
+    } else {
+        writer.delete(predicate).await.unwrap();
+    }
+    commit_one(&mut dataset, result, &options).await.unwrap();
+
+    let Operation::Rewrite {
+        groups,
+        rewritten_indices,
+        ..
+    } = dataset.read_transaction().await.unwrap().unwrap().operation
+    else {
+        panic!("expected a compaction rewrite");
+    };
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].new_fragments.len(), 1);
+    let destination = groups[0].new_fragments[0].id;
+    let deletions = dataset
+        .get_fragment(destination as usize)
+        .unwrap()
+        .get_deletion_vector()
+        .await
+        .unwrap()
+        .unwrap();
+    // The task already omitted i = 3. Both later deletions, from different
+    // source fragments, must land one position earlier in the merged file.
+    assert_eq!(deletions.to_sorted_iter().collect::<Vec<_>>(), [4, 10]);
+
+    let committed_index = stored_index(&dataset, "i_idx").await;
+    if let Some(format) = history {
+        assert!(rewritten_indices.is_empty());
+        assert_eq!(committed_index.uuid, original_index.uuid);
+        let entry = stored_index(&dataset, FRAG_REUSE_INDEX_NAME).await;
+        assert_eq!(entry.index_version, format.index_version());
+        let ledger = decode_frag_reuse_ledger(&dataset, &entry).await.unwrap();
+        assert_eq!(ledger.transitions().len(), 1);
+        let transition = &ledger.transitions()[0];
+        assert_eq!(
+            transition.legacy_dataset_version().is_none(),
+            format == HistoryFormat::Tagged
+        );
+        // The reuse history still describes the scan, before deletion folding.
+        assert_eq!(transition.sources()[0].num_deleted_rows, 1);
+        assert_eq!(transition.sources()[1].num_deleted_rows, 0);
+        assert_eq!(transition.destinations()[0].num_deleted_rows, 0);
+        let Mapping::OrderedCompaction(remap) = transition.mapping() else {
+            panic!("expected an ordered compaction mapping");
+        };
+        assert_eq!(remap.get(written_addr(3)), Some(None));
+        for (value, offset) in [(5, 4), (11, 10)] {
+            let addr = RowAddress::new_from_parts(destination as u32, offset);
+            assert_eq!(remap.get(written_addr(value)), Some(Some(addr.into())));
+        }
+    } else {
+        assert_eq!(rewritten_indices.len(), 1);
+        assert_eq!(rewritten_indices[0].old_id, original_index.uuid);
+        assert_eq!(rewritten_indices[0].new_id, committed_index.uuid);
+        assert_ne!(committed_index.uuid, original_index.uuid);
+    }
+
+    let filter = "i IN (3, 4, 5, 6, 10, 11, 12, 105, 111)";
+    let scan = async |use_scalar_index| {
+        let mut scanner = dataset.scan();
+        scanner
+            .use_scalar_index(use_scalar_index)
+            .filter(filter)
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_first("i".into())]))
+            .unwrap();
+        if use_scalar_index {
+            let plan = scanner.explain_plan(false).await.unwrap();
+            assert!(plan.contains("@i_idx("), "{plan}");
+        }
+        scanner.try_into_batch().await.unwrap()
+    };
+    let plain = scan(false).await;
+    let expected = if is_update {
+        vec![4, 6, 10, 12, 105, 111]
+    } else {
+        vec![4, 6, 10, 12]
+    };
+    assert_eq!(plain["i"].as_primitive::<Int32Type>().values(), &expected);
+    assert_eq!(scan(true).await, plain);
+}
 
 // Regression test for https://github.com/lancedb/lance/issues/6161
 // When FragReuseIndexDetails exceeds 204800 bytes it is written to an external
@@ -1895,7 +2025,6 @@ async fn test_reuse_details_cache_holds_what_a_read_decodes() {
 async fn test_v0_cleanup_keeps_external_details_byte_for_byte() {
     use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
-    use crate::index::frag_reuse_reader::tests::persist_fixture;
     use crate::utils::test::{inline_padding_capacity, padding_reuse_versions};
     let dir = TempStrDir::default();
     let mut dataset = lance_datagen::gen_batch()

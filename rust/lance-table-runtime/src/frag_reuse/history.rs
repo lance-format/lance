@@ -22,6 +22,8 @@ use lance_table::system_index::frag_reuse::{
 use lance_table::system_index::is_system_index;
 use roaring::{RoaringBitmap, RoaringTreemap};
 
+use super::deletions::validate_folded_deletions;
+use super::rewrite::legacy_group_transition;
 use super::{live_source_row_addrs, load_frag_reuse_index_details, normalize_source_fragments};
 use crate::Table;
 use crate::commit::load_all_indices;
@@ -186,7 +188,7 @@ pub async fn validate_frag_reuse_history(
     };
 
     if let Some((groups, version)) = appended_version(operation, &appended)? {
-        validate_appended_version(base, proposed_manifest, groups, version).await?;
+        validate_appended_version(base, &read, proposed_manifest, groups, version).await?;
         validate_appended_stamp(&base_indices, last_stamp, groups, version)?;
     }
     Ok(())
@@ -942,11 +944,11 @@ pub fn same_version(left: &FragReuseVersion, right: &FragReuseVersion) -> Result
     Ok(true)
 }
 
-/// The version a rewrite appends must record each of its groups: the source
-/// fragments as the replaced manifest holds them, in ascending id order, every
-/// live source row, and the destination fragments as published.
+/// The version a rewrite appends records every live source row at scan time.
+/// A rebase may also have folded subsequent deletions into the published outputs.
 async fn validate_appended_version(
     base: &Table,
+    read: &ReadSnapshot<'_>,
     proposed_manifest: &Manifest,
     groups: &[RewriteGroup],
     version: &FragReuseVersion,
@@ -980,30 +982,62 @@ async fn validate_appended_version(
                 ),
             ));
         }
-        let sources = group
-            .old_fragments
-            .iter()
-            .map(|old| {
-                base.manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == old.id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        mismatch(
-                            position,
-                            format!("source fragment {} is not in the replaced manifest", old.id),
-                        )
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let sources = normalize_source_fragments(base, &sources).await?;
-        let source_digests = sources.iter().map(FragDigest::from).collect::<Vec<_>>();
-        if recorded.old_frags != source_digests {
+        let source_fragments = |table: &Table| {
+            group
+                .old_fragments
+                .iter()
+                .map(|old| {
+                    table
+                        .manifest
+                        .find_present_fragment(old.id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            mismatch(
+                                position,
+                                format!(
+                                    "source fragment {} is missing at version {}",
+                                    old.id,
+                                    table.version_id()
+                                ),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let sources = normalize_source_fragments(base, &source_fragments(base)?).await?;
+        let current_digests = sources.iter().map(FragDigest::from).collect::<Vec<_>>();
+        // The mapping and its digests are immutable. Bind them to the original
+        // scan when a rebase has written destination deletions, and verify those
+        // separately against the manifest this commit replaces.
+        let folded_scan = match read {
+            ReadSnapshot::Loaded { dataset, .. }
+                if dataset.version_id() < base.version_id()
+                    && recorded.old_frags != current_digests
+                    && group
+                        .new_fragments
+                        .iter()
+                        .any(|f| f.deletion_file.is_some()) =>
+            {
+                Some(*dataset)
+            }
+            _ => None,
+        };
+        let scan_sources = if let Some(scan) = folded_scan {
+            let fragments = normalize_source_fragments(scan, &source_fragments(scan)?).await?;
+            let digests = fragments.iter().map(FragDigest::from).collect::<Vec<_>>();
+            Some((fragments, digests))
+        } else {
+            None
+        };
+        let (scanned, source_digests) = match &scan_sources {
+            Some((fragments, digests)) => (fragments, digests),
+            None => (&sources, &current_digests),
+        };
+        if &recorded.old_frags != source_digests {
             return Err(mismatch(
                 position,
                 format!(
-                    "it records sources {:?}, but the replaced manifest holds {:?}",
+                    "it records sources {:?}, but the scan manifest holds {:?}",
                     recorded.old_frags, source_digests
                 ),
             ));
@@ -1013,9 +1047,17 @@ async fn validate_appended_version(
             .iter()
             .map(|new| {
                 proposed_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == new.id && fragment.physical_rows.is_some())
+                    .find_present_fragment(new.id)
+                    // Migration drops empty outputs. Their full deletion vectors
+                    // still have to match the translated delta below.
+                    .or_else(|| {
+                        (folded_scan.is_some()
+                            && new.id != 0
+                            && new.deletion_file.is_some()
+                            && new.num_rows() == Some(0))
+                        .then_some(new)
+                    })
+                    .filter(|fragment| fragment.physical_rows.is_some())
                     .cloned()
                     .ok_or_else(|| {
                         mismatch(
@@ -1029,10 +1071,15 @@ async fn validate_appended_version(
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let destination_digests = destinations
+        let mut destination_digests = destinations
             .iter()
             .map(FragDigest::from)
             .collect::<Vec<_>>();
+        if folded_scan.is_some() {
+            for digest in &mut destination_digests {
+                digest.num_deleted_rows = 0;
+            }
+        }
         if recorded.new_frags != destination_digests {
             return Err(mismatch(
                 position,
@@ -1042,7 +1089,7 @@ async fn validate_appended_version(
                 ),
             ));
         }
-        let moved_rows = live_source_row_addrs(base, &sources).await?;
+        let moved_rows = live_source_row_addrs(folded_scan.unwrap_or(base), scanned).await?;
         if decode_row_addrs(recorded)? != moved_rows {
             return Err(mismatch(
                 position,
@@ -1064,6 +1111,29 @@ async fn validate_appended_version(
                     moved_rows.len()
                 ),
             ));
+        }
+        if folded_scan.is_some() {
+            drop(moved_rows);
+            let mut deltas = Vec::with_capacity(sources.len());
+            for (current, digest) in current_digests.iter().zip(&recorded.old_frags) {
+                if current.physical_rows != digest.physical_rows
+                    || current.num_deleted_rows < digest.num_deleted_rows
+                {
+                    return Err(mismatch(
+                        position,
+                        format!("source {} changed layout or lost deletions", current.id),
+                    ));
+                }
+                deltas.push((current.num_deleted_rows - digest.num_deleted_rows) as u64);
+            }
+            let transition = legacy_group_transition(recorded.into());
+            let published = RewriteGroup {
+                old_fragments: sources,
+                new_fragments: destinations,
+            };
+            let manifest_by_id = published.old_fragments.iter().map(|f| (f.id, f)).collect();
+            validate_folded_deletions(base, &published, &transition, &manifest_by_id, &deltas)
+                .await?;
         }
     }
     Ok(())

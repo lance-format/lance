@@ -110,9 +110,9 @@ pub struct TransactionRebase<'a> {
     /// depends on.
     read_fragments: Option<ReadFragments>,
     read_schema: Option<lance_core::datatypes::Schema>,
-    /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative
-    /// to the entry at its read version (`RewriteReuseState`).
-    reuse: RewriteReuseState,
+    /// Boxed: the commit loop holds the rebase across awaits.
+    /// Row mapping, scan snapshot, and fragment reuse intent for a rewrite.
+    reuse: Box<RewriteReuseState>,
     /// Set by the staged-segment replay (`replay_staged_segments`): the
     /// CreateIndex being carried is not about to be committed, so a
     /// same-name CreateIndex in the window (routine `optimize_indices` on the
@@ -209,6 +209,13 @@ struct RewriteReuseState {
     /// a tagged entry. `None` for a v0 entry, which `finish_rewrite` converts
     /// only when the table turned out tagged at commit.
     added_transitions: Option<Vec<Transition>>,
+    /// Only the writer can attest to the order of a rewrite without a transition.
+    rewrite_row_mapping: Option<RewriteRowMapping>,
+    /// The immutable scan snapshot, even after a previous attempt folded deletions.
+    rewrite_scan_fragments: HashMap<u64, Fragment>,
+    /// Files supplied by a caller cannot be overwritten by a rebase.
+    rewrite_had_initial_dest_deletions: bool,
+    concurrent_source_deletion_fragments: HashSet<u64>,
 }
 
 /// The fragment reuse entry of the handle a replacement is committed through, fixed across
@@ -343,7 +350,17 @@ mod finish;
 mod init;
 pub(crate) mod message;
 mod missing_config;
+mod rewrite_rebase;
 mod staged_update;
+
+pub(crate) use rewrite_rebase::RewriteRowMapping;
+
+pub(super) fn rewrite_has_dest_deletions(operation: &Operation) -> bool {
+    matches!(operation, Operation::Rewrite { groups, .. } if groups
+        .iter()
+        .flat_map(|group| &group.new_fragments)
+        .any(|fragment| fragment.deletion_file.is_some()))
+}
 
 impl<'a> TransactionRebase<'a> {
     #[track_caller]

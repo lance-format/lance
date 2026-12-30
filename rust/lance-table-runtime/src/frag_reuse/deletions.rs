@@ -9,6 +9,7 @@ use futures::stream::FuturesOrdered;
 use lance_core::utils::fragment_reuse::{MappingReader, OrderedCompactionMapping};
 use lance_core::{Error, Result};
 use lance_table::format::Fragment;
+use lance_table::format::pb::fragment_reuse_index_details::{Transition, transition::Mapping};
 use lance_table::system_index::frag_reuse::stable_partition::{
     MAPPING_FILE, StablePartitionMapping,
 };
@@ -187,7 +188,7 @@ async fn normalize_one_fragment(dataset: &Table, fragment: &Fragment) -> Result<
 pub(super) async fn validate_folded_deletions(
     dataset: &Table,
     group: &RewriteGroup,
-    transition: &lance_table::format::pb::fragment_reuse_index_details::Transition,
+    transition: &Transition,
     manifest_by_id: &HashMap<u64, &Fragment>,
     source_deltas: &[u64],
 ) -> lance_core::Result<()> {
@@ -202,23 +203,14 @@ pub(super) async fn validate_folded_deletions(
     .await
 }
 
-async fn validate_folded_deletions_with_concurrency(
+/// Bound translation buffers and the number of stable-partition label blocks in flight.
+pub const FOLDING_BATCH_ROWS: usize = 16 * 1024;
+
+/// Open the same row mapping for producing and validating folded deletions.
+pub async fn build_transition_mapping_reader(
     dataset: &Table,
-    group: &RewriteGroup,
-    transition: &lance_table::format::pb::fragment_reuse_index_details::Transition,
-    manifest_by_id: &HashMap<u64, &Fragment>,
-    source_deltas: &[u64],
-    concurrency: usize,
-) -> lance_core::Result<()> {
-    use lance_table::format::pb::fragment_reuse_index_details::transition::Mapping;
-
-    let concurrency = concurrency.max(1);
-
-    /// Deleted offsets translated per request; bounds the translation
-    /// buffers and, for stable partition, the label blocks in flight.
-    const FOLDING_BATCH_ROWS: usize = 16 * 1024;
-
-    // One common reader over either mapping kind.
+    transition: &Transition,
+) -> Result<Arc<dyn MappingReader>> {
     let mapping: Arc<dyn MappingReader> = match &transition.mapping {
         Some(Mapping::OrderedCompaction(ordered)) => {
             let mut cursor = std::io::Cursor::new(&ordered.changed_row_addrs);
@@ -276,6 +268,19 @@ async fn validate_folded_deletions_with_concurrency(
             ));
         }
     };
+    Ok(mapping)
+}
+
+async fn validate_folded_deletions_with_concurrency(
+    dataset: &Table,
+    group: &RewriteGroup,
+    transition: &Transition,
+    manifest_by_id: &HashMap<u64, &Fragment>,
+    source_deltas: &[u64],
+    concurrency: usize,
+) -> lance_core::Result<()> {
+    let concurrency = concurrency.max(1);
+    let mapping = build_transition_mapping_reader(dataset, transition).await?;
 
     // Expected destination deletions, one bitmap per destination.
     let destination_slot: HashMap<u64, usize> = transition

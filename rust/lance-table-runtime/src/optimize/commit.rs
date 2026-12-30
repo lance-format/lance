@@ -22,9 +22,11 @@ use super::planning::{
 };
 use super::{CompactionHooks, remapping};
 use crate::blob::BlobPayloadInventory;
+use crate::commit::conflict_resolver::RewriteRowMapping;
 use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
-    build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
+    build_new_frag_reuse_index, frag_reuse_entry_appending, live_source_row_addrs,
+    normalize_source_fragments,
 };
 use crate::write::{TargetBaseInfo, cleanup_data_fragments};
 use crate::{CommitBuilder, Table};
@@ -96,6 +98,7 @@ pub(super) async fn publish_compaction(
     phase: Option<(&mut CompactionPhaseOutcome, &CompactionMetrics)>,
 ) -> Result<Table> {
     let mut builder = CommitBuilder::new(table)
+        .with_rewrite_row_mapping(RewriteRowMapping::OrderedCompaction)
         .with_timeout(None)
         .with_reclaim_on_loss(reclaim_on_loss);
     if let Some(hook) = &hooks.commit_index {
@@ -387,6 +390,48 @@ pub(super) async fn commit_compaction_inner(
     Ok(metrics)
 }
 
+/// Recover scan-time live row addresses for a task in a mixed batch that did not
+/// capture `row_addrs`. Unlike `live_row_addrs` (used for FRI recording), eager
+/// remapping supports non-ascending source fragment order and only requires
+/// unique source IDs and row-count conservation.
+async fn recover_live_row_addrs(
+    dataset: &Table,
+    old_fragments: &[Fragment],
+    new_fragments: &[Fragment],
+) -> Result<RoaringTreemap> {
+    let mut seen = HashSet::with_capacity(old_fragments.len());
+    for fragment in old_fragments {
+        if !seen.insert(fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "Cannot recover row-address moves for duplicate source fragment {}",
+                fragment.id
+            )));
+        }
+    }
+    let normalized = if old_fragments.iter().any(|f| f.physical_rows.is_none()) {
+        Cow::Owned(normalize_source_fragments(dataset, old_fragments).await?)
+    } else {
+        Cow::Borrowed(old_fragments)
+    };
+    let addrs = live_source_row_addrs(dataset, normalized.as_ref()).await?;
+    let rewritten_rows = new_fragments
+        .iter()
+        .map(|fragment| fragment.physical_rows.unwrap_or_default() as u64)
+        .sum::<u64>();
+    if addrs.len() != rewritten_rows {
+        return Err(Error::internal(format!(
+            "Cannot recover row-address moves of compacting fragments {:?}: their metadata \
+             and deletion files leave {} live rows, but the rewrite wrote {rewritten_rows}",
+            old_fragments
+                .iter()
+                .map(|fragment| fragment.id)
+                .collect::<Vec<_>>(),
+            addrs.len(),
+        )));
+    }
+    Ok(addrs)
+}
+
 async fn commit_rewrites(
     dataset: &mut Table,
     completed_tasks: Vec<RewriteResult>,
@@ -458,9 +503,8 @@ async fn commit_rewrites(
     // concurrent DELETE/UPDATE that landed between V and V+N, resurrecting deleted rows.
     //
     // By anchoring `read_version` to the minimum version carried in the RewriteResults
-    // we ensure the conflict checker covers the full range [V, V+N] and will reject the
-    // commit with a retryable conflict error if a concurrent write touched the same
-    // fragments.
+    // we ensure the conflict checker covers the full range [V, V+N] and can fold
+    // concurrent deletions or reject incompatible writes to those fragments.
     let tasks_read_version = completed_tasks
         .iter()
         .map(|t| t.read_version)
@@ -491,12 +535,12 @@ async fn commit_rewrites(
 
     let new_fragment_count: usize = completed_tasks.iter().map(|t| t.new_fragments.len()).sum();
 
-    // Single reserve_fragment_ids for all address-style tasks
+    // Reserve the entire batch together. Even a task that did not capture row
+    // addresses needs stable destination IDs before folding concurrent deletions.
     let mut reserved_version = None;
     if has_address_style {
         let frags: Vec<&mut Fragment> = completed_tasks
             .iter_mut()
-            .filter(|t| t.row_addrs.is_some())
             .flat_map(|t| t.new_fragments.iter_mut())
             .collect();
         // A replayed result shares file paths with its earlier commit, so a failed
@@ -542,62 +586,66 @@ async fn commit_rewrites(
         };
 
         if index_remapper.is_some() {
-            if let Some(row_addrs_bytes) = task.row_addrs {
-                let row_addrs =
-                    RoaringTreemap::deserialize_from(&mut Cursor::new(&row_addrs_bytes))?;
-                match options.index_remap_mode {
-                    IndexRemapMode::Direct => {
-                        let transposed = remapping::transpose_row_addrs(
-                            row_addrs,
-                            &task.original_fragments,
-                            &task.new_fragments,
-                        );
-                        direct_row_id_map.extend(transposed);
-                    }
-                    IndexRemapMode::Compact => {
-                        let new_frags = task
-                            .new_fragments
+            let row_addrs = match task.row_addrs {
+                Some(bytes) => RoaringTreemap::deserialize_from(&mut Cursor::new(bytes))?,
+                // A mixed batch still remaps every rewritten source. Recover any
+                // uncaptured moves from that task's scan-time fragment metadata.
+                None => {
+                    recover_live_row_addrs(dataset, &old_fragments, &task.new_fragments).await?
+                }
+            };
+            match options.index_remap_mode {
+                IndexRemapMode::Direct => {
+                    let transposed = remapping::transpose_row_addrs(
+                        row_addrs,
+                        &task.original_fragments,
+                        &task.new_fragments,
+                    );
+                    direct_row_id_map.extend(transposed);
+                }
+                IndexRemapMode::Compact => {
+                    let new_frags = task
+                        .new_fragments
+                        .iter()
+                        .map(|f| {
+                            let physical_rows = f.physical_rows.ok_or_else(|| {
+                                Error::invalid_input(format!(
+                                    "compacted fragment {} is missing physical_rows",
+                                    f.id
+                                ))
+                            })?;
+                            let fragment_id = u32::try_from(f.id).map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "compacted fragment id {} is outside the row-address range",
+                                    f.id
+                                ))
+                            })?;
+                            let physical_rows = u32::try_from(physical_rows).map_err(|_| {
+                                Error::invalid_input(format!(
+                                    "compacted fragment {} has physical_rows={} outside the row-address range",
+                                    f.id, physical_rows
+                                ))
+                            })?;
+                            Ok((fragment_id, physical_rows))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+
+                    remap_group_inputs.push(GroupInput {
+                        rewritten_old_row_addrs: row_addrs,
+                        old_frag_ids: task
+                            .original_fragments
                             .iter()
                             .map(|f| {
-                                let physical_rows = f.physical_rows.ok_or_else(|| {
+                                u32::try_from(f.id).map_err(|_| {
                                     Error::invalid_input(format!(
-                                        "compacted fragment {} is missing physical_rows",
+                                        "compacted source fragment id {} is outside the row-address range",
                                         f.id
                                     ))
-                                })?;
-                                let fragment_id = u32::try_from(f.id).map_err(|_| {
-                                    Error::invalid_input(format!(
-                                        "compacted fragment id {} is outside the row-address range",
-                                        f.id
-                                    ))
-                                })?;
-                                let physical_rows = u32::try_from(physical_rows).map_err(|_| {
-                                    Error::invalid_input(format!(
-                                        "compacted fragment {} has physical_rows={} outside the row-address range",
-                                        f.id, physical_rows
-                                    ))
-                                })?;
-                                Ok((fragment_id, physical_rows))
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-
-                        remap_group_inputs.push(GroupInput {
-                            rewritten_old_row_addrs: row_addrs,
-                            old_frag_ids: task
-                                .original_fragments
-                                .iter()
-                                .map(|f| {
-                                    u32::try_from(f.id).map_err(|_| {
-                                        Error::invalid_input(format!(
-                                            "compacted source fragment id {} is outside the row-address range",
-                                            f.id
-                                        ))
-                                    })
                                 })
-                                .collect::<Result<Vec<_>>>()?,
-                            new_frags,
-                        });
-                    }
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        new_frags,
+                    });
                 }
             }
         } else if records_row_addrs {
@@ -680,9 +728,8 @@ async fn commit_rewrites(
             })
             .collect()
     } else if !options.defer_index_remap && !has_address_style {
-        // We need to reserve fragment ids here so that the fragment bitmap
-        // can be updated for each index. Only needed for stable row IDs
-        // since address-style IDs were already reserved above.
+        // Without captured addresses the batch still needs reserved IDs for
+        // index bitmaps and for any deletions folded at commit time.
         let new_fragments = rewrite_groups
             .iter_mut()
             .flat_map(|group| group.new_fragments.iter_mut())
