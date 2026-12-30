@@ -14,6 +14,7 @@
 package org.lance.ipc;
 
 import org.lance.DocumentGranularity;
+import org.lance.ipc.FullTextQuery.CombinedFieldsQuery;
 
 import org.junit.jupiter.api.Test;
 
@@ -364,6 +365,29 @@ public class FullTextQueryTest {
     assertEquals(1.0f, q.getBoosts().get().get(1));
     assertEquals(FullTextQuery.Operator.AND, q.getOperator());
     assertNotNull(q.toString());
+  }
+
+  @Test
+  void testCombinedFieldsBuilderDefaultsAndReuse() {
+    List<String> columns = List.of("title", "body");
+    List<Float> weights = List.of(2.0f, 1.0f);
+    CombinedFieldsQuery.Builder builder = CombinedFieldsQuery.builder("apple", columns);
+    assertEquals(FullTextQuery.combinedFields("apple", columns), builder.build());
+
+    CombinedFieldsQuery original =
+        builder.boosts(weights).operator(FullTextQuery.Operator.AND).build();
+    FullTextQuery legacy =
+        FullTextQuery.combinedFields("apple", columns, weights, FullTextQuery.Operator.AND);
+    assertEquals(legacy, original);
+    assertEquals(legacy.hashCode(), original.hashCode());
+    assertEquals(original, builder.queryBoost(1.0f).build());
+
+    CombinedFieldsQuery boosted = builder.queryBoost(3.0f).build();
+    assertEquals(1.0f, original.getQueryBoost());
+    assertEquals(3.0f, boosted.getQueryBoost());
+    assertEquals(weights, boosted.getBoosts().get());
+    assertNotEquals(original, boosted);
+    assertEquals(builder.queryBoost(0.0f).build(), builder.queryBoost(-0.0f).build());
   }
 
   @Test
