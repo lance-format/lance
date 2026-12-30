@@ -1141,6 +1141,7 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
         Dimension, Float32Type, IndexType, IvfBuildParams, RQBuildParams, RQRotationType,
         RecordBatchIterator, RowCount, Seed, VectorIndexParams, array, gen_batch,
     };
+    use lance_core::cache::CacheBackend;
     use lance_index::vector::bq::builder::RabitQuantizer;
     use lance_index::vector::bq::partition_codes::PartitionCodesKey;
     use lance_index::vector::bq::planes::EntryColumns;
@@ -1150,11 +1151,7 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
     const DIM: usize = 256;
     const NLIST: usize = 8;
     const ROWS: usize = 8192;
-    // Budget fits `IvfIndexState` (~270 KiB) + `ResidentColumnStore` (~224 KiB) +
-    // 8 code-only `PartitionCodes` (~1.25 MiB) ≈ 1.77 MiB, but cannot hold
-    // 8 full `PartitionEntry` items that each charge a 256x256 f32 `rotate_mat`
-    // (8 * 256 KiB = 2.0 MiB for the matrix alone, ~3.8 MiB total).
-    const CACHE_BUDGET_BYTES: usize = 2816 << 10;
+    const PROBE_CACHE_BYTES: usize = 64 << 20;
 
     let batch = gen_batch()
         .with_seed(Seed::from(2519))
@@ -1213,7 +1210,7 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
     // defers small columns under `High` + `Auto`.
     let fast_session = Session::with_index_cache_backend(
         Arc::new(QuickCacheBackend::with_shard_policy(
-            CACHE_BUDGET_BYTES,
+            PROBE_CACHE_BYTES,
             QuickCacheShardPolicy::Single,
         )),
         4 << 20,
@@ -1236,7 +1233,7 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
     ] {
         let mut s = Session::with_index_cache_backend(
             Arc::new(QuickCacheBackend::with_shard_policy(
-                CACHE_BUDGET_BYTES,
+                PROBE_CACHE_BYTES,
                 QuickCacheShardPolicy::Single,
             )),
             4 << 20,
@@ -1270,14 +1267,75 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
         pairs
     };
 
+    // Measure the actual warm cache weight of `Auto` (`PartitionCodes` +
+    // `ResidentColumnStore` + `IvfIndexState`) versus `Off` (8 full
+    // `PartitionEntry` items + `IvfIndexState`). Choosing the midpoint keeps the
+    // regression budget independent of process-wide `LANCE_CPU_THREADS`
+    // scratch-pool accounting inside `IvfIndexState`.
+    let auto_warm_bytes = {
+        let probe_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+            PROBE_CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        ));
+        let s = Session::with_index_cache_backend(probe_backend.clone(), 4 << 20, Arc::default())
+            .with_index_origin_latency(Some(OriginLatencyClass::High))
+            .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let _ = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let native = rabit_index(&index);
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: pid })
+                    .await,
+                CacheTier::Resident
+            );
+        }
+        probe_backend.size_bytes().await
+    };
+    let off_warm_bytes = {
+        let probe_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+            PROBE_CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        ));
+        let s = Session::with_index_cache_backend(probe_backend.clone(), 4 << 20, Arc::default())
+            .with_index_origin_latency(Some(OriginLatencyClass::High))
+            .with_index_resident_columns(ResidentColumnsSetting::Off);
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let _ = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let native = rabit_index(&index);
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .index_cache
+                    .peek_tier_with_key(&IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid))
+                    .await,
+                CacheTier::Resident
+            );
+        }
+        probe_backend.size_bytes().await
+    };
+    let expected_matrix_overhead = NLIST * DIM * DIM * std::mem::size_of::<f32>();
+    assert!(
+        off_warm_bytes >= auto_warm_bytes + expected_matrix_overhead / 2,
+        "full PartitionEntry must carry per-partition rotate_mat overhead \
+         (auto={auto_warm_bytes}, off={off_warm_bytes}, matrix={expected_matrix_overhead})"
+    );
+    let cache_budget_bytes = auto_warm_bytes + (off_warm_bytes - auto_warm_bytes) / 2;
+
     // With `Auto` (`PartitionCodes`), all 8 partitions stay warm inside the
-    // 2.75 MiB cache budget across `scan = None` and `RabitCacheLayout::Partition`,
+    // midpoint cache budget across `scan = None` and `RabitCacheLayout::Partition`,
     // serving repeat queries with zero storage reads.
     let mut expected_pairs = None;
     for layout in [None, Some(RabitCacheLayout::Partition)] {
         let mut s = Session::with_index_cache_backend(
             Arc::new(QuickCacheBackend::with_shard_policy(
-                CACHE_BUDGET_BYTES,
+                cache_budget_bytes,
                 QuickCacheShardPolicy::Single,
             )),
             4 << 20,
@@ -1324,10 +1382,10 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
 
     // Contrast: forcing `Off` caches full `PartitionEntry` items that duplicate
     // the 256 KiB `rotate_mat` charge per partition, overflowing the same
-    // 2.75 MiB cache budget and forcing repeat storage reads.
+    // midpoint cache budget and forcing repeat storage reads.
     let off_session = Session::with_index_cache_backend(
         Arc::new(QuickCacheBackend::with_shard_policy(
-            CACHE_BUDGET_BYTES,
+            cache_budget_bytes,
             QuickCacheShardPolicy::Single,
         )),
         4 << 20,
@@ -1358,8 +1416,8 @@ async fn auto_residency_preserves_matrix_rotation_cache_budget() {
     }
     assert!(
         resident_entries < NLIST,
-        "full PartitionEntry with per-partition rotate_mat must overflow the 2.75 MiB budget \
-         (got {resident_entries}/{NLIST} resident)"
+        "full PartitionEntry with per-partition rotate_mat must overflow the midpoint budget \
+         (got {resident_entries}/{NLIST} resident, budget={cache_budget_bytes})"
     );
 
     ds_off.table_state.storage.io_stats_incremental();
