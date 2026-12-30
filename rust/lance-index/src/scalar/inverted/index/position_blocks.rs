@@ -30,6 +30,31 @@ impl EncodedPositionBlocks {
             + self.chunks.capacity() * std::mem::size_of::<PositionChunk>()
     }
 
+    pub(super) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub(super) fn push_growth_bound(&self, added_blocks: usize, added_bytes: usize) -> usize {
+        if added_blocks == 0 && added_bytes == 0 {
+            return 0;
+        }
+        let offsets_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+            self.offsets.len(),
+            self.offsets.capacity(),
+            added_blocks,
+        );
+        let chunks_growth =
+            super::super::builder::memory_pool::vec_growth_bound_bytes::<PositionChunk>(
+                self.chunks.len(),
+                self.chunks.capacity(),
+                added_blocks.saturating_add(1),
+            );
+        offsets_growth
+            .saturating_add(chunks_growth)
+            .saturating_add(added_bytes)
+            .saturating_add(POSITION_CHUNK_BYTES)
+    }
+
     pub(super) fn block(&self, index: usize) -> &[u8] {
         let start = self.offsets[index] as usize;
         let end = self

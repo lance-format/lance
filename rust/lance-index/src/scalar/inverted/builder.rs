@@ -4,6 +4,9 @@
 use super::{InvertedIndexParams, index::*};
 
 mod memory;
+pub(super) mod memory_pool;
+#[cfg(test)]
+mod memory_pool_tests;
 #[cfg(test)]
 mod memory_tests;
 mod pipeline;
@@ -35,6 +38,7 @@ use arrow::datatypes;
 use arrow_array::{Array, BinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion_execution::SendableRecordBatchStream;
+use datafusion_execution::memory_pool::{MemoryLimit, MemoryPool};
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::iter_str_array;
 use lance_arrow::json::JsonEncoding;
@@ -59,6 +63,10 @@ pub(super) use memory::constrained_posting_read_chunk_target_bytes;
 use memory::{
     PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
     resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
+};
+use memory_pool::{
+    AcquireError, DrainGuard, FtsMemoryBroker, FtsMemoryStats, IngestWorkerGuard, SegmentLease,
+    vec_bulk_reserve_growth_bound_bytes, vec_growth_bound_bytes,
 };
 #[cfg(test)]
 use remap::{
@@ -131,6 +139,57 @@ fn resolve_worker_memory_limit_bytes(params: &InvertedIndexParams, num_workers: 
     resolve_build_memory_policy(params, num_workers).worker_memory_limit_bytes
 }
 
+/// Compute pool-backed flush serialization headroom for constrained Linux
+/// cgroups (`< 2 GiB`).
+///
+/// When `policy.single_doc_memory_limit_bytes` is `None` (default constrained
+/// cgroup auto-sizing), `memory.rs` already halved the cgroup's `limit / 4`
+/// worker budget (`total_pool_bytes = limit / 8`), leaving the other half
+/// outside the pool for flush serialization working set. Adding extra headroom
+/// inside that already-halved pool would double-reserve memory and cause
+/// excessive partition flushes.
+///
+/// When an explicit memory cap (`memory_limit_mb` or `LANCE_FTS_PARTITION_SIZE`)
+/// bypasses that `/ 2` division inside a constrained cgroup, reserve flush
+/// working-set headroom directly inside DataFusion's `MemoryReservation` (no
+/// private worker watermark), capped so fixed write buffers never consume more
+/// than `pool_limit / 8` and any single document up to
+/// `pool_limit / num_workers` still fits once sibling workers drain.
+fn resolve_flush_headroom_policy(
+    policy: &memory::FtsBuildMemoryPolicy,
+    pool_limit: MemoryLimit,
+    num_workers: usize,
+) -> memory_pool::FlushHeadroomPolicy {
+    if policy.constrained_cgroup_limit.is_none()
+        || policy.single_doc_memory_limit_bytes.is_none()
+        || num_workers <= 1
+    {
+        return memory_pool::FlushHeadroomPolicy::default();
+    }
+    let max_worker_multiplier = num_workers.saturating_sub(1).min(2);
+    let fixed_bytes = match pool_limit {
+        MemoryLimit::Finite(pool_limit) => {
+            let per_worker_share = pool_limit / num_workers;
+            let single_doc_with_headroom =
+                per_worker_share.saturating_mul(1 + max_worker_multiplier);
+            let slack = pool_limit.saturating_sub(single_doc_with_headroom);
+            let fixed_cap = slack.min(pool_limit / 8);
+            let fixed_raw = policy
+                .write_buffer_bytes
+                .unwrap_or(0)
+                .saturating_add(policy.write_options.posting_batch_bytes as u64);
+            usize::try_from(fixed_raw)
+                .unwrap_or(usize::MAX)
+                .min(fixed_cap)
+        }
+        _ => 0,
+    };
+    memory_pool::FlushHeadroomPolicy {
+        fixed_bytes,
+        max_worker_multiplier,
+    }
+}
+
 /// Merge the workers' leftover tail builders into as few partitions as the
 /// memory budget allows. Folding unconditionally would collapse every build
 /// whose workers never hit the flush threshold into a single partition, which
@@ -150,30 +209,25 @@ async fn merge_tail_partitions(
     tails: Vec<TailPartition>,
     memory_limit_bytes: u64,
 ) -> Result<Vec<InnerBuilder>> {
-    merge_tail_partitions_with_parallelism(
+    let merged = merge_tail_partitions_with_parallelism(
         tails,
         memory_limit_bytes,
         get_num_compute_intensive_cpus().max(1),
     )
-    .await
+    .await?;
+    Ok(merged.into_iter().map(|tail| tail.builder).collect())
 }
 
 async fn merge_tail_partitions_with_parallelism(
-    tails: Vec<TailPartition>,
+    mut tails: Vec<TailPartition>,
     memory_limit_bytes: u64,
     max_parallelism: usize,
-) -> Result<Vec<InnerBuilder>> {
+) -> Result<Vec<TailPartition>> {
     let max_parallelism = max_parallelism.max(1);
-    let mut builders = tails
-        .into_iter()
-        .map(|tail| tail.builder)
-        .collect::<Vec<_>>();
     loop {
         let groups =
-            spawn_cpu(move || Result::Ok(group_tail_builders(builders, memory_limit_bytes)))
-                .await?;
-        let merges_any = groups.iter().any(|group| group.len() > 1);
-        builders = futures::stream::iter(
+            spawn_cpu(move || Result::Ok(group_tail_builders(tails, memory_limit_bytes))).await?;
+        let results: Vec<(Vec<TailPartition>, bool)> = futures::stream::iter(
             groups
                 .into_iter()
                 .map(|group| spawn_cpu(move || merge_tail_group(group))),
@@ -181,64 +235,178 @@ async fn merge_tail_partitions_with_parallelism(
         .buffered(max_parallelism)
         .try_collect()
         .await?;
-        if !merges_any {
-            return Ok(builders);
+        let mut any_merged = false;
+        let mut next_tails = Vec::new();
+        for (group_tails, merged_any) in results {
+            any_merged |= merged_any;
+            next_tails.extend(group_tails);
+        }
+        tails = next_tails;
+        if !any_merged {
+            return Ok(tails);
         }
     }
 }
 
-/// Split `builders` into consecutive groups whose summed memory sizes stay
+/// Split `tails` into consecutive groups whose summed memory sizes stay
 /// under `memory_limit_bytes`.
 fn group_tail_builders(
-    builders: Vec<InnerBuilder>,
+    tails: Vec<TailPartition>,
     memory_limit_bytes: u64,
-) -> Vec<Vec<InnerBuilder>> {
-    let mut groups: Vec<Vec<InnerBuilder>> = Vec::new();
+) -> Vec<Vec<TailPartition>> {
+    let mut groups: Vec<Vec<TailPartition>> = Vec::new();
     let mut group_memory_size = 0u64;
     let mut group_num_docs = 0usize;
-    let mut empty_coordinate_builder: Option<InnerBuilder> = None;
-    for builder in builders {
-        if builder.is_empty() {
-            if builder.docs.coordinate_rank() > 0 && empty_coordinate_builder.is_none() {
-                empty_coordinate_builder = Some(builder);
+    let mut empty_coordinate_tail: Option<TailPartition> = None;
+    for tail in tails {
+        if tail.builder.is_empty() {
+            if tail.builder.docs.coordinate_rank() > 0 && empty_coordinate_tail.is_none() {
+                empty_coordinate_tail = Some(tail);
             }
             continue;
         }
-        let memory_size = builder.memory_size();
-        let num_docs = builder.docs.len();
+        let memory_size = tail.memory_size();
+        let num_docs = tail.builder.docs.len();
         match groups.last_mut() {
             Some(group)
                 if group_memory_size.saturating_add(memory_size) < memory_limit_bytes
                     && group_num_docs.saturating_add(num_docs) <= u32::MAX as usize =>
             {
-                group.push(builder);
+                group.push(tail);
                 group_memory_size += memory_size;
                 group_num_docs += num_docs;
             }
             _ => {
-                groups.push(vec![builder]);
+                groups.push(vec![tail]);
                 group_memory_size = memory_size;
                 group_num_docs = num_docs;
             }
         }
     }
     if groups.is_empty()
-        && let Some(builder) = empty_coordinate_builder
+        && let Some(tail) = empty_coordinate_tail
     {
-        groups.push(vec![builder]);
+        groups.push(vec![tail]);
     }
     groups
 }
 
-fn merge_tail_group(group: Vec<InnerBuilder>) -> Result<InnerBuilder> {
-    let mut builders = group.into_iter();
-    let mut merged = builders
+fn merge_tail_group(group: Vec<TailPartition>) -> Result<(Vec<TailPartition>, bool)> {
+    let mut iter = group.into_iter();
+    let mut current = iter
         .next()
         .ok_or_else(|| Error::internal("tail partition group is empty".to_owned()))?;
-    for builder in builders {
-        merged.merge_from(builder)?;
+    let mut output = Vec::new();
+    let mut merged_any = false;
+    for mut next in iter {
+        if let (Some(current_lease), Some(next_lease)) = (current.lease.as_mut(), next.lease.take())
+        {
+            let broker = current_lease.broker().clone();
+            let mut merge_credit = broker.new_tail_lease();
+            let mut scratch_lease = broker.new_tail_lease();
+
+            // Fast tier for tails with incrementally tracked stats: probe a
+            // sound O(1) conservative upper bound before paying an O(V)
+            // token-dictionary admission scan. On ample memory this succeeds on
+            // the first try with zero extra hash lookups; on tight pools it
+            // silently falls back to the exact per-token scan.
+            let mut admitted = false;
+            if let (
+                Some(cur_posting_bytes),
+                Some(next_posting_bytes),
+                Some(cur_entries),
+                Some(next_entries),
+                Some(cur_occurrences),
+                Some(next_occurrences),
+            ) = (
+                current.posting_bytes,
+                next.posting_bytes,
+                current.total_posting_entries,
+                next.total_posting_entries,
+                current.total_token_occurrences,
+                next.total_token_occurrences,
+            ) {
+                let (fast_retained, fast_scratch) =
+                    current.builder.conservative_merge_admission_bytes(
+                        &next.builder,
+                        cur_posting_bytes,
+                        next_posting_bytes,
+                        cur_entries.saturating_add(next_entries),
+                        cur_occurrences.saturating_add(next_occurrences),
+                        next_occurrences,
+                    );
+                if merge_credit.try_grow_optimistic(fast_retained)
+                    && scratch_lease.try_grow_optimistic(fast_scratch)
+                {
+                    admitted = true;
+                } else {
+                    scratch_lease.release_all();
+                    merge_credit.release_all();
+                }
+            }
+
+            if !admitted {
+                let (retained_growth, transient_scratch) = current
+                    .builder
+                    .estimate_merge_admission_bytes(&next.builder)?;
+                if merge_credit.try_grow(retained_growth).is_ok()
+                    && scratch_lease.try_grow(transient_scratch).is_ok()
+                {
+                    admitted = true;
+                }
+            }
+
+            if admitted {
+                let posting_delta = current.builder.merge_from_with_size_delta(next.builder)?;
+                drop(scratch_lease);
+                current.posting_bytes = current
+                    .posting_bytes
+                    .map(|bytes| bytes.saturating_add_signed(posting_delta as isize));
+                current.total_posting_entries = current
+                    .total_posting_entries
+                    .zip(next.total_posting_entries)
+                    .map(|(a, b)| a.saturating_add(b));
+                current.total_token_occurrences = current
+                    .total_token_occurrences
+                    .zip(next.total_token_occurrences)
+                    .map(|(a, b)| a.saturating_add(b));
+                let _ = current_lease.absorb(next_lease);
+                let _ = current_lease.absorb(merge_credit);
+                let actual_bytes = match current.posting_bytes {
+                    Some(bytes) => current.builder.outer_memory_size() + bytes,
+                    None => current.builder.memory_size() as usize,
+                };
+                current_lease.sync_down_to(actual_bytes);
+                merged_any = true;
+            } else {
+                broker
+                    .stats()
+                    .merge_admission_denials
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                drop(scratch_lease);
+                drop(merge_credit);
+                next.lease = Some(next_lease);
+                output.push(current);
+                current = next;
+            }
+        } else {
+            let posting_delta = current.builder.merge_from_with_size_delta(next.builder)?;
+            current.posting_bytes = current
+                .posting_bytes
+                .map(|bytes| bytes.saturating_add_signed(posting_delta as isize));
+            current.total_posting_entries = current
+                .total_posting_entries
+                .zip(next.total_posting_entries)
+                .map(|(a, b)| a.saturating_add(b));
+            current.total_token_occurrences = current
+                .total_token_occurrences
+                .zip(next.total_token_occurrences)
+                .map(|(a, b)| a.saturating_add(b));
+            merged_any = true;
+        }
     }
-    Ok(merged)
+    output.push(current);
+    Ok((output, merged_any))
 }
 
 #[derive(Debug)]
@@ -260,6 +428,11 @@ pub struct InvertedIndexBuilder {
     /// fresh build is committed in, so only a build that will be labelled a
     /// pre-migration version has to say so.
     identity_column: &'static str,
+    /// Optional externally supplied per-build `MemoryPool`. When `None`, the
+    /// build creates a `FairSpillPool` sized from the resolved build memory
+    /// policy.
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+    memory_stats: Arc<FtsMemoryStats>,
 }
 
 impl InvertedIndexBuilder {
@@ -314,7 +487,20 @@ impl InvertedIndexBuilder {
             progress: noop_progress(),
             deleted_fragments,
             identity_column: ROW_ADDR,
+            memory_pool: None,
+            memory_stats: Arc::new(FtsMemoryStats::default()),
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_memory_pool(mut self, memory_pool: Arc<dyn MemoryPool>) -> Self {
+        self.memory_pool = Some(memory_pool);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn memory_stats(&self) -> memory_pool::FtsMemoryStatsSnapshot {
+        self.memory_stats.snapshot()
     }
 
     /// Build a segment that will be committed at `index_version`, which decides
@@ -1176,7 +1362,36 @@ impl InvertedIndexBuilder {
         }
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
-        let worker_memory_limit_bytes = policy.worker_memory_limit_bytes;
+        let is_external_pool = self.memory_pool.is_some();
+        let total_pool_bytes: u64 = if let Some(mb) = self.params.memory_limit_mb {
+            mb.saturating_mul(1024 * 1024)
+        } else {
+            policy
+                .worker_memory_limit_bytes
+                .saturating_mul(num_workers as u64)
+        };
+        let pool: Arc<dyn MemoryPool> = self
+            .memory_pool
+            .clone()
+            .unwrap_or_else(|| FtsMemoryBroker::default_pool(total_pool_bytes));
+        let allow_soft_oversize =
+            !is_external_pool && policy.single_doc_memory_limit_bytes.is_none();
+        let tail_merge_target_bytes = match pool.memory_limit() {
+            MemoryLimit::Finite(pool_limit) => policy
+                .worker_memory_limit_bytes
+                .min((pool_limit / num_workers.max(1)).max(1) as u64),
+            _ => policy.worker_memory_limit_bytes,
+        };
+        let flush_headroom =
+            resolve_flush_headroom_policy(&policy, pool.memory_limit(), num_workers);
+        let broker = FtsMemoryBroker::new_with_flush_headroom(
+            pool,
+            num_workers,
+            allow_soft_oversize,
+            None,
+            flush_headroom,
+            self.memory_stats.clone(),
+        );
         let flush_semaphore = policy
             .write_options
             .sequential_writes
@@ -1185,12 +1400,12 @@ impl InvertedIndexBuilder {
             with_position,
             format_version: self.format_version,
             token_set_format: self.token_set_format,
-            worker_memory_limit_bytes,
             single_doc_memory_limit_bytes: policy.single_doc_memory_limit_bytes,
             write_options: policy.write_options,
             block_size: self.params.block_size,
             coordinate_rank: document_coordinate_rank(&stream.schema()),
             identity_column: self.identity_column,
+            tokenizer_bounds: TokenizerExpansionBounds::from_params(&self.params),
         };
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
@@ -1198,7 +1413,8 @@ impl InvertedIndexBuilder {
         let dest_store = bounded_write_store(dest_store, &policy)?;
         let mut index_tasks = JoinSet::new();
         let stop = pipeline::Stop::default();
-        for _ in 0..num_workers {
+        for worker_idx in 0..num_workers {
+            let worker_id = (worker_idx + 1) as u64;
             let tokenizer = tokenizer.clone();
             let receiver: async_channel::Receiver<RecordBatch> = receiver.clone();
             let dest_store = dest_store.clone();
@@ -1207,15 +1423,38 @@ impl InvertedIndexBuilder {
             let tokenized_count = tokenized_count.clone();
             let stop = stop.clone();
             let flush_semaphore = flush_semaphore.clone();
+            let broker = broker.clone();
+            let ingest_guard = broker.new_ingest_guard();
+            let mut drain_rx = broker.subscribe_drain();
+            let mut ingesting_rx = broker.subscribe_ingesting();
             index_tasks.spawn(capture_compute_concurrency(async move {
                 let result = async {
-                    let mut worker =
-                        IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
+                    let mut worker = IndexWorker::new_with_broker(
+                        worker_id,
+                        tokenizer,
+                        dest_store,
+                        id_alloc,
+                        worker_config,
+                        broker.clone(),
+                        stop.clone(),
+                    )
+                    .await?;
                     worker.flush_semaphore = flush_semaphore;
                     loop {
+                        if broker.is_drain_active_for_other(worker_id) {
+                            let _ = drain_rx.borrow_and_update();
+                            worker.handle_sibling_drain().await?;
+                            continue;
+                        }
                         let batch = tokio::select! {
                             biased;
                             _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            changed = drain_rx.changed() => {
+                                if changed.is_ok() && broker.is_drain_active_for_other(worker_id) {
+                                    worker.handle_sibling_drain().await?;
+                                }
+                                continue;
+                            }
                             batch = receiver.recv() => match batch {
                                 Ok(batch) => batch,
                                 Err(_) => break,
@@ -1234,7 +1473,9 @@ impl InvertedIndexBuilder {
                         // A ready async-channel receiver does not consume Tokio's cooperative budget.
                         tokio::task::yield_now().await;
                     }
-                    worker.finish().await
+                    worker
+                        .finish_with_coordination(ingest_guard, &mut drain_rx, &mut ingesting_rx)
+                        .await
                 }
                 .await;
                 if result.is_err() {
@@ -1353,7 +1594,7 @@ impl InvertedIndexBuilder {
             };
             let merged_tail_partitions = merge_tail_partitions_with_parallelism(
                 tail_partitions,
-                worker_memory_limit_bytes,
+                tail_merge_target_bytes,
                 tail_merge_parallelism,
             )
             .await?;
@@ -1369,12 +1610,14 @@ impl InvertedIndexBuilder {
                 get_num_compute_intensive_cpus().clamp(1, 16)
             };
             let mut tail_writes =
-                futures::stream::iter(merged_tail_partitions.into_iter().map(|mut builder| {
+                futures::stream::iter(merged_tail_partitions.into_iter().map(|mut tail| {
                     let dest_store = dest_store.clone();
                     async move {
-                        let partition_id = builder.id();
-                        let files = builder
-                            .write_with_options(dest_store.as_ref(), write_options)
+                        let partition_id = tail.builder.id();
+                        let lease = tail.lease.map(Arc::new);
+                        let files = tail
+                            .builder
+                            .write_with_options_and_lease(dest_store.as_ref(), write_options, lease)
                             .await?;
                         Result::Ok((partition_id, files))
                     }
@@ -1753,6 +1996,10 @@ pub struct InnerBuilder {
     /// [`Self::with_identity_column`], and a partition reloaded for a rewrite
     /// keeps the name its own file carries.
     identity_column: &'static str,
+    /// O(1) monotonic tracker of the largest single-document nested growth
+    /// bound among posting lists in `self.posting_lists`, used to size
+    /// fast-path prepayment without scanning all posting lists.
+    max_posting_nested_growth_bytes: usize,
 }
 
 impl InnerBuilder {
@@ -1817,6 +2064,7 @@ impl InnerBuilder {
             posting_lists: Vec::new(),
             docs: DocSet::default(),
             identity_column: ROW_ADDR,
+            max_posting_nested_growth_bytes: 0,
         }
     }
 
@@ -1896,7 +2144,156 @@ impl InnerBuilder {
 
     /// Set the posting lists for this builder.
     pub fn set_posting_lists(&mut self, posting_lists: Vec<PostingListBuilder>) {
+        self.max_posting_nested_growth_bytes = posting_lists
+            .iter()
+            .map(PostingListBuilder::max_single_doc_nested_growth_bound)
+            .max()
+            .unwrap_or(0);
         self.posting_lists = posting_lists;
+    }
+
+    /// Estimate `(retained_growth_bound, transient_scratch_bytes)` required
+    /// before executing `self.merge_from(other)`.
+    ///
+    /// Covers outer containers (`docs`, `tokens`, `posting_lists`), EVERY
+    /// token in `other.posting_lists` (both overlapping tokens AND newly
+    /// introduced tokens whose shifted varint deltas may spill inline
+    /// `SmallVec<[u8; 16]>` tails to heap or copy full-block storage while
+    /// `other` remains live), plus `token_id_map`, all four simultaneously
+    /// live `PostingMergeScratch` vectors (`4 * block_size * size_of::<u32>()`),
+    /// and decoded position deltas (`merge_scratch_bytes()`).
+    /// Sound O(1) conservative upper bound on `(retained_growth, transient_scratch)`
+    /// for `self.merge_from(other)` (both positional and non-positional), avoiding
+    /// an O(V) token-dictionary scan when the shared pool has ample headroom.
+    fn conservative_merge_admission_bytes(
+        &self,
+        other: &Self,
+        self_posting_bytes: usize,
+        other_posting_bytes: usize,
+        total_entries: usize,
+        total_occurrences: usize,
+        other_total_occurrences: usize,
+    ) -> (usize, usize) {
+        debug_assert_eq!(self.with_position, other.with_position);
+        let v_other = other.posting_lists.len();
+        let docs_growth = self.docs.append_growth_bound(other.docs.len());
+        let tokens_growth = self
+            .tokens
+            .growth_bound_for_new_tokens(v_other, other.tokens.bytes_len());
+        let posting_vec_growth = vec_bulk_reserve_growth_bound_bytes::<PostingListBuilder>(
+            self.posting_lists.len(),
+            self.posting_lists.capacity(),
+            v_other,
+        );
+        let posting_growth = PostingListBuilder::conservative_merge_growth_bound(
+            self.with_position,
+            self.block_size,
+            self_posting_bytes,
+            other_posting_bytes,
+            v_other,
+            total_entries,
+            total_occurrences,
+        );
+        let retained_growth = docs_growth
+            .saturating_add(tokens_growth)
+            .saturating_add(posting_vec_growth)
+            .saturating_add(posting_growth);
+
+        let transient_scratch = if v_other == 0 {
+            0
+        } else {
+            let token_id_map_bytes = v_other.saturating_mul(std::mem::size_of::<u32>());
+            let four_scratch_vecs_bytes = 4usize
+                .saturating_mul(self.block_size)
+                .saturating_mul(std::mem::size_of::<u32>());
+            // For positional builds, every block's `merge_scratch_bytes` is
+            // `(3 * block_positions + max_freq) * 4 + block_size * 8`, strictly
+            // bounded by `16 * other_total_occurrences + block_size * 8`.
+            let pos_scratch = if self.with_position {
+                other_total_occurrences.saturating_mul(16)
+            } else {
+                0
+            };
+            let max_posting_scratch = self
+                .block_size
+                .saturating_mul(8)
+                .saturating_add(pos_scratch);
+            token_id_map_bytes
+                .saturating_add(four_scratch_vecs_bytes)
+                .saturating_add(max_posting_scratch)
+        };
+        (retained_growth, transient_scratch)
+    }
+
+    pub(super) fn estimate_merge_admission_bytes(&self, other: &Self) -> Result<(usize, usize)> {
+        let doc_id_offset = self.docs.len() as u32;
+        let mut new_tokens_count = 0usize;
+        let mut new_tokens_bytes = 0usize;
+        let mut posting_growth = 0usize;
+
+        for (other_tid, token) in other.tokens.iter_bytes() {
+            let other_pl = other.posting_lists.get(other_tid as usize);
+            match self.tokens.get_bytes(token) {
+                Some(existing_tid) => {
+                    if let Some(other_pl) = other_pl
+                        && !other_pl.is_empty()
+                    {
+                        let dest_pl = &self.posting_lists[existing_tid as usize];
+                        posting_growth = posting_growth
+                            .saturating_add(dest_pl.merge_growth_bound(other_pl, doc_id_offset));
+                    }
+                }
+                None => {
+                    new_tokens_count += 1;
+                    new_tokens_bytes = new_tokens_bytes.saturating_add(token.len());
+                    if let Some(other_pl) = other_pl
+                        && !other_pl.is_empty()
+                    {
+                        posting_growth = posting_growth.saturating_add(
+                            PostingListBuilder::merge_growth_bound_for_new_token(
+                                other_pl,
+                                doc_id_offset,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        let docs_growth = self.docs.append_growth_bound(other.docs.len());
+        let tokens_growth = self
+            .tokens
+            .growth_bound_for_new_tokens(new_tokens_count, new_tokens_bytes);
+        let posting_vec_growth = vec_bulk_reserve_growth_bound_bytes::<PostingListBuilder>(
+            self.posting_lists.len(),
+            self.posting_lists.capacity(),
+            new_tokens_count,
+        );
+        let retained_growth = docs_growth
+            .saturating_add(tokens_growth)
+            .saturating_add(posting_vec_growth)
+            .saturating_add(posting_growth);
+
+        let transient_scratch = if other.posting_lists.is_empty() {
+            0
+        } else {
+            let token_id_map_bytes = other
+                .posting_lists
+                .len()
+                .saturating_mul(std::mem::size_of::<u32>());
+            let four_scratch_vecs_bytes = 4usize
+                .saturating_mul(self.block_size)
+                .saturating_mul(std::mem::size_of::<u32>());
+            let max_posting_scratch = other.posting_lists.iter().try_fold(0usize, |acc, pl| {
+                pl.merge_scratch_bytes()
+                    .map(|bytes| acc.max(usize::try_from(bytes).unwrap_or(usize::MAX)))
+            })?;
+            token_id_map_bytes
+                .saturating_add(four_scratch_vecs_bytes)
+                .saturating_add(max_posting_scratch)
+        };
+
+        Ok((retained_growth, transient_scratch))
     }
 
     /// Remap through an in-memory mapping (the legacy entry point).
@@ -1983,6 +2380,13 @@ impl InnerBuilder {
     }
 
     pub fn merge_from(&mut self, other: Self) -> Result<()> {
+        self.merge_from_with_size_delta(other).map(|_| ())
+    }
+
+    /// Merge `other` into `self` and return the exact signed delta in
+    /// `sum(pl.size())` across the touched posting lists in `O(|other.posting_lists|)`
+    /// time (never scanning untouched tokens in `self`).
+    fn merge_from_with_size_delta(&mut self, other: Self) -> Result<i64> {
         let Self {
             id: _,
             with_position,
@@ -1994,6 +2398,7 @@ impl InnerBuilder {
             posting_lists,
             docs,
             identity_column,
+            max_posting_nested_growth_bytes: _,
         } = other;
 
         // A merged partition writes one schema, and every partition in one
@@ -2040,8 +2445,8 @@ impl InnerBuilder {
         }
 
         let mut token_id_map = vec![u32::MAX; posting_lists.len()];
-        for (token_id, token) in tokens.iter() {
-            token_id_map[token_id as usize] = self.tokens.get_or_add(token);
+        for (token_id, token) in tokens.iter_bytes() {
+            token_id_map[token_id as usize] = self.tokens.get_or_add_bytes(token);
         }
 
         let doc_id_offset = self.docs.len() as u32;
@@ -2064,6 +2469,7 @@ impl InnerBuilder {
             )
         });
 
+        let mut posting_bytes_delta: i64 = 0;
         let mut scratch = super::index::PostingMergeScratch::default();
         for (token_id, posting_list) in posting_lists.into_iter().enumerate() {
             if posting_list.is_empty() {
@@ -2072,22 +2478,34 @@ impl InnerBuilder {
             let new_token_id = token_id_map[token_id];
             debug_assert_ne!(new_token_id, u32::MAX);
             let merged_posting = &mut self.posting_lists[new_token_id as usize];
+            let old_size = merged_posting.size();
             merged_posting.append_from(posting_list, doc_id_offset, &mut scratch)?;
+            let new_size = merged_posting.size();
+            posting_bytes_delta += new_size as i64 - old_size as i64;
+            let bound = merged_posting.max_single_doc_nested_growth_bound();
+            if bound > self.max_posting_nested_growth_bytes {
+                self.max_posting_nested_growth_bytes = bound;
+            }
         }
 
-        Ok(())
+        Ok(posting_bytes_delta)
+    }
+
+    /// O(1) outer container footprint (`tokens + docs + posting_lists Vec` capacity),
+    /// excluding per-posting-list heap bytes.
+    fn outer_memory_size(&self) -> usize {
+        self.tokens.memory_size()
+            + self.docs.memory_size()
+            + self.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>()
     }
 
     fn memory_size(&self) -> u64 {
-        let posting_lists_overhead =
-            self.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
         let posting_lists_size: u64 = self
             .posting_lists
             .iter()
             .map(|posting| posting.size())
             .sum();
-        (self.tokens.memory_size() + self.docs.memory_size() + posting_lists_overhead) as u64
-            + posting_lists_size
+        self.outer_memory_size() as u64 + posting_lists_size
     }
 
     pub async fn write(&mut self, store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
@@ -2101,12 +2519,32 @@ impl InnerBuilder {
         store: &dyn IndexStore,
         write_options: PartitionWriteOptions,
     ) -> Result<Vec<IndexFile>> {
+        self.write_with_options_and_lease(store, write_options, None)
+            .await
+    }
+
+    async fn write_with_options_and_lease(
+        &mut self,
+        store: &dyn IndexStore,
+        write_options: PartitionWriteOptions,
+        lease: Option<Arc<SegmentLease>>,
+    ) -> Result<Vec<IndexFile>> {
         let schema = inverted_list_schema_for_version_with_block_size(
             self.with_position,
             self.format_version,
             self.block_size,
         );
-        Box::pin(self.write_with_schema_and_options(store, schema, write_options, None, None)).await
+        Box::pin(self.write_with_schema_and_stores_and_lease(
+            store,
+            store,
+            store,
+            schema,
+            write_options,
+            None,
+            None,
+            lease,
+        ))
+        .await
     }
 
     async fn write_with_schema_and_options(
@@ -2117,7 +2555,7 @@ impl InnerBuilder {
         carried: Option<RemappedColumns<'_>>,
         max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<Vec<IndexFile>> {
-        self.write_with_schema_and_stores(
+        self.write_with_schema_and_stores_and_lease(
             store,
             store,
             store,
@@ -2125,6 +2563,7 @@ impl InnerBuilder {
             write_options,
             carried,
             max_covering_row_bytes,
+            None,
         )
         .await
     }
@@ -2140,6 +2579,31 @@ impl InnerBuilder {
         carried: Option<RemappedColumns<'_>>,
         max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<Vec<IndexFile>> {
+        self.write_with_schema_and_stores_and_lease(
+            posting_store,
+            token_store,
+            doc_store,
+            schema,
+            write_options,
+            carried,
+            max_covering_row_bytes,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_with_schema_and_stores_and_lease(
+        &mut self,
+        posting_store: &dyn IndexStore,
+        token_store: &dyn IndexStore,
+        doc_store: &dyn IndexStore,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+        carried: Option<RemappedColumns<'_>>,
+        max_covering_row_bytes: Option<&mut u64>,
+        lease: Option<Arc<SegmentLease>>,
+    ) -> Result<Vec<IndexFile>> {
         let id = self.id;
         let with_position = self.with_position;
         let format_version = self.format_version;
@@ -2148,6 +2612,7 @@ impl InnerBuilder {
         let docs = Arc::new(std::mem::take(&mut self.docs));
         let posting_lists = std::mem::take(&mut self.posting_lists);
         let tokens = std::mem::take(&mut self.tokens);
+        self.max_posting_nested_growth_bytes = 0;
         let posting_path = posting_file_path(id);
         let token_path = token_file_path(id);
         let doc_path = doc_file_path(id);
@@ -2173,11 +2638,19 @@ impl InnerBuilder {
                 &posting_path,
                 schema,
                 write_options,
+                lease.clone(),
             )
             .await?;
-            let token_file =
-                Self::write_tokens_inner(id, token_set_format, tokens, token_store, &token_path)
-                    .await?;
+            let token_file = Self::write_tokens_inner(
+                id,
+                token_set_format,
+                tokens,
+                token_store,
+                &token_path,
+                lease.clone(),
+            )
+            .await?;
+            let _doc_lease = lease;
             let doc_file = Self::write_docs_inner(
                 id,
                 identity_column,
@@ -2200,18 +2673,29 @@ impl InnerBuilder {
             &posting_path,
             schema,
             write_options,
+            lease.clone(),
         );
-        let tokens =
-            Self::write_tokens_inner(id, token_set_format, tokens, token_store, &token_path);
-        let documents = Self::write_docs_inner(
+        let tokens = Self::write_tokens_inner(
             id,
-            identity_column,
-            doc_store,
-            &docs,
-            &doc_path,
-            carried,
-            max_covering_row_bytes,
+            token_set_format,
+            tokens,
+            token_store,
+            &token_path,
+            lease.clone(),
         );
+        let documents = async {
+            let _doc_lease = lease;
+            Self::write_docs_inner(
+                id,
+                identity_column,
+                doc_store,
+                &docs,
+                &doc_path,
+                carried,
+                max_covering_row_bytes,
+            )
+            .await
+        };
         // Keep sibling writes alive through a failure so the caller can safely
         // reclaim the directory after the build returns.
         let (postings, tokens, documents) = tokio::join!(postings, tokens, documents);
@@ -2237,6 +2721,7 @@ impl InnerBuilder {
             path,
             schema,
             PartitionWriteOptions::default(),
+            None,
         )
         .await
     }
@@ -2253,6 +2738,7 @@ impl InnerBuilder {
         path: &str,
         schema: SchemaRef,
         write_options: PartitionWriteOptions,
+        lease: Option<Arc<SegmentLease>>,
     ) -> Result<IndexFile> {
         let mut writer = store.new_index_file(path, schema.clone()).await?;
 
@@ -2267,6 +2753,7 @@ impl InnerBuilder {
         let batch_rows = *LANCE_FTS_POSTING_BATCH_ROWS;
         let posting_batch_bytes = write_options.posting_batch_bytes.max(1);
         let (tx, rx) = async_channel::bounded(write_options.write_queue_size.max(1));
+        let producer_lease = lease.clone();
         // The producer builds posting-list batches on the CPU pool and hands them
         // to the writer through a bounded channel. Each batch is built inside its
         // own `spawn_cpu` call and dispatched with an async `send().await` instead
@@ -2287,11 +2774,13 @@ impl InnerBuilder {
             let mut encode_elapsed = Duration::ZERO;
             loop {
                 let docs_for_batches = docs_for_batches.clone();
+                let cpu_lease = producer_lease.clone();
                 let encode_started = Instant::now();
-                // Build the next batch on the CPU pool. The builder and the
-                // remaining posting lists are moved in and handed back so state
-                // persists across batches.
+                // Build the next batch on the CPU pool. The builder, remaining
+                // posting lists, and payload-owning lease clone are moved in so
+                // pool reservation persists even if the outer future cancels.
                 let (next_builder, next_posting_lists, batch) = spawn_cpu(move || {
+                    let _cpu_lease = cpu_lease;
                     let mut batch_builder = batch_builder;
                     let mut posting_lists = posting_lists;
                     let mut batch = None;
@@ -2329,6 +2818,7 @@ impl InnerBuilder {
                     break;
                 }
             }
+            drop(producer_lease);
 
             Result::Ok(encode_elapsed)
         });
@@ -2350,6 +2840,7 @@ impl InnerBuilder {
         let finish_started = Instant::now();
         let file = writer.finish().await?;
         write_elapsed += finish_started.elapsed();
+        drop(lease);
 
         // Splits the cost of a partition write into the two halves that are
         // otherwise indistinguishable from the outside, so a build that fails on
@@ -2370,15 +2861,23 @@ impl InnerBuilder {
         tokens: TokenDictionary,
         store: &dyn IndexStore,
         path: &str,
+        lease: Option<Arc<SegmentLease>>,
     ) -> Result<IndexFile> {
         log::info!("writing tokens of partition {}", id);
         // Sorting the tokens and building the FST takes seconds for a partition
         // with millions of tokens. Tail partitions are written concurrently from
         // one task, so doing it inline would serialize all of them.
-        let batch = spawn_cpu(move || tokens.to_batch(token_set_format)).await?;
+        let cpu_lease = lease.clone();
+        let batch = spawn_cpu(move || {
+            let _cpu_lease = cpu_lease;
+            tokens.to_batch(token_set_format)
+        })
+        .await?;
         let mut writer = store.new_index_file(path, batch.schema()).await?;
         writer.write_record_batch(batch).await?;
-        writer.finish().await
+        let file = writer.finish().await?;
+        drop(lease);
+        Ok(file)
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2441,17 +2940,139 @@ impl InnerBuilder {
     }
 }
 
+/// Conservative upper bound on how many tokens and token bytes a known
+/// tokenizer configuration can emit from a document of `input_bytes` length.
+/// Used to pre-verify fast-path `credit_lease` headroom before mutating
+/// `self.builder`. Unknown/expanding tokenizers return `None` and automatically
+/// take the exact reserve-before-growth staging path.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TokenizerExpansionBounds {
+    max_tokens_num: usize,
+    max_tokens_den: usize,
+    max_token_bytes_per_input_byte: usize,
+    base_token_bytes_cushion: usize,
+    raw_single_token: bool,
+}
+
+impl TokenizerExpansionBounds {
+    pub(super) fn from_params(params: &InvertedIndexParams) -> Option<Self> {
+        // Only plain text documents have input-byte-bounded lexical expansion.
+        // JSON documents flatten nested paths via `flatten_json` and can emit
+        // unbounded prefix tokens per document, so they MUST use exact staging.
+        if !matches!(params.lance_tokenizer.as_deref(), None | Some("text")) {
+            return None;
+        }
+        match params.base_tokenizer.as_str() {
+            "simple" | "whitespace" => Some(Self {
+                // Tokens are separated by at least 1 delimiter byte, so a
+                // string of length L emits at most (L + 1) / 2 tokens.
+                max_tokens_num: 1,
+                max_tokens_den: 2,
+                max_token_bytes_per_input_byte: 4,
+                base_token_bytes_cushion: 32,
+                raw_single_token: false,
+            }),
+            "raw" => Some(Self {
+                max_tokens_num: 1,
+                max_tokens_den: 1,
+                max_token_bytes_per_input_byte: 4,
+                base_token_bytes_cushion: 32,
+                raw_single_token: true,
+            }),
+            "ngram" => {
+                let min_len = params.min_ngram_length.max(1) as usize;
+                let max_len = params.max_ngram_length.max(params.min_ngram_length).max(1) as usize;
+                let span = max_len.saturating_sub(min_len).saturating_add(1);
+                Some(Self {
+                    max_tokens_num: span,
+                    max_tokens_den: 1,
+                    max_token_bytes_per_input_byte: span.saturating_mul(max_len).saturating_mul(4),
+                    base_token_bytes_cushion: max_len.saturating_mul(4).saturating_add(32),
+                    raw_single_token: false,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn max_tokens(&self, input_bytes: usize) -> Option<usize> {
+        if self.raw_single_token {
+            // `RawTokenizer` always emits 1 token even for `""` (`input_bytes == 0`).
+            return Some(1);
+        }
+        if input_bytes == 0 {
+            return Some(0);
+        }
+        if self.max_tokens_den == 2 && self.max_tokens_num == 1 {
+            return Some(input_bytes.saturating_add(1) / 2);
+        }
+        input_bytes
+            .checked_mul(self.max_tokens_num)
+            .map(|n| n.div_ceil(self.max_tokens_den))
+    }
+
+    fn max_token_bytes(&self, input_bytes: usize) -> Option<usize> {
+        if input_bytes == 0 {
+            return Some(if self.raw_single_token {
+                self.base_token_bytes_cushion
+            } else {
+                0
+            });
+        }
+        input_bytes
+            .checked_mul(self.max_token_bytes_per_input_byte)
+            .and_then(|n| n.checked_add(self.base_token_bytes_cushion))
+    }
+}
+
+enum DocIndexOutcome {
+    EmptyDocSkipped,
+    Indexed {
+        token_count: usize,
+        posting_bytes: usize,
+        posting_entries: usize,
+        token_occurrences: usize,
+        used_oversize: bool,
+    },
+}
+
+enum DocIndexAbort {
+    HardLimitExceeded {
+        actual: u64,
+        limit: u64,
+    },
+    Acquire {
+        error: AcquireError,
+        needed_delta: usize,
+    },
+    Fatal(Error),
+}
+
 struct IndexWorker {
+    worker_id: u64,
     identity_column: &'static str,
     tokenizer: Box<dyn LanceTokenizer>,
     dest_store: Arc<dyn IndexStore>,
     id_alloc: Arc<AtomicU64>,
     builder: InnerBuilder,
+    /// Incrementally maintained `sum(pl.size())` across `self.builder.posting_lists`
+    /// so retained-size accounting after staged merges is O(tokens_in_doc), never O(V).
+    builder_posting_bytes: usize,
+    /// Incrementally maintained `sum(pl.len())` across `self.builder.posting_lists`
+    /// so tail merges can prove a sound O(1) upper bound.
+    builder_posting_entries: usize,
+    /// Incrementally maintained total emitted token occurrences in `self.builder`
+    /// so positional tail merges can bound `merge_scratch_bytes` in O(1).
+    builder_token_occurrences: usize,
+    broker: Arc<FtsMemoryBroker>,
+    stop: pipeline::Stop,
+    builder_lease: SegmentLease,
+    credit_lease: SegmentLease,
+    temp_lease: SegmentLease,
     partitions: Vec<u64>,
     files: Vec<IndexFile>,
     schema: SchemaRef,
     memory_size: u64,
-    worker_memory_limit_bytes: u64,
     single_doc_memory_limit_bytes: Option<u64>,
     write_options: PartitionWriteOptions,
     flush_semaphore: Option<Arc<tokio::sync::Semaphore>>,
@@ -2460,11 +3081,51 @@ struct IndexWorker {
     token_ids: Vec<u32>,
     last_token_count: usize,
     coordinate_rank: usize,
+    tokenizer_bounds: Option<TokenizerExpansionBounds>,
     run_sender: Option<pipeline::RunSender>,
 }
 
-struct TailPartition {
-    builder: InnerBuilder,
+pub(super) struct TailPartition {
+    pub(super) builder: InnerBuilder,
+    lease: Option<SegmentLease>,
+    posting_bytes: Option<usize>,
+    total_posting_entries: Option<usize>,
+    total_token_occurrences: Option<usize>,
+}
+
+impl TailPartition {
+    fn new(builder: InnerBuilder, lease: Option<SegmentLease>) -> Self {
+        Self {
+            builder,
+            lease,
+            posting_bytes: None,
+            total_posting_entries: None,
+            total_token_occurrences: None,
+        }
+    }
+
+    fn with_tracked_stats(
+        builder: InnerBuilder,
+        lease: Option<SegmentLease>,
+        posting_bytes: usize,
+        total_posting_entries: usize,
+        total_token_occurrences: usize,
+    ) -> Self {
+        Self {
+            builder,
+            lease,
+            posting_bytes: Some(posting_bytes),
+            total_posting_entries: Some(total_posting_entries),
+            total_token_occurrences: Some(total_token_occurrences),
+        }
+    }
+
+    fn memory_size(&self) -> u64 {
+        match self.posting_bytes {
+            Some(bytes) => (self.builder.outer_memory_size() + bytes) as u64,
+            None => self.builder.memory_size(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -2484,37 +3145,17 @@ struct IndexWorkerConfig {
     with_position: bool,
     format_version: InvertedListFormatVersion,
     token_set_format: TokenSetFormat,
-    worker_memory_limit_bytes: u64,
     single_doc_memory_limit_bytes: Option<u64>,
     write_options: PartitionWriteOptions,
     block_size: usize,
     coordinate_rank: usize,
     identity_column: &'static str,
+    tokenizer_bounds: Option<TokenizerExpansionBounds>,
 }
 
 impl IndexWorker {
-    fn posting_lists_overhead_size(&self) -> u64 {
-        (self.builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>()) as u64
-    }
-
-    fn adjust_tracked_value(tracked: &mut u64, old: u64, new: u64) {
-        if new >= old {
-            *tracked += new - old;
-        } else {
-            *tracked -= old - new;
-        }
-    }
-
-    fn adjust_tracked_memory_size(&mut self, old_memory_size: u64, new_memory_size: u64) {
-        Self::adjust_tracked_value(&mut self.memory_size, old_memory_size, new_memory_size);
-    }
-
-    fn apply_delta(total: &mut u64, delta: i64) {
-        if delta >= 0 {
-            *total += delta as u64;
-        } else {
-            *total -= (-delta) as u64;
-        }
+    fn sync_tracked_memory_size(&mut self) {
+        self.memory_size = (self.builder_lease.bytes() + self.temp_lease.bytes()) as u64;
     }
 
     fn temporary_memory_size(&self) -> u64 {
@@ -2525,13 +3166,72 @@ impl IndexWorker {
         if self.token_ids.capacity() > MAX_RETAINED_TOKEN_IDS {
             self.token_ids = Vec::with_capacity(self.last_token_count.min(MAX_RETAINED_TOKEN_IDS));
         }
+        self.temp_lease
+            .sync_down_to(self.temporary_memory_size() as usize);
+        self.sync_tracked_memory_size();
     }
 
+    fn new_empty_builder(&self) -> InnerBuilder {
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            self.id_alloc
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            self.has_position(),
+            self.token_set_format,
+            self.builder.format_version,
+            self.builder.block_size,
+        )
+        .with_identity_column(self.identity_column);
+        builder.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
+        builder
+    }
+
+    fn reset_empty_builder_and_leases(&mut self) {
+        self.builder = self.new_empty_builder();
+        self.builder_posting_bytes = 0;
+        self.builder_posting_entries = 0;
+        self.builder_token_occurrences = 0;
+        self.builder_lease.release_all();
+        self.credit_lease.release_all();
+        self.token_ids = Vec::new();
+        self.temp_lease.release_all();
+        self.sync_tracked_memory_size();
+    }
+
+    #[cfg(test)]
     async fn new(
         tokenizer: Box<dyn LanceTokenizer>,
         dest_store: Arc<dyn IndexStore>,
         id_alloc: Arc<AtomicU64>,
         config: IndexWorkerConfig,
+    ) -> Result<Self> {
+        let pool = FtsMemoryBroker::default_pool(usize::MAX as u64);
+        let broker = FtsMemoryBroker::new(
+            pool,
+            1,
+            config.single_doc_memory_limit_bytes.is_none(),
+            None,
+            Arc::new(FtsMemoryStats::default()),
+        );
+        Self::new_with_broker(
+            1,
+            tokenizer,
+            dest_store,
+            id_alloc,
+            config,
+            broker,
+            pipeline::Stop::default(),
+        )
+        .await
+    }
+
+    async fn new_with_broker(
+        worker_id: u64,
+        tokenizer: Box<dyn LanceTokenizer>,
+        dest_store: Arc<dyn IndexStore>,
+        id_alloc: Arc<AtomicU64>,
+        config: IndexWorkerConfig,
+        broker: Arc<FtsMemoryBroker>,
+        stop: pipeline::Stop,
     ) -> Result<Self> {
         let schema = inverted_list_schema_for_version_with_block_size(
             config.with_position,
@@ -2549,17 +3249,29 @@ impl IndexWorker {
         .with_identity_column(config.identity_column);
         builder.docs = DocSet::with_coordinate_rank(config.coordinate_rank);
 
+        let builder_lease = broker.new_worker_lease(worker_id, broker.max_builder_bytes());
+        let credit_lease = broker.new_worker_lease(worker_id, None);
+        let temp_lease = broker.new_worker_lease(worker_id, None);
+
         Ok(Self {
+            worker_id,
             identity_column: config.identity_column,
             tokenizer,
             dest_store,
             builder,
+            builder_posting_bytes: 0,
+            builder_posting_entries: 0,
+            builder_token_occurrences: 0,
+            broker,
+            stop,
+            builder_lease,
+            credit_lease,
+            temp_lease,
             partitions: Vec::new(),
             files: Vec::new(),
             id_alloc,
             schema,
             memory_size: 0,
-            worker_memory_limit_bytes: config.worker_memory_limit_bytes,
             single_doc_memory_limit_bytes: config.single_doc_memory_limit_bytes,
             write_options: config.write_options,
             flush_semaphore: None,
@@ -2568,6 +3280,7 @@ impl IndexWorker {
             token_ids: Vec::new(),
             last_token_count: 0,
             coordinate_rank: config.coordinate_rank,
+            tokenizer_bounds: config.tokenizer_bounds,
             run_sender: None,
         })
     }
@@ -2577,6 +3290,96 @@ impl IndexWorker {
             .column_with_name(COMPRESSED_POSITION_COL)
             .is_some()
             || self.schema.column_with_name(POSITION_COL).is_some()
+    }
+
+    async fn handle_sibling_drain(&mut self) -> Result<()> {
+        if !self.builder.docs.is_empty() {
+            self.flush().await?;
+        }
+        self.credit_lease.release_all();
+        self.token_ids = Vec::new();
+        self.temp_lease.release_all();
+        self.sync_tracked_memory_size();
+        self.broker
+            .wait_until_drain_clears(self.worker_id, &self.stop)
+            .await
+    }
+
+    fn ensure_credit(&mut self, needed: usize) -> std::result::Result<(), AcquireError> {
+        if self.credit_lease.bytes() >= needed {
+            return Ok(());
+        }
+        let deficit = needed - self.credit_lease.bytes();
+        let preferred = deficit.max(self.broker.chunk_bytes());
+        self.credit_lease.try_grow_chunked(deficit, preferred)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn compute_fast_path_prepay_bytes(
+        &self,
+        input_bytes: usize,
+        bounds: TokenizerExpansionBounds,
+    ) -> Option<(usize, usize)> {
+        let max_tokens = bounds.max_tokens(input_bytes)?;
+        let max_token_bytes = bounds.max_token_bytes(input_bytes)?;
+
+        // Standalone upper bound is only consulted when a hard
+        // `single_doc_memory_limit_bytes` is configured.
+        let standalone_upper = if self.single_doc_memory_limit_bytes.is_some() {
+            let standalone_tokens =
+                TokenDictionary::default().growth_bound_for_new_tokens(max_tokens, max_token_bytes);
+            let standalone_pl_vec = vec_growth_bound_bytes::<PostingListBuilder>(0, 0, max_tokens);
+            let standalone_docs =
+                DocSet::with_coordinate_rank(self.coordinate_rank).append_growth_bound(1);
+            let standalone_temp = vec_growth_bound_bytes::<u32>(0, 0, max_tokens);
+            let per_token_standalone = if self.has_position() {
+                192usize
+            } else {
+                64usize
+            };
+            let standalone_nested = max_tokens.checked_mul(per_token_standalone)?;
+            standalone_tokens
+                .checked_add(standalone_pl_vec)?
+                .checked_add(standalone_docs)?
+                .checked_add(standalone_temp)?
+                .checked_add(standalone_nested)?
+        } else {
+            0
+        };
+
+        // Builder-relative prepay bound covering every outer & nested growth
+        // on `self.builder` and `self.token_ids`.
+        let temp_target = max_tokens.max(self.last_token_count);
+        let temp_growth = vec_growth_bound_bytes::<u32>(0, self.token_ids.capacity(), temp_target);
+        let tokens_growth = self
+            .builder
+            .tokens
+            .growth_bound_for_new_tokens(max_tokens, max_token_bytes);
+        let pl_vec_growth = vec_growth_bound_bytes::<PostingListBuilder>(
+            self.builder.posting_lists.len(),
+            self.builder.posting_lists.capacity(),
+            max_tokens,
+        );
+        let docs_growth = self.builder.docs.append_growth_bound(1);
+        let per_token_nested = if self.has_position() {
+            self.builder.max_posting_nested_growth_bytes.max(640)
+        } else {
+            self.builder.max_posting_nested_growth_bytes.max(64)
+        };
+        let nested_growth = max_tokens.checked_mul(per_token_nested)?;
+        let extra_pos_stream = if self.has_position() {
+            vec_growth_bound_bytes::<u8>(0, 0, max_tokens.checked_mul(5)?)
+        } else {
+            0
+        };
+        let builder_prepay = tokens_growth
+            .checked_add(pl_vec_growth)?
+            .checked_add(docs_growth)?
+            .checked_add(nested_growth)?
+            .checked_add(extra_pos_stream)?;
+        let total_prepay = builder_prepay.checked_add(temp_growth)?;
+        Some((total_prepay, standalone_upper))
     }
 
     async fn process_batch(&mut self, batch: RecordBatch) -> Result<()> {
@@ -2690,178 +3493,141 @@ impl IndexWorker {
         doc
     }
 
-    async fn process_document(
+    fn single_doc_limit_error(row_id: u64, actual: u64, limit: u64) -> Error {
+        Error::invalid_input(format!(
+            "single document row_id={} exceeds worker memory limit: {} > {} bytes",
+            row_id, actual, limit
+        ))
+    }
+
+    /// Execute direct in-place indexing into `self.builder` using already
+    /// prepaid bytes in `self.credit_lease` (zero mutexes, zero atomics, zero
+    /// staging). Caller MUST have verified `self.credit_lease.bytes() >= prepay`
+    /// and `self.builder_lease.can_accommodate(prepay)` before calling.
+    fn index_doc_fast_path_from_credit(
         &mut self,
         row_id: u64,
-        document: DocumentSource<'_>,
+        text: &str,
         doc_index: &[u32],
     ) -> Result<()> {
         let with_position = self.has_position();
         let discount_overlaps = self.tokenizer.discount_overlaps();
-        let builder_was_empty = self.builder.docs.is_empty();
-        let old_temporary_memory_size = self.temporary_memory_size();
-        let old_token_memory_size = self.builder.tokens.memory_size() as u64;
+        let old_temp_bytes = self.temporary_memory_size() as usize;
+        let old_token_bytes = self.builder.tokens.memory_size();
+        let old_pl_overhead =
+            self.builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
         let doc_id = self.builder.docs.len() as u32;
         let mut token_num: u32 = 0;
-        let mut doc_length_bytes = 0usize;
+        let mut doc_token_occurrences: usize = 0;
         let mut posting_memory_delta = 0i64;
+        let mut max_nested_bound = self.builder.max_posting_nested_growth_bytes;
+
+        if self.token_ids.capacity() < self.last_token_count {
+            self.token_ids
+                .reserve(self.last_token_count - self.token_ids.capacity());
+        }
+        self.token_ids.clear();
+
         if with_position {
-            {
-                if self.token_ids.capacity() < self.last_token_count {
-                    self.token_ids
-                        .reserve(self.last_token_count - self.token_ids.capacity());
-                }
-                self.token_ids.clear();
-                let tokenizer = &mut self.tokenizer;
-                let builder = &mut self.builder;
-                let token_ids = &mut self.token_ids;
-                let memory_size = &mut self.memory_size;
-                let posting_tail_codec = builder.posting_tail_codec;
+            let tokenizer = &mut self.tokenizer;
+            let builder = &mut self.builder;
+            let token_ids = &mut self.token_ids;
+            let posting_tail_codec = builder.posting_tail_codec;
+            let block_size = builder.block_size;
+            let mut last_position = None;
+            let mut loop_error: Option<Error> = None;
 
-                let block_size = builder.block_size;
-                let mut process_text = |text: &str| -> Result<()> {
-                    doc_length_bytes += text.len();
-                    let mut last_position = None;
-                    let mut loop_error: Option<Error> = None;
-                    tokenizer.for_each_doc_token(text, &mut |token| {
-                        let position = match Self::checked_token_position(row_id, token.position) {
-                            Ok(position) => position,
-                            Err(err) => {
-                                loop_error = Some(err);
-                                return false;
-                            }
-                        };
-                        let token_id = builder.tokens.get_or_add(&token.text);
-                        if token_id as usize == builder.posting_lists.len() {
-                            let old_posting_lists_overhead_size = (builder.posting_lists.capacity()
-                                * std::mem::size_of::<PostingListBuilder>())
-                                as u64;
-                            builder.posting_lists.push(
-                                PostingListBuilder::new_with_posting_tail_codec_and_block_size(
-                                    true,
-                                    posting_tail_codec,
-                                    block_size,
-                                ),
-                            );
-                            let new_posting_lists_overhead_size = (builder.posting_lists.capacity()
-                                * std::mem::size_of::<PostingListBuilder>())
-                                as u64;
-                            Self::adjust_tracked_value(
-                                memory_size,
-                                old_posting_lists_overhead_size,
-                                new_posting_lists_overhead_size,
-                            );
-                        }
-                        let posting_list = &mut builder.posting_lists[token_id as usize];
-                        match posting_list.add_occurrence_with_size_delta(doc_id, position) {
-                            Ok((is_new_doc, delta)) => {
-                                if is_new_doc {
-                                    token_ids.push(token_id);
-                                }
-                                posting_memory_delta += delta;
-                            }
-                            Err(err) => {
-                                loop_error = Some(err);
-                                return false;
-                            }
-                        }
-                        if !discount_overlaps || last_position != Some(token.position) {
-                            match token_num.checked_add(1) {
-                                Some(next) => token_num = next,
-                                None => {
-                                    loop_error = Some(Error::invalid_input(format!(
-                                        "document length overflow for row_id={row_id}"
-                                    )));
-                                    return false;
-                                }
-                            }
-                        }
-                        last_position = Some(token.position);
-                        true
-                    });
-                    if let Some(err) = loop_error {
-                        return Err(err);
+            tokenizer.for_each_doc_token(text, &mut |token| {
+                let position = match Self::checked_token_position(row_id, token.position) {
+                    Ok(position) => position,
+                    Err(err) => {
+                        loop_error = Some(err);
+                        return false;
                     }
-                    Ok(())
                 };
-
-                match document {
-                    DocumentSource::Text(doc) => {
-                        process_text(doc)?;
+                let token_id = builder.tokens.get_or_add(&token.text);
+                if token_id as usize == builder.posting_lists.len() {
+                    builder.posting_lists.push(
+                        PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                            true,
+                            posting_tail_codec,
+                            block_size,
+                        ),
+                    );
+                }
+                let posting_list = &mut builder.posting_lists[token_id as usize];
+                match posting_list.add_occurrence_fast_path(doc_id, position, &mut max_nested_bound)
+                {
+                    Ok((is_new_doc, delta)) => {
+                        if is_new_doc {
+                            token_ids.push(token_id);
+                        }
+                        posting_memory_delta += delta;
+                        doc_token_occurrences += 1;
                     }
-                    DocumentSource::StringList(elements) => {
-                        let doc = Self::materialize_string_list(elements);
-                        process_text(&doc)?;
+                    Err(err) => {
+                        loop_error = Some(err);
+                        return false;
                     }
                 }
+                if !discount_overlaps || last_position != Some(token.position) {
+                    match token_num.checked_add(1) {
+                        Some(next) => token_num = next,
+                        None => {
+                            loop_error = Some(Error::invalid_input(format!(
+                                "document length overflow for row_id={row_id}"
+                            )));
+                            return false;
+                        }
+                    }
+                }
+                last_position = Some(token.position);
+                true
+            });
+            if let Some(err) = loop_error {
+                return Err(err);
             }
         } else {
-            {
-                if self.token_ids.capacity() < self.last_token_count {
-                    self.token_ids
-                        .reserve(self.last_token_count - self.token_ids.capacity());
-                }
-                self.token_ids.clear();
+            let tokenizer = &mut self.tokenizer;
+            let builder = &mut self.builder;
+            let token_ids = &mut self.token_ids;
+            let mut last_position = None;
+            let mut loop_error: Option<Error> = None;
 
-                let tokenizer = &mut self.tokenizer;
-                let builder = &mut self.builder;
-                let token_ids = &mut self.token_ids;
-                let mut process_text = |text: &str| -> Result<()> {
-                    doc_length_bytes += text.len();
-                    let mut last_position = None;
-                    let mut loop_error: Option<Error> = None;
-                    tokenizer.for_each_doc_token(text, &mut |token| {
-                        let token_id = builder.tokens.get_or_add(&token.text);
-                        token_ids.push(token_id);
-                        if !discount_overlaps || last_position != Some(token.position) {
-                            match token_num.checked_add(1) {
-                                Some(next) => token_num = next,
-                                None => {
-                                    loop_error = Some(Error::invalid_input(format!(
-                                        "document length overflow for row_id={row_id}"
-                                    )));
-                                    return false;
-                                }
-                            }
+            tokenizer.for_each_doc_token(text, &mut |token| {
+                let token_id = builder.tokens.get_or_add(&token.text);
+                token_ids.push(token_id);
+                if !discount_overlaps || last_position != Some(token.position) {
+                    match token_num.checked_add(1) {
+                        Some(next) => token_num = next,
+                        None => {
+                            loop_error = Some(Error::invalid_input(format!(
+                                "document length overflow for row_id={row_id}"
+                            )));
+                            return false;
                         }
-                        last_position = Some(token.position);
-                        true
-                    });
-                    if let Some(err) = loop_error {
-                        return Err(err);
-                    }
-                    Ok(())
-                };
-
-                match document {
-                    DocumentSource::Text(doc) => process_text(doc)?,
-                    DocumentSource::StringList(elements) => {
-                        let doc = Self::materialize_string_list(elements);
-                        process_text(&doc)?;
                     }
                 }
+                last_position = Some(token.position);
+                true
+            });
+            if let Some(err) = loop_error {
+                return Err(err);
             }
         }
-        self.adjust_tracked_memory_size(
-            old_token_memory_size,
-            self.builder.tokens.memory_size() as u64,
-        );
 
-        // Row indexes omit zero-token documents from corpus statistics.
-        // ListElement indexes retain them so their physical coordinates remain
-        // part of the document corpus even when they cannot match a term.
+        let token_delta = self.builder.tokens.memory_size() as i64 - old_token_bytes as i64;
         if token_num == 0 && self.coordinate_rank == 0 {
             self.last_token_count = 0;
+            let new_pl_overhead =
+                self.builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
+            let builder_delta = token_delta + (new_pl_overhead as i64 - old_pl_overhead as i64);
+            self.apply_fast_path_lease_delta(builder_delta, old_temp_bytes);
             self.trim_temporary_buffers();
-            self.adjust_tracked_memory_size(
-                old_temporary_memory_size,
-                self.temporary_memory_size(),
-            );
             return Ok(());
         }
 
         if !with_position {
-            let old_posting_lists_overhead_size = self.posting_lists_overhead_size();
             self.builder
                 .posting_lists
                 .resize_with(self.builder.tokens.len(), || {
@@ -2871,15 +3637,11 @@ impl IndexWorker {
                         self.builder.block_size,
                     )
                 });
-            let new_posting_lists_overhead_size = self.posting_lists_overhead_size();
-            Self::adjust_tracked_value(
-                &mut self.memory_size,
-                old_posting_lists_overhead_size,
-                new_posting_lists_overhead_size,
-            );
         }
+        let new_pl_overhead =
+            self.builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
 
-        let old_doc_memory_size = self.builder.docs.memory_size() as u64;
+        let old_doc_bytes = self.builder.docs.memory_size();
         let appended_doc_id = if doc_index.is_empty() {
             self.builder.docs.append(row_id, token_num)
         } else {
@@ -2888,26 +3650,19 @@ impl IndexWorker {
                 .append_with_doc_index(row_id, token_num, doc_index)?
         };
         debug_assert_eq!(appended_doc_id, doc_id);
-        self.adjust_tracked_memory_size(
-            old_doc_memory_size,
-            self.builder.docs.memory_size() as u64,
-        );
-        self.total_doc_length += doc_length_bytes;
+        let doc_delta = self.builder.docs.memory_size() as i64 - old_doc_bytes as i64;
+        self.total_doc_length += text.len();
 
+        let mut doc_posting_entries = 0usize;
         if with_position {
+            doc_posting_entries = self.token_ids.len();
             for &token_id in &self.token_ids {
-                let (old_posting_memory_size, new_posting_memory_size) = {
-                    let posting_list = &mut self.builder.posting_lists[token_id as usize];
-                    let old_posting_memory_size = posting_list.size();
-                    posting_list.finish_open_doc(doc_id)?;
-                    let new_posting_memory_size = posting_list.size();
-                    (old_posting_memory_size, new_posting_memory_size)
-                };
+                let posting_list = &mut self.builder.posting_lists[token_id as usize];
                 posting_memory_delta +=
-                    new_posting_memory_size as i64 - old_posting_memory_size as i64;
+                    posting_list.finish_open_doc_with_size_delta(doc_id, &mut max_nested_bound)?;
             }
-            Self::apply_delta(&mut self.memory_size, posting_memory_delta);
         } else if token_num > 0 {
+            doc_token_occurrences = self.token_ids.len();
             self.token_ids.sort_unstable();
             let mut iter = self.token_ids.iter();
             let mut current = *iter.next().unwrap();
@@ -2917,52 +3672,947 @@ impl IndexWorker {
                     count += 1;
                     continue;
                 }
-
-                let (old_posting_memory_size, new_posting_memory_size) = {
-                    let posting_list = &mut self.builder.posting_lists[current as usize];
-                    let old_posting_memory_size = posting_list.size();
-                    posting_list.add(doc_id, PositionRecorder::Count(count));
-                    let new_posting_memory_size = posting_list.size();
-                    (old_posting_memory_size, new_posting_memory_size)
-                };
+                let posting_list = &mut self.builder.posting_lists[current as usize];
                 posting_memory_delta +=
-                    new_posting_memory_size as i64 - old_posting_memory_size as i64;
-
+                    posting_list.add_count_with_size_delta(doc_id, count, &mut max_nested_bound);
+                doc_posting_entries += 1;
                 current = token_id;
                 count = 1;
             }
-            let (old_posting_memory_size, new_posting_memory_size) = {
-                let posting_list = &mut self.builder.posting_lists[current as usize];
-                let old_posting_memory_size = posting_list.size();
-                posting_list.add(doc_id, PositionRecorder::Count(count));
-                let new_posting_memory_size = posting_list.size();
-                (old_posting_memory_size, new_posting_memory_size)
-            };
-            posting_memory_delta += new_posting_memory_size as i64 - old_posting_memory_size as i64;
-            Self::apply_delta(&mut self.memory_size, posting_memory_delta);
+            let posting_list = &mut self.builder.posting_lists[current as usize];
+            posting_memory_delta +=
+                posting_list.add_count_with_size_delta(doc_id, count, &mut max_nested_bound);
+            doc_posting_entries += 1;
         }
+        self.builder.max_posting_nested_growth_bytes = max_nested_bound;
+        self.builder_posting_bytes = self
+            .builder_posting_bytes
+            .saturating_add_signed(posting_memory_delta as isize);
+        self.builder_posting_entries = self
+            .builder_posting_entries
+            .saturating_add(doc_posting_entries);
+        self.builder_token_occurrences = self
+            .builder_token_occurrences
+            .saturating_add(doc_token_occurrences);
         self.last_token_count = self.token_ids.len();
+
+        let builder_delta = token_delta
+            + (new_pl_overhead as i64 - old_pl_overhead as i64)
+            + doc_delta
+            + posting_memory_delta;
+        self.apply_fast_path_lease_delta(builder_delta, old_temp_bytes);
         self.trim_temporary_buffers();
-        self.adjust_tracked_memory_size(old_temporary_memory_size, self.temporary_memory_size());
-
-        if let Some(single_doc_limit) = self.single_doc_memory_limit_bytes
-            && self.builder.docs.len() == 1
-            && self.memory_size > single_doc_limit
-        {
-            return Err(Error::invalid_input(format!(
-                "single document row_id={} exceeds worker memory limit: {} > {} bytes",
-                row_id, self.memory_size, single_doc_limit
-            )));
+        let max_credit = self.broker.max_retained_credit_bytes();
+        if self.credit_lease.bytes() > max_credit {
+            self.credit_lease.shrink_to(max_credit);
         }
-
-        if self.builder.docs.len() as u32 == u32::MAX
-            || (self.memory_size >= self.worker_memory_limit_bytes
-                && (!builder_was_empty || self.single_doc_memory_limit_bytes.is_none()))
-        {
-            self.flush().await?;
-        }
-
         Ok(())
+    }
+
+    fn apply_fast_path_lease_delta(&mut self, builder_delta: i64, old_temp_bytes: usize) {
+        if builder_delta > 0 {
+            let delta = builder_delta as usize;
+            let _ = self
+                .builder_lease
+                .transfer_from(&mut self.credit_lease, delta);
+        } else if builder_delta < 0 {
+            let shrink = (-builder_delta) as usize;
+            self.builder_lease
+                .shrink_to(self.builder_lease.bytes().saturating_sub(shrink));
+        }
+        let new_temp_bytes = self.temporary_memory_size() as usize;
+        if new_temp_bytes > old_temp_bytes {
+            let _ = self
+                .temp_lease
+                .transfer_from(&mut self.credit_lease, new_temp_bytes - old_temp_bytes);
+        } else if new_temp_bytes < old_temp_bytes {
+            self.temp_lease.shrink_to(new_temp_bytes);
+        }
+        self.sync_tracked_memory_size();
+    }
+
+    /// Reserve BEFORE every outer and nested allocation while indexing a single
+    /// document into a fresh empty `InnerBuilder`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_doc_into_empty_builder_reserved(
+        tokenizer: &mut Box<dyn LanceTokenizer>,
+        builder: &mut InnerBuilder,
+        builder_lease: &mut SegmentLease,
+        token_ids: &mut Vec<u32>,
+        temp_lease: &mut SegmentLease,
+        row_id: u64,
+        text: &str,
+        doc_index: &[u32],
+        coordinate_rank: usize,
+        single_doc_memory_limit_bytes: Option<u64>,
+        oversize_guard: Option<&DrainGuard>,
+    ) -> std::result::Result<DocIndexOutcome, DocIndexAbort> {
+        debug_assert!(builder.docs.is_empty());
+        let with_position = builder.with_position;
+        let discount_overlaps = tokenizer.discount_overlaps();
+        let doc_id = 0u32;
+        let mut builder_actual = builder.memory_size() as usize;
+        let mut temp_actual = token_ids.capacity() * std::mem::size_of::<u32>();
+        let mut used_oversize = false;
+
+        let ensure_builder_headroom = |lease: &mut SegmentLease,
+                                       builder_actual: usize,
+                                       temp_actual: usize,
+                                       needed_growth: usize,
+                                       used_oversize: &mut bool|
+         -> std::result::Result<(), DocIndexAbort> {
+            let headroom = lease.bytes().saturating_sub(builder_actual);
+            if needed_growth <= headroom {
+                return Ok(());
+            }
+            let delta = needed_growth - headroom;
+            if let Some(limit) = single_doc_memory_limit_bytes
+                && limit == 0
+                && needed_growth > 0
+            {
+                return Err(DocIndexAbort::HardLimitExceeded {
+                    actual: (builder_actual + temp_actual + needed_growth) as u64,
+                    limit,
+                });
+            }
+            match lease.try_grow(delta) {
+                Ok(()) => Ok(()),
+                Err(AcquireError::Exhausted(err)) => {
+                    if let Some(guard) = oversize_guard {
+                        lease.grow_oversize(delta, guard);
+                        *used_oversize = true;
+                        Ok(())
+                    } else {
+                        Err(DocIndexAbort::Acquire {
+                            error: AcquireError::Exhausted(err),
+                            needed_delta: delta,
+                        })
+                    }
+                }
+                Err(other) => Err(DocIndexAbort::Acquire {
+                    error: other,
+                    needed_delta: delta,
+                }),
+            }
+        };
+
+        let ensure_temp_headroom = |lease: &mut SegmentLease,
+                                    builder_actual: usize,
+                                    temp_actual: usize,
+                                    needed_growth: usize,
+                                    used_oversize: &mut bool|
+         -> std::result::Result<(), DocIndexAbort> {
+            let headroom = lease.bytes().saturating_sub(temp_actual);
+            if needed_growth <= headroom {
+                return Ok(());
+            }
+            let delta = needed_growth - headroom;
+            if let Some(limit) = single_doc_memory_limit_bytes
+                && limit == 0
+                && needed_growth > 0
+            {
+                return Err(DocIndexAbort::HardLimitExceeded {
+                    actual: (builder_actual + temp_actual + needed_growth) as u64,
+                    limit,
+                });
+            }
+            match lease.try_grow(delta) {
+                Ok(()) => Ok(()),
+                Err(AcquireError::Exhausted(err)) => {
+                    if let Some(guard) = oversize_guard {
+                        lease.grow_oversize(delta, guard);
+                        *used_oversize = true;
+                        Ok(())
+                    } else {
+                        Err(DocIndexAbort::Acquire {
+                            error: AcquireError::Exhausted(err),
+                            needed_delta: delta,
+                        })
+                    }
+                }
+                Err(other) => Err(DocIndexAbort::Acquire {
+                    error: other,
+                    needed_delta: delta,
+                }),
+            }
+        };
+
+        let check_hard_limit =
+            |builder_actual: usize, temp_actual: usize| -> std::result::Result<(), DocIndexAbort> {
+                if let Some(limit) = single_doc_memory_limit_bytes {
+                    let total = (builder_actual as u64).saturating_add(temp_actual as u64);
+                    if total > limit {
+                        return Err(DocIndexAbort::HardLimitExceeded {
+                            actual: total,
+                            limit,
+                        });
+                    }
+                }
+                Ok(())
+            };
+
+        token_ids.clear();
+        let mut token_num: u32 = 0;
+        let mut token_occurrences: usize = 0;
+        let mut last_position = None;
+        let mut abort: Option<DocIndexAbort> = None;
+        let posting_tail_codec = builder.posting_tail_codec;
+        let block_size = builder.block_size;
+
+        if with_position {
+            tokenizer.for_each_doc_token(text, &mut |token| {
+                let position = match Self::checked_token_position(row_id, token.position) {
+                    Ok(position) => position,
+                    Err(err) => {
+                        abort = Some(DocIndexAbort::Fatal(err));
+                        return false;
+                    }
+                };
+                let existing_tid = builder.tokens.get(&token.text);
+                let token_id = match existing_tid {
+                    Some(tid) => tid,
+                    None => {
+                        let tok_growth = builder
+                            .tokens
+                            .growth_bound_for_new_tokens(1, token.text.len());
+                        let pl_growth = vec_growth_bound_bytes::<PostingListBuilder>(
+                            builder.posting_lists.len(),
+                            builder.posting_lists.capacity(),
+                            1,
+                        );
+                        if let Err(err) = ensure_builder_headroom(
+                            builder_lease,
+                            builder_actual,
+                            temp_actual,
+                            tok_growth.saturating_add(pl_growth),
+                            &mut used_oversize,
+                        ) {
+                            abort = Some(err);
+                            return false;
+                        }
+                        let old_tok = builder.tokens.memory_size();
+                        let old_pl = builder.posting_lists.capacity()
+                            * std::mem::size_of::<PostingListBuilder>();
+                        let tid = builder.tokens.get_or_add(&token.text);
+                        builder.posting_lists.push(
+                            PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                                true,
+                                posting_tail_codec,
+                                block_size,
+                            ),
+                        );
+                        builder_actual = builder_actual
+                            + (builder.tokens.memory_size() - old_tok)
+                            + (builder.posting_lists.capacity()
+                                * std::mem::size_of::<PostingListBuilder>()
+                                - old_pl);
+                        if let Err(err) = check_hard_limit(builder_actual, temp_actual) {
+                            abort = Some(err);
+                            return false;
+                        }
+                        tid
+                    }
+                };
+
+                let occ_growth =
+                    builder.posting_lists[token_id as usize].next_occurrence_growth_bound();
+                if let Err(err) = ensure_builder_headroom(
+                    builder_lease,
+                    builder_actual,
+                    temp_actual,
+                    occ_growth,
+                    &mut used_oversize,
+                ) {
+                    abort = Some(err);
+                    return false;
+                }
+                let temp_growth =
+                    vec_growth_bound_bytes::<u32>(token_ids.len(), token_ids.capacity(), 1);
+                if let Err(err) = ensure_temp_headroom(
+                    temp_lease,
+                    builder_actual,
+                    temp_actual,
+                    temp_growth,
+                    &mut used_oversize,
+                ) {
+                    abort = Some(err);
+                    return false;
+                }
+
+                let posting_list = &mut builder.posting_lists[token_id as usize];
+                match posting_list.add_occurrence_with_size_delta(doc_id, position) {
+                    Ok((is_new_doc, delta)) => {
+                        if is_new_doc {
+                            token_ids.push(token_id);
+                            temp_actual = token_ids.capacity() * std::mem::size_of::<u32>();
+                        }
+                        token_occurrences += 1;
+                        if delta >= 0 {
+                            builder_actual += delta as usize;
+                        } else {
+                            builder_actual = builder_actual.saturating_sub((-delta) as usize);
+                        }
+                        let bound = posting_list.max_single_doc_nested_growth_bound();
+                        if bound > builder.max_posting_nested_growth_bytes {
+                            builder.max_posting_nested_growth_bytes = bound;
+                        }
+                        if let Err(err) = check_hard_limit(builder_actual, temp_actual) {
+                            abort = Some(err);
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        abort = Some(DocIndexAbort::Fatal(err));
+                        return false;
+                    }
+                }
+                if !discount_overlaps || last_position != Some(token.position) {
+                    match token_num.checked_add(1) {
+                        Some(next) => token_num = next,
+                        None => {
+                            abort = Some(DocIndexAbort::Fatal(Error::invalid_input(format!(
+                                "document length overflow for row_id={row_id}"
+                            ))));
+                            return false;
+                        }
+                    }
+                }
+                last_position = Some(token.position);
+                true
+            });
+        } else {
+            tokenizer.for_each_doc_token(text, &mut |token| {
+                let token_id = match builder.tokens.get(&token.text) {
+                    Some(tid) => tid,
+                    None => {
+                        let tok_growth = builder
+                            .tokens
+                            .growth_bound_for_new_tokens(1, token.text.len());
+                        if let Err(err) = ensure_builder_headroom(
+                            builder_lease,
+                            builder_actual,
+                            temp_actual,
+                            tok_growth,
+                            &mut used_oversize,
+                        ) {
+                            abort = Some(err);
+                            return false;
+                        }
+                        let old_tok = builder.tokens.memory_size();
+                        let tid = builder.tokens.get_or_add(&token.text);
+                        builder_actual += builder.tokens.memory_size() - old_tok;
+                        if let Err(err) = check_hard_limit(builder_actual, temp_actual) {
+                            abort = Some(err);
+                            return false;
+                        }
+                        tid
+                    }
+                };
+                let temp_growth =
+                    vec_growth_bound_bytes::<u32>(token_ids.len(), token_ids.capacity(), 1);
+                if let Err(err) = ensure_temp_headroom(
+                    temp_lease,
+                    builder_actual,
+                    temp_actual,
+                    temp_growth,
+                    &mut used_oversize,
+                ) {
+                    abort = Some(err);
+                    return false;
+                }
+                token_ids.push(token_id);
+                token_occurrences += 1;
+                temp_actual = token_ids.capacity() * std::mem::size_of::<u32>();
+                if let Err(err) = check_hard_limit(builder_actual, temp_actual) {
+                    abort = Some(err);
+                    return false;
+                }
+                if !discount_overlaps || last_position != Some(token.position) {
+                    match token_num.checked_add(1) {
+                        Some(next) => token_num = next,
+                        None => {
+                            abort = Some(DocIndexAbort::Fatal(Error::invalid_input(format!(
+                                "document length overflow for row_id={row_id}"
+                            ))));
+                            return false;
+                        }
+                    }
+                }
+                last_position = Some(token.position);
+                true
+            });
+        }
+
+        if let Some(err) = abort {
+            return Err(err);
+        }
+
+        if token_num == 0 && coordinate_rank == 0 {
+            return Ok(DocIndexOutcome::EmptyDocSkipped);
+        }
+
+        if !with_position {
+            let needed_pl = builder
+                .tokens
+                .len()
+                .saturating_sub(builder.posting_lists.len());
+            let pl_growth = vec_bulk_reserve_growth_bound_bytes::<PostingListBuilder>(
+                builder.posting_lists.len(),
+                builder.posting_lists.capacity(),
+                needed_pl,
+            );
+            ensure_builder_headroom(
+                builder_lease,
+                builder_actual,
+                temp_actual,
+                pl_growth,
+                &mut used_oversize,
+            )?;
+            let old_pl =
+                builder.posting_lists.capacity() * std::mem::size_of::<PostingListBuilder>();
+            builder.posting_lists.resize_with(builder.tokens.len(), || {
+                PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                    false,
+                    posting_tail_codec,
+                    block_size,
+                )
+            });
+            builder_actual += builder.posting_lists.capacity()
+                * std::mem::size_of::<PostingListBuilder>()
+                - old_pl;
+            check_hard_limit(builder_actual, temp_actual)?;
+        }
+
+        let docs_growth = builder.docs.append_growth_bound(1);
+        ensure_builder_headroom(
+            builder_lease,
+            builder_actual,
+            temp_actual,
+            docs_growth,
+            &mut used_oversize,
+        )?;
+        let old_doc_bytes = builder.docs.memory_size();
+        let appended_doc_id = if doc_index.is_empty() {
+            builder.docs.append(row_id, token_num)
+        } else {
+            builder
+                .docs
+                .append_with_doc_index(row_id, token_num, doc_index)
+                .map_err(DocIndexAbort::Fatal)?
+        };
+        debug_assert_eq!(appended_doc_id, doc_id);
+        builder_actual += builder.docs.memory_size() - old_doc_bytes;
+        check_hard_limit(builder_actual, temp_actual)?;
+
+        let mut posting_entries = 0usize;
+        if with_position {
+            posting_entries = token_ids.len();
+            for &token_id in token_ids.iter() {
+                let finish_growth =
+                    builder.posting_lists[token_id as usize].next_doc_finish_growth_bound();
+                ensure_builder_headroom(
+                    builder_lease,
+                    builder_actual,
+                    temp_actual,
+                    finish_growth,
+                    &mut used_oversize,
+                )?;
+                let posting_list = &mut builder.posting_lists[token_id as usize];
+                let old_size = posting_list.size() as usize;
+                posting_list
+                    .finish_open_doc(doc_id)
+                    .map_err(DocIndexAbort::Fatal)?;
+                let new_size = posting_list.size() as usize;
+                if new_size >= old_size {
+                    builder_actual += new_size - old_size;
+                } else {
+                    builder_actual = builder_actual.saturating_sub(old_size - new_size);
+                }
+                let bound = posting_list.max_single_doc_nested_growth_bound();
+                if bound > builder.max_posting_nested_growth_bytes {
+                    builder.max_posting_nested_growth_bytes = bound;
+                }
+                check_hard_limit(builder_actual, temp_actual)?;
+            }
+        } else if token_num > 0 {
+            token_ids.sort_unstable();
+            let mut iter = token_ids.iter();
+            let mut current = *iter.next().unwrap();
+            let mut count = 1u32;
+            let add_posting = |tid: u32,
+                               freq: u32,
+                               builder: &mut InnerBuilder,
+                               builder_lease: &mut SegmentLease,
+                               builder_actual: &mut usize,
+                               used_oversize: &mut bool|
+             -> std::result::Result<(), DocIndexAbort> {
+                let finish_growth =
+                    builder.posting_lists[tid as usize].next_doc_finish_growth_bound();
+                ensure_builder_headroom(
+                    builder_lease,
+                    *builder_actual,
+                    temp_actual,
+                    finish_growth,
+                    used_oversize,
+                )?;
+                let posting_list = &mut builder.posting_lists[tid as usize];
+                let old_size = posting_list.size() as usize;
+                posting_list.add(doc_id, PositionRecorder::Count(freq));
+                let new_size = posting_list.size() as usize;
+                if new_size >= old_size {
+                    *builder_actual += new_size - old_size;
+                } else {
+                    *builder_actual = builder_actual.saturating_sub(old_size - new_size);
+                }
+                let bound = posting_list.max_single_doc_nested_growth_bound();
+                if bound > builder.max_posting_nested_growth_bytes {
+                    builder.max_posting_nested_growth_bytes = bound;
+                }
+                check_hard_limit(*builder_actual, temp_actual)
+            };
+            for &token_id in iter {
+                if token_id == current {
+                    count += 1;
+                    continue;
+                }
+                add_posting(
+                    current,
+                    count,
+                    builder,
+                    builder_lease,
+                    &mut builder_actual,
+                    &mut used_oversize,
+                )?;
+                posting_entries += 1;
+                current = token_id;
+                count = 1;
+            }
+            add_posting(
+                current,
+                count,
+                builder,
+                builder_lease,
+                &mut builder_actual,
+                &mut used_oversize,
+            )?;
+            posting_entries += 1;
+        }
+
+        let posting_bytes = builder_actual.saturating_sub(builder.outer_memory_size());
+        builder_lease.sync_down_to(builder_actual);
+        temp_lease.sync_down_to(temp_actual);
+        Ok(DocIndexOutcome::Indexed {
+            token_count: token_ids.len(),
+            posting_bytes,
+            posting_entries,
+            token_occurrences,
+            used_oversize,
+        })
+    }
+
+    async fn process_document(
+        &mut self,
+        row_id: u64,
+        document: DocumentSource<'_>,
+        doc_index: &[u32],
+    ) -> Result<()> {
+        let materialized;
+        let text: &str = match document {
+            DocumentSource::Text(doc) => doc,
+            DocumentSource::StringList(elements) => {
+                materialized = Self::materialize_string_list(elements);
+                &materialized
+            }
+        };
+
+        loop {
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            if self.broker.is_drain_active_for_other(self.worker_id) {
+                self.handle_sibling_drain().await?;
+                continue;
+            }
+
+            if !self.builder.docs.is_empty() {
+                // Fast path: pre-verify both cumulative cap and `credit_lease`
+                // BEFORE mutating `self.builder`. Skip fast path if the doc
+                // could approach `single_doc_memory_limit_bytes` so hard-limit
+                // enforcement is strictly order- and dictionary-independent.
+                if let Some(bounds) = self.tokenizer_bounds
+                    && let Some((prepay_bytes, standalone_upper)) =
+                        self.compute_fast_path_prepay_bytes(text.len(), bounds)
+                {
+                    let safe_from_hard_limit = self
+                        .single_doc_memory_limit_bytes
+                        .is_none_or(|limit| (standalone_upper as u64) <= limit && limit > 0);
+                    if safe_from_hard_limit && self.builder_lease.can_accommodate(prepay_bytes) {
+                        match self.ensure_credit(prepay_bytes) {
+                            Ok(()) => {
+                                self.index_doc_fast_path_from_credit(row_id, text, doc_index)?;
+                                if self.builder.docs.len() as u32 == u32::MAX {
+                                    self.flush().await?;
+                                }
+                                return Ok(());
+                            }
+                            Err(AcquireError::DrainActive) => {
+                                self.handle_sibling_drain().await?;
+                                continue;
+                            }
+                            Err(AcquireError::Exhausted(_)) | Err(AcquireError::CapExceeded) => {
+                                // Fall through to isolated single-doc staging.
+                            }
+                        }
+                    }
+                }
+
+                // Isolated single-document staging: release prepaid credit so
+                // staging sees maximum pool headroom without touching `self.builder`.
+                self.credit_lease.release_all();
+                let mut staged_builder = self.new_empty_builder();
+                let mut staged_lease = self
+                    .broker
+                    .new_worker_lease(self.worker_id, self.builder_lease.max_bytes());
+                let mut staged_token_ids = Vec::new();
+                let mut staged_temp_lease = self.broker.new_worker_lease(self.worker_id, None);
+                match Self::index_doc_into_empty_builder_reserved(
+                    &mut self.tokenizer,
+                    &mut staged_builder,
+                    &mut staged_lease,
+                    &mut staged_token_ids,
+                    &mut staged_temp_lease,
+                    row_id,
+                    text,
+                    doc_index,
+                    self.coordinate_rank,
+                    self.single_doc_memory_limit_bytes,
+                    None,
+                ) {
+                    Ok(DocIndexOutcome::EmptyDocSkipped) => {
+                        drop(staged_token_ids);
+                        drop(staged_temp_lease);
+                        drop(staged_builder);
+                        drop(staged_lease);
+                        self.last_token_count = 0;
+                        self.trim_temporary_buffers();
+                        return Ok(());
+                    }
+                    Ok(DocIndexOutcome::Indexed {
+                        token_count,
+                        posting_bytes,
+                        posting_entries,
+                        token_occurrences,
+                        ..
+                    }) => {
+                        drop(staged_token_ids);
+                        drop(staged_temp_lease);
+                        staged_lease
+                            .sync_down_to(staged_builder.outer_memory_size() + posting_bytes);
+                        self.total_doc_length += text.len();
+
+                        let (retained_growth, transient_scratch) = self
+                            .builder
+                            .estimate_merge_admission_bytes(&staged_builder)?;
+                        let can_fit_cap = self.builder.docs.len() < u32::MAX as usize
+                            && self.builder_lease.can_accommodate(
+                                staged_lease.bytes().saturating_add(retained_growth),
+                            );
+                        if can_fit_cap {
+                            let mut merge_credit =
+                                self.broker.new_worker_lease(self.worker_id, None);
+                            let mut scratch_lease =
+                                self.broker.new_worker_lease(self.worker_id, None);
+                            if merge_credit.try_grow(retained_growth).is_ok()
+                                && scratch_lease.try_grow(transient_scratch).is_ok()
+                            {
+                                let posting_delta =
+                                    self.builder.merge_from_with_size_delta(staged_builder)?;
+                                drop(scratch_lease);
+                                self.builder_posting_bytes = self
+                                    .builder_posting_bytes
+                                    .saturating_add_signed(posting_delta as isize);
+                                self.builder_posting_entries =
+                                    self.builder_posting_entries.saturating_add(posting_entries);
+                                self.builder_token_occurrences = self
+                                    .builder_token_occurrences
+                                    .saturating_add(token_occurrences);
+                                let _ = self.builder_lease.absorb(staged_lease);
+                                let _ = self.builder_lease.absorb(merge_credit);
+                                self.builder_lease.sync_down_to(
+                                    self.builder.outer_memory_size() + self.builder_posting_bytes,
+                                );
+                                self.last_token_count = token_count;
+                                self.sync_tracked_memory_size();
+                                if self.builder.docs.len() as u32 == u32::MAX {
+                                    self.flush().await?;
+                                }
+                                return Ok(());
+                            }
+                            self.broker
+                                .stats()
+                                .merge_admission_denials
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            drop(scratch_lease);
+                            drop(merge_credit);
+                        }
+
+                        // Merge admission or cumulative cap declined: flush
+                        // `self.builder` and promote `(staged_builder, staged_lease)`
+                        // directly with zero re-tokenization and zero overshoot.
+                        self.flush().await?;
+                        self.builder = staged_builder;
+                        self.builder_posting_bytes = posting_bytes;
+                        self.builder_posting_entries = posting_entries;
+                        self.builder_token_occurrences = token_occurrences;
+                        self.builder_lease = staged_lease;
+                        self.last_token_count = token_count;
+                        self.sync_tracked_memory_size();
+                        if self.broker.is_drain_active_for_other(self.worker_id) {
+                            self.handle_sibling_drain().await?;
+                        }
+                        return Ok(());
+                    }
+                    Err(DocIndexAbort::HardLimitExceeded { actual, limit }) => {
+                        return Err(Self::single_doc_limit_error(row_id, actual, limit));
+                    }
+                    Err(DocIndexAbort::Fatal(err)) => {
+                        return Err(err);
+                    }
+                    Err(DocIndexAbort::Acquire {
+                        error: AcquireError::DrainActive,
+                        ..
+                    }) => {
+                        drop(staged_token_ids);
+                        drop(staged_temp_lease);
+                        drop(staged_builder);
+                        drop(staged_lease);
+                        self.handle_sibling_drain().await?;
+                        continue;
+                    }
+                    Err(DocIndexAbort::Acquire {
+                        error: AcquireError::Exhausted(_) | AcquireError::CapExceeded,
+                        ..
+                    }) => {
+                        drop(staged_token_ids);
+                        drop(staged_temp_lease);
+                        drop(staged_builder);
+                        drop(staged_lease);
+                        self.flush().await?;
+                        continue;
+                    }
+                }
+            }
+
+            // Empty-builder path: reserve before every outer & nested growth.
+            self.credit_lease.release_all();
+            self.token_ids = Vec::new();
+            self.temp_lease.release_all();
+            self.sync_tracked_memory_size();
+
+            match Self::index_doc_into_empty_builder_reserved(
+                &mut self.tokenizer,
+                &mut self.builder,
+                &mut self.builder_lease,
+                &mut self.token_ids,
+                &mut self.temp_lease,
+                row_id,
+                text,
+                doc_index,
+                self.coordinate_rank,
+                self.single_doc_memory_limit_bytes,
+                None,
+            ) {
+                Ok(DocIndexOutcome::EmptyDocSkipped) => {
+                    self.last_token_count = 0;
+                    self.trim_temporary_buffers();
+                    return Ok(());
+                }
+                Ok(DocIndexOutcome::Indexed {
+                    token_count,
+                    posting_bytes,
+                    posting_entries,
+                    token_occurrences,
+                    ..
+                }) => {
+                    self.builder_posting_bytes = posting_bytes;
+                    self.builder_posting_entries = posting_entries;
+                    self.builder_token_occurrences = token_occurrences;
+                    self.total_doc_length += text.len();
+                    self.last_token_count = token_count;
+                    self.trim_temporary_buffers();
+                    return Ok(());
+                }
+                Err(DocIndexAbort::HardLimitExceeded { actual, limit }) => {
+                    self.reset_empty_builder_and_leases();
+                    return Err(Self::single_doc_limit_error(row_id, actual, limit));
+                }
+                Err(DocIndexAbort::Fatal(err)) => {
+                    self.reset_empty_builder_and_leases();
+                    return Err(err);
+                }
+                Err(DocIndexAbort::Acquire {
+                    error: AcquireError::CapExceeded,
+                    needed_delta,
+                }) => {
+                    let attempted = (self.builder_lease.bytes()
+                        + self.temp_lease.bytes()
+                        + needed_delta) as u64;
+                    self.reset_empty_builder_and_leases();
+                    if let Some(limit) = self.single_doc_memory_limit_bytes {
+                        return Err(Self::single_doc_limit_error(row_id, attempted, limit));
+                    }
+                    return Err(AcquireError::CapExceeded.into_lance_error());
+                }
+                Err(DocIndexAbort::Acquire {
+                    error: AcquireError::DrainActive,
+                    ..
+                }) => {
+                    self.reset_empty_builder_and_leases();
+                    self.broker
+                        .wait_until_drain_clears(self.worker_id, &self.stop)
+                        .await?;
+                    continue;
+                }
+                Err(DocIndexAbort::Acquire {
+                    error: AcquireError::Exhausted(df_err),
+                    needed_delta,
+                }) => {
+                    let attempted_total = (self.builder_lease.bytes()
+                        + self.temp_lease.bytes()
+                        + needed_delta) as u64;
+                    if let Some(limit) = self.single_doc_memory_limit_bytes
+                        && limit == 0
+                    {
+                        self.reset_empty_builder_and_leases();
+                        return Err(Self::single_doc_limit_error(row_id, attempted_total, limit));
+                    }
+
+                    // Release EVERY byte before acquiring `DrainGuard` to make
+                    // self-wait or circular deadlock impossible.
+                    self.reset_empty_builder_and_leases();
+                    let drain_guard = self
+                        .broker
+                        .acquire_drain_guard(self.worker_id, &self.stop)
+                        .await?;
+                    let _ = drain_guard
+                        .wait_for_capacity_or_quiescence(needed_delta, &self.stop)
+                        .await?;
+
+                    // Retry under `DrainGuard`: first allow partial sibling
+                    // drain; if pass 0 started without quiescence and still
+                    // hits exhaustion, always wait for full quiescence and run
+                    // pass 1 (avoiding the race where a sibling finishes
+                    // draining during pass 0).
+                    let mut final_err = df_err;
+                    for pass in 0..2 {
+                        let started_quiesced = drain_guard.is_quiesced();
+                        let oversize_opt = (started_quiesced && self.broker.allow_soft_oversize())
+                            .then_some(&drain_guard);
+                        match Self::index_doc_into_empty_builder_reserved(
+                            &mut self.tokenizer,
+                            &mut self.builder,
+                            &mut self.builder_lease,
+                            &mut self.token_ids,
+                            &mut self.temp_lease,
+                            row_id,
+                            text,
+                            doc_index,
+                            self.coordinate_rank,
+                            self.single_doc_memory_limit_bytes,
+                            oversize_opt,
+                        ) {
+                            Ok(DocIndexOutcome::EmptyDocSkipped) => {
+                                self.last_token_count = 0;
+                                self.trim_temporary_buffers();
+                                drop(drain_guard);
+                                return Ok(());
+                            }
+                            Ok(DocIndexOutcome::Indexed {
+                                token_count,
+                                posting_bytes,
+                                posting_entries,
+                                token_occurrences,
+                                used_oversize,
+                            }) => {
+                                self.builder_posting_bytes = posting_bytes;
+                                self.builder_posting_entries = posting_entries;
+                                self.builder_token_occurrences = token_occurrences;
+                                self.total_doc_length += text.len();
+                                self.last_token_count = token_count;
+                                self.trim_temporary_buffers();
+                                if used_oversize {
+                                    // Flush and drop oversize reservation BEFORE
+                                    // releasing `drain_guard` so siblings never
+                                    // overlap with the oversized partition.
+                                    self.token_ids = Vec::new();
+                                    self.temp_lease.release_all();
+                                    self.flush().await?;
+                                }
+                                drop(drain_guard);
+                                return Ok(());
+                            }
+                            Err(DocIndexAbort::HardLimitExceeded { actual, limit }) => {
+                                self.reset_empty_builder_and_leases();
+                                drop(drain_guard);
+                                return Err(Self::single_doc_limit_error(row_id, actual, limit));
+                            }
+                            Err(DocIndexAbort::Fatal(err)) => {
+                                self.reset_empty_builder_and_leases();
+                                drop(drain_guard);
+                                return Err(err);
+                            }
+                            Err(DocIndexAbort::Acquire {
+                                error: AcquireError::CapExceeded,
+                                needed_delta: delta,
+                            }) => {
+                                let attempted = (self.builder_lease.bytes()
+                                    + self.temp_lease.bytes()
+                                    + delta) as u64;
+                                self.reset_empty_builder_and_leases();
+                                drop(drain_guard);
+                                if let Some(limit) = self.single_doc_memory_limit_bytes {
+                                    return Err(Self::single_doc_limit_error(
+                                        row_id, attempted, limit,
+                                    ));
+                                }
+                                return Err(AcquireError::CapExceeded.into_lance_error());
+                            }
+                            Err(DocIndexAbort::Acquire {
+                                error: AcquireError::Exhausted(err),
+                                needed_delta: delta,
+                            }) => {
+                                let attempted = (self.builder_lease.bytes()
+                                    + self.temp_lease.bytes()
+                                    + delta) as u64;
+                                self.reset_empty_builder_and_leases();
+                                if pass == 0 && !started_quiesced {
+                                    drain_guard.wait_for_quiescence(&self.stop).await?;
+                                    final_err = err;
+                                    continue;
+                                }
+                                drop(drain_guard);
+                                if let Some(limit) = self.single_doc_memory_limit_bytes
+                                    && (limit == 0 || attempted > limit)
+                                {
+                                    return Err(Self::single_doc_limit_error(
+                                        row_id, attempted, limit,
+                                    ));
+                                }
+                                return Err(Error::from(err));
+                            }
+                            Err(DocIndexAbort::Acquire {
+                                error: AcquireError::DrainActive,
+                                ..
+                            }) => {
+                                unreachable!("DrainGuard holder cannot see DrainActive");
+                            }
+                        }
+                    }
+                    drop(drain_guard);
+                    return Err(Error::from(final_err));
+                }
+            }
+        }
     }
 
     #[instrument(level = "debug", skip_all)]
@@ -2971,27 +4621,30 @@ impl IndexWorker {
             return Ok(());
         }
 
+        self.broker
+            .stats()
+            .reactive_flushes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         log::info!(
             "flushing posting lists, memory size: {} MiB",
-            self.memory_size / (1024 * 1024)
+            self.builder_lease.bytes() / (1024 * 1024)
         );
-        self.memory_size = self.temporary_memory_size();
-        let with_position = self.has_position();
-        let format_version = self.builder.format_version;
-        let block_size = self.builder.block_size;
-        let mut replacement = InnerBuilder::new_with_format_version_and_block_size(
-            self.id_alloc
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            with_position,
-            self.token_set_format,
-            format_version,
-            block_size,
-        )
-        .with_identity_column(self.identity_column);
-        replacement.docs = DocSet::with_coordinate_rank(self.coordinate_rank);
+        let replacement = self.new_empty_builder();
         let builder = std::mem::replace(&mut self.builder, replacement);
+        self.builder_posting_bytes = 0;
+        self.builder_posting_entries = 0;
+        self.builder_token_occurrences = 0;
+        let replacement_lease = self
+            .broker
+            .new_worker_lease(self.worker_id, self.builder_lease.max_bytes());
+        let flushed_lease = Arc::new(std::mem::replace(
+            &mut self.builder_lease,
+            replacement_lease,
+        ));
+        self.sync_tracked_memory_size();
+
         if let Some(sender) = &self.run_sender {
-            return sender.send(builder).await;
+            return sender.send(builder, Some(flushed_lease)).await;
         }
         let written_partition_id = builder.id();
         let mut builder = builder;
@@ -3007,7 +4660,11 @@ impl IndexWorker {
             None
         };
         let files = builder
-            .write_with_options(self.dest_store.as_ref(), self.write_options)
+            .write_with_options_and_lease(
+                self.dest_store.as_ref(),
+                self.write_options,
+                Some(flushed_lease),
+            )
             .await
             .map_err(|err| {
                 Error::execution(format!(
@@ -3020,10 +4677,17 @@ impl IndexWorker {
         Ok(())
     }
 
-    async fn finish(self) -> Result<WorkerOutput> {
+    #[cfg(test)]
+    async fn finish(mut self) -> Result<WorkerOutput> {
+        self.credit_lease.release_all();
+        self.token_ids = Vec::new();
+        self.temp_lease.release_all();
+        self.sync_tracked_memory_size();
         if let Some(sender) = self.run_sender {
             if !self.builder.docs.is_empty() || self.coordinate_rank > 0 {
-                sender.send(self.builder).await?;
+                sender
+                    .send(self.builder, Some(Arc::new(self.builder_lease)))
+                    .await?;
             }
             return Ok(WorkerOutput {
                 partitions: self.partitions,
@@ -3034,14 +4698,104 @@ impl IndexWorker {
         let tail_partition = if self.builder.docs.is_empty() && self.coordinate_rank == 0 {
             None
         } else {
-            Some(TailPartition {
-                builder: self.builder,
-            })
+            self.builder_lease.convert_to_tail();
+            Some(TailPartition::with_tracked_stats(
+                self.builder,
+                Some(self.builder_lease),
+                self.builder_posting_bytes,
+                self.builder_posting_entries,
+                self.builder_token_occurrences,
+            ))
         };
         Ok(WorkerOutput {
             partitions: self.partitions,
             files: self.files,
             tail_partition,
+        })
+    }
+
+    async fn finish_with_coordination(
+        mut self,
+        ingest_guard: IngestWorkerGuard,
+        drain_rx: &mut tokio::sync::watch::Receiver<u64>,
+        ingesting_rx: &mut tokio::sync::watch::Receiver<usize>,
+    ) -> Result<WorkerOutput> {
+        self.credit_lease.release_all();
+        self.token_ids = Vec::new();
+        self.temp_lease.release_all();
+        self.sync_tracked_memory_size();
+        ingest_guard.finish_ingesting();
+
+        if let Some(sender) = self.run_sender {
+            if !self.builder.docs.is_empty() || self.coordinate_rank > 0 {
+                sender
+                    .send(self.builder, Some(Arc::new(self.builder_lease)))
+                    .await?;
+            }
+            return Ok(WorkerOutput {
+                partitions: self.partitions,
+                files: self.files,
+                tail_partition: None,
+            });
+        }
+
+        if self.builder.docs.is_empty() {
+            let tail_partition = if self.coordinate_rank > 0 {
+                self.builder_lease.convert_to_tail();
+                Some(TailPartition::with_tracked_stats(
+                    self.builder,
+                    Some(self.builder_lease),
+                    self.builder_posting_bytes,
+                    self.builder_posting_entries,
+                    self.builder_token_occurrences,
+                ))
+            } else {
+                None
+            };
+            return Ok(WorkerOutput {
+                partitions: self.partitions,
+                files: self.files,
+                tail_partition,
+            });
+        }
+
+        // Park finished non-empty builders while sibling workers are still
+        // ingesting so a drain can immediately reclaim finished-tail capacity
+        // instead of stranding memory. On ample memory (no drain), all workers
+        // return in-memory `TailPartition`s together with zero extra flushes.
+        while *ingesting_rx.borrow_and_update() > 0 {
+            if self.broker.is_drain_active_for_other(self.worker_id) {
+                let _ = drain_rx.borrow_and_update();
+                self.broker
+                    .stats()
+                    .reclaimed_finished_tails
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.flush().await?;
+                return Ok(WorkerOutput {
+                    partitions: self.partitions,
+                    files: self.files,
+                    tail_partition: None,
+                });
+            }
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return Ok(WorkerOutput::default()),
+                _ = drain_rx.changed() => {}
+                _ = ingesting_rx.changed() => {}
+            }
+        }
+
+        self.builder_lease.convert_to_tail();
+        Ok(WorkerOutput {
+            partitions: self.partitions,
+            files: self.files,
+            tail_partition: Some(TailPartition::with_tracked_stats(
+                self.builder,
+                Some(self.builder_lease),
+                self.builder_posting_bytes,
+                self.builder_posting_entries,
+                self.builder_token_occurrences,
+            )),
         })
     }
 }
@@ -4459,12 +6213,12 @@ mod tests {
                 with_position: params.with_position,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format,
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(&params),
             },
         )
         .await?;
@@ -4486,12 +6240,12 @@ mod tests {
                 with_position: params.with_position,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format,
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: params.block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(&params),
             },
         )
         .await?;
@@ -4889,12 +6643,14 @@ mod tests {
                 with_position: false,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format: TokenSetFormat::default(),
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(
+                    &InvertedIndexParams::default(),
+                ),
             },
         )
         .await?;
@@ -5216,12 +6972,14 @@ mod tests {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format: TokenSetFormat::default(),
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(
+                    &InvertedIndexParams::default(),
+                ),
             },
         )
         .await?;
@@ -5251,12 +7009,14 @@ mod tests {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format: TokenSetFormat::default(),
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(
+                    &InvertedIndexParams::default(),
+                ),
             },
         )
         .await?;
@@ -5293,12 +7053,14 @@ mod tests {
                 with_position: true,
                 format_version: InvertedListFormatVersion::V1,
                 token_set_format: TokenSetFormat::default(),
-                worker_memory_limit_bytes: u64::MAX,
                 single_doc_memory_limit_bytes: Some(u64::MAX),
                 write_options: PartitionWriteOptions::default(),
                 block_size: InvertedIndexParams::default().block_size,
                 coordinate_rank: 0,
                 identity_column: ROW_ID,
+                tokenizer_bounds: TokenizerExpansionBounds::from_params(
+                    &InvertedIndexParams::default(),
+                ),
             },
         )
         .await?;
@@ -5357,7 +7119,7 @@ mod tests {
             let doc = builder.docs.append(row, 1);
             builder.posting_lists[token as usize].add(doc, PositionRecorder::Count(1));
         }
-        TailPartition { builder }
+        TailPartition::new(builder, None)
     }
 
     #[rstest::rstest]
@@ -5763,11 +7525,11 @@ mod tests {
             merge_memory_limit_bytes: 4 * maximum,
         };
         let (sender, receiver) = pipeline::RunSender::new(config);
-        sender.send(first).await?;
+        sender.send(first, None).await?;
         for id in 1..3 {
-            sender.send(tail_with_docs(id, 4).builder).await?;
+            sender.send(tail_with_docs(id, 4).builder, None).await?;
         }
-        let pending = sender.send(tail_with_docs(3, 4).builder);
+        let pending = sender.send(tail_with_docs(3, 4).builder, None);
         tokio::pin!(pending);
         assert!(futures::poll!(&mut pending).is_pending());
         drop(receiver.recv().await.unwrap());
@@ -5794,8 +7556,8 @@ mod tests {
             merge_memory_limit_bytes: 4 * maximum,
         };
         let (sender, receiver) = pipeline::RunSender::new(config);
-        sender.send(first).await?;
-        let pending = sender.send(tail_with_docs(1, 4).builder);
+        sender.send(first, None).await?;
+        let pending = sender.send(tail_with_docs(1, 4).builder, None);
         tokio::pin!(pending);
         assert!(futures::poll!(&mut pending).is_pending());
         receiver.close();
@@ -5814,7 +7576,7 @@ mod tests {
         let (sender, _receiver) = pipeline::RunSender::new(config);
         let builder = tail_with_docs(0, 4096).builder;
         assert!(builder.memory_size() > config.max_run_bytes);
-        let error = sender.send(builder).await.unwrap_err();
+        let error = sender.send(builder, None).await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("exceeds its"));
         Ok(())
@@ -6060,7 +7822,7 @@ mod tests {
             for posting_list in &mut builder.posting_lists {
                 posting_list.add(doc, PositionRecorder::Count(1));
             }
-            TailPartition { builder }
+            TailPartition::new(builder, None)
         };
         let tails = (0..4).map(tail_with_shared_tokens).collect::<Vec<_>>();
         let single = tails[0].builder.memory_size();
@@ -6249,8 +8011,8 @@ mod tests {
 
         let merged = merge_tail_partitions(
             vec![
-                TailPartition { builder: first },
-                TailPartition { builder: second },
+                TailPartition::new(first, None),
+                TailPartition::new(second, None),
             ],
             u64::MAX,
         )
