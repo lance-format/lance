@@ -3,7 +3,8 @@
 
 use std::sync::atomic::AtomicBool;
 
-use arrow_array::ArrayRef;
+use arrow_array::{ArrayRef, Int32DictionaryArray};
+use lance_file::version::LanceFileVersion;
 use lance_table::format::is_detached_version;
 use rstest::rstest;
 
@@ -771,6 +772,54 @@ async fn read_snapshot_accepts_unchanged_history(
         .await
         .unwrap();
     assert_eq!(committed.version_id(), 4);
+}
+
+#[rstest]
+#[case::legacy(LanceFileVersion::Legacy)]
+#[case::current(LanceFileVersion::V2_2)]
+#[tokio::test]
+async fn read_snapshot_accepts_inline_dictionary(
+    #[case] version: LanceFileVersion,
+    #[values(false, true)] reopen: bool,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let uri = directory.path().to_str().unwrap();
+    let dictionary = Int32DictionaryArray::from_iter(["a", "b"]);
+    let rows =
+        RecordBatch::try_from_iter([("category", Arc::new(dictionary) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        enable_table_uuid: true,
+        disable_transaction_file: true,
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let written = InsertBuilder::new(uri)
+        .with_params(&params)
+        .execute(vec![rows.clone()])
+        .await
+        .unwrap();
+    let table = if reopen {
+        TableBuilder::from_uri(uri).load().await.unwrap()
+    } else {
+        written
+    };
+    assert!(table.manifest().transaction_file.is_none());
+    assert!(table.manifest().transaction_section.is_some());
+    let snapshot = table.read_snapshot().await.unwrap();
+    let transaction = InsertBuilder::new(&table)
+        .with_params(&params)
+        .execute_uncommitted(vec![rows])
+        .await
+        .unwrap();
+    let committed = CommitBuilder::new(Arc::new(table))
+        .with_disable_transaction_file(true)
+        .with_read_snapshot(snapshot)
+        .execute(transaction)
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 2);
+    assert_eq!(committed.manifest().fragments.len(), 2);
 }
 
 /// The commit resolves and reads one more manifest, and does that again if

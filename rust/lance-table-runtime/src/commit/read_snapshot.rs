@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::transaction::ensure_same_table_uuid;
-use super::transactions::{read_rebase_parent_manifest, same_read_snapshot};
-use crate::manifest::read_record_at;
+use super::transactions::read_rebase_parent_manifest;
+use crate::manifest::{read_record_at, same_transaction_snapshot};
 use crate::refs::normalize_branch;
 use crate::{Table, TableView};
 
@@ -229,7 +229,7 @@ impl TableView<'_> {
         // Read the inline UUID and its manifest from one response, without a
         // version-keyed cache that could still contain the old publication.
         let record = read_record_at(self.state, &self.state.manifest_location, |manifest, _| {
-            if !same_read_snapshot(self.manifest, manifest) {
+            if !same_transaction_snapshot(self.manifest, manifest) {
                 return Err(Error::RefConflict {
                     message: format!(
                         "version {} of {} was replaced while reading its transaction identity",

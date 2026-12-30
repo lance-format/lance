@@ -1601,7 +1601,7 @@ impl Table {
     }
 }
 
-fn same_transaction_snapshot(held: &Manifest, stored: &Manifest) -> bool {
+pub fn same_transaction_snapshot(held: &Manifest, stored: &Manifest) -> bool {
     use lance_file::datatypes::Fields;
 
     // Legacy opens load dictionary values separately. The transaction tail
