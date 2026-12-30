@@ -28,8 +28,8 @@ use super::exec::{
 use crate::dataset::mem_wal::index::{FtsQueryExpr, IndexedFilter, MemTableVisibility};
 use crate::dataset::mem_wal::scanner::{
     SearchQuery, SearchState, exec::validate_pk_types, normalize_vector_query_to_fsl,
-    parse_filter_expr, resolve_field_in_schema, resolve_vector_column_shape,
-    validate_nearest_query, validate_vector_distance_type,
+    parse_filter_expr, reject_unresolved_multivector_query, resolve_field_in_schema,
+    resolve_vector_column_shape, validate_nearest_query, validate_vector_distance_type,
 };
 
 use crate::dataset::mem_wal::index::IndexStore;
@@ -1378,6 +1378,7 @@ impl MemTableScanner {
             )?;
             Some(shape)
         } else {
+            reject_unresolved_multivector_query(query.query_vector.as_ref(), &query.column)?;
             None
         };
         let is_multivector = column_shape

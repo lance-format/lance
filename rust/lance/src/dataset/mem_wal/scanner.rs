@@ -614,43 +614,34 @@ pub(crate) fn normalize_vector_query_to_fsl(
         ));
     }
 
-    let coerced = if shape.is_multivector {
-        if !matches!(
+    if shape.is_multivector
+        && !matches!(
             shape.element,
             DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
-        ) {
+        )
+    {
+        return Err(Error::invalid_input(format!(
+            "Multivector column '{}' has unsupported element type {}",
+            column, shape.element
+        )));
+    }
+
+    let coerced = match (&shape.element, flat_values.data_type()) {
+        (elem, q) if elem == q => flat_values,
+        (elem, DataType::Float32) if elem.is_floating() => coerce_float_vector(
+            flat_values.as_primitive::<Float32Type>(),
+            FloatType::try_from(elem)?,
+        )?,
+        (DataType::Float32 | DataType::Int16 | DataType::Int32, DataType::Int8)
+            if !shape.is_multivector =>
+        {
+            flat_values
+        }
+        (elem, q) => {
             return Err(Error::invalid_input(format!(
-                "Multivector column '{}' has unsupported element type {}",
-                column, shape.element
+                "Column '{}' has element type {} and the query vector is {}",
+                column, elem, q
             )));
-        }
-        match (&shape.element, flat_values.data_type()) {
-            (elem, q) if elem == q => flat_values,
-            (elem, DataType::Float32) if elem.is_floating() => coerce_float_vector(
-                flat_values.as_primitive::<Float32Type>(),
-                FloatType::try_from(elem)?,
-            )?,
-            (elem, q) => {
-                return Err(Error::invalid_input(format!(
-                    "Column '{}' has element type {} and the query vector is {}",
-                    column, elem, q
-                )));
-            }
-        }
-    } else {
-        match (&shape.element, flat_values.data_type()) {
-            (elem, q) if elem == q => flat_values,
-            (elem, DataType::Float32) if elem.is_floating() => coerce_float_vector(
-                flat_values.as_primitive::<Float32Type>(),
-                FloatType::try_from(elem)?,
-            )?,
-            (DataType::Float32 | DataType::Int16 | DataType::Int32, DataType::Int8) => flat_values,
-            (elem, q) => {
-                return Err(Error::invalid_input(format!(
-                    "Column '{}' has element type {} and the query vector is {}",
-                    column, elem, q
-                )));
-            }
         }
     };
 
@@ -660,4 +651,22 @@ pub(crate) fn normalize_vector_query_to_fsl(
         coerced,
         None,
     )?)
+}
+
+/// Reject multi-row `FixedSizeList` and `List`/`LargeList` queries when `column`
+/// cannot be resolved in the target schema (e.g., schema evolution) so callers
+/// fail closed instead of silently treating an unresolved column as empty.
+pub(crate) fn reject_unresolved_multivector_query(query: &dyn Array, column: &str) -> Result<()> {
+    match query.data_type() {
+        DataType::FixedSizeList(_, _) if query.len() != 1 => Err(Error::invalid_input(format!(
+            "vector column '{}' not found in schema; multi-row FixedSizeList query ({} rows) cannot be dispatched",
+            column,
+            query.len()
+        ))),
+        DataType::List(_) | DataType::LargeList(_) => Err(Error::invalid_input(format!(
+            "vector column '{}' not found in schema; list query cannot be dispatched",
+            column
+        ))),
+        _ => Ok(()),
+    }
 }

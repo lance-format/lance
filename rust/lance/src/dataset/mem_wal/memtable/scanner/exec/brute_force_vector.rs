@@ -55,8 +55,8 @@ use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_p
 use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
 use crate::dataset::mem_wal::scanner::{
     VectorColumnShape, collect_eligible_multivector_indices, eligible_fsl_mask,
-    normalize_vector_query_to_fsl, resolve_field_in_schema, resolve_vector_column_shape,
-    resolve_vector_with_parent_nulls, validate_vector_distance_type,
+    normalize_vector_query_to_fsl, reject_unresolved_multivector_query, resolve_field_in_schema,
+    resolve_vector_column_shape, resolve_vector_with_parent_nulls, validate_vector_distance_type,
 };
 
 /// Distance metric used when [`VectorQuery::distance_type`] is `None`. The
@@ -412,6 +412,7 @@ impl MemTableBruteForceVectorExec {
         let distance_type = self.query.distance_type.unwrap_or(DEFAULT_DISTANCE_TYPE);
         let max_readable_row = self.compute_max_readable_row();
         let Some(shape) = self.resolve_column_shape(column_name)? else {
+            reject_unresolved_multivector_query(self.query.query_vector.as_ref(), column_name)?;
             return Ok(Vec::new());
         };
         let query_fsl =
@@ -1497,6 +1498,7 @@ mod tests {
                 .expect("ctor"),
             );
             let got = id_dist_from_batches(&execute_to_batches(exec).await);
+            assert_eq!(got.len(), exp_1.len(), "metric={metric:?}");
             for ((gid, gd), (eid, ed)) in got.iter().zip(exp_1.iter()) {
                 assert_eq!(gid, eid);
                 assert!((gd - ed).abs() < 1e-5);
@@ -1790,6 +1792,16 @@ mod tests {
         doc_valid.push(false);
         doc_offsets.push(tok_valid.len() as i32);
 
+        // Row 102 (active): child-null token [Some(3.0), None] + valid [0.0, 2.0].
+        // Cosine keeps [Some(3.0), None] (normalize_fsl parity -> buffer [3.0, 0.0], dist 0.0 to [1, 0]);
+        // L2 drops [Some(3.0), None] as ineligible, leaving [0.0, 2.0] (dist 13.0 to [3, 0]).
+        sparse_ids.push(81);
+        sparse_active.push(true);
+        doc_valid.push(true);
+        flat_vals.extend([Some(3.0), None, Some(0.0), Some(2.0)]);
+        tok_valid.extend([true, true]);
+        doc_offsets.push(tok_valid.len() as i32);
+
         let fsl = Arc::new(
             FixedSizeListArray::try_new(
                 Arc::new(Field::new("item", DataType::Float32, true)),
@@ -1814,9 +1826,10 @@ mod tests {
             ],
         )
         .unwrap();
+        let mixed_store = store_with_batches(vec![mixed_batch]);
         let exec = Arc::new(
             MemTableBruteForceVectorExec::new(
-                store_with_batches(vec![mixed_batch]),
+                mixed_store.clone(),
                 VectorQuery {
                     column: "vector".to_string(),
                     query_vector: Arc::new(Float32Array::from(vec![1.0_f32, 0.0])),
@@ -1835,31 +1848,69 @@ mod tests {
                 false,
             )
             .expect("ctor")
-            .with_filter(Some(physical_filter(schema, col("active").eq(lit(true))))),
+            .with_filter(Some(physical_filter(
+                schema.clone(),
+                col("active").eq(lit(true)),
+            ))),
         );
         let out = execute_to_batches(exec).await;
         let got = id_dist_from_batches(&out);
-        // Only id=77 survives; eligible token [0, 1] has Cosine distance 1.0 from [1, 0].
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, 77);
-        assert!((got[0].1 - 1.0).abs() < 1e-5);
-        // Original projected vector still carries all 5 raw tokens (including NaN and null token).
+        // id=81 survives via Cosine child-null token [3, None] -> dist 0.0;
+        // id=77 survives via eligible token [0, 1] -> dist 1.0.
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, 81);
+        assert!(got[0].1.abs() < 1e-5);
+        assert_eq!(got[1].0, 77);
+        assert!((got[1].1 - 1.0).abs() < 1e-5);
+        // Original projected vectors still carry raw tokens (including child-null, NaN, and null token).
         let projected_vec = out[0].column_by_name("vector").unwrap().as_list::<i32>();
-        let doc_tokens = projected_vec.value(0);
-        let doc_fsl = doc_tokens.as_fixed_size_list();
+        let doc81_tokens = projected_vec.value(0);
+        let doc81_fsl = doc81_tokens.as_fixed_size_list();
+        assert_eq!(doc81_fsl.len(), 2);
+        assert!(doc81_fsl.value(0).is_null(1));
+        let doc77_tokens = projected_vec.value(1);
+        let doc77_fsl = doc77_tokens.as_fixed_size_list();
         assert_eq!(
-            doc_fsl.len(),
+            doc77_fsl.len(),
             5,
             "original projected multivector must not be stripped"
         );
-        assert!(doc_fsl.is_null(2));
+        assert!(doc77_fsl.is_null(2));
         assert!(
-            doc_fsl
+            doc77_fsl
                 .value(0)
                 .as_primitive::<Float32Type>()
                 .value(0)
                 .is_nan()
         );
+
+        // Same mixed_batch under L2 must drop id=81's child-null token [Some(3.0), None]
+        // (so id=81 scores 13.0 via [0, 2] instead of 0.0).
+        let l2_exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                mixed_store,
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: Arc::new(Float32Array::from(vec![3.0_f32, 0.0])),
+                    k: 10,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::L2),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                schema.clone(),
+                false,
+            )
+            .expect("ctor")
+            .with_filter(Some(physical_filter(schema, col("active").eq(lit(true))))),
+        );
+        let l2_got = id_dist_from_batches(&execute_to_batches(l2_exec).await);
+        assert_eq!(l2_got, vec![(77, 9.0), (78, 9.0), (81, 13.0)]);
     }
 
     #[tokio::test]
@@ -1971,12 +2022,13 @@ mod tests {
         // Batch 0: only empty and null docs (start_tok == end_tok).
         let b0 =
             make_f32_multivec_batch(schema.clone(), &[1, 2], &[Some(&[]), None], &[true, true]);
-        // Batch 1: PK 5 near [0,0], PK 7 at [1,0] (d=1), PK 9 at [2,0] (d=4).
+        // Batch 1: stale PK 5 at [1.5, 0.0] (d=2.25, inside [1.0, 9.0)),
+        // PK 7 at [1,0] (d=1), PK 9 at [2,0] (d=4).
         let b1 = make_f32_multivec_batch(
             schema.clone(),
             &[5, 7, 9],
             &[
-                Some(&[[0.0, 0.0]]),
+                Some(&[[1.5, 0.0]]),
                 Some(&[[1.0, 0.0]]),
                 Some(&[[2.0, 0.0]]),
             ],
@@ -2041,8 +2093,15 @@ mod tests {
             &[Some(&[[1.0, 0.0]]), Some(&[[2.0, 0.0]])],
             &[true, true],
         );
-        let store = store_with_batches(vec![b0, b1]);
-        let indexes = Arc::new(IndexStore::new());
+        let store = Arc::new(BatchStore::with_capacity(4));
+        let mut indexes = IndexStore::new();
+        for batch in [b0, b1] {
+            let (pos, off, _) = store.append(batch.clone()).unwrap();
+            indexes
+                .insert_with_batch_position(&batch, off, Some(pos))
+                .unwrap();
+        }
+        let indexes = Arc::new(indexes);
         let q = FixedSizeListArray::try_new(
             Arc::new(Field::new("item", DataType::Float32, true)),
             2,
@@ -2120,7 +2179,7 @@ mod tests {
             ))),
         );
         assert!(
-            collect(exec, SessionContext::new().task_ctx())
+            datafusion::physical_plan::collect(exec, SessionContext::new().task_ctx())
                 .await
                 .is_err(),
             "UInt8 + Cosine must fail even with zero-norm query and 0 matching rows"
@@ -2130,7 +2189,7 @@ mod tests {
         let mut empty_scanner = MemTableScanner::new(
             Arc::new(BatchStore::with_capacity(4)),
             Arc::new(IndexStore::new()),
-            u8_schema,
+            u8_schema.clone(),
         );
         empty_scanner
             .nearest("vector", zero_u8_q.as_ref(), 3)
@@ -2171,6 +2230,64 @@ mod tests {
         );
         let f32_q = Float32Array::from(vec![1.0_f32, 0.0]);
         assert!(large_scanner.nearest("vector", &f32_q, 3).is_err());
+
+        // 5. Unresolved column on an empty MemTableScanner or direct exec fails closed
+        //    on multi-row FixedSizeList and List queries instead of returning Ok(empty).
+        let two_row_fsl: Arc<dyn Array> = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(vec![1.0_f32, 0.0, 0.0, 1.0])),
+                None,
+            )
+            .unwrap(),
+        );
+        let list_q: Arc<dyn Array> = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some(vec![Some(1.0_f32), Some(0.0)])],
+        ));
+        for unresolved_q in [two_row_fsl, list_q] {
+            let mut missing_scanner = MemTableScanner::new(
+                Arc::new(BatchStore::with_capacity(4)),
+                Arc::new(IndexStore::new()),
+                u8_schema.clone(),
+            );
+            missing_scanner
+                .nearest("missing_vec", unresolved_q.as_ref(), 3)
+                .unwrap();
+            assert!(
+                missing_scanner.create_plan().await.is_err(),
+                "unresolved column must reject multi-row FSL/List queries at plan time"
+            );
+
+            let direct_exec = Arc::new(
+                MemTableBruteForceVectorExec::new(
+                    Arc::new(BatchStore::with_capacity(4)),
+                    VectorQuery {
+                        column: "missing_vec".to_string(),
+                        query_vector: unresolved_q,
+                        k: 3,
+                        nprobes: 1,
+                        maximum_nprobes: None,
+                        distance_type: Some(DistanceType::L2),
+                        ef: None,
+                        refine_factor: None,
+                        distance_lower_bound: None,
+                        distance_upper_bound: None,
+                    },
+                    usize::MAX,
+                    None,
+                    u8_schema.clone(),
+                    false,
+                )
+                .expect("ctor"),
+            );
+            assert!(
+                datafusion::physical_plan::collect(direct_exec, SessionContext::new().task_ctx())
+                    .await
+                    .is_err(),
+                "direct brute-force exec must reject unresolved multi-row FSL/List queries"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2291,7 +2408,7 @@ mod tests {
                 .expect("ctor"),
             );
             assert!(
-                collect(exec, SessionContext::new().task_ctx())
+                datafusion::physical_plan::collect(exec, SessionContext::new().task_ctx())
                     .await
                     .is_err()
             );

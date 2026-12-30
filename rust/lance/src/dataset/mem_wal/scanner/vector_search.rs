@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeListArray};
-use arrow_schema::{DataType, SchemaRef, SortOptions};
+use arrow_schema::{SchemaRef, SortOptions};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::ExecutionPlan;
@@ -539,13 +539,7 @@ impl LsmVectorSearchPlanner {
             )?;
             &coerced
         } else {
-            if query_vector.len() != 1 {
-                return Err(Error::invalid_input(format!(
-                    "vector column '{}' not found in base schema; multi-row query ({} rows) cannot be dispatched",
-                    self.vector_column,
-                    query_vector.len()
-                )));
-            }
+            super::reject_unresolved_multivector_query(query_vector, &self.vector_column)?;
             query_vector
         };
 
@@ -5390,7 +5384,8 @@ mod tests {
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::mem_wal::scanner::LsmScanner;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
-        use arrow_array::{Array, ArrayRef, Float16Array, Float32Array, ListArray, UInt8Array};
+        use crate::dataset::mem_wal::scanner::data_source::ShardSnapshot;
+        use arrow_array::{ArrayRef, Float16Array, Float32Array, ListArray, UInt8Array};
         use arrow_buffer::OffsetBuffer;
         use futures::TryStreamExt;
         use half::f16;
@@ -5572,7 +5567,11 @@ mod tests {
         )
         .unwrap();
         let f16_store = Arc::new(BatchStore::with_capacity(4));
-        f16_store.append(f16_batch).unwrap();
+        let mut f16_indexes = IndexStore::new();
+        let (f16_pos, f16_off, _) = f16_store.append(f16_batch.clone()).unwrap();
+        f16_indexes
+            .insert_with_batch_position(&f16_batch, f16_off, Some(f16_pos))
+            .unwrap();
         let list_q = ListArray::from_iter_primitive::<arrow_array::types::Float32Type, _, _>([
             Some(vec![Some(1.0_f32), Some(0.0)]),
             Some(vec![Some(0.0_f32), Some(1.0)]),
@@ -5589,7 +5588,7 @@ mod tests {
             InMemoryMemTables {
                 active: InMemoryMemTableRef {
                     batch_store: f16_store,
-                    index_store: Arc::new(IndexStore::new()),
+                    index_store: Arc::new(f16_indexes),
                     schema: f16_schema,
                     generation: 1,
                 },
@@ -5645,7 +5644,11 @@ mod tests {
         )
         .unwrap();
         let u8_store = Arc::new(BatchStore::with_capacity(4));
-        u8_store.append(u8_batch).unwrap();
+        let mut u8_indexes = IndexStore::new();
+        let (u8_pos, u8_off, _) = u8_store.append(u8_batch.clone()).unwrap();
+        u8_indexes
+            .insert_with_batch_position(&u8_batch, u8_off, Some(u8_pos))
+            .unwrap();
         let u8_q = FixedSizeListArray::try_new_from_values(UInt8Array::from(vec![0xFFu8, 0x00]), 2)
             .unwrap();
         let u8_base_uri = dir.path().join("u8_base").to_string_lossy().to_string();
@@ -5660,7 +5663,7 @@ mod tests {
             InMemoryMemTables {
                 active: InMemoryMemTableRef {
                     batch_store: u8_store,
-                    index_store: Arc::new(IndexStore::new()),
+                    index_store: Arc::new(u8_indexes),
                     schema: u8_schema,
                     generation: 1,
                 },
