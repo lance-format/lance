@@ -114,6 +114,10 @@ pub struct MemTableBruteForceVectorExec {
     indexes: Option<Arc<IndexStore>>,
     /// The prefilter as searches in `indexes`, when they answer some of it.
     index_filter: Option<IndexFilter>,
+    /// Pre-resolved vector column shape from the full memtable schema so an
+    /// empty memtable with a projection excluding the vector column still
+    /// recognizes valid multi-token queries instead of failing closed.
+    column_shape: Option<VectorColumnShape>,
 }
 
 impl Debug for MemTableBruteForceVectorExec {
@@ -170,6 +174,7 @@ impl MemTableBruteForceVectorExec {
             pk_columns: None,
             indexes: None,
             index_filter: None,
+            column_shape: None,
         })
     }
 
@@ -201,6 +206,14 @@ impl MemTableBruteForceVectorExec {
             expr,
             covers_filter,
         });
+        self
+    }
+
+    /// Supply the vector column shape resolved against the full memtable schema
+    /// so projected scans over an empty memtable do not misclassify the vector
+    /// column as missing.
+    pub(crate) fn with_column_shape(mut self, column_shape: Option<VectorColumnShape>) -> Self {
+        self.column_shape = column_shape;
         self
     }
 
@@ -278,10 +291,14 @@ impl MemTableBruteForceVectorExec {
         )
     }
 
-    /// Resolve the vector column's shape from the first visible batch schema
-    /// (falling back to any stored batch or `output_schema` when the store has
-    /// no visible rows so direct callers still fail closed on bad metrics).
+    /// Resolve the vector column's shape from the planner-supplied full-schema
+    /// shape or the first visible batch schema (falling back to any stored
+    /// batch or `output_schema` when the store has no visible rows so direct
+    /// callers still fail closed on bad metrics).
     fn resolve_column_shape(&self, column_name: &str) -> Result<Option<VectorColumnShape>> {
+        if let Some(shape) = &self.column_shape {
+            return Ok(Some(shape.clone()));
+        }
         if let Some(batch) = self
             .batch_store
             .iter()
@@ -2094,7 +2111,7 @@ mod tests {
             &[true, true],
         );
         let store = Arc::new(BatchStore::with_capacity(4));
-        let mut indexes = IndexStore::new();
+        let indexes = IndexStore::new();
         for batch in [b0, b1] {
             let (pos, off, _) = store.append(batch.clone()).unwrap();
             indexes
@@ -2245,7 +2262,7 @@ mod tests {
         let list_q: Arc<dyn Array> = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
             [Some(vec![Some(1.0_f32), Some(0.0)])],
         ));
-        for unresolved_q in [two_row_fsl, list_q] {
+        for unresolved_q in [two_row_fsl.clone(), list_q.clone()] {
             let mut missing_scanner = MemTableScanner::new(
                 Arc::new(BatchStore::with_capacity(4)),
                 Arc::new(IndexStore::new()),
@@ -2286,6 +2303,28 @@ mod tests {
                     .await
                     .is_err(),
                 "direct brute-force exec must reject unresolved multi-row FSL/List queries"
+            );
+        }
+
+        // 6. Valid multi-token query with projection excluding the vector column on an
+        //    empty MemTableScanner must succeed and return empty (not fail as unresolved).
+        let f32_mv_schema = make_multivec_schema(DataType::Float32, 2);
+        for valid_mv_q in [two_row_fsl, list_q] {
+            let mut empty_proj_scanner = MemTableScanner::new(
+                Arc::new(BatchStore::with_capacity(4)),
+                Arc::new(IndexStore::new()),
+                f32_mv_schema.clone(),
+            );
+            empty_proj_scanner.project(&["id"]).unwrap();
+            empty_proj_scanner
+                .nearest("vector", valid_mv_q.as_ref(), 3)
+                .unwrap();
+            empty_proj_scanner.distance_metric(DistanceType::Cosine);
+            let plan = empty_proj_scanner.create_plan().await.unwrap();
+            let batches = execute_to_batches(plan).await;
+            assert!(
+                batches.is_empty(),
+                "empty projected multivector scan must return Ok(empty)"
             );
         }
     }

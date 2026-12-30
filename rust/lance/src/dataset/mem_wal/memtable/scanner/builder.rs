@@ -1438,7 +1438,8 @@ impl MemTableScanner {
             )?
             .with_filter(filter_predicate)
             .with_pk_columns(pk_columns)
-            .with_indexes(self.indexes.clone());
+            .with_indexes(self.indexes.clone())
+            .with_column_shape(column_shape);
             // Rank only the rows a filtered scan would read, via the same
             // index/leftover split of the filter.
             if self.use_index

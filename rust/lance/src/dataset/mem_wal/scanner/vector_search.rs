@@ -5487,7 +5487,7 @@ mod tests {
         )
         .unwrap();
 
-        let scanner = LsmScanner::new(base, vec![snapshot], vec!["id".to_string()])
+        let scanner = LsmScanner::new(base.clone(), vec![snapshot], vec!["id".to_string()])
             .with_in_memory_memtables(
                 shard_id,
                 InMemoryMemTables {
@@ -5524,6 +5524,54 @@ mod tests {
         assert!((scores[1].1 - 0.6).abs() < 1e-5);
         assert_eq!(scores[2].0, 2);
         assert!((scores[2].1 - 1.0).abs() < 1e-5);
+
+        // Projected search (`project(&["id"])`) with an empty ActiveMemTable must still
+        // succeed and return valid BaseTable + SSTable results.
+        let empty_mem_scanner = LsmScanner::new(
+            base,
+            vec![
+                ShardSnapshot::new(shard_id)
+                    .with_current_generation(2)
+                    .with_sstable(1, "gen_1".to_string()),
+            ],
+            vec!["id".to_string()],
+        )
+        .with_in_memory_memtables(
+            shard_id,
+            InMemoryMemTables {
+                active: InMemoryMemTableRef {
+                    batch_store: Arc::new(BatchStore::with_capacity(4)),
+                    index_store: Arc::new(IndexStore::new()),
+                    schema,
+                    generation: 2,
+                },
+                frozen: vec![],
+            },
+        )
+        .project(&["id"])
+        .unwrap()
+        .filter("active = true")
+        .unwrap()
+        .nearest("vector", &query, 3)
+        .unwrap()
+        .distance_metric(DistanceType::Cosine);
+        let empty_mem_plan = empty_mem_scanner.create_plan().await.unwrap();
+        let empty_mem_batches: Vec<RecordBatch> = empty_mem_plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let empty_mem_scores = collect_id_dist(&empty_mem_batches);
+        // Base id=1 (0.0) and SSTable id=4 (0.0) tie at 0.0; Base id=2 follows at 1.0.
+        assert_eq!(empty_mem_scores.len(), 3, "{empty_mem_scores:?}");
+        let mut top2 = [empty_mem_scores[0].0, empty_mem_scores[1].0];
+        top2.sort_unstable();
+        assert_eq!(top2, [1, 4]);
+        assert!(empty_mem_scores[0].1.abs() < 1e-5);
+        assert!(empty_mem_scores[1].1.abs() < 1e-5);
+        assert_eq!(empty_mem_scores[2].0, 2);
+        assert!((empty_mem_scores[2].1 - 1.0).abs() < 1e-5);
 
         // Float16 multivector via LsmScanner with Float32 multi-token List query.
         let f16_schema = Arc::new(ArrowSchema::new(vec![
@@ -5567,7 +5615,7 @@ mod tests {
         )
         .unwrap();
         let f16_store = Arc::new(BatchStore::with_capacity(4));
-        let mut f16_indexes = IndexStore::new();
+        let f16_indexes = IndexStore::new();
         let (f16_pos, f16_off, _) = f16_store.append(f16_batch.clone()).unwrap();
         f16_indexes
             .insert_with_batch_position(&f16_batch, f16_off, Some(f16_pos))
@@ -5644,7 +5692,7 @@ mod tests {
         )
         .unwrap();
         let u8_store = Arc::new(BatchStore::with_capacity(4));
-        let mut u8_indexes = IndexStore::new();
+        let u8_indexes = IndexStore::new();
         let (u8_pos, u8_off, _) = u8_store.append(u8_batch.clone()).unwrap();
         u8_indexes
             .insert_with_batch_position(&u8_batch, u8_off, Some(u8_pos))
