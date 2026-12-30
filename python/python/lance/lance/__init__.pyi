@@ -567,6 +567,33 @@ class _CheckedIndexedBm25:
         self, segment_uuids: Sequence[str], *, segment_limit: int | None = None
     ) -> pa.RecordBatch: ...
 
+class FeatureSet:
+    """
+    The features that a version of a dataset has enabled.
+
+    ``str()`` gives a summary relative to the edition, such as
+    ``17 +stable_row_ids``.
+    """
+
+    @property
+    def edition(self) -> Optional[str]:
+        """The edition, such as ``"17"``, or None if the dataset has none."""
+
+    @property
+    def names(self) -> List[str]:
+        """
+        The names of the enabled features, with those of the edition. Leaves out
+        the features that every dataset has.
+        """
+
+    @property
+    def min_lance_version(self) -> Optional[str]:
+        """
+        The first version of Lance that supports every enabled feature, such as
+        ``"15.0"``. None if a feature is unknown to this version of Lance or
+        no release supports it. The data file version can need a newer release.
+        """
+
 class _Dataset:
     @property
     def uri(self) -> str: ...
@@ -608,6 +635,8 @@ class _Dataset:
     def replace_field_metadata(self, field_name: str, metadata: Dict[str, str]): ...
     @property
     def data_storage_version(self) -> str: ...
+    @property
+    def features(self) -> FeatureSet: ...
     @property
     def has_stable_row_ids(self) -> bool: ...
     @property
@@ -1062,6 +1091,9 @@ class _Dataset:
     ) -> Tuple[_Dataset, Transaction]: ...
     def validate(self): ...
     def migrate_manifest_paths_v2(self): ...
+    def update_features(
+        self, edition: Optional[str], enable: List[str], disable: List[str]
+    ) -> None: ...
     def migrate_to_stable_row_ids(self) -> None: ...
     def migrate_to_non_reusable_field_ids(self) -> None: ...
     def drop_columns(

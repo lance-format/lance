@@ -14,11 +14,21 @@ use lance_core::{
 };
 use lance_file::version::ConcreteFileVersion;
 
+mod edition;
 mod feature;
+mod usage;
 
-pub use feature::{Feature, FeatureSet, describe_feature_flags};
+pub use edition::{Edition, FeatureChange};
+pub use feature::{DisableRule, EnableRule, Feature, FeatureSet, describe_feature_flags};
+pub(crate) use usage::{
+    apply_feature_change, drop_mixed_file_versions, raise_default_file_version,
+};
+pub use usage::{changes_table, is_feature_in_use, validate_feature_change};
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
+
+/// Lists every feature, what it does and which releases support it.
+pub const FEATURES_URL: &str = "https://lance.org/format/features";
 
 /// Mask of [`Feature::DeletionFiles`].
 #[deprecated(since = "17.0.0", note = "use Feature::DeletionFiles instead")]
@@ -681,12 +691,13 @@ pub fn apply_frag_reuse_with_stable_row_ids_flag(
     set_or_clear(manifest, Feature::FragReuseWithStableRowIds, present)
 }
 
+/// Record whether the table uses `feature`. A pinned table keeps an unused one.
 fn set_or_clear(manifest: &mut Manifest, feature: Feature, present: bool) -> Result<()> {
-    manifest.feature_set = if present {
-        manifest.feature_set.with(&[feature])?
-    } else {
-        manifest.feature_set.without(&[feature])?
-    };
+    if present {
+        manifest.feature_set = manifest.feature_set.with(&[feature])?;
+    } else if !manifest.feature_set.contains(Feature::PinnedFeatures) {
+        manifest.feature_set = manifest.feature_set.without(&[feature])?;
+    }
     Ok(())
 }
 
@@ -1451,7 +1462,7 @@ mod tests {
         assert_eq!(Feature::InlineDeletions.mask(), 1 << 19);
         assert!(can_read_dataset(Feature::InlineDeletions.mask()));
         assert!(can_write_dataset(Feature::InlineDeletions.mask()));
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
+        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 28);
         assert!(!can_read_dataset(UNKNOWN_FEATURE_MASK));
         assert!(!can_write_dataset(UNKNOWN_FEATURE_MASK));
 
@@ -1733,7 +1744,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(Feature::Decimal32AndDecimal64.mask(), 1 << 23);
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
+        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 28);
         assert!(can_read_dataset(Feature::Decimal32AndDecimal64.mask()));
         assert!(can_write_dataset(Feature::Decimal32AndDecimal64.mask()));
 
@@ -2611,7 +2622,21 @@ mod tests {
         );
     }
 
-    fn empty_manifest() -> Manifest {
+    pub(super) fn fragment_with_deletion_path(path: Option<&str>) -> Fragment {
+        let mut fragment = Fragment::new(1);
+        fragment.deletion_file = Some(DeletionFile {
+            read_version: 1,
+            id: 1,
+            file_type: DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: None,
+            path: path.map(str::to_owned),
+            inline: None,
+        });
+        fragment
+    }
+
+    pub(super) fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
         use lance_core::datatypes::Schema;
@@ -2647,7 +2672,7 @@ mod tests {
         assert_eq!(Feature::DeletionFilePaths.mask(), 1 << 21);
         assert!(can_read_dataset(Feature::DeletionFilePaths.mask()));
         assert!(can_write_dataset(Feature::DeletionFilePaths.mask()));
-        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 27);
+        assert_eq!(UNKNOWN_FEATURE_MASK, 1 << 28);
         assert!(!can_read_dataset(UNKNOWN_FEATURE_MASK));
         assert!(!can_write_dataset(UNKNOWN_FEATURE_MASK));
     }

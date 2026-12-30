@@ -12,13 +12,14 @@
 
 use crate::feature_flags::{
     AUTO_CLEANUP_INTERVAL_KEY, Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
+    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_change, apply_feature_flags,
+    apply_index_minor_versions, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
     apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    enable_managed_blobs_for_new_table, ensure_can_read_manifest, ensure_can_write_manifest,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags,
-    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
+    drop_mixed_file_versions, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
+    ensure_can_write_manifest, inherit_sticky_feature_flags, managed_blobs_enabled,
+    raise_default_file_version, settings_with_prefix, validate_auto_cleanup_config,
+    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
+    validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -552,6 +553,11 @@ impl Transaction {
         if config.clustering_definitions().is_some() {
             return Err(Error::invalid_input(
                 "a complete clustering definitions list can only be committed with UpdateConfig",
+            ));
+        }
+        if config.feature_change().is_some() {
+            return Err(Error::invalid_input(
+                "a restore cannot change the features of a table. Use update_features",
             ));
         }
         // Check the original flags before rebuilding the manifest can clear unknown bits.
@@ -1930,6 +1936,14 @@ impl Transaction {
         if let Some(current_manifest) = current_manifest {
             inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
         }
+        // After the inherited features, so that a request can disable one.
+        Self::change_features(
+            &mut manifest,
+            current_manifest,
+            &final_indices,
+            overwrite_storage_format,
+            config,
+        )?;
 
         // Refusing a field metadata update that changes how a field decodes
         // waits for the blob nesting check, which has the more specific error.
@@ -2223,6 +2237,45 @@ impl Transaction {
         Ok((manifest, final_indices))
     }
 
+    /// Make the change to the table's features that the user requested, if any.
+    fn change_features(
+        manifest: &mut Manifest,
+        current_manifest: Option<&Manifest>,
+        indices: &[IndexMetadata],
+        overwrite_storage_format: bool,
+        config: &ManifestBuildConfig,
+    ) -> Result<()> {
+        // Only an overwrite moves a table to legacy files, and it replaced every file.
+        if current_manifest.is_some()
+            && manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+        {
+            manifest.feature_set = drop_mixed_file_versions(manifest.feature_set)?;
+        }
+
+        let Some(change) = config.feature_change() else {
+            return Ok(());
+        };
+        let requested = change.apply(manifest.feature_set)?;
+        if current_manifest.is_some() && requested.is_enabled(Feature::NonReusableFieldIds) {
+            Self::activate_non_reusable_field_ids(manifest, "change the features")?;
+        }
+        apply_feature_change(
+            manifest,
+            change,
+            current_manifest.map(|current| (current, indices)),
+            config.feature_history_checked_through(),
+        )?;
+        // An overwrite already took the file version of the new files.
+        let is_replaced = overwrite_storage_format && config.storage_format().is_some();
+        if let Some(edition) = change.edition()
+            && current_manifest.is_some()
+            && !is_replaced
+        {
+            raise_default_file_version(manifest, edition)?;
+        }
+        Ok(())
+    }
+
     /// Definitions key on field ids, so allocating one commits the table to
     /// the non-reusable field-id contract: a dropped id is never handed to a
     /// later column and an overwrite assigns ids above the mark, so a
@@ -2233,12 +2286,18 @@ impl Transaction {
     /// explicit migration repairs first and activation would freeze, so they
     /// are refused here rather than activated over.
     pub(super) fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
+        Self::activate_non_reusable_field_ids(manifest, "allocate a clustering definition")
+    }
+
+    /// Start the non-reusable field-id contract, if it is not active yet, in order to
+    /// do `purpose`.
+    fn activate_non_reusable_field_ids(manifest: &mut Manifest, purpose: &str) -> Result<()> {
         if manifest.uses_non_reusable_field_ids() {
             return Ok(());
         }
         if let Some((fragment, field)) = Self::duplicate_file_field_id(&manifest.fragments) {
             return Err(Error::invalid_input(format!(
-                "cannot allocate a clustering definition: fragment {fragment} stores field id \
+                "cannot {purpose}: fragment {fragment} stores field id \
                  {field} in more than one data file, which must be repaired before field ids \
                  become non-reusable; migrate the dataset to non-reusable field ids first"
             )));

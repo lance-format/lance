@@ -715,13 +715,12 @@ async fn read_snapshot_must_match_the_commit() {
             .execute_batch(vec![transaction.clone()])
             .await
             .err(),
-        commit(&main)
-            .execute_with_decision(|_| {
-                let prepared = PreparedCommit::new(transaction.clone());
-                async move { Ok(CommitDecision::Rebaseable(prepared)) }
-            })
-            .await
-            .err(),
+        Box::pin(commit(&main).execute_with_decision(|_| {
+            let prepared = PreparedCommit::new(transaction.clone());
+            async move { Ok(CommitDecision::Rebaseable(prepared)) }
+        }))
+        .await
+        .err(),
     ];
     for error in errors {
         let error = error.unwrap();

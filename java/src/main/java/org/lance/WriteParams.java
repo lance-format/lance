@@ -18,6 +18,8 @@ import org.lance.file.FileWriteOptions;
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -40,6 +42,8 @@ public class WriteParams {
   private final Optional<WriteMode> mode;
   private final Optional<Boolean> enableStableRowIds;
   private final boolean enableTableUUID;
+  private final Optional<String> edition;
+  private final List<String> features;
   private final Optional<String> dataStorageVersion;
   private final Optional<Boolean> enableV2ManifestPaths;
   private Map<String, String> storageOptions = new HashMap<>();
@@ -57,6 +61,8 @@ public class WriteParams {
       Optional<WriteMode> mode,
       Optional<Boolean> enableStableRowIds,
       boolean enableTableUUID,
+      Optional<String> edition,
+      List<String> features,
       Optional<String> dataStorageVersion,
       Optional<Boolean> enableV2ManifestPaths,
       Map<String, String> storageOptions,
@@ -72,6 +78,8 @@ public class WriteParams {
     this.mode = mode;
     this.enableStableRowIds = enableStableRowIds;
     this.enableTableUUID = enableTableUUID;
+    this.edition = edition;
+    this.features = features;
     this.dataStorageVersion = dataStorageVersion;
     this.enableV2ManifestPaths = enableV2ManifestPaths;
     this.storageOptions = storageOptions;
@@ -114,6 +122,16 @@ public class WriteParams {
   /** Whether to assign a UUID when creating a table. Defaults to false. */
   public boolean getEnableTableUUID() {
     return enableTableUUID;
+  }
+
+  /** The edition to create a table with. */
+  public Optional<String> getEdition() {
+    return edition;
+  }
+
+  /** Names of the features to enable when creating a table. Empty by default. */
+  public List<String> getFeatures() {
+    return features;
   }
 
   public Optional<String> getDataStorageVersion() {
@@ -185,6 +203,8 @@ public class WriteParams {
     private Optional<WriteMode> mode = Optional.empty();
     private Optional<Boolean> enableStableRowIds = Optional.empty();
     private boolean enableTableUUID;
+    private Optional<String> edition = Optional.empty();
+    private List<String> features = Collections.emptyList();
     private Optional<String> dataStorageVersion = Optional.empty();
     private Optional<Boolean> enableV2ManifestPaths;
     private Map<String, String> storageOptions = new HashMap<>();
@@ -292,6 +312,32 @@ public class WriteParams {
       return this;
     }
 
+    /**
+     * Create the table with an edition: a set of features and a default file version, named after
+     * the first major version of Lance that supports it. Older clients cannot use the table.
+     *
+     * <p>Only for writes that create or overwrite a table; appends refuse it. Use {@link
+     * Dataset#updateFeatures} to change an existing table.
+     *
+     * <p>Example: {@code new WriteParams.Builder().withEdition("17").build()}
+     */
+    public Builder withEdition(String edition) {
+      this.edition = Optional.of(edition);
+      return this;
+    }
+
+    /**
+     * Enable features by name when a table is created or overwritten, in addition to those of the
+     * edition.
+     *
+     * <p>Example: {@code new
+     * WriteParams.Builder().withFeatures(Collections.singletonList("stable_row_ids")).build()}
+     */
+    public Builder withFeatures(List<String> features) {
+      this.features = new ArrayList<>(features);
+      return this;
+    }
+
     public Builder withEnableV2ManifestPaths(boolean enableV2ManifestPaths) {
       this.enableV2ManifestPaths = Optional.of(enableV2ManifestPaths);
       return this;
@@ -344,6 +390,8 @@ public class WriteParams {
           mode,
           enableStableRowIds,
           enableTableUUID,
+          edition,
+          features,
           dataStorageVersion,
           enableV2ManifestPaths,
           storageOptions,

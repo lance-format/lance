@@ -98,6 +98,7 @@ from .lance import (
     DatasetBasePath,
     ExpireVersionsPlan,
     ExpireVersionsStats,
+    FeatureSet,
     IOStats,
     LanceSchema,
     ManifestInfo,
@@ -1523,6 +1524,36 @@ class LanceDataset(pa.dataset.Dataset):
         summary.
         """
         return self._ds.data_storage_version
+
+    @property
+    def features(self) -> FeatureSet:
+        """
+        The features this version of the dataset has enabled.
+
+        The result has the ``edition``, the ``names`` of all enabled features, and
+        ``min_lance_version``, the first version of Lance that supports them. As a
+        string it is a summary relative to the edition.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(
+        ...     pa.table({"a": [1]}),
+        ...     "memory://",
+        ...     edition="17",
+        ...     features=["stable_row_ids"],
+        ... )
+        >>> str(ds.features)
+        '17 +stable_row_ids'
+        >>> ds.features.edition
+        '17'
+        >>> "stable_row_ids" in ds.features.names
+        True
+        >>> ds.features.min_lance_version
+        '17.0'
+        """
+        return self._ds.features
 
     @property
     def has_stable_row_ids(self) -> bool:
@@ -7723,6 +7754,55 @@ class LanceDataset(pa.dataset.Dataset):
         """
         self._ds.migrate_to_stable_row_ids()
 
+    def update_features(
+        self,
+        *,
+        edition: Optional[str] = None,
+        enable: Optional[List[str]] = None,
+        disable: Optional[List[str]] = None,
+    ) -> None:
+        """
+        Move the dataset to an edition, or enable and disable features.
+
+        This makes at most one commit, and none if there is nothing to change. It
+        updates this dataset handle. Existing data files do not change. Moving to
+        an edition also raises the version of new data files.
+
+        Enabling a feature can stop older versions of Lance from reading or
+        writing the dataset. Upgrade every client before calling this.
+
+        Parameters
+        ----------
+        edition : str, optional
+            The edition to move to, such as ``"17"``. Extra features that the
+            dataset has enabled are kept.
+        enable : list of str, optional
+            Names of features to enable. Features they depend on are enabled too.
+            So is ``pinned_features``, if versions of Lance before 17 would drop
+            one of them.
+        disable : list of str, optional
+            Names of features to disable. This fails if a feature is still in use,
+            is part of the edition, or can never be disabled.
+
+        Raises
+        ------
+        ValueError
+            A feature or edition is unknown, or a feature cannot be disabled.
+        lance.commit.CommitConflictError
+            A concurrent commit conflicts with this change. Call this method
+            again: it starts from the latest version.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> ds = lance.write_dataset(pa.table({"a": [1]}), "memory://")
+        >>> ds.update_features(edition="17", enable=["stable_row_ids"])
+        >>> str(ds.features)
+        '17 +stable_row_ids'
+        """
+        self._ds.update_features(edition, enable or [], disable or [])
+
     def migrate_to_non_reusable_field_ids(self) -> None:
         """
         Stop reusing field IDs in this dataset.
@@ -8520,6 +8600,8 @@ def write_dataset(
     enable_stable_row_ids: bool = False,
     enable_table_uuid: bool = False,
     enable_non_reusable_field_ids: bool = False,
+    edition: Optional[str] = None,
+    features: Optional[List[str]] = None,
     auto_cleanup_options: Optional[AutoCleanupConfig] = None,
     disable_transaction_file: bool = False,
     commit_message: Optional[str] = None,
@@ -8641,6 +8723,15 @@ def write_dataset(
         dataset has used. This only applies to new datasets; to enable it on an
         existing dataset, use
         :meth:`LanceDataset.migrate_to_non_reusable_field_ids`.
+    edition : str, optional
+        The table edition to create or overwrite the dataset with, such as
+        ``"17"``. An edition is a set of features and a default data file version.
+        Every version of Lance from that number on can read and write the table. If
+        you omit it, the table has no edition. Appending with an edition or
+        features is an error; use :meth:`LanceDataset.update_features`.
+    features : list of str, optional
+        Features to enable when creating or overwriting the dataset, in addition
+        to those of the edition, such as ``["stable_row_ids"]``.
     auto_cleanup_options: optional, AutoCleanupConfig
         Config options for automatic cleanup of the dataset.
         If set, and this is a new dataset, old dataset versions will be automatically
@@ -8795,6 +8886,8 @@ def write_dataset(
                 ("commit_message", commit_message is not None),
                 ("transaction_properties", transaction_properties is not None),
                 ("enable_stable_row_ids", enable_stable_row_ids),
+                ("edition", edition is not None),
+                ("features", bool(features)),
                 ("external_blob_mode", external_blob_mode != "reference"),
                 (
                     "allow_external_blob_outside_bases",
@@ -8922,6 +9015,8 @@ def write_dataset(
         "enable_stable_row_ids": enable_stable_row_ids,
         "enable_table_uuid": enable_table_uuid,
         "enable_non_reusable_field_ids": enable_non_reusable_field_ids,
+        "edition": edition,
+        "features": features,
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,

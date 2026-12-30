@@ -15,6 +15,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
+use lance_table::feature_flags::validate_feature_change;
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
@@ -480,7 +481,8 @@ impl<'a> InsertBuilder<'a> {
             .with_skip_auto_cleanup(context.params.skip_auto_cleanup)
             .with_disable_transaction_file(context.params.disable_transaction_file)
             .with_pending_data_uploads(pending)
-            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
+            .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids)
+            .with_feature_change(context.params.features.clone());
 
         if context.dest.table().is_none()
             && context.storage.native_initial_manifest_fsync().is_some()
@@ -623,7 +625,7 @@ impl<'a> InsertBuilder<'a> {
         self.validate_write(&mut context, &schema)?;
         if staged {
             // Before any data file is written.
-            reject_staged_non_reusable_create(&context)?;
+            reject_staged_feature_requests(&context)?;
         }
 
         let existing_base_paths = context.dest.table().map(|ds| &ds.manifest.base_paths);
@@ -841,6 +843,12 @@ impl<'a> InsertBuilder<'a> {
 
             let version = dataset.manifest.data_storage_format.lance_file_format();
             validate_v1_v2_append_compatibility(version, context.storage_version)?;
+            if !context.params.features.is_empty() {
+                return Err(Error::invalid_input(
+                    "An append cannot change the edition or features of a table. Use \
+                     update_features to change them",
+                ));
+            }
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
@@ -853,6 +861,14 @@ impl<'a> InsertBuilder<'a> {
                 context.storage_version,
                 &schema_cmp_opts,
                 false,
+            )?;
+        }
+
+        if !matches!(context.params.mode, WriteMode::Append) {
+            validate_feature_change(
+                context.dest.table().map(|table| table.manifest.as_ref()),
+                &context.params.features,
+                context.storage_version,
             )?;
         }
 
@@ -972,11 +988,15 @@ struct WriteContext<'a> {
     created_blob_payloads: Option<BlobPayloadInventory>,
 }
 
-/// A staged create returns a transaction, which cannot carry the
-/// `enable_non_reusable_field_ids` opt-in to the commit that creates the
-/// dataset. Rather than create it with reusable field IDs, ask for the opt-in
-/// on the commit, where it applies.
-fn reject_staged_non_reusable_create(context: &WriteContext<'_>) -> Result<()> {
+/// A staged write returns a transaction, which cannot carry a request for features to
+/// the commit. Rather than drop it, ask for it on the commit, where it applies.
+fn reject_staged_feature_requests(context: &WriteContext<'_>) -> Result<()> {
+    if !context.params.features.is_empty() {
+        return Err(Error::invalid_input(
+            "features are not carried by an uncommitted write; call update_features after \
+             committing it, or set them on the commit with CommitBuilder::with_feature_change",
+        ));
+    }
     if context.params.enable_non_reusable_field_ids && context.dest.table().is_none() {
         return Err(Error::invalid_input(
             "enable_non_reusable_field_ids is not carried by an uncommitted create; set it \
