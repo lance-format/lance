@@ -63,6 +63,7 @@ impl CpuFeatures {
     pub const AVX512VBMI: Self = Self(1 << 24);
     pub const AVX512BF16: Self = Self(1 << 25);
     pub const DOTPROD: Self = Self(1 << 26);
+    pub const FHM: Self = Self(1 << 27);
 
     /// The set with no features, which every host supports.
     pub const fn empty() -> Self {
@@ -239,6 +240,7 @@ const FEATURE_TABLE: &[FeatureInfo] = {
         other(F::NEON, "neon", F::empty()),
         other(F::FP16, "fp16", F::NEON),
         other(F::DOTPROD, "dotprod", F::NEON),
+        other(F::FHM, "fhm", F::FP16),
         other(F::LSX, "lsx", F::empty()),
         other(F::LASX, "lasx", F::LSX),
     ]
@@ -290,6 +292,7 @@ const BASELINE: CpuFeatures = {
         (cfg!(target_feature = "neon"), CpuFeatures::NEON),
         (cfg!(target_feature = "fp16"), CpuFeatures::FP16),
         (cfg!(target_feature = "dotprod"), CpuFeatures::DOTPROD),
+        (cfg!(target_feature = "fhm"), CpuFeatures::FHM),
         (cfg!(target_feature = "lsx"), CpuFeatures::LSX),
         (cfg!(target_feature = "lasx"), CpuFeatures::LASX),
     ];
@@ -376,6 +379,11 @@ fn detect_host_features() -> CpuFeatures {
     };
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         features = features.union(CpuFeatures::DOTPROD);
+    }
+    // Always false on Windows, which has no check for it. FHM kernels also need
+    // FP16, so they are not selected on Android either, where it is not detected.
+    if std::arch::is_aarch64_feature_detected!("fhm") {
+        features = features.union(CpuFeatures::FHM);
     }
     features
 }
@@ -647,6 +655,7 @@ mod tests {
     #[case::avx512bf16("avx512bf16", CpuFeatures::AVX512BW.union(CpuFeatures::FMA))]
     #[case::fp16("fp16", CpuFeatures::NEON)]
     #[case::dotprod("dotprod", CpuFeatures::NEON)]
+    #[case::fhm("fhm", CpuFeatures::FP16.union(CpuFeatures::NEON))]
     #[case::lasx("lasx", CpuFeatures::LSX)]
     fn target_feature_mask_includes_implied_features(
         #[case] name: &str,
@@ -685,6 +694,7 @@ mod tests {
     #[case::neon_without_fp16(&["neon"], SimdSupport::Neon)]
     #[case::neon_with_fp16(&["neon", "fp16"], SimdSupport::Neon)]
     #[case::neon_with_dotprod(&["neon", "dotprod"], SimdSupport::Neon)]
+    #[case::neon_with_fhm(&["neon", "fhm"], SimdSupport::Neon)]
     #[case::lsx(&["lsx"], SimdSupport::Lsx)]
     #[case::lasx(&["lasx"], SimdSupport::Lasx)]
     fn simd_support_is_derived_from_features(
