@@ -15,12 +15,12 @@ package org.lance.ipc;
 
 import org.lance.Dataset;
 import org.lance.LanceException;
+import org.lance.LanceScanException;
 import org.lance.LockManager;
 import org.lance.Utils;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
-import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -43,8 +43,11 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public class AsyncScanner implements AutoCloseable {
   private static final AtomicLong TASK_ID_GENERATOR = new AtomicLong(1);
-  private final ConcurrentHashMap<Long, CompletableFuture<ArrowReader>> pendingTasks =
-      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Long, PendingScan> pendingTasks = new ConcurrentHashMap<>();
+
+  private static final class PendingScan extends CompletableFuture<ArrowReader> {
+    private final String[] errorCode = new String[1];
+  }
 
   private BufferAllocator allocator;
   private final LockManager lockManager = new LockManager();
@@ -145,6 +148,9 @@ public class AsyncScanner implements AutoCloseable {
   /**
    * Asynchronously scan batches and return a CompletableFuture.
    *
+   * <p>Native failures during {@link ArrowReader#loadNextBatch()} throw {@link LanceScanException}
+   * with the native error category.
+   *
    * @return a CompletableFuture that will be completed with an ArrowReader when data is ready
    */
   public CompletableFuture<ArrowReader> scanBatchesAsync() {
@@ -156,7 +162,7 @@ public class AsyncScanner implements AutoCloseable {
       }
 
       long taskId = TASK_ID_GENERATOR.getAndIncrement();
-      CompletableFuture<ArrowReader> future = new CompletableFuture<>();
+      PendingScan future = new PendingScan();
       pendingTasks.put(taskId, future);
       future.whenComplete(
           (reader, error) -> {
@@ -169,7 +175,7 @@ public class AsyncScanner implements AutoCloseable {
             }
           });
       try {
-        nativeStartScan(taskId);
+        nativeStartScan(taskId, future.errorCode);
       } catch (Throwable error) {
         pendingTasks.remove(taskId);
         future.completeExceptionally(error);
@@ -180,7 +186,7 @@ public class AsyncScanner implements AutoCloseable {
 
   /** Called by Rust dispatcher thread via JNI to complete a task successfully. */
   private boolean completeTask(long taskId, long resultPtr) {
-    CompletableFuture<ArrowReader> future = pendingTasks.get(taskId);
+    PendingScan future = pendingTasks.get(taskId);
     if (future == null) {
       return false;
     }
@@ -189,7 +195,9 @@ public class AsyncScanner implements AutoCloseable {
       return false;
     }
     try (ArrowArrayStream stream = ArrowArrayStream.wrap(resultPtr)) {
-      ArrowReader reader = Data.importArrayStream(allocator, stream);
+      ArrowReader reader =
+          new ScanBatchReader(
+              allocator, LanceScanner.importStream(allocator, stream), future.errorCode);
       if (!future.complete(reader)) {
         reader.close();
       }
@@ -212,7 +220,7 @@ public class AsyncScanner implements AutoCloseable {
     }
   }
 
-  private native void nativeStartScan(long taskId);
+  private native void nativeStartScan(long taskId, String[] errorCode);
 
   /**
    * Get the projected schema synchronously. Dictionary fields expose their value type as in {@link

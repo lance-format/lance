@@ -41,6 +41,7 @@ from lance._dataset.scanner import (
     _snapshot_scanner_builder,
 )
 from lance.bitmap import Bitmap
+from lance.errors import ScanError
 from lance.file import LanceFileReader
 from lance.indices import IndexConfig, ScalarIndexEvaluation
 from lance.optimize import Compaction, CompactionTask
@@ -6204,6 +6205,49 @@ def test_fts_combined_fields_query(tmp_path, operator, combined_ids, multi_ids):
         ids(MultiMatchQuery("john smith", ["title", "body"], operator=operator))
         == multi_ids
     )
+
+
+@pytest.mark.parametrize("case", ["control", "mismatch", "missing"])
+@pytest.mark.parametrize("method", ["to_table", "to_batches", "count_rows"])
+def test_scan_error_category(tmp_path, case, method):
+    path = tmp_path / "test.lance"
+    data = pa.table({"doc": ["hello"], "title": ["hello"]})
+    ds = lance.write_dataset(data, path)
+    ds = lance.write_dataset(data, path, mode="append")
+    assert len(ds.get_fragments()) == 2
+    options = {}
+    if case == "missing":
+        for file in (path / "data").glob("*.lance"):
+            file.rename(tmp_path / file.name)
+        if method == "count_rows":
+            options["filter"] = "lower(doc) = 'hello'"
+    else:
+        ds.create_scalar_index("doc", "INVERTED", base_tokenizer="simple")
+        ds.create_scalar_index(
+            "title",
+            "INVERTED",
+            base_tokenizer="whitespace" if case == "mismatch" else "simple",
+        )
+        options["full_text_query"] = CombinedFieldsQuery("hello", ["doc", "title"])
+
+    scanner = ds.scanner(**options)
+
+    def read():
+        result = getattr(scanner, method)()
+        if method == "to_batches":
+            return sum(batch.num_rows for batch in result)
+        return result if method == "count_rows" else result.num_rows
+
+    if case == "control":
+        assert read() == 2
+    else:
+        expected_type = ValueError if method == "count_rows" else pa.ArrowInvalid
+        with pytest.raises(expected_type) as error:
+            read()
+        cause = error.value.__cause__
+        assert isinstance(cause, ScanError)
+        assert cause.error_code == ("EXECUTION" if case == "mismatch" else "IO")
+        assert ("combined_fields" if case == "mismatch" else "Not found") in str(cause)
 
 
 def test_fts_combined_fields_boost_validation(tmp_path):

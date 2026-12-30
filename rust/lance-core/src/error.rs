@@ -448,6 +448,60 @@ pub enum Error {
 }
 
 impl Error {
+    /// Stable machine-readable category, independent of Display text and platform errno.
+    ///
+    /// Shared errors return the category of their underlying error. Bindings may serialize
+    /// these names to preserve categories across Arrow C stream boundaries.
+    ///
+    /// ```
+    /// use lance_core::Error;
+    /// assert_eq!(Error::execution("query failed").error_code(), "EXECUTION");
+    /// assert_eq!(Error::io("storage failed").error_code(), "IO");
+    /// ```
+    pub fn error_code(&self) -> &'static str {
+        match self.find_root() {
+            Self::InvalidInput { .. } => "INVALID_INPUT",
+            Self::DatasetAlreadyExists { .. } => "DATASET_ALREADY_EXISTS",
+            Self::SchemaMismatch { .. } => "SCHEMA_MISMATCH",
+            Self::DatasetNotFound { .. } => "DATASET_NOT_FOUND",
+            Self::CorruptFile { .. } => "CORRUPT_FILE",
+            Self::NotSupported { .. } => "NOT_SUPPORTED",
+            Self::CommitConflict { .. } => "COMMIT_CONFLICT",
+            Self::IncompatibleTransaction { .. } => "INCOMPATIBLE_TRANSACTION",
+            Self::RetryableCommitConflict { .. } => "RETRYABLE_COMMIT_CONFLICT",
+            Self::TooMuchWriteContention { .. } => "TOO_MUCH_WRITE_CONTENTION",
+            Self::Timeout { .. } => "TIMEOUT",
+            Self::Internal { .. } => "INTERNAL",
+            Self::PrerequisiteFailed { .. } => "PREREQUISITE_FAILED",
+            Self::Unprocessable { .. } => "UNPROCESSABLE",
+            Self::Arrow { .. } => "ARROW",
+            Self::Schema { .. } => "SCHEMA",
+            Self::NotFound { .. } => "NOT_FOUND",
+            Self::IO { .. } => "IO",
+            Self::Index { .. } => "INDEX",
+            Self::IndexNotFound { .. } => "INDEX_NOT_FOUND",
+            Self::InvalidTableLocation { .. } => "INVALID_TABLE_LOCATION",
+            Self::Stop => "STOP",
+            Self::Wrapped { .. } => "WRAPPED",
+            Self::Cloned { .. } => "CLONED",
+            Self::Execution { .. } => "EXECUTION",
+            Self::InvalidRef { .. } => "INVALID_REF",
+            Self::RefConflict { .. } => "REF_CONFLICT",
+            Self::RefNotFound { .. } => "REF_NOT_FOUND",
+            Self::Cleanup { .. } => "CLEANUP",
+            Self::VersionNotFound { .. } => "VERSION_NOT_FOUND",
+            Self::VersionConflict { .. } => "VERSION_CONFLICT",
+            Self::Namespace { .. } => "NAMESPACE",
+            Self::External { .. } => "EXTERNAL",
+            Self::FieldNotFound { .. } => "FIELD_NOT_FOUND",
+            Self::DiskCapExceeded { .. } => "DISK_CAP_EXCEEDED",
+            Self::Fenced { .. } => "FENCED",
+            Self::Backpressure { .. } => "BACKPRESSURE",
+            Self::StaleMemWal { .. } => "STALE_MEM_WAL",
+            Self::Shared { source } => source.error_code(),
+        }
+    }
+
     /// Returns the captured Rust backtrace, if available.
     ///
     /// Requires the `backtrace` feature to be enabled at compile time
@@ -1190,7 +1244,17 @@ impl<T: Clone> From<Result<T>> for CloneableResult<T> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use rstest::rstest;
     use std::fmt;
+
+    #[rstest]
+    #[case::execution(Error::execution("query failed"), "EXECUTION")]
+    #[case::io(Error::io("storage failed"), "IO")]
+    #[case::shared_execution(Error::Shared { source: Arc::new(Error::execution("query failed")) }, "EXECUTION")]
+    #[case::shared_io(Error::Shared { source: Arc::new(Error::Shared { source: Arc::new(Error::io("storage failed")) }) }, "IO")]
+    fn test_error_code(#[case] error: Error, #[case] expected: &str) {
+        assert_eq!(error.error_code(), expected);
+    }
 
     /// The variants whose meaning lives in an accessor rather than in the
     /// message: collapsing them into a cloned string drops the signal.

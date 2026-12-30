@@ -22,12 +22,13 @@ use tokio::sync::{mpsc, oneshot};
 use lance::dataset::scanner::{DatasetRecordBatchStream, Scanner as LanceScanner};
 use lance_io::stream::RecordBatchStream;
 
+use crate::error::ScanErrorState;
 use crate::{executor::error_message, rt};
 
 const READER_CHANNEL_CAPACITY: usize = 4;
 
 enum ReaderMessage {
-    Batch(Result<RecordBatch, ArrowError>),
+    Batch(lance::Result<RecordBatch>),
     Finished,
 }
 
@@ -43,6 +44,7 @@ pub struct LanceReader {
     receiver: std::sync::Arc<Mutex<mpsc::Receiver<ReaderMessage>>>,
     cancel_sender: Option<oneshot::Sender<()>>,
     finished: bool,
+    pub(crate) errors: ScanErrorState,
 }
 
 impl LanceReader {
@@ -76,7 +78,7 @@ impl LanceReader {
                 };
                 let (message, terminal) = match next {
                     Some(Ok(batch)) => (ReaderMessage::Batch(Ok(batch)), false),
-                    Some(Err(error)) => (ReaderMessage::Batch(Err(ArrowError::from(error))), true),
+                    Some(Err(error)) => (ReaderMessage::Batch(Err(error)), true),
                     None => (ReaderMessage::Finished, true),
                 };
 
@@ -96,6 +98,7 @@ impl LanceReader {
             receiver: std::sync::Arc::new(Mutex::new(receiver)),
             cancel_sender: Some(cancel_sender),
             finished: false,
+            errors: ScanErrorState::default(),
         }
     }
 
@@ -118,8 +121,9 @@ impl LanceReader {
         match result {
             Ok(Some(ReaderMessage::Batch(Ok(batch)))) => Some(Ok(batch)),
             Ok(Some(ReaderMessage::Batch(Err(error)))) => {
+                self.errors.record(&error);
                 self.finish();
-                Some(Err(error))
+                Some(Err(ArrowError::from(error)))
             }
             Ok(Some(ReaderMessage::Finished)) => {
                 self.finish();
