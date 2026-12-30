@@ -395,6 +395,43 @@ fields read and <code>batch_size</code> to limit the number of rows per batch.</
 <li><code>concurrency</code>: Optional number of concurrent processes</li>
 </ul>
 <p><strong>Returns:</strong> None</p>
+<h2 id="update_columns_from_stream"><code>update_columns_from_stream</code><a class="headerlink" href="#update_columns_from_stream" title="Permanent link">&para;</a></h2>
+<p>Use <code>lance_ray.update_columns_from_stream</code> to rewrite existing columns of a
+Lance dataset from a Ray Dataset aligned by <code>_rowaddr</code>.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">lance_ray</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">ds</span> <span class="o">=</span> <span class="n">lance_ray</span><span class="o">.</span><span class="n">read_lance</span><span class="p">(</span><span class="s2">"events.lance"</span><span class="p">,</span> <span class="n">with_metadata</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">ds</span> <span class="o">=</span> <span class="n">ds</span><span class="o">.</span><span class="n">map_batches</span><span class="p">(</span><span class="n">rewrite_columns</span><span class="p">)</span>  <span class="c1"># keep _rowaddr and the columns to rewrite</span>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="n">lance_ray</span><span class="o">.</span><span class="n">update_columns_from_stream</span><span class="p">(</span><span class="s2">"events.lance"</span><span class="p">,</span> <span class="n">ds</span><span class="p">)</span>
+</span></code></pre></div>
+<p>The input Ray Dataset must contain <code>_rowaddr</code> (<code>UInt64</code>) and must cover every
+live fragment exactly once with every live row of that fragment; rows may be
+out of order. When Ray Data cannot report an Arrow type for <code>_rowaddr</code> (for
+example an unmapped pandas dtype), the type is validated on the converted
+PyArrow batch in each worker. Every column besides <code>_rowaddr</code>, <code>_fragid</code> and
+<code>_rowid</code> is rewritten and must already exist in the target schema. Each task
+handles one fragment block and streams it to the primitive as a
+<code>RecordBatchReader</code> in <code>batch_size</code> batches, so the rewritten column data is
+consumed batch by batch (PyLance retains an alignment bitmap of the live row
+offsets). Ray Data materializes one whole sorted fragment per task, so peak
+worker memory scales with the largest fragment rather than <code>batch_size</code>;
+compacting into smaller fragments bounds it. The driver commits the rewritten
+fragments in one transaction with <code>update_mode="rewrite_columns"</code> and the
+rewritten row offsets, so data overlays do not override the new values and
+stable row IDs advance <code>_row_last_updated_at_version</code>. The commit is attempted once against the
+pinned version: rows appended after that snapshot survive with their original
+values, while an overlapping write on the rewritten fragments can cause the
+commit to fail. Blob v2 columns must be supplied as logical blob columns
+(for example from <code>lance.blob_array</code>); plain binary columns from the default
+<code>blob_handling="all_binary"</code> read are rejected. The legacy file format is not
+supported. Pass <code>read_version</code> to pin the dataset version; a string is a tag
+name, and a tag that points at a branch commits to the resolved branch. For a
+namespace table, supply <code>namespace_impl</code>, <code>namespace_properties</code> and
+<code>table_id</code> in place of the URI; catalog-managed versioning reported by the
+namespace (<code>DescribeTableResponse.managed_versioning</code>) is honored. Pass
+<code>ray_remote_args</code> only for <code>ray.remote</code> options: each task consumes one whole
+fragment with <code>batch_size=None</code>, so <code>map_batches</code>-only options and
+<code>num_gpus &gt; 0</code> are rejected.</p>
       </article>
 
       <div class="ld-pagenav">
@@ -413,6 +450,7 @@ fields read and <code>batch_size</code> to limit the number of rows per batch.</
       <div class="ld-toc__label">On this page</div>
       <a class="ld-toc__h2" href="#delete">delete</a>
       <a class="ld-toc__h2" href="#add_columns">add_columns</a>
+      <a class="ld-toc__h2" href="#update_columns_from_stream">update_columns_from_stream</a>
     </aside>
   </main>
 
