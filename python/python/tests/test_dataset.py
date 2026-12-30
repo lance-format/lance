@@ -17245,6 +17245,20 @@ def test_overlay_writer_finish_without_writes_returns_none(
         writer.finish()
 
 
+def test_overlay_writer_drop_discards_staged_file_when_cancelled(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    dataset = _overlay_writer_dataset(tmp_path)
+    writer = dataset.get_fragment(0).write_overlay(["val"])
+    assert _overlay_files_on_disk(tmp_path, dataset)
+
+    token = lance.CancelToken()
+    token.cancel()
+    with token:
+        del writer
+    assert _overlay_files_on_disk(tmp_path, dataset) == set()
+
+
 def test_overlay_writer_abort_discards_staged_file(
     tmp_path: Path, enable_unstable_data_overlay_files
 ):
