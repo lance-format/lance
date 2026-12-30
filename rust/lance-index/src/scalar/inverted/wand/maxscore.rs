@@ -337,14 +337,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 + essential_chunk.capacity() * size_of::<(u64, u32)>()
                 + soa_scratch.retained_bytes(),
         )?;
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            std::cmp::min(limit, BLOCK_SIZE * 10),
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
         let norm_k = self.norm_k_cache();
         let norm_k_ref = norm_k
             .as_ref()
@@ -1055,7 +1048,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 }
 

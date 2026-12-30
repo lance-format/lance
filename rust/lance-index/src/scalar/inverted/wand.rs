@@ -66,8 +66,12 @@ pub(super) use posting::{
 use bounds::{ScoreContribution, score_contributions_in_query_order};
 use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
+#[cfg(test)]
+pub(super) use collector::SidecarOverflowReason;
 use collector::TopKCollector;
-pub(super) use collector::unboosted_floor;
+pub(super) use collector::{
+    DeferredTieConfig, DeferredWandSummary, SPARSE_TIE_SIDECAR_MAX_ENTRIES, unboosted_floor,
+};
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
 
@@ -488,6 +492,8 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     initial_floor: Option<(f32, CompetitiveFloorMode)>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
+    deferred_tie: Option<DeferredTieConfig>,
+    deferred_summary: Option<DeferredWandSummary>,
     tiebreak_coordinates: &'a [arrow_array::UInt32Array],
     min_doc_id: u64,
     max_doc_id_exclusive: Option<u64>,
@@ -674,6 +680,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             initial_floor: None,
             shared_norm_addends: None,
             search_after: None,
+            deferred_tie: None,
+            deferred_summary: None,
             tiebreak_coordinates: &[],
             min_doc_id: 0,
             max_doc_id_exclusive: None,
@@ -852,6 +860,44 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Configure deferred tie-preserving top-k collection with bounded sidecar
+    /// + local `Overflow-to-Exclusive` pruning, keeping sibling floors Inclusive.
+    pub(in crate::scalar::inverted) fn with_deferred_tie(
+        mut self,
+        config: DeferredTieConfig,
+    ) -> Self {
+        self.deferred_tie = Some(config);
+        self.floor_mode = CompetitiveFloorMode::Inclusive;
+        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self
+    }
+
+    pub(in crate::scalar::inverted) fn take_deferred_summary(&mut self) -> DeferredWandSummary {
+        self.deferred_summary.take().unwrap_or_default()
+    }
+
+    fn new_collector(&self, limit: usize, initial_capacity: usize) -> TopKCollector<'a> {
+        TopKCollector::new_with_options(
+            limit,
+            initial_capacity,
+            self.search_after,
+            self.deferred_tie,
+            self.tiebreak_coordinates,
+            self.memory,
+            self.candidate_memory,
+        )
+    }
+
+    fn finish_collector(
+        &mut self,
+        candidates: TopKCollector<'a>,
+    ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        let (hits, summary) = candidates
+            .into_candidates_with_summary(|key| self.documents.candidate_from_key(key))?;
+        self.deferred_summary = summary;
+        Ok(hits)
+    }
+
     pub(crate) fn with_tiebreak_coordinates(
         mut self,
         coordinates: &'a [arrow_array::UInt32Array],
@@ -953,8 +999,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// local rank-key order and should break out immediately.
     #[inline]
     fn on_candidate_inserted(&mut self, candidates: &TopKCollector<'_>, wand_factor: f32) -> bool {
-        if let Some(kth) = candidates.kth_score_if_full() {
-            self.update_threshold(kth, wand_factor);
+        if let Some(update) = candidates.threshold_update(self.requested_floor_mode) {
+            self.update_threshold_with_shared(
+                update.local_kth,
+                update.shared_kth,
+                update.local_mode,
+                wand_factor,
+            );
         }
         if self.requested_floor_mode == CompetitiveFloorMode::Exclusive
             && let Some(kth_row_addr) = candidates.kth_cursor_tie_row_addr()
@@ -972,11 +1023,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     ///
     /// Ordinary queries preserve the historical `max_score < self.threshold`
     /// check so wide-window and frequency-prune entry on exact equality stay
-    /// unchanged. Under `search_after`, respect `self.floor_mode` so monotonic
-    /// exclusive pruning rejects equal-score windows once `threshold` is set.
+    /// unchanged. Under `search_after` or `deferred_tie`, respect `self.floor_mode`
+    /// so monotonic/overflow exclusive pruning rejects equal-score windows once
+    /// `threshold` is set.
     #[inline]
     pub(super) fn and_window_upper_bound_rejected(&self, max_score: f32) -> bool {
-        if self.search_after.is_some() {
+        if self.search_after.is_some() || self.deferred_tie.is_some() {
             self.threshold > 0.0
                 && self
                     .floor_mode
@@ -1016,9 +1068,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// never gets the chance if the candidate is pruned before it is scored.
     /// So the floor goes inclusive for exactly as long as a sibling is holding
     /// it up, and reverts the moment the local cutoff overtakes it.
+    #[cfg(test)]
     fn update_threshold(&mut self, local_kth: f32, wand_factor: f32) {
+        self.update_threshold_with_shared(
+            local_kth,
+            local_kth,
+            self.requested_floor_mode,
+            wand_factor,
+        );
+    }
+
+    fn update_threshold_with_shared(
+        &mut self,
+        local_kth: f32,
+        shared_kth: f32,
+        local_mode: CompetitiveFloorMode,
+        wand_factor: f32,
+    ) {
         let mut t = local_kth * wand_factor;
-        self.floor_mode = self.requested_floor_mode;
+        self.floor_mode = local_mode;
         if let Some((init_t, init_mode)) = self.initial_floor {
             if init_t > t {
                 t = init_t;
@@ -1028,7 +1096,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
         }
         if let Some(shared) = self.shared_threshold.as_ref() {
-            atomic_store_max_f32(shared, local_kth);
+            atomic_store_max_f32(shared, shared_kth);
             let g = f32::from_bits(shared.load(Ordering::Relaxed)) * wand_factor;
             if g > t {
                 t = g;
@@ -1174,14 +1242,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         self.prepare_disjunction()?;
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            std::cmp::min(limit, BLOCK_SIZE * 10),
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
@@ -1283,7 +1344,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 
     fn flat_search(
@@ -1359,16 +1420,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            0,
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, 0);
         for (doc_id, document_key) in documents {
-            if self.search_after.is_some() {
+            if self.search_after.is_some() || self.deferred_tie.is_some() {
                 self.raise_to_shared_floor(params.wand_factor);
                 if self.cursor_tie_prunes_remaining() {
                     break;
@@ -1439,7 +1493,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 
     /// Exclusive top-k floor: a finite complete score at or below `threshold`

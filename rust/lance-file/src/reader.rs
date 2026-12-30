@@ -606,6 +606,12 @@ pub(crate) struct AdmittedFlatReadScope {
     pub(crate) consumed: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct AdmittedFlatControl {
+    scope: Option<Arc<AdmittedFlatReadScope>>,
+    inflight_ranges: index_decode_budget::AdmittedInflightRangeCache,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct DecodeEngine {
     path: Arc<Path>,
@@ -626,8 +632,10 @@ pub(crate) struct DecodeEngine {
     projection_plans: Arc<RwLock<Vec<Arc<CachedProjectionPlan>>>>,
     /// Optional explicit V2.0 codec memory pool cap (independent of `options.batch_size_bytes`).
     v20_codec_pool_budget: Option<u64>,
-    /// Single-read projection and row-range contract for `FileReader::admit_flat_index_ranges`.
-    pub(crate) admitted_flat_scope: Option<Arc<AdmittedFlatReadScope>>,
+    /// Single-read projection/row-range contract and in-flight single-flight
+    /// cache of admitted prefetched metadata ranges (kept behind a single `Arc`
+    /// so `DecodeEngine` / `FileReader` stays within its enum-variant size budget).
+    admitted_flat: Arc<AdmittedFlatControl>,
 }
 
 /// A projection-scoped reader for a current-format Lance file.
@@ -843,7 +851,7 @@ impl FileReader {
         if matches!(
             self.version(),
             ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
-        ) || self.core.admitted_flat_scope.is_some()
+        ) || self.core.admitted_flat_scope().is_some()
         {
             return Ok(None);
         }
@@ -2572,8 +2580,23 @@ impl DecodeEngine {
             base_plan: Arc::new(OnceLock::new()),
             projection_plans: Arc::new(RwLock::new(Vec::new())),
             v20_codec_pool_budget: None,
-            admitted_flat_scope: None,
+            admitted_flat: Arc::new(AdmittedFlatControl::default()),
         })
+    }
+
+    pub(crate) fn admitted_flat_scope(&self) -> Option<&Arc<AdmittedFlatReadScope>> {
+        self.admitted_flat.scope.as_ref()
+    }
+
+    pub(crate) fn set_admitted_flat_scope(&mut self, scope: Arc<AdmittedFlatReadScope>) {
+        self.admitted_flat = Arc::new(AdmittedFlatControl {
+            scope: Some(scope),
+            inflight_ranges: index_decode_budget::AdmittedInflightRangeCache::default(),
+        });
+    }
+
+    fn admitted_inflight_ranges(&self) -> &index_decode_budget::AdmittedInflightRangeCache {
+        &self.admitted_flat.inflight_ranges
     }
 
     pub(crate) fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
@@ -2590,7 +2613,10 @@ impl DecodeEngine {
             base_plan: self.base_plan.clone(),
             projection_plans: self.projection_plans.clone(),
             v20_codec_pool_budget: self.v20_codec_pool_budget,
-            admitted_flat_scope: self.admitted_flat_scope.clone(),
+            admitted_flat: Arc::new(AdmittedFlatControl {
+                scope: self.admitted_flat.scope.clone(),
+                inflight_ranges: index_decode_budget::AdmittedInflightRangeCache::default(),
+            }),
         }
     }
 
@@ -2686,7 +2712,7 @@ impl DecodeEngine {
     }
 
     fn validate_admitted_projection(&self, projection: Option<&ReaderProjection>) -> Result<()> {
-        if let Some(scope) = &self.admitted_flat_scope {
+        if let Some(scope) = self.admitted_flat_scope() {
             let effective = projection.unwrap_or(&self.base_projection);
             if !projections_match(effective, &scope.projection) {
                 return Err(Error::backpressure(
@@ -2703,7 +2729,7 @@ impl DecodeEngine {
         filter_is_noop: bool,
         mode: StreamMode,
     ) -> Result<()> {
-        let Some(scope) = &self.admitted_flat_scope else {
+        let Some(scope) = self.admitted_flat_scope() else {
             return Ok(());
         };
         if mode == StreamMode::ByteViews {
@@ -2895,7 +2921,7 @@ impl DecodeEngine {
         }
         let prefer_inline_decode = mode == StreamMode::PreferInline;
         let plan = self.resolve_plan(projection, true).await?;
-        if self.admitted_flat_scope.is_some() && mode == StreamMode::ByteViews {
+        if self.admitted_flat_scope().is_some() && mode == StreamMode::ByteViews {
             return Err(Error::backpressure(
                 "admitted flat index reader does not size byte-view conversion",
             ));
@@ -3040,7 +3066,7 @@ impl DecodeEngine {
     }
 
     pub(crate) async fn read_global_buffer(&self, index: u32) -> Result<Bytes> {
-        if self.admitted_flat_scope.is_some() {
+        if self.admitted_flat_scope().is_some() {
             return Err(Error::backpressure(
                 "admitted flat index reader cannot read global buffers",
             ));

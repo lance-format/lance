@@ -25,7 +25,7 @@ use lance_encoding::format::pb::{
 use lance_file::LanceEncodingsIo;
 use lance_file::reader::{
     CachedFileMetadata, FOOTER_LEN, FileReader as CurrentFileReader, FileReaderOptions,
-    ReaderProjection,
+    ReadEstimate, ReaderProjection,
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
@@ -2310,9 +2310,10 @@ pub(crate) async fn scope_index_io_stats<F: std::future::Future>(
 }
 
 /// Newtype wrapper to allow implementing IndexReader for CurrentFileReader (a foreign type),
-/// carrying the precharged whole-file `SmallReader` buffer size when `file_size <= block_size`
-/// and whether `self.0` already has an explicit per-query `IoStatsRecorder` bound.
-pub(super) struct CurrentIndexReader(CurrentFileReader, usize, bool);
+/// carrying the precharged whole-file `SmallReader` buffer size when `file_size <= block_size`,
+/// whether `self.0` already has an explicit per-query `IoStatsRecorder` bound, and the
+/// effective I/O coalescing gap in bytes.
+pub(crate) struct CurrentIndexReader(CurrentFileReader, usize, bool, u64);
 
 impl CurrentIndexReader {
     fn from_reader_with_io_stats(
@@ -2320,13 +2321,27 @@ impl CurrentIndexReader {
         storage: &Storage,
         has_explicit_io_stats: bool,
     ) -> Self {
+        let block_size = storage.block_size() as u64;
         let file_size = reader.metadata().file_size();
-        let small_reader_retained_bytes = if file_size <= storage.block_size() as u64 {
+        let small_reader_retained_bytes = if file_size <= block_size {
             usize::try_from(file_size).unwrap_or(usize::MAX)
         } else {
             0
         };
-        Self(reader, small_reader_retained_bytes, has_explicit_io_stats)
+        Self(
+            reader,
+            small_reader_retained_bytes,
+            has_explicit_io_stats,
+            block_size,
+        )
+    }
+
+    pub(crate) fn coalesce_gap(&self) -> u64 {
+        self.3
+    }
+
+    pub(crate) fn with_coalesce_gap(&self, gap: u64) -> Self {
+        Self(self.0.with_coalesce_gap(gap), self.1, self.2, gap)
     }
 
     fn reader_for_io(&self) -> Option<CurrentFileReader> {
@@ -2469,16 +2484,55 @@ impl Reader for PermitGuardedReader {
 /// Keep the native reader available to scalar indices that need to inspect the
 /// on-disk encoding before issuing a multi-row read.
 #[derive(Clone)]
-pub(super) enum OpenedIndexFile {
+pub(crate) enum OpenedIndexFile {
     Current(Arc<CurrentIndexReader>),
     Other(Arc<dyn IndexReader>),
 }
 
 impl OpenedIndexFile {
-    pub(super) fn into_reader(self) -> Arc<dyn IndexReader> {
+    pub(crate) fn into_reader(self) -> Arc<dyn IndexReader> {
         match self {
             Self::Current(reader) => reader,
             Self::Other(reader) => reader,
+        }
+    }
+
+    pub(crate) fn as_reader(&self) -> Arc<dyn IndexReader> {
+        match self {
+            Self::Current(reader) => Arc::clone(reader) as Arc<dyn IndexReader>,
+            Self::Other(reader) => Arc::clone(reader),
+        }
+    }
+
+    pub(crate) fn coalesce_gap(&self) -> u64 {
+        match self {
+            Self::Current(reader) => reader.coalesce_gap(),
+            Self::Other(_) => 0,
+        }
+    }
+
+    pub(crate) fn reader_with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn IndexReader>> {
+        match self {
+            Self::Current(reader) => Some(Arc::new(reader.with_coalesce_gap(gap))),
+            Self::Other(_) => None,
+        }
+    }
+
+    /// Estimate the encoded on-disk I/O bytes (`ReadEstimate.bytes`, strictly
+    /// excluding decoded in-memory Arrow width) required to read `ranges` for
+    /// `projection`. Returns `Ok(None)` when the underlying reader does not
+    /// expose native Lance v2.x page metadata.
+    pub(crate) async fn estimate_read_encoded_bytes(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<Option<u64>> {
+        match self {
+            Self::Current(reader) => reader
+                .estimate_read_encoded_bytes(ranges, projection)
+                .await
+                .map(Some),
+            Self::Other(_) => Ok(None),
         }
     }
 
@@ -2903,13 +2957,55 @@ async fn collect_index_batches(
     Ok(pages)
 }
 
+impl CurrentIndexReader {
+    async fn estimate_read_detail(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<Option<ReadEstimate>> {
+        let num_rows = self.0.num_rows();
+        let mut clamped = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let start = (range.start as u64).min(num_rows);
+            let end = (range.end as u64).min(num_rows);
+            if start < end {
+                clamped.push(start..end);
+            }
+        }
+        if clamped.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.0
+                .estimate_read(&clamped, Some(self.resolve_projection(projection)?))
+                .await?,
+        ))
+    }
+
+    pub(crate) async fn estimate_read_encoded_bytes(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<u64> {
+        Ok(self
+            .estimate_read_detail(ranges, projection)
+            .await?
+            .map_or(0, |estimate| estimate.bytes))
+    }
+}
+
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
     fn with_io_stats(
         &self,
         stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
     ) -> Option<Arc<dyn IndexReader>> {
-        Some(Arc::new(Self(self.0.with_io_stats(stats), self.1, true)))
+        Some(Arc::new(Self(
+            self.0.with_io_stats(stats),
+            self.1,
+            true,
+            self.3,
+        )))
     }
 
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
@@ -2920,7 +3016,7 @@ impl IndexReader for CurrentIndexReader {
         Ok(self
             .0
             .with_decode_budget(bytes)?
-            .map(|reader| Arc::new(Self(reader, self.1, self.2)) as Arc<dyn IndexReader>))
+            .map(|reader| Arc::new(Self(reader, self.1, self.2, self.3)) as Arc<dyn IndexReader>))
     }
 
     async fn try_prepare_binary_value(
@@ -3076,20 +3172,10 @@ impl IndexReader for CurrentIndexReader {
         ranges: &[std::ops::Range<usize>],
         projection: Option<&[&str]>,
     ) -> Result<u64> {
-        let num_rows = self.0.num_rows();
-        let ranges = ranges
-            .iter()
-            .map(|range| (range.start as u64).min(num_rows)..(range.end as u64).min(num_rows))
-            .filter(|range| !range.is_empty())
-            .collect::<Vec<_>>();
-        if ranges.is_empty() {
-            return Ok(0);
-        }
-        let estimate = self
-            .0
-            .estimate_read(&ranges, Some(self.resolve_projection(projection)?))
-            .await?;
-        Ok(estimate.total_bytes())
+        Ok(self
+            .estimate_read_detail(ranges, projection)
+            .await?
+            .map_or(0, |estimate| estimate.total_bytes()))
     }
 
     async fn read_ranges(
@@ -3223,6 +3309,7 @@ impl IndexReader for CurrentIndexReader {
             self.0.with_batch_size_bytes(bytes),
             self.1,
             self.2,
+            self.3,
         )))
     }
 
@@ -3713,6 +3800,46 @@ impl LanceIndexStore {
             }
         }
     }
+
+    pub(crate) async fn open_index_file_opened(
+        &self,
+        name: &str,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<OpenedIndexFile> {
+        let bind_returned_reader = io_stats.is_some();
+        self.open_index_file_inner(name, io_stats, bind_returned_reader)
+            .await
+    }
+}
+
+pub(crate) async fn open_index_file_with_io_stats_and_budget_opened(
+    store: &dyn IndexStore,
+    name: &str,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    payload_read_budget: Option<Arc<dyn PayloadReadBudget>>,
+) -> Result<OpenedIndexFile> {
+    if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>() {
+        return match payload_read_budget {
+            Some(budget) => {
+                lance_store
+                    .clone()
+                    .with_payload_read_budget(budget)
+                    .open_index_file_opened(name, io_stats)
+                    .await
+            }
+            None => lance_store.open_index_file_opened(name, io_stats).await,
+        };
+    }
+    if payload_read_budget.is_some() {
+        return Err(Error::backpressure(
+            "admitted sparse index reads require LanceIndexStore",
+        ));
+    }
+    let reader = match io_stats {
+        Some(stats) => store.open_index_file_with_io_stats(name, stats).await?,
+        None => store.open_index_file(name).await?,
+    };
+    Ok(OpenedIndexFile::Other(reader))
 }
 
 #[async_trait]
@@ -6616,7 +6743,7 @@ mod tests {
                 },
             )
             .await?;
-            let reader = CurrentIndexReader(reader, 0, false);
+            let reader = CurrentIndexReader(reader, 0, false, 0);
             let split = reader.read_range_stream(0..4, None, 4, 1).await?;
             assert!(split.try_collect::<Vec<_>>().await?.len() > 1);
             Arc::new(reader)
