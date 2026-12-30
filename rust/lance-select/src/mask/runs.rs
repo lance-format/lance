@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, btree_map};
 use std::iter::FusedIterator;
 use std::ops::{Bound, RangeBounds, RangeInclusive};
 
+use lance_core::utils::address::RowAddress;
 use roaring::RoaringBitmap;
 
 use super::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
@@ -546,6 +547,48 @@ impl Iterator for MaskRangeRuns<'_> {
 
 impl FusedIterator for MaskRangeRuns<'_> {}
 
+impl RowAddrTreeMap {
+    /// Whether any selected value falls in `range`. Seek to the first
+    /// relevant bucket and stop at the first hit, even within a long run.
+    ///
+    /// ```
+    /// use lance_select::RowAddrTreeMap;
+    ///
+    /// let rows = RowAddrTreeMap::from_iter([3, 7]);
+    /// assert!(!rows.intersects_range(4..7));
+    /// assert!(rows.intersects_range(4..=7));
+    /// ```
+    pub fn intersects_range(&self, range: impl RangeBounds<u64>) -> bool {
+        let Some((lo, hi)) = normalize_bounds(range) else {
+            return false;
+        };
+        let first = RowAddress::new_from_u64(lo);
+        let last = RowAddress::new_from_u64(hi);
+        self.inner
+            .range(first.fragment_id()..=last.fragment_id())
+            .any(|(&key, selection)| match selection {
+                RowAddrSelection::Full => true,
+                RowAddrSelection::Partial(rows) => {
+                    let start = if key == first.fragment_id() {
+                        first.row_offset()
+                    } else {
+                        0
+                    };
+                    let end = if key == last.fragment_id() {
+                        last.row_offset()
+                    } else {
+                        u32::MAX
+                    };
+                    if start == 0 && end == u32::MAX {
+                        !rows.is_empty()
+                    } else {
+                        rows.range(start..=end).next().is_some()
+                    }
+                }
+            })
+    }
+}
+
 impl RowAddrMask {
     /// Iterate maximal contiguous `u64` runs selected by `self` within `range`
     /// without allocating.
@@ -644,6 +687,10 @@ mod tests {
     #[test]
     fn test_empty_and_inverted_ranges() {
         let map = RowAddrTreeMap::from_iter(&[0, 1, 2, 10, u64::MAX]);
+        assert!(!map.intersects_range(10..10));
+        assert!(!map.intersects_range(std::ops::Range { start: 10, end: 5 }));
+        assert!(map.intersects_range(u64::MAX..));
+        assert!(!map.intersects_range((Bound::Excluded(u64::MAX), Bound::Unbounded)));
         let masks = [
             RowAddrMask::from_allowed(map.clone()),
             RowAddrMask::from_block(map),
@@ -993,6 +1040,9 @@ mod tests {
 
                 for mask in &masks {
                     let expected = oracle_selected_runs(mask, q_lo, q_hi);
+                    if let Some(rows) = mask.allow_list() {
+                        assert_eq!(rows.intersects_range(q_lo..=q_hi), !expected.is_empty());
+                    }
                     let actual: Vec<_> = mask.iter_selected_runs_in_range(q_lo..=q_hi).collect();
                     assert_runs_valid(&actual, q_lo, q_hi);
                     assert_eq!(actual, expected, "iter q={q_lo}..={q_hi}");
@@ -1038,10 +1088,14 @@ mod tests {
         // Fragment 0 has partial values outside the query window, Fragment 1 has
         // values inside, Fragment 2 is empty within the window, Fragment 3 is Full.
         let mut map = RowAddrTreeMap::new();
+        map.insert_bitmap(1, RoaringBitmap::new());
+        assert!(!map.intersects_range(..));
+        map.insert((2_u64 << 32) | 100);
+        assert!(map.intersects_range(..));
+        assert!(!map.intersects_range(..((2_u64 << 32) | 100)));
         map.insert(5);
         map.insert((1_u64 << 32) | 10);
         map.insert((1_u64 << 32) | 11);
-        map.insert((2_u64 << 32) | 100);
         map.insert_fragment(3);
 
         let lo = 1000_u64;
