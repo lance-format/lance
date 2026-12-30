@@ -1115,7 +1115,7 @@ impl Dataset {
             )
     }
 
-    /// Resolve coverage for a named consumer without opening unrelated scalar indices.
+    /// Resolve coverage for a named query consumer without opening unrelated scalar indices.
     pub(crate) async fn load_indices_with_verified_legacy_json_coverage(
         &self,
         name: &str,
@@ -1131,7 +1131,51 @@ impl Dataset {
                 );
             }
         }
+        self.apply_legacy_row_id_withdrawals(&mut indices).await?;
         Ok(indices)
+    }
+
+    /// Resolve maintenance-time unindexed fragments for `optimize_indices()`:
+    /// keeps legacy JSON verification and withdraws legacy row-ID fragments ONLY
+    /// when `confirmed_damaged` is true, so query-only conservative fallbacks
+    /// never cause `OptimizeOptions::merge(1)` to rebuild healthy/unverified v0
+    /// segments into bit-18 address-domain segments.
+    pub(crate) async fn maintenance_unindexed_fragments(
+        &self,
+        name: &str,
+    ) -> Result<Vec<lance_table::format::Fragment>> {
+        let mut indices: Vec<_> = self
+            .load_indices()
+            .await?
+            .iter()
+            .filter(|idx| idx.name == name)
+            .cloned()
+            .collect();
+        self.verify_fts_maintenance_coverage(&mut indices).await?;
+        for index in &mut indices {
+            if let Some(is_bloom_filter) = self.legacy_json_verification_uses_projected_bloom(index)
+            {
+                index.fragment_bitmap = Some(
+                    self.verify_legacy_json_coverage(index, is_bloom_filter)
+                        .await
+                        .unwrap_or_default(),
+                );
+            }
+        }
+        self.apply_confirmed_legacy_row_id_withdrawals(&mut indices)
+            .await?;
+        let mut total_fragment_bitmap = RoaringBitmap::new();
+        for idx in indices.iter() {
+            total_fragment_bitmap |= idx.fragment_bitmap.as_ref().ok_or(Error::index(
+                "Please upgrade lance to 0.8+ to use this function".to_string(),
+            ))?;
+        }
+        Ok(self
+            .fragments()
+            .iter()
+            .filter(|f| !total_fragment_bitmap.contains(f.id as u32))
+            .cloned()
+            .collect())
     }
 
     pub(super) async fn verified_legacy_json_query_fragments(
@@ -2724,7 +2768,7 @@ impl DatasetIndexExt for Dataset {
         // TODO: At some point we should just fail if the index details are missing and ask the user to
         // retrain the index.
         indices.sort_by_key(|idx| idx.fields[0]);
-        let mut empty_minhash_index = None;
+        let mut empty_minhash_index: Option<IndexMetadata> = None;
         for group in indices
             .as_slice()
             .chunk_by(|a, b| a.fields[0] == b.fields[0])
@@ -2741,17 +2785,19 @@ impl DatasetIndexExt for Dataset {
                         self.schema(),
                     )?
                 {
-                    let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
+                    let mut selected = idx.clone();
+                    self.apply_legacy_row_id_withdrawals(std::slice::from_mut(&mut selected))
+                        .await?;
+                    let non_empty = selected.fragment_bitmap.as_ref().is_some_and(|bitmap| {
                         bitmap.intersection_len(self.fragment_bitmap().as_ref()) > 0
                     });
-                    let details = idx.index_details.clone().map(IndexDetails);
+                    let details = selected.index_details.clone().map(IndexDetails);
                     let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);
                     // FTS indices must always be returned even if empty, because FTS queries
                     // require an index to exist. The query execution will handle the empty
                     // bitmap appropriately and fall back to scanning unindexed data.
                     // Other index types can be skipped if empty since they're optional optimizations.
                     if non_empty || is_fts_index {
-                        let mut selected = idx.clone();
                         self.verify_fts_coverage(std::slice::from_mut(&mut selected))
                             .await?;
                         return Ok(Some(selected));
@@ -2759,12 +2805,12 @@ impl DatasetIndexExt for Dataset {
                     // MinHash queries require an index too, but cannot name one, so an empty
                     // index must not hide a later one that covers live rows.
                     if details.is_some_and(|details| details.supports_minhash()) {
-                        empty_minhash_index.get_or_insert(idx);
+                        empty_minhash_index.get_or_insert(selected);
                     }
                 }
             }
         }
-        Ok(empty_minhash_index.cloned())
+        Ok(empty_minhash_index)
     }
 
     async fn index_statistics(&self, index_name: &str) -> Result<String> {

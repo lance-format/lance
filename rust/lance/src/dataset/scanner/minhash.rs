@@ -123,7 +123,10 @@ impl Scanner {
             )
             .await?
         {
-            let segments = self.dataset.load_indices_by_name(&index.name).await?;
+            let segments = self
+                .dataset
+                .load_indices_with_verified_legacy_json_coverage(&index.name)
+                .await?;
             if segments.is_empty()
                 || segments
                     .iter()
@@ -234,8 +237,12 @@ impl Scanner {
         // Rows whose value was replaced by a data overlay newer than the index
         // have stale signatures: the index branch blocks them and the flat
         // branch re-scores them from their current value.
-        let stale_rows =
-            IndexVisibility::from_segments(self.dataset.clone(), &segments, target_fragments)?;
+        let stale_rows = IndexVisibility::from_scalar_segments(
+            self.dataset.clone(),
+            &segments,
+            target_fragments,
+        )
+        .await?;
 
         let indexed_plan = if all_unindexed {
             None

@@ -43,6 +43,11 @@ use crate::{Error, Result, dataset::Dataset};
 
 mod fts;
 pub(crate) use fts::FtsCoverageCache;
+mod legacy_row_id;
+pub(crate) use legacy_row_id::{
+    LegacyRowIdCoverageCache, legacy_row_id_coverage_requires_verification,
+    legacy_row_id_has_suspect_fragments,
+};
 mod receipt;
 mod row_id_moves;
 mod staged_v0;

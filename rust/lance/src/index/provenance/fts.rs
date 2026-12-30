@@ -298,15 +298,14 @@ impl Dataset {
             .cloned()
     }
 
-    /// Restrict claims to verified coverage and return the fragments that need a scan.
-    /// Keep the definition and tokenizer even if no postings can be reused.
-    pub(crate) async fn verify_fts_coverage(
+    async fn verify_fts_coverage_inner(
         &self,
         segments: &mut [IndexMetadata],
+        confirmed_legacy_only: bool,
     ) -> Result<RoaringBitmap> {
         let mut withdrawn = RoaringBitmap::new();
         if self.manifest.uses_stable_row_ids() {
-            for segment in segments {
+            for segment in segments.iter_mut() {
                 if plain_fts_coverage_requires_verification(segment)
                     && let Some(removed) = self
                         .fts_withdrawals(&segment.name)
@@ -316,10 +315,65 @@ impl Dataset {
                 {
                     withdrawn |= &*coverage & removed;
                     *coverage -= removed;
+                } else if segment_has_inverted_details(segment) {
+                    withdrawn |= if confirmed_legacy_only {
+                        self.apply_confirmed_legacy_row_id_withdrawals(std::slice::from_mut(
+                            segment,
+                        ))
+                        .await?
+                    } else {
+                        self.apply_legacy_row_id_withdrawals(std::slice::from_mut(segment))
+                            .await?
+                    };
                 }
             }
         }
         Ok(withdrawn)
+    }
+
+    /// Restrict claims to verified coverage and return the fragments that need a scan.
+    /// Keep the definition and tokenizer even if no postings can be reused.
+    pub(crate) async fn verify_fts_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, false).await
+    }
+
+    /// Maintenance-time FTS coverage verification: preserves address-domain FTS
+    /// withdrawals while restricting legacy row-ID-domain Inverted withdrawals
+    /// to `confirmed_damaged` segments so `OptimizeOptions::merge(1)` never
+    /// triggers a false bit-18 writer fence on healthy/unverified v0..v3 FTS.
+    pub(crate) async fn verify_fts_maintenance_coverage(
+        &self,
+        segments: &mut [IndexMetadata],
+    ) -> Result<RoaringBitmap> {
+        self.verify_fts_coverage_inner(segments, true).await
+    }
+
+    /// Returns `true` if any legacy row-ID-domain FTS segment in `segments`
+    /// has query-time withdrawn fragments whose stale postings or immutable
+    /// corpus statistics may still reside on disk.
+    pub(crate) async fn fts_segments_have_legacy_withdrawals(
+        &self,
+        segments: &[IndexMetadata],
+    ) -> Result<bool> {
+        if !self.manifest.uses_stable_row_ids() {
+            return Ok(false);
+        }
+        for segment in segments {
+            if !segment.can_follow_stable_row_ids() {
+                continue;
+            }
+            let staleness = self.legacy_row_id_scalar_staleness(&segment.name).await?;
+            if staleness
+                .get(&segment.uuid)
+                .is_some_and(|s| !s.withdrawn_fragments.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

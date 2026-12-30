@@ -1075,10 +1075,11 @@ impl Scanner {
         index_expr: &ScalarIndexExpr,
         fragments: impl IntoIterator<Item = &'a Fragment> + Clone,
     ) -> Result<IndexVisibility> {
-        if fragments
-            .clone()
-            .into_iter()
-            .all(|fragment| fragment.overlays.is_empty())
+        if !self.dataset.manifest.uses_stable_row_ids()
+            && fragments
+                .clone()
+                .into_iter()
+                .all(|fragment| fragment.overlays.is_empty())
         {
             return Ok(IndexVisibility::from_physical_rows(
                 self.dataset.clone(),
