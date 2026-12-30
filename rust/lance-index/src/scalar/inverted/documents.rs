@@ -3586,9 +3586,11 @@ impl PartitionDocuments {
                     if windowed {
                         let mut builder = CompactRowAddressesBuilder::new(num_docs);
                         let mut stream = open_bounded_doc_stream(
+                            store.as_ref(),
                             reader,
                             num_docs,
                             &[identity],
+                            DOC_U64_STREAM_ROWS,
                             DOC_U64_WINDOW_BYTES,
                         )
                         .await?;
@@ -3652,9 +3654,11 @@ impl PartitionDocuments {
             if windowed {
                 let mut builder = CompactRowAddressesBuilder::new(self.num_docs);
                 let mut stream = open_bounded_doc_stream(
+                    self.store.as_ref(),
                     reader,
                     self.num_docs,
                     &[identity],
+                    DOC_U64_STREAM_ROWS,
                     DOC_U64_WINDOW_BYTES,
                 )
                 .await?;
@@ -3760,9 +3764,11 @@ impl PartitionDocuments {
         if self.should_window_read(false) {
             let mut builder = DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
             let mut stream = open_bounded_doc_stream(
+                self.store.as_ref(),
                 reader,
                 self.num_docs,
                 &[NUM_TOKEN_COL],
+                DOC_U32_STREAM_ROWS,
                 DOC_U32_WINDOW_BYTES,
             )
             .await?;
@@ -4167,9 +4173,15 @@ impl PartitionDocuments {
         let identity = self.identity_column;
         if windowed {
             let mut builder = RemappedProjectionBuilder::new(self.num_docs, compact);
-            let mut stream =
-                open_bounded_doc_stream(reader, self.num_docs, &[identity], DOC_U64_WINDOW_BYTES)
-                    .await?;
+            let mut stream = open_bounded_doc_stream(
+                self.store.as_ref(),
+                reader,
+                self.num_docs,
+                &[identity],
+                DOC_U64_STREAM_ROWS,
+                DOC_U64_WINDOW_BYTES,
+            )
+            .await?;
             let mut seen_rows = 0usize;
             while let Some(batch) = stream.try_next().await? {
                 let rows = batch.num_rows();
@@ -5196,9 +5208,11 @@ impl PartitionDocuments {
                         let mut lengths_builder =
                             DocLengthsBuilder::new(self.num_docs, self.quantized_scoring);
                         let mut stream = open_bounded_doc_stream(
+                            self.store.as_ref(),
                             reader,
                             self.num_docs,
                             &[identity, NUM_TOKEN_COL],
+                            DOC_COMBINED_STREAM_ROWS,
                             DOC_COMBINED_WINDOW_BYTES,
                         )
                         .await?;
@@ -5580,33 +5594,37 @@ fn required_u32_column<'a>(
 
 /// Open a strictly memory-bounded document batch stream over `0..num_docs`.
 ///
-/// Readers that support Lance V2 streaming (`with_batch_size_bytes -> Some`,
-/// i.e. `CurrentIndexReader`) stream `0..num_docs` directly via
-/// `reader.read_range_stream(..., DOC_READ_WINDOW_ROWS, DOC_READ_STREAM_READAHEAD)`
-/// in a single coalesced pipelined S3 I/O pass without activating V2.0
-/// `batch_size_bytes` page-splitting. Because `projection` contains only
-/// fixed-width primitive columns (`ROW_ID: u64`, `NUM_TOKEN_COL: u32`), each
-/// `524_288`-row batch is deterministically `<= 6 MiB` (`<= 12 MiB` with
-/// `readahead = 2`).
+/// Only verified native Lance V2 readers opened from [`LanceIndexStore`] where
+/// `reader.with_batch_size_bytes(max_window_bytes)` returns `Some(bounded)`
+/// stream via `bounded.read_range_stream(..., stream_window_rows, 1)` under
+/// active V2.0 byte-based admission. Window sizes are aligned to the default
+/// 8 MiB Lance V2.0 page boundary (`8 MiB` single-column, `24 MiB` combined
+/// `u64 + u32` LCM of 2 × 8 MiB `u64` pages + 1 × 8 MiB `u32` page) so V2.0
+/// admission bounds retained backing pages without sub-page S3 GET splitting.
 ///
-/// All other readers (V1 and custom/default `IndexReader` implementations whose
-/// default `read_range_stream` materializes the full range) fall back to on-demand
-/// `DOC_READ_WINDOW_ROWS` `read_range` windows (`<= 6 MiB` decoded Arrow payload)
-/// and never invoke `read_range_stream`.
+/// All other stores/readers (V1, custom/default `IndexReader`s, or wrapper
+/// stores that forward `with_batch_size_bytes` while inheriting default
+/// `read_range_stream`) fall back to on-demand `DOC_READ_WINDOW_ROWS`
+/// `read_range` windows (`<= 6 MiB` decoded Arrow payload) and never invoke
+/// `read_range_stream`.
 async fn open_bounded_doc_stream(
+    store: &dyn IndexStore,
     reader: Arc<dyn IndexReader>,
     num_docs: usize,
     projection: &[&'static str],
+    stream_window_rows: usize,
     max_window_bytes: u64,
 ) -> Result<std::pin::Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
     use futures::StreamExt;
 
-    if reader.with_batch_size_bytes(max_window_bytes).is_some() {
-        return reader
+    if store.as_any().is::<LanceIndexStore>()
+        && let Some(bounded) = reader.with_batch_size_bytes(max_window_bytes)
+    {
+        return bounded
             .read_range_stream(
                 0..num_docs,
                 Some(projection),
-                DOC_READ_WINDOW_ROWS as u64,
+                stream_window_rows as u64,
                 DOC_READ_STREAM_READAHEAD,
             )
             .await;
@@ -5626,9 +5644,17 @@ async fn open_bounded_doc_stream(
     )))
 }
 
-const DOC_U64_WINDOW_BYTES: u64 = (DOC_READ_WINDOW_ROWS * std::mem::size_of::<u64>()) as u64;
-const DOC_U32_WINDOW_BYTES: u64 = (DOC_READ_WINDOW_ROWS * std::mem::size_of::<u32>()) as u64;
-const DOC_COMBINED_WINDOW_BYTES: u64 = DOC_U64_WINDOW_BYTES + DOC_U32_WINDOW_BYTES;
+// Aligned to Lance V2.0 default 8 MiB column pages:
+// - `u64` (`ROW_ID`): 1,048,576 rows = 8 MiB (1 full page)
+// - `u32` (`NUM_TOKEN_COL`): 2,097,152 rows = 8 MiB (1 full page)
+// - Combined (`u64 + u32`): 2,097,152 rows = 24 MiB (2 full u64 pages + 1 full u32 page)
+const DOC_U64_STREAM_ROWS: usize = 1_048_576;
+const DOC_U32_STREAM_ROWS: usize = 2_097_152;
+const DOC_COMBINED_STREAM_ROWS: usize = 2_097_152;
+const DOC_U64_WINDOW_BYTES: u64 = (DOC_U64_STREAM_ROWS * std::mem::size_of::<u64>()) as u64;
+const DOC_U32_WINDOW_BYTES: u64 = (DOC_U32_STREAM_ROWS * std::mem::size_of::<u32>()) as u64;
+const DOC_COMBINED_WINDOW_BYTES: u64 =
+    (DOC_COMBINED_STREAM_ROWS * (std::mem::size_of::<u64>() + std::mem::size_of::<u32>())) as u64;
 
 fn required_u64_column<'a>(
     batch: &'a RecordBatch,

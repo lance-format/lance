@@ -2060,6 +2060,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
         inner: Arc<dyn IndexReader>,
         max_range_rows: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
+        forward_batch_size_bytes: bool,
     }
 
     #[async_trait]
@@ -2087,8 +2088,21 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
             _batch_readahead: u32,
         ) -> Result<Pin<Box<dyn lance_io::stream::RecordBatchStream>>> {
             panic!(
-                "open_bounded_doc_stream must never invoke default read_range_stream when with_batch_size_bytes returns None"
+                "open_bounded_doc_stream must never invoke read_range_stream on unverified/wrapper stores"
             );
+        }
+
+        fn with_batch_size_bytes(&self, bytes: u64) -> Option<Arc<dyn IndexReader>> {
+            if !self.forward_batch_size_bytes {
+                return None;
+            }
+            let bounded = self.inner.with_batch_size_bytes(bytes)?;
+            Some(Arc::new(Self {
+                inner: bounded,
+                max_range_rows: Arc::clone(&self.max_range_rows),
+                range_calls: Arc::clone(&self.range_calls),
+                forward_batch_size_bytes: true,
+            }))
         }
 
         async fn num_batches(&self, batch_size: u64) -> u32 {
@@ -2109,6 +2123,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
         inner: Arc<dyn IndexStore>,
         max_range_rows: Arc<AtomicUsize>,
         range_calls: Arc<AtomicUsize>,
+        forward_batch_size_bytes: bool,
     }
 
     impl DeepSizeOf for GuardStore {
@@ -2128,6 +2143,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 inner: self.inner.clone(),
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
+                forward_batch_size_bytes: self.forward_batch_size_bytes,
             })
         }
 
@@ -2149,6 +2165,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 inner,
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
+                forward_batch_size_bytes: self.forward_batch_size_bytes,
             }))
         }
 
@@ -2157,6 +2174,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 inner: self.inner.with_io_buffer_size(bytes),
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
+                forward_batch_size_bytes: self.forward_batch_size_bytes,
             })
         }
 
@@ -2165,6 +2183,7 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
                 inner: self.inner.with_io_priority(io_priority),
                 max_range_rows: Arc::clone(&self.max_range_rows),
                 range_calls: Arc::clone(&self.range_calls),
+                forward_batch_size_bytes: self.forward_batch_size_bytes,
             })
         }
 
@@ -2217,44 +2236,70 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     )
     .await;
 
-    // 1. Default/unverified reader (`with_batch_size_bytes -> None`): must use
-    //    strictly bounded `<= DOC_READ_WINDOW_ROWS` `read_range` calls and NEVER
-    //    call `read_range_stream`.
-    let max_range_rows = Arc::new(AtomicUsize::new(0));
-    let range_calls = Arc::new(AtomicUsize::new(0));
-    let guard_store: Arc<dyn IndexStore> = Arc::new(GuardStore {
-        inner: Arc::clone(&store),
-        max_range_rows: Arc::clone(&max_range_rows),
-        range_calls: Arc::clone(&range_calls),
-    });
-    let docs = PartitionDocuments::from_physical(
-        guard_store,
-        path.to_owned(),
-        0,
-        WeakLanceCache::from(cache.as_ref()),
-        Uuid::new_v4(),
-        n,
-        0,
-        Some(total_tokens),
-        true,
-        ROW_ID,
-        None,
-        None,
-    );
-    docs.prewarm().await.unwrap();
-    assert_eq!(range_calls.load(Ordering::Relaxed), 2);
-    assert_eq!(max_range_rows.load(Ordering::Relaxed), DOC_READ_WINDOW_ROWS);
-    let resident = docs.address_projection().await.unwrap();
-    assert_eq!(resident.address(DocId::new(0)), Some(addrs[0]));
-    assert_eq!(
-        resident.address(DocId::new((n - 1) as u32)),
-        Some(addrs[n - 1])
-    );
+    // 1. Default/unverified reader (`with_batch_size_bytes -> None`) AND a
+    //    wrapper store that forwards `with_batch_size_bytes -> Some(...)`
+    //    while inheriting default `read_range_stream`: both must use strictly
+    //    bounded `<= DOC_READ_WINDOW_ROWS` `read_range` calls and NEVER call
+    //    `read_range_stream`.
+    for (part_id, forward_batch_size_bytes) in [(0u64, false), (2u64, true)] {
+        let max_range_rows = Arc::new(AtomicUsize::new(0));
+        let range_calls = Arc::new(AtomicUsize::new(0));
+        let guard_store: Arc<dyn IndexStore> = Arc::new(GuardStore {
+            inner: Arc::clone(&store),
+            max_range_rows: Arc::clone(&max_range_rows),
+            range_calls: Arc::clone(&range_calls),
+            forward_batch_size_bytes,
+        });
+        let wrapper_reader = guard_store.open_index_file(path).await.unwrap();
+        assert_eq!(
+            wrapper_reader
+                .with_batch_size_bytes(DOC_COMBINED_WINDOW_BYTES)
+                .is_some(),
+            forward_batch_size_bytes
+        );
+        let docs = PartitionDocuments::from_physical(
+            guard_store,
+            path.to_owned(),
+            part_id,
+            WeakLanceCache::from(cache.as_ref()),
+            Uuid::new_v4(),
+            n,
+            0,
+            Some(total_tokens),
+            true,
+            ROW_ID,
+            None,
+            None,
+        );
+        docs.prewarm().await.unwrap();
+        assert_eq!(range_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(max_range_rows.load(Ordering::Relaxed), DOC_READ_WINDOW_ROWS);
+        let resident = docs.address_projection().await.unwrap();
+        assert_eq!(resident.address(DocId::new(0)), Some(addrs[0]));
+        assert_eq!(
+            resident.address(DocId::new((n - 1) as u32)),
+            Some(addrs[n - 1])
+        );
+    }
 
-    // 2. Real Lance V2 `CurrentIndexReader` (`with_batch_size_bytes -> Some`):
-    //    exercises the byte-bounded `read_range_stream` path end-to-end.
+    // 2. Real multi-page Lance V2 `CurrentIndexReader` via `LanceIndexStore`
+    //    (`with_batch_size_bytes -> Some`): exercises byte-bounded streaming
+    //    end-to-end across multiple 8 MiB V2.0 pages (`n_multi = 1_100_000 > 1_048_576`).
+    let multi_path = "bounded_v2_multipage.lance";
+    let n_multi = DOC_U64_STREAM_ROWS + 51_424;
+    let multi_addrs: Vec<u64> = (0..n_multi as u64).map(|i| (4u64 << 32) | i).collect();
+    let multi_lens = vec![7u32; n_multi];
+    let multi_total_tokens = 7 * n_multi as u64;
+    write_documents(
+        store.as_ref(),
+        multi_path,
+        UInt64Array::from(multi_addrs.clone()),
+        UInt32Array::from(multi_lens),
+        Some(&multi_total_tokens.to_string()),
+    )
+    .await;
     let v2_cache = Arc::new(LanceCache::with_capacity(64 * 1024 * 1024));
-    let v2_reader = store.open_index_file(path).await.unwrap();
+    let v2_reader = store.open_index_file(multi_path).await.unwrap();
     assert!(
         v2_reader
             .with_batch_size_bytes(DOC_COMBINED_WINDOW_BYTES)
@@ -2263,13 +2308,13 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     );
     let v2_docs = PartitionDocuments::from_physical(
         store,
-        path.to_owned(),
+        multi_path.to_owned(),
         1,
         WeakLanceCache::from(v2_cache.as_ref()),
         Uuid::new_v4(),
-        n,
+        n_multi,
         0,
-        Some(total_tokens),
+        Some(multi_total_tokens),
         true,
         ROW_ID,
         None,
@@ -2277,9 +2322,9 @@ async fn default_index_reader_never_calls_read_range_stream_and_bounds_windows()
     );
     v2_docs.prewarm().await.unwrap();
     let v2_res = v2_docs.address_projection().await.unwrap();
-    assert_eq!(v2_res.address(DocId::new(0)), Some(addrs[0]));
+    assert_eq!(v2_res.address(DocId::new(0)), Some(multi_addrs[0]));
     assert_eq!(
-        v2_res.address(DocId::new((n - 1) as u32)),
-        Some(addrs[n - 1])
+        v2_res.address(DocId::new((n_multi - 1) as u32)),
+        Some(multi_addrs[n_multi - 1])
     );
 }
