@@ -67,6 +67,25 @@ impl PreparedMatch {
     }
 }
 
+pub(super) fn apply_match_boost<'a>(
+    documents: impl IntoIterator<Item = &'a mut ScoredDoc>,
+    boost: f32,
+) -> Result<()> {
+    if boost == 1.0 {
+        return Ok(());
+    }
+    for document in documents {
+        let score = document.score.0 * boost;
+        if !score.is_finite() {
+            return Err(Error::invalid_input(format!(
+                "MatchQuery boost produced a non-finite FTS score: {score}"
+            )));
+        }
+        document.score.0 = score;
+    }
+    Ok(())
+}
+
 pub(super) async fn search_with_tie_completion<D, SearchFuture>(
     prepared: Arc<PreparedMatch>,
     completing_ties: bool,

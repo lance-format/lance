@@ -33,9 +33,9 @@ use crate::Dataset;
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
     matches::{
-        PreparedMatch, build_reserved_documents_batch, build_scored_documents_batch,
-        finalize_scored_documents, reserved_rank_order, reserved_scalar_buffer,
-        stable_row_id_rank_order,
+        PreparedMatch, apply_match_boost, build_reserved_documents_batch,
+        build_scored_documents_batch, finalize_scored_documents, reserved_rank_order,
+        reserved_scalar_buffer, stable_row_id_rank_order,
     },
     segments::{SegmentSearch, merge_segment_results},
     selection::FtsIndexMetrics,
@@ -247,9 +247,7 @@ pub(super) async fn located_documents_batch(
     memory: Option<&FtsSearchMemory>,
     stable_row_id_dataset: Option<&Dataset>,
 ) -> Result<RecordBatch> {
-    for hit in &mut hits.rows {
-        hit.document.score.0 *= boost;
-    }
+    apply_match_boost(hits.rows.iter_mut().map(|hit| &mut hit.document), boost)?;
     if let Some(dataset) = stable_row_id_dataset {
         let order = stable_row_id_rank_order(dataset, &hits.rows, limit, memory, |hit| {
             let doc = &hit.document;

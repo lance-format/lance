@@ -41,7 +41,8 @@ use super::covering::{
     FTS_DOC_LOCATION, located_documents_batch, location_schema, search_with_locations,
 };
 use super::matches::{
-    PreparedMatch, native_scored_documents_batch, native_search_error, search_with_tie_completion,
+    PreparedMatch, apply_match_boost, native_scored_documents_batch, native_search_error,
+    search_with_tie_completion,
 };
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
@@ -1120,9 +1121,7 @@ impl ExecutionPlan for MatchQueryExec {
                     )
                     .await
                     .map_err(native_search_error)?;
-                    for document in &mut documents.rows {
-                        document.score.0 *= query.boost;
-                    }
+                    apply_match_boost(&mut documents.rows, query.boost)?;
                     (documents, false)
                 };
                 if !address_domain {
@@ -1191,6 +1190,68 @@ mod tests {
         expected_row_ids, metric_value, segment_uuid_for_fragment,
     };
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[rstest]
+    #[case::rows(false)]
+    #[case::with_locations(true)]
+    #[tokio::test]
+    async fn test_match_query_exec_boost_overflow(#[case] with_locations: bool) {
+        // One hit among four equal-length documents gives a BM25 score greater than one.
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "text",
+                lance_datagen::array::cycle_utf8_literals(&["red", "blue", "green", "gold"]),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let plan = |boost| {
+            let query = MatchQuery::new("red".into())
+                .with_column(Some("text".into()))
+                .with_document_granularity(DocumentGranularity::Row)
+                .with_boost(boost);
+            let exec = MatchQueryExec::new(
+                dataset.clone(),
+                query,
+                FtsSearchParams::default(),
+                PreFilterSource::None,
+            )
+            .unwrap();
+            if with_locations {
+                exec.with_doc_locations().unwrap()
+            } else {
+                exec
+            }
+        };
+        let hits = execute_results(&plan(1.0)).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        let (row, score) = hits[0];
+        assert!(score > 1.0 && score.is_finite());
+        assert_eq!(execute_results(&plan(0.0)).await.unwrap(), [(row, 0.0)]);
+        assert_eq!(
+            execute_results(&plan(2.0)).await.unwrap(),
+            [(row, 2.0 * score)]
+        );
+
+        let error = execute_results(&plan(f32::MAX)).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("MatchQuery boost produced a non-finite FTS score"),
+            "{error}"
+        );
+    }
 
     #[tokio::test]
     async fn test_match_query_exec_segment_selection() {
