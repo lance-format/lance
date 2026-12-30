@@ -69,6 +69,7 @@ rustc caches the proof that a future is `Send` only when no where-clauses or lif
 - Prefix boolean variables with `is_` or `has_` instead of ambiguous `with_` or bare adjectives.
 - Name booleans so `false` (zero/`Default::default()`) is the desired default — use `disable_*` instead of `enable_*` when the feature should be on by default.
 - Name functions to match their actual scope — e.g., `handle_partition_system_columns` not `handle_system_columns` if only a subset is handled.
+- Name new query plan metrics by how they are stored: `_time` for a DataFusion `Time`, which carries its own unit (`index_read_response_time`), and `_time_ns` for a duration held in a gauge or count (`index_read_max_time_ns`). Put `max_` before the quantity it describes, and name counts with a plural noun (`fragments_scanned`).
 
 ## Testing
 

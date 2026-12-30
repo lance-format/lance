@@ -4601,7 +4601,11 @@ mod tests {
     use lance_core::deepsize::DeepSizeOf;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::exec::{ExecutionStatsCallback, ExecutionSummaryCounts};
-    use lance_datafusion::utils::FIND_PARTITIONS_ELAPSED_METRIC;
+    use lance_datafusion::utils::{
+        FIND_PARTITIONS_ELAPSED_METRIC, INDEX_READ_BODY_TIME_METRIC,
+        INDEX_READ_MAX_GAP_TIME_NS_METRIC, INDEX_READ_MAX_TIME_NS_METRIC,
+        INDEX_READ_RESPONSE_TIME_METRIC,
+    };
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_derive::async_trait;
     use lance_file::version::LanceFileVersion;
@@ -7485,12 +7489,17 @@ mod tests {
     async fn test_io_metrics_cold_vs_warm() {
         let fixture = NprobesTestFixture::new(100, 1).await;
         let q = fixture.get_centroid(0);
+        // Reads files through the cloud reader, which times its downloads.
+        let uri = format!(
+            "file-object-store://{}",
+            fixture._tmp_dir.as_str().replace('\\', "/")
+        );
+        let dataset = Dataset::open(&uri).await.unwrap();
 
         let run = |holder: &StatsHolder| {
             let setter = holder.get_setter();
             async {
-                fixture
-                    .dataset
+                dataset
                     .scan()
                     .nearest("vector", q.as_ref(), 10)
                     .unwrap()
@@ -7527,6 +7536,17 @@ mod tests {
             cold.iops
         );
 
+        let longest = |stats: &ExecutionSummaryCounts, name: &str| stats.all_counts[name];
+        let cold_max = longest(&cold, INDEX_READ_MAX_TIME_NS_METRIC);
+        let cold_gap = longest(&cold, INDEX_READ_MAX_GAP_TIME_NS_METRIC);
+        assert!(
+            0 < cold_gap && cold_gap <= cold_max,
+            "{cold_gap} of {cold_max}"
+        );
+        let cold_total = cold.all_times[INDEX_READ_RESPONSE_TIME_METRIC]
+            + cold.all_times[INDEX_READ_BODY_TIME_METRIC];
+        assert!(cold_total >= cold_max, "{cold_total} < {cold_max}");
+
         // Warm: the same query on the same dataset finds every partition it
         // needs already cached, so no index-file I/O is performed.
         let warm_holder = StatsHolder::default();
@@ -7542,6 +7562,7 @@ mod tests {
             "warm search should report no index-file I/O, got bytes_read={}",
             warm.bytes_read
         );
+        assert_eq!(longest(&warm, INDEX_READ_MAX_TIME_NS_METRIC), 0);
         // Cache hits eliminate I/O, not query preparation or distance/TopK work.
         for stats in [&cold, &warm] {
             for name in [
