@@ -713,11 +713,11 @@ async fn source_visibility(
         u128::from(selected).saturating_mul(100)
             <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD).saturating_mul(documents.len() as u128)
     });
-    match documents.immediate_visibility(mask.clone(), materialize_selected) {
+    match documents.immediate_visibility(mask.clone(), materialize_selected, None) {
         Some(visibility) => Ok(visibility),
         None => {
             documents
-                .visibility_with_io_stats(mask, materialize_selected, io_stats)
+                .visibility_with_io_stats(mask, materialize_selected, None, io_stats)
                 .await
         }
     }
