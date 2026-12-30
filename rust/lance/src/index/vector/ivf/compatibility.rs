@@ -1182,7 +1182,7 @@ pub fn index_type_from_file_metadata(metadata: &IndexMetadata) -> Result<IndexTy
     Ok(VectorQueryContract::from_file_metadata(metadata)?.index_type)
 }
 
-fn index_type_from_ivf_state(sub: SubIndexType, quant: QuantizationType) -> IndexType {
+pub(crate) fn index_type_from_ivf_state(sub: SubIndexType, quant: QuantizationType) -> IndexType {
     match (sub, quant) {
         (SubIndexType::Flat, QuantizationType::Flat | QuantizationType::FlatBin) => {
             IndexType::IvfFlat
@@ -1521,5 +1521,32 @@ pub(super) async fn vector_segment_contract(
         ContractProbe::NeedsFullOpen => open_vector_segment_contract_fallback(dataset, segment)
             .await
             .map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::vector::builder::index_type_string;
+
+    #[test]
+    fn index_type_from_ivf_state_matches_persisted_index_type_string() {
+        for sub in [SubIndexType::Flat, SubIndexType::Hnsw] {
+            for quant in [
+                QuantizationType::Flat,
+                QuantizationType::FlatBin,
+                QuantizationType::Product,
+                QuantizationType::Scalar,
+                QuantizationType::Rabit,
+            ] {
+                let persisted = index_type_string(sub, quant);
+                let parsed = IndexType::try_from(persisted.as_str()).unwrap();
+                assert_eq!(
+                    index_type_from_ivf_state(sub, quant),
+                    parsed,
+                    "mismatch for ({sub:?}, {quant:?}) -> {persisted}"
+                );
+            }
+        }
     }
 }

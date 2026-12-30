@@ -1368,6 +1368,7 @@ async fn score_direct_parts(
     #[cfg(test)]
     if task_groups.len() > 1 {
         super::PARALLEL_SCORING_CHUNKS.fetch_add(1, Ordering::Relaxed);
+        tests::record_parallel_scoring_chunk();
     }
 
     let init_bound = if heap.len() >= heap_capacity {
@@ -1835,6 +1836,7 @@ mod tests {
 
     tokio::task_local! {
         static DIRECT_SEARCHES: Cell<usize>;
+        static PARALLEL_SCORING_CHUNKS_LOCAL: Cell<usize>;
         static LIVE_DIRECT_PARTS: Arc<LivePartTracker>;
     }
 
@@ -1907,11 +1909,24 @@ mod tests {
         let _ = DIRECT_SEARCHES.try_with(|count| count.set(count.get() + 1));
     }
 
+    pub(super) fn record_parallel_scoring_chunk() {
+        let _ = PARALLEL_SCORING_CHUNKS_LOCAL.try_with(|count| count.set(count.get() + 1));
+    }
+
     async fn count_direct_searches<T>(search: impl Future<Output = T>) -> (T, usize) {
         DIRECT_SEARCHES
             .scope(Cell::new(0), async {
                 let result = search.await;
                 (result, DIRECT_SEARCHES.with(Cell::get))
+            })
+            .await
+    }
+
+    async fn count_parallel_scoring_chunks<T>(search: impl Future<Output = T>) -> (T, usize) {
+        PARALLEL_SCORING_CHUNKS_LOCAL
+            .scope(Cell::new(0), async {
+                let result = search.await;
+                (result, PARALLEL_SCORING_CHUNKS_LOCAL.with(Cell::get))
             })
             .await
     }
@@ -4072,25 +4087,27 @@ mod tests {
                 .await
                 .unwrap();
 
-            let before_parallel = super::super::PARALLEL_SCORING_CHUNKS.load(Ordering::Relaxed);
-            let (got_par, direct_par) = count_direct_searches(idx_off.clone().search_partitions(
-                q_par.clone(),
-                all_parts.clone(),
-                all_dists.clone(),
-                0,
-                NLIST,
-                Arc::new(NoFilter),
-                None,
-                Arc::new(NoOpMetricsCollector),
-            ))
+            let ((got_par, direct_par), parallel_chunks) = count_parallel_scoring_chunks(
+                count_direct_searches(idx_off.clone().search_partitions(
+                    q_par.clone(),
+                    all_parts.clone(),
+                    all_dists.clone(),
+                    0,
+                    NLIST,
+                    Arc::new(NoFilter),
+                    None,
+                    Arc::new(NoOpMetricsCollector),
+                )),
+            )
             .await;
             assert_eq!(direct_par, 1, "parallel single {mode:?}");
             let got_par: Vec<RecordBatch> = got_par.unwrap().try_collect().await.unwrap();
-            let after_parallel = super::super::PARALLEL_SCORING_CHUNKS.load(Ordering::Relaxed);
-            assert!(
-                after_parallel > before_parallel,
-                "expected parallel scoring path (> {DIRECT_INLINE_ROWS} rows) for {mode:?}"
-            );
+            if get_num_compute_intensive_cpus() >= 2 {
+                assert!(
+                    parallel_chunks > 0,
+                    "expected parallel scoring path (> {DIRECT_INLINE_ROWS} rows) for {mode:?}"
+                );
+            }
             let got_par_hits = ranked_hits(&got_par);
             let ref_par_hits = ranked_hits(&ref_par);
             if mode == ApproxMode::Fast {

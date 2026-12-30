@@ -1132,3 +1132,243 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     }
     assert!(!resident_store_is_live(&aux));
 }
+
+#[tokio::test]
+async fn auto_residency_preserves_matrix_rotation_cache_budget() {
+    use super::super::IVFPartitionKey;
+    use super::native_storage_tests::search_global;
+    use super::{
+        Dimension, Float32Type, IndexType, IvfBuildParams, RQBuildParams, RQRotationType,
+        RecordBatchIterator, RowCount, Seed, VectorIndexParams, array, gen_batch,
+    };
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::partition_codes::PartitionCodesKey;
+    use lance_index::vector::bq::planes::EntryColumns;
+    use lance_index::vector::flat::index::FlatIndex;
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: usize = 256;
+    const NLIST: usize = 8;
+    const ROWS: usize = 8192;
+    // Budget fits `IvfIndexState` (~270 KiB) + `ResidentColumnStore` (~224 KiB) +
+    // 8 code-only `PartitionCodes` (~1.25 MiB) ≈ 1.77 MiB, but cannot hold
+    // 8 full `PartitionEntry` items that each charge a 256x256 f32 `rotate_mat`
+    // (8 * 256 KiB = 2.0 MiB for the matrix alone, ~3.8 MiB total).
+    const CACHE_BUDGET_BYTES: usize = 2816 << 10;
+
+    let batch = gen_batch()
+        .with_seed(Seed::from(2519))
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+        )
+        .into_batch_rows(RowCount::from(ROWS as u64))
+        .unwrap();
+    let vectors = batch["vector"].as_fixed_size_list();
+    let centroids = Arc::new(vectors.slice(0, NLIST));
+
+    async fn build_dataset(
+        uri: &str,
+        batch: &RecordBatch,
+        centroids: Arc<arrow_array::FixedSizeListArray>,
+        rotation: RQRotationType,
+    ) -> Uuid {
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(NLIST, centroids).unwrap(),
+            RQBuildParams::with_rotation_type(5, rotation),
+        );
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        dataset.load_indices().await.unwrap()[0].uuid
+    }
+
+    let dir_fast = TempStrDir::default();
+    let uuid_fast = build_dataset(
+        dir_fast.as_str(),
+        &batch,
+        centroids.clone(),
+        RQRotationType::Fast,
+    )
+    .await;
+    let dir_matrix = TempStrDir::default();
+    let uuid_matrix = build_dataset(
+        dir_matrix.as_str(),
+        &batch,
+        centroids,
+        RQRotationType::Matrix,
+    )
+    .await;
+
+    // Confirm the physical layout is fragmented enough that `Fast` rotation
+    // defers small columns under `High` + `Auto`.
+    let fast_session = Session::with_index_cache_backend(
+        Arc::new(QuickCacheBackend::with_shard_policy(
+            CACHE_BUDGET_BYTES,
+            QuickCacheShardPolicy::Single,
+        )),
+        4 << 20,
+        Arc::default(),
+    )
+    .with_index_origin_latency(Some(OriginLatencyClass::High))
+    .with_index_resident_columns(ResidentColumnsSetting::Auto);
+    let (_fast_ds, fast_index) = open(dir_fast.as_str(), uuid_fast, fast_session).await;
+    assert!(
+        !rabit_index(&fast_index).resident_columns_enabled(),
+        "companion Fast index must be fragmented and defer under High + Auto"
+    );
+
+    // Under `High` + `Auto`, `Matrix` rotation preserves resident small columns
+    // across `None`, `Partition`, and `Planes` layouts.
+    for layout in [
+        None,
+        Some(RabitCacheLayout::Partition),
+        Some(RabitCacheLayout::Planes),
+    ] {
+        let mut s = Session::with_index_cache_backend(
+            Arc::new(QuickCacheBackend::with_shard_policy(
+                CACHE_BUDGET_BYTES,
+                QuickCacheShardPolicy::Single,
+            )),
+            4 << 20,
+            Arc::default(),
+        )
+        .with_index_origin_latency(Some(OriginLatencyClass::High))
+        .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        if let Some(layout) = layout {
+            s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+        }
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let native = rabit_index(&index);
+        assert!(
+            native.resident_columns_enabled(),
+            "Matrix rotation must preserve residency under High + Auto ({layout:?})"
+        );
+        assert_eq!(native.entry_columns(), EntryColumns::Codes);
+        assert!(native.caches_partition_codes());
+        assert_eq!(
+            native.uses_rabit_plane_cache(),
+            layout == Some(RabitCacheLayout::Planes)
+        );
+    }
+
+    let mut query = lazy_test_query(vectors.value(17), 10, NLIST);
+    query.query_parallelism = 1;
+    let sorted_pairs = |batch: &RecordBatch| {
+        let (ids, distances) = result_bits(batch);
+        let mut pairs: Vec<_> = ids.into_iter().zip(distances).collect();
+        pairs.sort_unstable();
+        pairs
+    };
+
+    // With `Auto` (`PartitionCodes`), all 8 partitions stay warm inside the
+    // 2.75 MiB cache budget across `scan = None` and `RabitCacheLayout::Partition`,
+    // serving repeat queries with zero storage reads.
+    let mut expected_pairs = None;
+    for layout in [None, Some(RabitCacheLayout::Partition)] {
+        let mut s = Session::with_index_cache_backend(
+            Arc::new(QuickCacheBackend::with_shard_policy(
+                CACHE_BUDGET_BYTES,
+                QuickCacheShardPolicy::Single,
+            )),
+            4 << 20,
+            Arc::default(),
+        )
+        .with_index_origin_latency(Some(OriginLatencyClass::High))
+        .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        if let Some(layout) = layout {
+            s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+        }
+        let (ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let native = rabit_index(&index);
+        let store = &ds.table_state.storage;
+
+        let first = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let pairs = sorted_pairs(&first);
+        assert_eq!(pairs.len(), query.k);
+        assert_eq!(&pairs, expected_pairs.get_or_insert_with(|| pairs.clone()));
+
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: pid })
+                    .await,
+                CacheTier::Resident,
+                "partition {pid} PartitionCodes must stay warm under Auto ({layout:?})"
+            );
+        }
+
+        store.io_stats_incremental();
+        let second = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        assert_eq!(sorted_pairs(&second), pairs);
+        assert_eq!(
+            store.io_stats_incremental().read_bytes,
+            0,
+            "warm repeat search under Auto must issue zero storage reads ({layout:?})"
+        );
+    }
+
+    // Contrast: forcing `Off` caches full `PartitionEntry` items that duplicate
+    // the 256 KiB `rotate_mat` charge per partition, overflowing the same
+    // 2.75 MiB cache budget and forcing repeat storage reads.
+    let off_session = Session::with_index_cache_backend(
+        Arc::new(QuickCacheBackend::with_shard_policy(
+            CACHE_BUDGET_BYTES,
+            QuickCacheShardPolicy::Single,
+        )),
+        4 << 20,
+        Arc::default(),
+    )
+    .with_index_origin_latency(Some(OriginLatencyClass::High))
+    .with_index_resident_columns(ResidentColumnsSetting::Off);
+    let (ds_off, index_off) = open(dir_matrix.as_str(), uuid_matrix, off_session).await;
+    let native_off = rabit_index(&index_off);
+    assert!(!native_off.resident_columns_enabled());
+    assert!(!native_off.caches_partition_codes());
+
+    let first_off = search_global(&index_off, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    assert_eq!(Some(sorted_pairs(&first_off)), expected_pairs);
+
+    let mut resident_entries = 0usize;
+    for pid in 0..NLIST {
+        if native_off
+            .index_cache
+            .peek_tier_with_key(&IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid))
+            .await
+            == CacheTier::Resident
+        {
+            resident_entries += 1;
+        }
+    }
+    assert!(
+        resident_entries < NLIST,
+        "full PartitionEntry with per-partition rotate_mat must overflow the 2.75 MiB budget \
+         (got {resident_entries}/{NLIST} resident)"
+    );
+
+    ds_off.table_state.storage.io_stats_incremental();
+    let second_off = search_global(&index_off, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    assert_eq!(Some(sorted_pairs(&second_off)), expected_pairs);
+    assert!(
+        ds_off.table_state.storage.io_stats_incremental().read_bytes > 0,
+        "overflowed PartitionEntry cache must repeat remote reads"
+    );
+}

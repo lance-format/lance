@@ -4,6 +4,7 @@
 //! Decide whether to defer small columns to ordinary partition reads. This
 //! changes neither the query strategy nor the contents of an existing entry.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
@@ -11,8 +12,11 @@ use lance_encoding::decoder::{ColumnInfo, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
+use lance_index::vector::bq::RQRotationType;
 use lance_index::vector::bq::planes::plane_columns;
-use lance_index::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN};
+use lance_index::vector::bq::storage::{
+    RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RabitQuantizationMetadata,
+};
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_io::storage::DEFAULT_MAX_IOP_SIZE;
 
@@ -37,7 +41,7 @@ fn single_get_range_enabled_value(value: Option<&str>) -> bool {
     }
 }
 
-pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization>(
+pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
     admission: ResidentColumnsSetting,
     storage: &IvfQuantizationStorage<Q>,
     partitions: usize,
@@ -59,12 +63,22 @@ pub(super) fn keep_resident<S: IvfSubIndex + 'static, Q: Quantization>(
 
 // Native sign and ex planes have a fixed, flat physical schema. Decline
 // extensions and files where we cannot identify the actual code projection.
-fn prefer_partition_reads<Q: Quantization>(
+fn prefer_partition_reads<Q: Quantization + 'static>(
     storage: &IvfQuantizationStorage<Q>,
     partitions: usize,
     scan: Option<&dyn RabitScan>,
     block_size: usize,
 ) -> bool {
+    // Deferring small columns switches non-plane native caches from code-only
+    // `PartitionCodes` to full `PartitionEntry`, whose `DeepSizeOf` and disk
+    // codec include `rotate_mat` per partition (O(nlist * dim^2)). Even
+    // `Planes` falls back to `PartitionEntry` during Fast-to-Accurate
+    // reranking, so preserve the prior resident policy for `Matrix` rotation.
+    if let Some(meta) = (storage.metadata() as &dyn Any).downcast_ref::<RabitQuantizationMetadata>()
+        && (meta.rotation_type == RQRotationType::Matrix || meta.rotate_mat.is_some())
+    {
+        return false;
+    }
     let file = storage.reader().metadata();
     let ivf = storage.ivf();
     let fields = &storage.file_schema().fields;
