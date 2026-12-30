@@ -327,7 +327,7 @@ mod tests {
     #[async_trait]
     impl IndexStore for TotalHitsProbeStore {
         fn as_any(&self) -> &dyn std::any::Any {
-            self
+            self.inner.as_any()
         }
 
         fn clone_arc(&self) -> Arc<dyn IndexStore> {
@@ -607,7 +607,13 @@ mod tests {
             block_addresses: false,
             fail_postings: None,
         });
-        let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
+        let index = InvertedIndex::load_with_dictionary_budget_for_test(
+            store,
+            &LanceCache::no_cache(),
+            64 << 20,
+            true,
+        )
+        .await?;
         let terms = BTreeSet::from(["nonexistent_term".to_owned()]);
         assert_eq!(
             index
