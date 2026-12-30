@@ -1060,44 +1060,40 @@ impl<'a> AdaptiveBatchCols<'a> {
                 (0, 0, false)
             };
 
-        let decoded = if self.can_classify
-            && p_blocks == 1
-            && !p_has_nulls
-            && self.lengths.expect("checked")[slot] == 1
-        {
-            let max_score = self.scores.expect("checked")[slot];
-            let block_bytes = &self.posting_bytes[p_val_start..p_val_end];
-            if let Some((doc_id, freq)) =
-                super::super::encoding::decode_canonical_singleton_posting_block(
-                    block_bytes,
-                    max_score,
-                    config.posting_tail_codec,
-                    config.block_size,
-                )
-            {
-                if let (Some(i_val_offs), Some(i_bytes)) =
-                    (self.impact_value_offsets, self.impact_bytes)
-                {
-                    if i_entries == 2 && !i_has_nulls {
-                        let i0_start = i_val_offs[i_start] as usize;
-                        let i0_end = i_val_offs[i_start + 1] as usize;
-                        let i1_end = i_val_offs[i_start + 2] as usize;
-                        super::super::impact::decode_canonical_singleton_impact_entry(
-                            &i_bytes[i0_start..i0_end],
-                            &i_bytes[i0_end..i1_end],
-                            doc_id,
-                            freq,
-                        )
-                        .map(|norm| (doc_id, freq, max_score, Some(norm)))
-                    } else {
-                        None
-                    }
-                } else {
-                    Some((doc_id, freq, max_score, None))
+        let decoded = if self.can_classify {
+            let posting = super::cache::RawBinaryListSlot {
+                start: p_start,
+                end: p_end,
+                values: self.posting_blocks,
+                offsets: self.posting_block_offsets,
+                bytes: self.posting_bytes,
+                has_nulls: self.posting_has_nulls,
+            };
+            let impact = match (
+                self.impact_values,
+                self.impact_value_offsets,
+                self.impact_bytes,
+            ) {
+                (Some(values), Some(offsets), Some(bytes)) => {
+                    Some(super::cache::RawBinaryListSlot {
+                        start: i_start,
+                        end: i_start + i_entries,
+                        values,
+                        offsets,
+                        bytes,
+                        has_nulls: self.impact_has_nulls,
+                    })
                 }
-            } else {
-                None
-            }
+                _ => None,
+            };
+            super::cache::classify_canonical_singleton_row(
+                self.lengths.expect("checked")[slot],
+                self.scores.expect("checked")[slot],
+                posting,
+                impact,
+                config.posting_tail_codec,
+                config.block_size,
+            )
         } else {
             None
         };

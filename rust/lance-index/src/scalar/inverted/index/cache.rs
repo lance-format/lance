@@ -1469,6 +1469,71 @@ fn list_slot(
     values.slice(start, end - start)
 }
 
+/// Pre-extracted raw Arrow slice view over a `List<LargeBinary>` posting/impact
+/// column slot, allowing hot loops to avoid repeated downcasts while sharing
+/// one canonical-singleton classifier.
+#[derive(Clone, Copy)]
+pub(super) struct RawBinaryListSlot<'a> {
+    pub start: usize,
+    pub end: usize,
+    pub values: &'a LargeBinaryArray,
+    pub offsets: &'a [i64],
+    pub bytes: &'a [u8],
+    pub has_nulls: bool,
+}
+
+/// Single source of truth for canonical-singleton row classification shared by
+/// prewarm adaptive planning (`grouping.rs`) and cold/fallback packing (`cache.rs`).
+///
+/// Guarantees identical block-count, null, impact-entry, and fallback rules
+/// across prewarm and reload without per-row allocations or Arrow downcasts.
+#[inline]
+pub(super) fn classify_canonical_singleton_row(
+    length: u32,
+    max_score: f32,
+    posting: RawBinaryListSlot<'_>,
+    impact: Option<RawBinaryListSlot<'_>>,
+    posting_tail_codec: PostingTailCodec,
+    block_size: usize,
+) -> Option<(u32, u32, f32, Option<u8>)> {
+    if length != 1 || posting.end - posting.start != 1 {
+        return None;
+    }
+    if posting.has_nulls && posting.values.is_null(posting.start) {
+        return None;
+    }
+    let p_start = posting.offsets[posting.start] as usize;
+    let p_end = posting.offsets[posting.end] as usize;
+    let (doc_id, freq) = super::super::encoding::decode_canonical_singleton_posting_block(
+        &posting.bytes[p_start..p_end],
+        max_score,
+        posting_tail_codec,
+        block_size,
+    )?;
+    if let Some(impact) = impact {
+        if impact.end - impact.start != 2 {
+            return None;
+        }
+        if impact.has_nulls
+            && (impact.values.is_null(impact.start) || impact.values.is_null(impact.start + 1))
+        {
+            return None;
+        }
+        let i0_start = impact.offsets[impact.start] as usize;
+        let i0_end = impact.offsets[impact.start + 1] as usize;
+        let i1_end = impact.offsets[impact.start + 2] as usize;
+        super::super::impact::decode_canonical_singleton_impact_entry(
+            &impact.bytes[i0_start..i0_end],
+            &impact.bytes[i0_end..i1_end],
+            doc_id,
+            freq,
+        )
+        .map(|norm| (doc_id, freq, max_score, Some(norm)))
+    } else {
+        Some((doc_id, freq, max_score, None))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decode_canonical_singleton_row(
     postings: &ListArray,
@@ -1482,37 +1547,34 @@ pub(super) fn decode_canonical_singleton_row(
 ) -> Option<(u32, u32, f32, Option<u8>)> {
     let block_start = postings.value_offsets()[slot] as usize;
     let block_end = postings.value_offsets()[slot + 1] as usize;
-    if length != 1 || block_end - block_start != 1 || posting_blocks.is_null(block_start) {
-        return None;
-    }
-    let (doc_id, freq) = super::super::encoding::decode_canonical_singleton_posting_block(
-        posting_blocks.value(block_start),
+    let posting = RawBinaryListSlot {
+        start: block_start,
+        end: block_end,
+        values: posting_blocks,
+        offsets: posting_blocks.value_offsets(),
+        bytes: posting_blocks.values().as_slice(),
+        has_nulls: posting_blocks.null_count() > 0,
+    };
+    let impact = impact_list.map(|impacts| {
+        let impact_offsets = impacts.value_offsets();
+        let impact_values = impacts.values().as_binary::<i64>();
+        RawBinaryListSlot {
+            start: impact_offsets[slot] as usize,
+            end: impact_offsets[slot + 1] as usize,
+            values: impact_values,
+            offsets: impact_values.value_offsets(),
+            bytes: impact_values.values().as_slice(),
+            has_nulls: impact_values.null_count() > 0,
+        }
+    });
+    classify_canonical_singleton_row(
+        length,
         max_score,
+        posting,
+        impact,
         posting_tail_codec,
         block_size,
-    )?;
-    if let Some(impacts) = impact_list {
-        let impact_offsets = impacts.offsets();
-        let impact_values = impacts.values().as_binary::<i64>();
-        let imp_start = impact_offsets[slot] as usize;
-        let imp_end = impact_offsets[slot + 1] as usize;
-        if imp_end - imp_start == 2
-            && !impact_values.is_null(imp_start)
-            && !impact_values.is_null(imp_start + 1)
-            && let Some(norm) = super::super::impact::decode_canonical_singleton_impact_entry(
-                impact_values.value(imp_start),
-                impact_values.value(imp_start + 1),
-                doc_id,
-                freq,
-            )
-        {
-            Some((doc_id, freq, max_score, Some(norm)))
-        } else {
-            None
-        }
-    } else {
-        Some((doc_id, freq, max_score, None))
-    }
+    )
 }
 
 /// Overhead charged by `LanceCache` for `Arc<T>` reference counters
