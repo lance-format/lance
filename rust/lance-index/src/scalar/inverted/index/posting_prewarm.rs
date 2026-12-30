@@ -190,13 +190,10 @@ impl PostingListReader {
             return false;
         }
 
-        if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping
+        if matches!(&self.grouping, PostingGrouping::Bytes { .. })
             && !self
-                .index_cache
-                .peek_resident_with_key(&PostingGroupBoundariesKey {
-                    max_bytes: *max_bytes,
-                    token_count: self.len(),
-                })
+                .grouping
+                .peek_boundaries_resident(&self.index_cache, self.len())
                 .await
         {
             return false;
@@ -260,26 +257,19 @@ impl PostingListReader {
         // read when evicted from RAM, pin strictly locally for this loop, and
         // NEVER touch `live_fallback_boundaries` so disk-only tiers release
         // `PostingGroupBoundaries` immediately on return with 0 promotions.
-        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
-            let bkey = PostingGroupBoundariesKey {
-                max_bytes: *max_bytes,
-                token_count: self.len(),
-            };
-            let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
-                warm_cache.get_resident_with_key(&bkey).await
-            } else if non_promoting {
-                warm_cache.get_without_promotion_with_key(&bkey).await
-            } else {
-                warm_cache.get_with_key(&bkey).await
-            };
-            let Some(bounds) = bounds else {
+        let local_bounds = if matches!(&self.grouping, PostingGrouping::Bytes { .. }) {
+            let Some((bounds, resident)) = self
+                .grouping
+                .get_boundaries_for_prewarm_check(&warm_cache, self.len(), non_promoting)
+                .await
+            else {
                 return false;
             };
             if bounds.ends.last().copied().map(|end| end as usize) != Some(self.len()) {
                 return false;
             }
             self.grouping.mark_boundaries_known();
-            if warm_cache.peek_resident_with_key(&bkey).await {
+            if resident {
                 self.grouping.set_shared_boundaries(&bounds);
             }
             Some(bounds)
@@ -358,12 +348,9 @@ impl PostingListReader {
             {
                 break 'passive false;
             }
-            if let PostingGrouping::Bytes { max_bytes, .. } = grouping
-                && !index_cache
-                    .peek_resident_with_key(&PostingGroupBoundariesKey {
-                        max_bytes: *max_bytes,
-                        token_count: num_rows,
-                    })
+            if matches!(grouping, PostingGrouping::Bytes { .. })
+                && !grouping
+                    .peek_boundaries_resident(index_cache, num_rows)
                     .await
             {
                 break 'passive false;
@@ -445,26 +432,18 @@ impl PostingListReader {
             'active: {
                 let warm_cache = index_cache.with_load_origin(CacheLoadOrigin::Warm);
                 let non_promoting = warm_cache.supports_non_promoting_reads();
-                let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = grouping {
-                    let bkey = PostingGroupBoundariesKey {
-                        max_bytes: *max_bytes,
-                        token_count: num_rows,
-                    };
-                    let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
-                        warm_cache.get_resident_with_key(&bkey).await
-                    } else if non_promoting {
-                        warm_cache.get_without_promotion_with_key(&bkey).await
-                    } else {
-                        warm_cache.get_with_key(&bkey).await
-                    };
-                    let Some(bounds) = bounds else {
+                let local_bounds = if matches!(grouping, PostingGrouping::Bytes { .. }) {
+                    let Some((bounds, resident)) = grouping
+                        .get_boundaries_for_prewarm_check(&warm_cache, num_rows, non_promoting)
+                        .await
+                    else {
                         break 'active false;
                     };
                     if bounds.ends.last().copied().map(|end| end as usize) != Some(num_rows) {
                         break 'active false;
                     }
                     grouping.mark_boundaries_known();
-                    if warm_cache.peek_resident_with_key(&bkey).await {
+                    if resident {
                         grouping.set_shared_boundaries(&bounds);
                     }
                     Some(bounds)
@@ -620,13 +599,30 @@ impl PostingListReader {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let mut local_reads_left = MAX_LOCAL_READS_PER_PARTITION;
         let token_count = self.len();
-        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
-            let key = PostingGroupBoundariesKey {
-                max_bytes: *max_bytes,
-                token_count,
+        let local_bounds = if let PostingGrouping::Bytes {
+            max_bytes,
+            adaptive_source_cap,
+            ..
+        } = &self.grouping
+        {
+            let probed = match adaptive_source_cap {
+                Some(source_cap) => {
+                    let key = AdaptivePostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        source_cap: *source_cap,
+                        token_count,
+                    };
+                    probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+                }
+                None => {
+                    let key = PostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        token_count,
+                    };
+                    probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+                }
             };
-            let directory = match probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
-            {
+            let directory = match probed {
                 Some(dir) => Some(dir),
                 None => {
                     // Pin-proof recovery: if an active query still pins evicted
@@ -634,7 +630,9 @@ impl PostingListReader {
                     if let Some(pinned) = self.grouping.pinned_weak_boundaries()
                         && pinned.ends.last().copied().map(|n| n as usize) == Some(token_count)
                     {
-                        warm_cache.insert_with_key(&key, pinned.clone()).await;
+                        self.grouping
+                            .insert_boundaries(&warm_cache, token_count, pinned.clone())
+                            .await;
                         self.grouping
                             .publish_for_cache(pinned.clone(), &warm_cache, token_count)
                             .await;
@@ -651,7 +649,11 @@ impl PostingListReader {
                 return Ok(false);
             }
             self.grouping.mark_boundaries_known();
-            if warm_cache.peek_resident_with_key(&key).await {
+            if self
+                .grouping
+                .peek_boundaries_resident(&warm_cache, token_count)
+                .await
+            {
                 self.grouping.set_shared_boundaries(&directory);
             }
             Some(directory)
@@ -864,6 +866,7 @@ impl PostingListReader {
     async fn prewarm_byte_groups(
         &self,
         max_bytes: usize,
+        adaptive_source_cap: Option<usize>,
         with_position: bool,
         chunk_tokens_override: Option<usize>,
         chunk_concurrency: usize,
@@ -884,7 +887,15 @@ impl PostingListReader {
         let inline_metadata =
             with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
-        let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(max_bytes)));
+        let planner = Arc::new(std::sync::Mutex::new(match adaptive_source_cap {
+            Some(source_cap) => ByteGroupPlanner::new_adaptive(
+                max_bytes,
+                source_cap,
+                self.posting_tail_codec,
+                self.block_size,
+            ),
+            None => ByteGroupPlanner::new(max_bytes),
+        }));
         let pinned_for_reads = pinned_v2_metadata.as_deref();
         let reads = stream::iter(ranges)
             .map(|(start, end)| {
@@ -901,22 +912,40 @@ impl PostingListReader {
                         pinned_for_reads,
                     )
                     .await
-                    .map(|batch| (batch, end == token_count))
+                    .map(|batch| (start, end, batch, end == token_count))
                 }
             })
             .buffered(read_concurrency);
         // Planning is ordered, but packing runs concurrently. Position columns
         // have already been stripped and published, so the unfinished tail owns
         // only compact posting buffers.
+        let pinned_for_plan = pinned_v2_metadata.clone();
+        let num_docs_for_plan = self.modern_num_docs;
         let prepared = reads.then(move |result| {
             let planner = planner.clone();
+            let pinned_for_plan = pinned_for_plan.clone();
             async move {
-                let (batch, last) = result?;
+                let (start, end, batch, last) = result?;
                 spawn_blocking(move || {
                     let mut planner = planner.lock().map_err(|error| {
                         Error::internal(format!("posting group planner lock poisoned: {error}"))
                     })?;
-                    planner.push(batch, last)
+                    let ext_scores = pinned_for_plan
+                        .as_deref()
+                        .filter(|meta| end <= meta.max_scores.len())
+                        .map(|meta| &meta.max_scores[start..end]);
+                    let ext_lens = pinned_for_plan
+                        .as_deref()
+                        .filter(|meta| end <= meta.lengths.len())
+                        .map(|meta| &meta.lengths[start..end]);
+                    planner.push_planned_with_metadata(
+                        batch,
+                        last,
+                        ext_scores,
+                        ext_lens,
+                        inline_metadata,
+                        num_docs_for_plan,
+                    )
                 })
                 .await
                 .map_err(|error| {
@@ -932,7 +961,7 @@ impl PostingListReader {
                 let warm_cache = &warm_cache;
                 async move {
                     let groups = self
-                        .build_packed_groups(result?, inline_metadata, pinned_for_groups.clone())
+                        .build_planned_groups(result?, inline_metadata, pinned_for_groups.clone())
                         .await?;
                     // Keep publication inside the buffered future: a spill waiting for
                     // backpressure must not stop polling other chunks' reads and builds.
@@ -959,14 +988,8 @@ impl PostingListReader {
             let bounds = Arc::new(PostingGroupBoundaries { ends });
             // Publish only a complete directory. A missing/evicted group is a
             // normal cache miss; a missing directory retains the cold-read policy.
-            warm_cache
-                .insert_with_key(
-                    &PostingGroupBoundariesKey {
-                        max_bytes,
-                        token_count,
-                    },
-                    bounds.clone(),
-                )
+            self.grouping
+                .insert_boundaries(&warm_cache, token_count, bounds.clone())
                 .await;
             self.grouping
                 .publish_for_cache(bounds, &warm_cache, token_count)
@@ -1011,10 +1034,16 @@ impl PostingListReader {
         let pinned_v2_metadata = self
             .ensure_v2_metadata_cached_and_pinned(&warm_cache)
             .await?;
-        if let PostingGrouping::Bytes { max_bytes, .. } = self.grouping {
+        if let PostingGrouping::Bytes {
+            max_bytes,
+            adaptive_source_cap,
+            ..
+        } = self.grouping
+        {
             return self
                 .prewarm_byte_groups(
                     max_bytes,
+                    adaptive_source_cap,
                     with_position,
                     chunk_tokens_override,
                     chunk_concurrency,
@@ -1289,6 +1318,100 @@ impl PostingListReader {
             .collect();
         self.build_packed_groups(groups, inline_metadata, pinned_v2_metadata)
             .await
+    }
+
+    async fn build_planned_groups(
+        &self,
+        planned: Vec<PlannedPostingGroup>,
+        inline_metadata: bool,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
+    ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
+        if planned
+            .iter()
+            .all(|item| matches!(item, PlannedPostingGroup::Prebuilt(..)))
+        {
+            let mut groups = Vec::with_capacity(planned.len());
+            for item in planned {
+                let PlannedPostingGroup::Prebuilt(start, end, group) = item else {
+                    unreachable!();
+                };
+                for token_id in start..end {
+                    self.publish_modern_posting_validated(token_id).await?;
+                }
+                groups.push((start, end, *group));
+            }
+            return Ok(groups);
+        }
+        let posting_tail_codec = self.posting_tail_codec;
+        let block_size = self.block_size;
+        let num_docs = self.modern_num_docs;
+        let loaded = pinned_v2_metadata.ok_or_else(|| {
+            Error::internal("packed prewarm requires loaded modern posting metadata")
+        })?;
+        let groups = spawn_blocking(move || {
+            let mut groups = Vec::with_capacity(planned.len());
+            for item in planned {
+                match item {
+                    PlannedPostingGroup::Prebuilt(start, end, group) => {
+                        groups.push((start, end, *group));
+                    }
+                    PlannedPostingGroup::RawBatch(start, end, batch) => {
+                        let group = PostingListGroup::new_compact_or_packed(
+                            batch,
+                            posting_tail_codec,
+                            block_size,
+                            inline_metadata,
+                            Some(&loaded.max_scores[start as usize..end as usize]),
+                            Some(&loaded.lengths[start as usize..end as usize]),
+                            num_docs.map(|n| (start, n)),
+                        )?;
+                        groups.push((start, end, group));
+                    }
+                    PlannedPostingGroup::MixedCompact {
+                        start,
+                        end,
+                        data,
+                        fallback_batch,
+                        num_slots,
+                        num_singletons,
+                        num_wide_freqs,
+                        flags,
+                    } => {
+                        let group = PostingListGroup::from_compact_data(
+                            data,
+                            Some(fallback_batch),
+                            num_slots,
+                            num_singletons,
+                            num_wide_freqs,
+                            posting_tail_codec,
+                            block_size,
+                            flags,
+                        )?;
+                        if let Some(num_docs) = num_docs {
+                            group.validate_modern_doc_ids(
+                                start,
+                                Some(&loaded.lengths[start as usize..end as usize]),
+                                num_docs,
+                            )?;
+                        }
+                        groups.push((start, end, group));
+                    }
+                }
+            }
+            Result::Ok(groups)
+        })
+        .await
+        .map_err(|err| {
+            Error::internal(format!(
+                "Failed to build packed prewarm posting groups in blocking task: {err}"
+            ))
+        })??;
+        for (start, end, _) in &groups {
+            for token_id in *start..*end {
+                self.publish_modern_posting_validated(token_id).await?;
+            }
+        }
+        Ok(groups)
     }
 
     async fn build_packed_groups(

@@ -1469,6 +1469,467 @@ fn list_slot(
     values.slice(start, end - start)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn decode_canonical_singleton_row(
+    postings: &ListArray,
+    posting_blocks: &LargeBinaryArray,
+    impact_list: Option<&ListArray>,
+    slot: usize,
+    length: u32,
+    max_score: f32,
+    posting_tail_codec: PostingTailCodec,
+    block_size: usize,
+) -> Option<(u32, u32, f32, Option<u8>)> {
+    let block_start = postings.value_offsets()[slot] as usize;
+    let block_end = postings.value_offsets()[slot + 1] as usize;
+    if length != 1 || block_end - block_start != 1 || posting_blocks.is_null(block_start) {
+        return None;
+    }
+    let (doc_id, freq) = super::super::encoding::decode_canonical_singleton_posting_block(
+        posting_blocks.value(block_start),
+        max_score,
+        posting_tail_codec,
+        block_size,
+    )?;
+    if let Some(impacts) = impact_list {
+        let impact_offsets = impacts.offsets();
+        let impact_values = impacts.values().as_binary::<i64>();
+        let imp_start = impact_offsets[slot] as usize;
+        let imp_end = impact_offsets[slot + 1] as usize;
+        if imp_end - imp_start == 2
+            && !impact_values.is_null(imp_start)
+            && !impact_values.is_null(imp_start + 1)
+            && let Some(norm) = super::super::impact::decode_canonical_singleton_impact_entry(
+                impact_values.value(imp_start),
+                impact_values.value(imp_start + 1),
+                doc_id,
+                freq,
+            )
+        {
+            Some((doc_id, freq, max_score, Some(norm)))
+        } else {
+            None
+        }
+    } else {
+        Some((doc_id, freq, max_score, None))
+    }
+}
+
+/// Overhead charged by `LanceCache` for `Arc<T>` reference counters
+/// (`lance_core::cache::cache_entry_size`).
+pub(super) const CACHE_ARC_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<std::sync::atomic::AtomicUsize>() * 2;
+
+/// Exact fixed overhead (excluding row payload/offset bytes, bitmap/ranks,
+/// child null bitmaps, and fallback derived lazy caches) of a mixed
+/// `CompactPostingListGroup` built via [`build_exact_fallback_batch`],
+/// including worst-case unloaded inline metadata (`Float32Array` + `UInt32Array`)
+/// and `LanceCache`'s `Arc` refcount header.
+pub(super) fn exact_mixed_fixed_overhead(has_impacts: bool) -> usize {
+    let list_cols = 1 + usize::from(has_impacts);
+    std::mem::size_of::<PostingListGroup>()
+        + CACHE_ARC_OVERHEAD_BYTES
+        + std::mem::size_of::<PackedPostingListGroup>()
+        + list_cols
+            * (std::mem::size_of::<ListArray>()
+                + std::mem::size_of::<LargeBinaryArray>()
+                + std::mem::size_of::<i32>()
+                + std::mem::size_of::<i64>())
+        + std::mem::size_of::<Float32Array>()
+        + std::mem::size_of::<UInt32Array>()
+}
+
+/// Copy selected rows from a `List<LargeBinary>` column into exact-capacity
+/// Arrow buffers (`Buffer::from_vec`), avoiding `arrow_select::take::take_list`'s
+/// child capacity over-allocation proportional to an un-sliced parent chunk.
+fn build_exact_fallback_list_column(list: &ListArray, indices: &[u32]) -> Result<ArrayRef> {
+    let list_offsets_in = list.offsets();
+    let values_in = list.values().as_binary::<i64>();
+    let value_offsets_in = values_in.offsets();
+    let value_bytes_in = values_in.values().as_slice();
+    let item_field = match list.data_type() {
+        DataType::List(field) => field.clone(),
+        other => {
+            return Err(Error::index(format!(
+                "expected List<LargeBinary> fallback column, got {other:?}"
+            )));
+        }
+    };
+
+    let mut total_entries = 0usize;
+    let mut total_payload = 0usize;
+    let mut any_list_null = false;
+    let mut any_child_null = false;
+    for &idx in indices {
+        let row = idx as usize;
+        if list.is_null(row) {
+            any_list_null = true;
+            continue;
+        }
+        let start = list_offsets_in[row] as usize;
+        let end = list_offsets_in[row + 1] as usize;
+        total_entries = total_entries
+            .checked_add(end - start)
+            .ok_or_else(|| Error::index("fallback list entry count overflow"))?;
+        for child in start..end {
+            if values_in.is_null(child) {
+                any_child_null = true;
+            } else {
+                let b_start = value_offsets_in[child] as usize;
+                let b_end = value_offsets_in[child + 1] as usize;
+                total_payload = total_payload
+                    .checked_add(b_end - b_start)
+                    .ok_or_else(|| Error::index("fallback binary payload size overflow"))?;
+            }
+        }
+    }
+
+    let mut list_offsets = Vec::<i32>::with_capacity(indices.len() + 1);
+    list_offsets.push(0);
+    let mut bin_offsets = Vec::<i64>::with_capacity(total_entries + 1);
+    bin_offsets.push(0);
+    let mut bin_values = Vec::<u8>::with_capacity(total_payload);
+    let mut list_validity = any_list_null.then(|| vec![0u8; indices.len().div_ceil(8)]);
+    let mut child_validity = any_child_null.then(|| vec![0u8; total_entries.div_ceil(8)]);
+
+    let mut cur_entry = 0usize;
+    for (out_row, &idx) in indices.iter().enumerate() {
+        let row = idx as usize;
+        if list.is_null(row) {
+            list_offsets.push(
+                i32::try_from(cur_entry)
+                    .map_err(|_| Error::index("fallback list offset exceeds i32"))?,
+            );
+            continue;
+        }
+        if let Some(bits) = list_validity.as_mut() {
+            bits[out_row >> 3] |= 1u8 << (out_row & 7);
+        }
+        let start = list_offsets_in[row] as usize;
+        let end = list_offsets_in[row + 1] as usize;
+        for child in start..end {
+            if !values_in.is_null(child) {
+                if let Some(bits) = child_validity.as_mut() {
+                    bits[cur_entry >> 3] |= 1u8 << (cur_entry & 7);
+                }
+                let b_start = value_offsets_in[child] as usize;
+                let b_end = value_offsets_in[child + 1] as usize;
+                bin_values.extend_from_slice(&value_bytes_in[b_start..b_end]);
+            }
+            bin_offsets.push(
+                i64::try_from(bin_values.len())
+                    .map_err(|_| Error::index("fallback binary offset exceeds i64"))?,
+            );
+            cur_entry += 1;
+        }
+        list_offsets.push(
+            i32::try_from(cur_entry)
+                .map_err(|_| Error::index("fallback list offset exceeds i32"))?,
+        );
+    }
+
+    let child_nulls = child_validity.map(|bits| {
+        arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+            Buffer::from_vec(bits),
+            0,
+            total_entries,
+        ))
+    });
+    let list_nulls = list_validity.map(|bits| {
+        arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+            Buffer::from_vec(bits),
+            0,
+            indices.len(),
+        ))
+    });
+    let values = LargeBinaryArray::try_new(
+        OffsetBuffer::new(ScalarBuffer::from(bin_offsets)),
+        Buffer::from_vec(bin_values),
+        child_nulls,
+    )?;
+    let list_array = ListArray::try_new(
+        item_field,
+        OffsetBuffer::new(ScalarBuffer::from(list_offsets)),
+        Arc::new(values),
+        list_nulls,
+    )?;
+    Ok(Arc::new(list_array))
+}
+
+/// Build an exact-capacity fallback `RecordBatch` for a mixed
+/// [`CompactPostingListGroup`], independent of parent prewarm chunk width.
+pub(super) fn build_exact_fallback_batch(
+    batch: &RecordBatch,
+    fallback_indices: &[u32],
+    store_inline_metadata: bool,
+    has_batch_metadata: bool,
+    external_max_scores: Option<&[f32]>,
+    external_lengths: Option<&[u32]>,
+) -> Result<RecordBatch> {
+    let mut fields = Vec::with_capacity(batch.num_columns() + 2);
+    let mut columns = Vec::with_capacity(batch.num_columns() + 2);
+    let mut take_indices_cache: Option<UInt32Array> = None;
+
+    for (field, col) in batch.schema_ref().fields().iter().zip(batch.columns()) {
+        let name = field.name().as_str();
+        let rebuilt: ArrayRef = if name == POSTING_COL || name == IMPACT_COL {
+            let list = col.as_list_opt::<i32>().ok_or_else(|| {
+                Error::index(format!(
+                    "packed posting group column {name} must be List<LargeBinary>"
+                ))
+            })?;
+            build_exact_fallback_list_column(list, fallback_indices)?
+        } else if name == MAX_SCORE_COL {
+            let scores = col.as_primitive::<Float32Type>().values();
+            let mut out = Vec::with_capacity(fallback_indices.len());
+            for &idx in fallback_indices {
+                out.push(scores[idx as usize]);
+            }
+            Arc::new(Float32Array::from(out))
+        } else if name == LENGTH_COL {
+            let lens = col.as_primitive::<UInt32Type>().values();
+            let mut out = Vec::with_capacity(fallback_indices.len());
+            for &idx in fallback_indices {
+                out.push(lens[idx as usize]);
+            }
+            Arc::new(UInt32Array::from(out))
+        } else {
+            let indices = take_indices_cache
+                .get_or_insert_with(|| UInt32Array::from(fallback_indices.to_vec()));
+            arrow_select::take::take(col.as_ref(), indices, None)?
+        };
+        fields.push(field.clone());
+        columns.push(rebuilt);
+    }
+
+    if store_inline_metadata && !has_batch_metadata {
+        let ext_scores = external_max_scores.ok_or_else(|| {
+            Error::internal("inline metadata requested without external max_scores")
+        })?;
+        let ext_lens = external_lengths
+            .ok_or_else(|| Error::internal("inline metadata requested without external lengths"))?;
+        let mut fb_scores = Vec::with_capacity(fallback_indices.len());
+        let mut fb_lens = Vec::with_capacity(fallback_indices.len());
+        for &idx in fallback_indices {
+            fb_scores.push(ext_scores[idx as usize]);
+            fb_lens.push(ext_lens[idx as usize]);
+        }
+        fields.push(Arc::new(Field::new(
+            MAX_SCORE_COL,
+            DataType::Float32,
+            false,
+        )));
+        columns.push(Arc::new(Float32Array::from(fb_scores)));
+        fields.push(Arc::new(Field::new(LENGTH_COL, DataType::UInt32, false)));
+        columns.push(Arc::new(UInt32Array::from(fb_lens)));
+    }
+
+    let schema = Arc::new(Schema::new_with_metadata(
+        fields,
+        batch.schema_ref().metadata().clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+/// Concatenate two exact-capacity fallback `RecordBatch`es into a single
+/// exact-capacity `RecordBatch` using `Buffer::from_vec`, avoiding
+/// `arrow_select::concat`'s 64-byte/growth capacity over-allocation on
+/// `List<LargeBinary>` columns across chunk boundaries.
+pub(super) fn concat_exact_fallback_batches(
+    head: &RecordBatch,
+    tail: &RecordBatch,
+) -> Result<RecordBatch> {
+    let mut columns = Vec::with_capacity(head.num_columns());
+    for (col_idx, field) in head.schema_ref().fields().iter().enumerate() {
+        let name = field.name().as_str();
+        let a = head.column(col_idx);
+        let b = tail.column(col_idx);
+        let combined: ArrayRef = if name == POSTING_COL || name == IMPACT_COL {
+            let la = a.as_list::<i32>();
+            let lb = b.as_list::<i32>();
+            let item_field = match la.data_type() {
+                DataType::List(f) => f.clone(),
+                other => {
+                    return Err(Error::index(format!(
+                        "expected List<LargeBinary> fallback column, got {other:?}"
+                    )));
+                }
+            };
+            let va = la.values().as_binary::<i64>();
+            let vb = lb.values().as_binary::<i64>();
+            let total_rows = la.len() + lb.len();
+            let total_entries = va.len() + vb.len();
+            let a_payload = va.value_offsets()[va.len()] as usize - va.value_offsets()[0] as usize;
+            let b_payload = vb.value_offsets()[vb.len()] as usize - vb.value_offsets()[0] as usize;
+            let total_payload = a_payload + b_payload;
+            let any_list_null = la.null_count() > 0 || lb.null_count() > 0;
+            let any_child_null = va.null_count() > 0 || vb.null_count() > 0;
+
+            let mut list_offsets = Vec::<i32>::with_capacity(total_rows + 1);
+            list_offsets.push(0);
+            let mut bin_offsets = Vec::<i64>::with_capacity(total_entries + 1);
+            bin_offsets.push(0);
+            let mut bin_values = Vec::<u8>::with_capacity(total_payload);
+            let mut list_validity = any_list_null.then(|| vec![0u8; total_rows.div_ceil(8)]);
+            let mut child_validity = any_child_null.then(|| vec![0u8; total_entries.div_ceil(8)]);
+
+            let mut out_row = 0usize;
+            let mut cur_entry = 0usize;
+            for (list, vals) in [(la, va), (lb, vb)] {
+                let lo = list.offsets();
+                let vo = vals.offsets();
+                let vb_slice = vals.values().as_slice();
+                for row in 0..list.len() {
+                    if list.is_null(row) {
+                        list_offsets.push(
+                            i32::try_from(cur_entry)
+                                .map_err(|_| Error::index("fallback list offset exceeds i32"))?,
+                        );
+                        out_row += 1;
+                        continue;
+                    }
+                    if let Some(bits) = list_validity.as_mut() {
+                        bits[out_row >> 3] |= 1u8 << (out_row & 7);
+                    }
+                    let start = lo[row] as usize;
+                    let end = lo[row + 1] as usize;
+                    for child in start..end {
+                        if !vals.is_null(child) {
+                            if let Some(bits) = child_validity.as_mut() {
+                                bits[cur_entry >> 3] |= 1u8 << (cur_entry & 7);
+                            }
+                            let b_start = vo[child] as usize;
+                            let b_end = vo[child + 1] as usize;
+                            bin_values.extend_from_slice(&vb_slice[b_start..b_end]);
+                        }
+                        bin_offsets.push(
+                            i64::try_from(bin_values.len())
+                                .map_err(|_| Error::index("fallback binary offset exceeds i64"))?,
+                        );
+                        cur_entry += 1;
+                    }
+                    list_offsets.push(
+                        i32::try_from(cur_entry)
+                            .map_err(|_| Error::index("fallback list offset exceeds i32"))?,
+                    );
+                    out_row += 1;
+                }
+            }
+            let child_nulls = child_validity.map(|bits| {
+                arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+                    Buffer::from_vec(bits),
+                    0,
+                    total_entries,
+                ))
+            });
+            let list_nulls = list_validity.map(|bits| {
+                arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+                    Buffer::from_vec(bits),
+                    0,
+                    total_rows,
+                ))
+            });
+            let values = LargeBinaryArray::try_new(
+                OffsetBuffer::new(ScalarBuffer::from(bin_offsets)),
+                Buffer::from_vec(bin_values),
+                child_nulls,
+            )?;
+            Arc::new(ListArray::try_new(
+                item_field,
+                OffsetBuffer::new(ScalarBuffer::from(list_offsets)),
+                Arc::new(values),
+                list_nulls,
+            )?)
+        } else if name == MAX_SCORE_COL {
+            let sa = a.as_primitive::<Float32Type>().values();
+            let sb = b.as_primitive::<Float32Type>().values();
+            let mut out = Vec::with_capacity(sa.len() + sb.len());
+            out.extend_from_slice(sa);
+            out.extend_from_slice(sb);
+            Arc::new(Float32Array::from(out))
+        } else if name == LENGTH_COL {
+            let la = a.as_primitive::<UInt32Type>().values();
+            let lb = b.as_primitive::<UInt32Type>().values();
+            let mut out = Vec::with_capacity(la.len() + lb.len());
+            out.extend_from_slice(la);
+            out.extend_from_slice(lb);
+            Arc::new(UInt32Array::from(out))
+        } else {
+            arrow_select::concat::concat(&[a.as_ref(), b.as_ref()])?
+        };
+        columns.push(combined);
+    }
+    Ok(RecordBatch::try_new(head.schema(), columns)?)
+}
+
+/// Encode decoded canonical-singleton arrays into the compact flat payload
+/// buffer shared by [`PostingListGroup::new_compact_or_packed`] and
+/// single-pass adaptive prewarm planning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_compact_singleton_buffer(
+    num_slots: u32,
+    bitmap: &[u64],
+    doc_ids: &[u32],
+    freqs_u8: &[u8],
+    wide_freqs: &[(u32, u32)],
+    singleton_max_scores: &[f32],
+    norms_u8: &[u8],
+    has_impacts: bool,
+    store_inline_metadata: bool,
+    is_mixed: bool,
+) -> Result<(bytes::Bytes, u8)> {
+    let mut flags = 0u8;
+    if has_impacts {
+        flags |= COMPACT_FLAG_HAS_IMPACTS;
+    }
+    if store_inline_metadata {
+        flags |= COMPACT_FLAG_HAS_INLINE_METADATA;
+    }
+    if is_mixed {
+        flags |= COMPACT_FLAG_IS_MIXED;
+    }
+    let num_singletons = doc_ids.len();
+    let num_singletons_u32 = u32::try_from(num_singletons)
+        .map_err(|_| Error::index(format!("singleton count {num_singletons} exceeds u32")))?;
+    let num_wide_freqs_u32 = u32::try_from(wide_freqs.len())
+        .map_err(|_| Error::index("wide_freqs count exceeds u32"))?;
+    let offsets =
+        CompactSectionOffsets::compute(num_slots, num_singletons_u32, num_wide_freqs_u32, flags)?;
+
+    let mut buf = vec![0u8; offsets.total_len];
+    if is_mixed {
+        let mut running = 0u32;
+        for (word_idx, &word) in bitmap.iter().enumerate() {
+            let bm_off = offsets.bitmap_off + word_idx * 8;
+            buf[bm_off..bm_off + 8].copy_from_slice(&word.to_le_bytes());
+            let rk_off = offsets.ranks_off + word_idx * 4;
+            buf[rk_off..rk_off + 4].copy_from_slice(&running.to_le_bytes());
+            running += word.count_ones();
+        }
+        debug_assert_eq!(running, num_singletons_u32);
+    }
+    for (idx, &doc_id) in doc_ids.iter().enumerate() {
+        let off = offsets.doc_ids_off + idx * 4;
+        buf[off..off + 4].copy_from_slice(&doc_id.to_le_bytes());
+    }
+    for (idx, &(singleton_idx, freq)) in wide_freqs.iter().enumerate() {
+        let off = offsets.wide_freqs_off + idx * 8;
+        buf[off..off + 4].copy_from_slice(&singleton_idx.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&freq.to_le_bytes());
+    }
+    if store_inline_metadata {
+        for (idx, &score) in singleton_max_scores.iter().enumerate() {
+            let off = offsets.max_scores_off + idx * 4;
+            buf[off..off + 4].copy_from_slice(&score.to_le_bytes());
+        }
+    }
+    buf[offsets.freqs_u8_off..offsets.freqs_u8_off + num_singletons].copy_from_slice(freqs_u8);
+    if has_impacts {
+        buf[offsets.norms_u8_off..offsets.norms_u8_off + num_singletons].copy_from_slice(norms_u8);
+    }
+    Ok((bytes::Bytes::from(buf), flags))
+}
+
 impl DeepSizeOf for PostingListGroup {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         match &self.storage {
@@ -1531,9 +1992,6 @@ impl PostingListGroup {
         let num_rows = batch.num_rows();
         let num_slots_u32 = u32::try_from(num_rows)
             .map_err(|_| Error::index(format!("posting group row count {num_rows} exceeds u32")))?;
-        let block_size_u32 = u32::try_from(block_size).map_err(|_| {
-            Error::index(format!("posting group block_size {block_size} exceeds u32"))
-        })?;
 
         let posting_column = packed_list_column(&batch, POSTING_COL)?.ok_or_else(|| {
             Error::index(format!(
@@ -1662,41 +2120,18 @@ impl PostingListGroup {
                 }
             }
 
-            let mut singleton_decoded = None;
-            if length == 1
-                && block_count == 1
-                && !posting_blocks.is_null(block_start)
-                && let Some(max_score) = max_score_opt
-                && let Some((doc_id, freq)) =
-                    super::super::encoding::decode_canonical_singleton_posting_block(
-                        posting_blocks.value(block_start),
-                        max_score,
-                        posting_tail_codec,
-                        block_size,
-                    )
-            {
-                if let Some(impacts) = impact_list {
-                    let impact_offsets = impacts.offsets();
-                    let impact_values = impacts.values().as_binary::<i64>();
-                    let imp_start = impact_offsets[slot] as usize;
-                    let imp_end = impact_offsets[slot + 1] as usize;
-                    if imp_end - imp_start == 2
-                        && !impact_values.is_null(imp_start)
-                        && !impact_values.is_null(imp_start + 1)
-                        && let Some(norm) =
-                            super::super::impact::decode_canonical_singleton_impact_entry(
-                                impact_values.value(imp_start),
-                                impact_values.value(imp_start + 1),
-                                doc_id,
-                                freq,
-                            )
-                    {
-                        singleton_decoded = Some((doc_id, freq, max_score, Some(norm)));
-                    }
-                } else {
-                    singleton_decoded = Some((doc_id, freq, max_score, None));
-                }
-            }
+            let singleton_decoded = max_score_opt.and_then(|max_score| {
+                decode_canonical_singleton_row(
+                    postings,
+                    posting_blocks,
+                    impact_list,
+                    slot,
+                    length,
+                    max_score,
+                    posting_tail_codec,
+                    block_size,
+                )
+            });
 
             if let Some((doc_id, freq, max_score, norm)) = singleton_decoded {
                 if let Some((start_token_id, num_docs)) = validate_num_docs
@@ -1762,102 +2197,72 @@ impl PostingListGroup {
         }
 
         let is_mixed = !fallback_indices.is_empty();
-        let mut flags = 0u8;
-        if has_impacts {
-            flags |= COMPACT_FLAG_HAS_IMPACTS;
-        }
-        if store_inline_metadata {
-            flags |= COMPACT_FLAG_HAS_INLINE_METADATA;
-        }
-        if is_mixed {
-            flags |= COMPACT_FLAG_IS_MIXED;
-        }
-        let num_singletons_u32 = num_singletons as u32;
-        let num_wide_freqs_u32 = wide_freqs.len() as u32;
-        let offsets = CompactSectionOffsets::compute(
+        let (data, flags) = encode_compact_singleton_buffer(
             num_slots_u32,
-            num_singletons_u32,
-            num_wide_freqs_u32,
-            flags,
+            &bitmap,
+            &doc_ids,
+            &freqs_u8,
+            &wide_freqs,
+            &singleton_max_scores,
+            &norms_u8,
+            has_impacts,
+            store_inline_metadata,
+            is_mixed,
         )?;
-
-        let mut buf = vec![0u8; offsets.total_len];
-        if is_mixed {
-            let mut running = 0u32;
-            for (word_idx, &word) in bitmap.iter().enumerate() {
-                let bm_off = offsets.bitmap_off + word_idx * 8;
-                buf[bm_off..bm_off + 8].copy_from_slice(&word.to_le_bytes());
-                let rk_off = offsets.ranks_off + word_idx * 4;
-                buf[rk_off..rk_off + 4].copy_from_slice(&running.to_le_bytes());
-                running += word.count_ones();
-            }
-            debug_assert_eq!(running, num_singletons_u32);
-        }
-        for (idx, &doc_id) in doc_ids.iter().enumerate() {
-            let off = offsets.doc_ids_off + idx * 4;
-            buf[off..off + 4].copy_from_slice(&doc_id.to_le_bytes());
-        }
-        for (idx, &(singleton_idx, freq)) in wide_freqs.iter().enumerate() {
-            let off = offsets.wide_freqs_off + idx * 8;
-            buf[off..off + 4].copy_from_slice(&singleton_idx.to_le_bytes());
-            buf[off + 4..off + 8].copy_from_slice(&freq.to_le_bytes());
-        }
-        if store_inline_metadata {
-            for (idx, &score) in singleton_max_scores.iter().enumerate() {
-                let off = offsets.max_scores_off + idx * 4;
-                buf[off..off + 4].copy_from_slice(&score.to_le_bytes());
-            }
-        }
-        buf[offsets.freqs_u8_off..offsets.freqs_u8_off + num_singletons].copy_from_slice(&freqs_u8);
-        if has_impacts {
-            buf[offsets.norms_u8_off..offsets.norms_u8_off + num_singletons]
-                .copy_from_slice(&norms_u8);
-        }
-
-        let fallback = if is_mixed {
-            let take_indices = UInt32Array::from(fallback_indices.clone());
-            let mut fallback_batch = arrow_select::take::take_record_batch(&batch, &take_indices)?;
-            if store_inline_metadata && batch_metadata.is_none() {
-                let ext_scores = external_max_scores.ok_or_else(|| {
-                    Error::internal("inline metadata requested without external max_scores")
-                })?;
-                let ext_lens = external_lengths.ok_or_else(|| {
-                    Error::internal("inline metadata requested without external lengths")
-                })?;
-                let fb_scores: Vec<f32> = fallback_indices
-                    .iter()
-                    .map(|&idx| ext_scores[idx as usize])
-                    .collect();
-                let fb_lens: Vec<u32> = fallback_indices
-                    .iter()
-                    .map(|&idx| ext_lens[idx as usize])
-                    .collect();
-                fallback_batch = fallback_batch
-                    .try_with_column(
-                        Field::new(MAX_SCORE_COL, DataType::Float32, false),
-                        Arc::new(Float32Array::from(fb_scores)),
-                    )?
-                    .try_with_column(
-                        Field::new(LENGTH_COL, DataType::UInt32, false),
-                        Arc::new(UInt32Array::from(fb_lens)),
-                    )?;
-            }
-            Some(Box::new(PackedPostingListGroup::try_new(
-                fallback_batch,
-                posting_tail_codec,
-                block_size,
-            )?))
+        let fallback_batch = if is_mixed {
+            Some(build_exact_fallback_batch(
+                &batch,
+                &fallback_indices,
+                store_inline_metadata,
+                batch_metadata.is_some(),
+                external_max_scores,
+                external_lengths,
+            )?)
         } else {
             None
         };
+        Self::from_compact_data(
+            data,
+            fallback_batch,
+            num_slots_u32,
+            num_singletons as u32,
+            wide_freqs.len() as u32,
+            posting_tail_codec,
+            block_size,
+            flags,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_compact_data(
+        data: bytes::Bytes,
+        fallback_batch: Option<RecordBatch>,
+        num_slots: u32,
+        num_singletons: u32,
+        num_wide_freqs: u32,
+        posting_tail_codec: PostingTailCodec,
+        block_size: usize,
+        flags: u8,
+    ) -> Result<Self> {
+        validate_block_size(block_size)?;
+        let block_size_u32 = u32::try_from(block_size).map_err(|_| {
+            Error::index(format!("posting group block_size {block_size} exceeds u32"))
+        })?;
+        let fallback = match fallback_batch {
+            Some(batch) => Some(Box::new(PackedPostingListGroup::try_new(
+                batch,
+                posting_tail_codec,
+                block_size,
+            )?)),
+            None => None,
+        };
         Ok(Self {
             storage: PostingListGroupStorage::Compact(CompactPostingListGroup {
-                data: bytes::Bytes::from(buf),
+                data,
                 fallback,
-                num_slots: num_slots_u32,
-                num_singletons: num_singletons_u32,
-                num_wide_freqs: num_wide_freqs_u32,
+                num_slots,
+                num_singletons,
+                num_wide_freqs,
                 block_size: block_size_u32,
                 posting_tail_codec,
                 flags,
