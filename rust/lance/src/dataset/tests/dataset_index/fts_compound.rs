@@ -1286,6 +1286,51 @@ async fn test_wand_tie_completion_recovers_reversed_segment_row_id() {
     );
 }
 
+#[rstest]
+#[case::small_limit(10, 139)]
+#[case::large_limit(100, 229)]
+#[tokio::test]
+async fn test_wand_resident_multimatch_tie_at_completion_boundary(
+    #[case] k: usize,
+    #[case] ties: usize,
+) {
+    // The equal scores fill the widened probe for k but leave one slot at k + 1.
+    let mut dataset = write_wand_tie_dataset(ties).await;
+    for column in ["title", "body"] {
+        create_fragmented_fts_index_with_groups(&mut dataset, column, false, vec![vec![0, 1]])
+            .await;
+        dataset
+            .prewarm_index(&format!("{column}_idx"))
+            .await
+            .unwrap();
+    }
+    let query = wand_tie_multimatch("token", 1.0, Some(0));
+    let oracle = scored_row_bits(&compound_fts_results(&dataset, query.clone(), None).await);
+    assert_eq!(oracle.len(), ties);
+
+    for limit in [k, k + 1] {
+        let comparisons = Arc::new(AtomicUsize::new(0));
+        let captured = comparisons.clone();
+        let mut scan = dataset.scan();
+        scan.with_row_id()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .limit(Some(limit as i64), None)
+            .unwrap()
+            .scan_stats_callback(Arc::new(move |summary| {
+                captured.store(summary.index_comparisons, Ordering::Relaxed);
+            }));
+        let actual = compound_fts_result_bits(&scan.try_into_batch().await.unwrap());
+        assert_eq!(actual, oracle[..limit]);
+        // Only title matches. At most one probe and one pass to resolve its ties.
+        let work = comparisons.load(Ordering::Relaxed);
+        assert!(
+            (1..=2 * ties).contains(&work),
+            "limit={limit}, comparisons={work}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_wand_tie_overflow_uses_seeded_fuzzy_boosted_fallback() {
     const NUM_TIES: usize = 131;
