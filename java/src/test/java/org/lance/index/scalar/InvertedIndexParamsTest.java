@@ -172,4 +172,54 @@ class InvertedIndexParamsTest {
     assertThrows(
         IllegalArgumentException.class, () -> InvertedIndexParams.builder().numWorkers(-1));
   }
+
+  @Test
+  void queryTokensKeepRelativePositions() {
+    List<FtsToken> tokens = FtsTokenizer.tokenize("the Cats and Dogs");
+    assertEquals(2, tokens.size());
+    assertEquals("cat", tokens.get(0).getText());
+    assertEquals(0, tokens.get(0).getPosition());
+    assertEquals("dog", tokens.get(1).getText());
+    assertEquals(2, tokens.get(1).getPosition());
+    assertTrue(FtsTokenizer.tokenize("the and").isEmpty());
+  }
+
+  @Test
+  void queryTokensApplyCustomStopWords() {
+    List<FtsToken> tokens =
+        FtsTokenizer.tokenize(
+            "THE cloud RED green",
+            InvertedIndexParams.builder()
+                .stem(false)
+                .removeStopWords(true)
+                .customStopWords(List.of("red")));
+    assertEquals(3, tokens.size());
+    assertEquals("the", tokens.get(0).getText());
+    assertEquals("cloud", tokens.get(1).getText());
+    assertEquals("green", tokens.get(2).getText());
+    assertEquals(3, tokens.get(2).getPosition());
+  }
+
+  @Test
+  void queryTokensPreserveOverlappingTerms() {
+    List<FtsToken> tokens =
+        FtsTokenizer.tokenize(
+            "abc",
+            InvertedIndexParams.builder()
+                .baseTokenizer("ngram")
+                .minNgramLength(2)
+                .maxNgramLength(2));
+    assertEquals(2, tokens.size());
+    assertEquals("ab", tokens.get(0).getText());
+    assertEquals("bc", tokens.get(1).getText());
+    assertEquals(0, tokens.get(0).getPosition());
+    assertEquals(0, tokens.get(1).getPosition());
+  }
+
+  @Test
+  void queryTokensRejectInvalidTokenizer() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FtsTokenizer.tokenize("abc", InvertedIndexParams.builder().baseTokenizer("unknown")));
+  }
 }

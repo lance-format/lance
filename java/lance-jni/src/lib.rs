@@ -51,6 +51,7 @@ pub mod ffi;
 mod file_reader;
 mod file_writer;
 mod fragment;
+mod fts_tokenizer;
 mod index;
 mod index_progress;
 mod mem_wal;
