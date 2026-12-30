@@ -626,7 +626,19 @@ impl RowAddrSelection {
     fn is_subset_of(&self, other: Option<&Self>) -> bool {
         match (self, other) {
             (_, Some(Self::Full)) => true,
-            (Self::Partial(lhs), Some(Self::Partial(rhs))) => lhs.is_subset(rhs),
+            (Self::Partial(lhs), Some(Self::Partial(rhs))) => {
+                // Keep the early exit for a missing first row before probing the far end.
+                if lhs.min().is_some_and(|first| !rhs.contains(first)) {
+                    return false;
+                }
+                let Some(last) = lhs.max() else {
+                    return true;
+                };
+                // Restricted fragment masks start as 0..physical_rows. Proving that
+                // prefix covers the partition avoids roaring's per-row bitmap/run
+                // subset check. A gap still needs the exact check for sparse rows.
+                rhs.contains(last) && (rhs.contains_range(..=last) || lhs.is_subset(rhs))
+            }
             (Self::Partial(lhs), None) => lhs.is_empty(),
             (Self::Full, Some(Self::Partial(rhs))) => rhs.is_full(),
             (Self::Full, None) => false,
@@ -2218,6 +2230,25 @@ mod tests {
         let allow = RowAddrMask::from_allowed(sparse_allow);
         assert!(allow.selects_all(&rows(&[10_u64 << 32 | 19])));
         assert!(!allow.selects_all(&rows(&[10_u64 << 32 | 20])));
+    }
+
+    #[test]
+    fn test_compacted_fragment_partition_coverage() {
+        // Cross a roaring container boundary with a partition that skips odd offsets.
+        let row = |offset| u64::from(RowAddress::new_from_parts(40, offset));
+        let mut live = RowAddrTreeMap::from(row(0)..=row(65_536));
+        let mut partition = RowAddrTreeMap::new();
+        partition.insert_bitmap(40, (0..=65_536).step_by(2).collect());
+        assert!(partition.is_subset(&live));
+
+        partition.insert(row(65_537));
+        assert!(!partition.is_subset(&live));
+        partition.remove(row(65_537));
+
+        live.remove(row(1));
+        assert!(partition.is_subset(&live));
+        live.remove(row(32_768));
+        assert!(!partition.is_subset(&live));
     }
 
     /// The in-place predicates agree with the allocating set operations.
