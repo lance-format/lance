@@ -187,7 +187,7 @@ impl IndexVisibility {
     }
 
     /// Load only the chosen scalar segments, and avoid metadata loading entirely
-    /// when none of the requested fragments carries overlays.
+    /// when none of the requested fragments carries overlays on non-SRID tables.
     pub(crate) async fn for_scalar_indices<'a>(
         dataset: Arc<Dataset>,
         indices: &[(&str, &str)],
@@ -201,16 +201,18 @@ impl IndexVisibility {
             .filter(|fragment| !fragment.overlays.is_empty())
             .map(|fragment| (fragment.id as u32, fragment))
             .collect();
-        if overlaid.is_empty() {
+        let uses_stable_row_ids = plan.dataset.manifest().uses_stable_row_ids();
+        if !uses_stable_row_ids && overlaid.is_empty() {
             return Ok(plan);
         }
         // Scalar expressions and composite key probes require every selected
         // leaf to cover a fragment. Anything else is already read in full by
         // their fallback, and must not also receive stale-row replay.
-        let mut covered: RoaringBitmap = fragments
+        let requested_fragments: RoaringBitmap = fragments
             .into_iter()
             .map(|fragment| fragment.id as u32)
             .collect();
+        let mut covered = requested_fragments.clone();
         for &(column, name) in indices {
             let mut segments = load_named_scalar_segments(&plan.dataset, column, name).await?;
             if let Some(segment_uuids) = segment_uuids {
@@ -230,10 +232,76 @@ impl IndexVisibility {
                 }
                 covered &= leaf_coverage;
             }
-            plan.collect_segments(&segments, &overlaid)?;
+            if !overlaid.is_empty() {
+                plan.collect_segments(&segments, &overlaid)?;
+            }
+            if uses_stable_row_ids
+                && segments
+                    .iter()
+                    .any(crate::index::provenance::legacy_row_id_coverage_requires_verification)
+            {
+                let staleness = plan.dataset.legacy_row_id_scalar_staleness(name).await?;
+                for segment in &segments {
+                    if let Some(seg_staleness) = staleness.get(&segment.uuid) {
+                        for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                            if requested_fragments.contains(frag_id) {
+                                *plan.physical_rows.entry(frag_id).or_default() |= offsets;
+                            }
+                        }
+                    }
+                }
+            }
         }
         plan.physical_rows
             .retain(|fragment, _| covered.contains(*fragment));
+        Ok(plan)
+    }
+
+    /// Resolve overlay and legacy row-ID stale rows for an already-loaded set
+    /// of scalar segments (e.g. MinHash LSH search).
+    pub(crate) async fn from_scalar_segments(
+        dataset: Arc<Dataset>,
+        segments: &[IndexMetadata],
+        fragments: &[Fragment],
+    ) -> Result<Self> {
+        let mut plan = Self::from_segments(dataset, segments, fragments)?;
+        if plan.dataset.manifest().uses_stable_row_ids()
+            && segments
+                .iter()
+                .any(crate::index::provenance::legacy_row_id_coverage_requires_verification)
+        {
+            let requested: RoaringBitmap = fragments
+                .iter()
+                .map(|fragment| fragment.id as u32)
+                .collect();
+            let mut by_name: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
+            for segment in segments {
+                if crate::index::provenance::legacy_row_id_coverage_requires_verification(segment) {
+                    by_name
+                        .entry(segment.name.as_str())
+                        .or_default()
+                        .push(segment);
+                }
+            }
+            for (name, group) in by_name {
+                let staleness = plan.dataset.legacy_row_id_scalar_staleness(name).await?;
+                for segment in group {
+                    let Some(seg_staleness) = staleness.get(&segment.uuid) else {
+                        continue;
+                    };
+                    for (&frag_id, offsets) in &seg_staleness.stale_rows {
+                        if requested.contains(frag_id)
+                            && segment
+                                .fragment_bitmap
+                                .as_ref()
+                                .is_none_or(|bm| bm.contains(frag_id))
+                        {
+                            *plan.physical_rows.entry(frag_id).or_default() |= offsets;
+                        }
+                    }
+                }
+            }
+        }
         Ok(plan)
     }
 

@@ -923,12 +923,29 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         });
         // A vector-shaped field can have both a ZoneMap and a vector index.
         // Only the group with declared scalar segments can claim overlay owners.
-        let refresh =
+        let mut refresh =
             if can_refresh && !segments.iter().any(|s| segment_may_be_vector(s)) && *covered {
                 scalar::merge::overlay_owners(dataset, &segments, Some(&overlays))?
             } else {
                 Vec::new()
             };
+        // Damaged legacy row-ID-domain scalar/FTS segments on SRID tables must
+        // repair on `optimize_indices()` even with 0 new rows, while healthy v0
+        // segments remain a no-op (and retain healthy overlay refresh above).
+        let legacy_stale = if dataset.manifest.uses_stable_row_ids()
+            && !segments.iter().any(|s| segment_may_be_vector(s))
+        {
+            dataset
+                .legacy_row_id_stale_segments(&name, &segments)
+                .await?
+        } else {
+            Vec::new()
+        };
+        for seg in &legacy_stale {
+            if !refresh.iter().any(|existing| existing.uuid == seg.uuid) {
+                refresh.push(*seg);
+            }
+        }
         // Keep the existing no-op shortcut for scalar-only fields. On a vector
         // field the normal planner still checks coverage and rebalance policy
         // when there are no owners, including for pre-details and tagged indices.
@@ -962,6 +979,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             // of a migrated scalar type left beside that result would mix
             // result domains, which the commit rejects. The unsplit plan folds
             // every such segment into one rebuild, so let it run instead.
+            && legacy_stale.is_empty()
             && !(dataset.manifest.uses_stable_row_ids()
                 && segments
                     .iter()
@@ -997,7 +1015,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // Query coverage can still include a fragment whose overlaid rows
         // are masked. Maintenance needs to schedule those fragments even if
         // no rows were appended and no segment merge was requested.
-        let unindexed = if !refresh.is_empty() {
+        let unindexed = if !refresh.is_empty() && legacy_stale.is_empty() {
             Vec::new()
         } else if !tagged
             && dataset.manifest.uses_stable_row_ids()
@@ -1018,7 +1036,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
             fragments.retain(|fragment| !covered.contains(fragment.id as u32));
             fragments
         } else {
-            dataset.unindexed_fragments(&name).await?
+            dataset.maintenance_unindexed_fragments(&name).await?
         };
         let options = match &fragment_rows {
             Some(rows) => Cow::Owned(

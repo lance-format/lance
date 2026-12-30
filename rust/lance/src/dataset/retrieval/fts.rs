@@ -199,11 +199,16 @@ pub async fn resolve_fts_target(
     };
 
     let visibility = IndexVisibility::from_segments(dataset.clone(), &metadata, &fragments)?;
-    let replay_unknown = if visibility.has_stale_unknown_coverage() {
+    let has_legacy_withdrawals = dataset
+        .fts_segments_have_legacy_withdrawals(&metadata)
+        .await?;
+    let replay_unknown = if visibility.has_stale_unknown_coverage() || has_legacy_withdrawals {
         if segment_only {
-            return Err(Error::not_supported(
-                "cannot answer segment-only FTS search when a segment with unknown fragment coverage has stale overlay rows",
-            ));
+            return Err(Error::not_supported(if has_legacy_withdrawals {
+                "cannot answer segment-only FTS search when a legacy row-ID-domain segment has withdrawn fragment coverage"
+            } else {
+                "cannot answer segment-only FTS search when a segment with unknown fragment coverage has stale overlay rows"
+            }));
         }
         true
     } else {
