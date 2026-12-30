@@ -69,6 +69,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestUtils {
+  public static void enableFeatures(Dataset dataset, String... features) {
+    dataset.updateFeatures(Optional.empty(), Arrays.asList(features), Collections.emptyList());
+  }
+
   // See src/test/resources/aggregates/README.md for the SQL and how to regenerate these plans.
   public static ScanOptions.Builder aggregateScan(String name) throws IOException {
     try (InputStream input =

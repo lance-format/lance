@@ -75,6 +75,25 @@ def _assert_row_address_writes_fenced(dataset, data, compat_version):
     assert reopened.to_table().equals(original)
 
 
+def _insert_unless_fenced(case, dataset, data):
+    """Insert `data`, or return False if the table refuses this older release.
+
+    Tables that got stable row IDs from the current release refuse every release
+    before 16.0.0. Tables from an older release may still accept it.
+    """
+    try:
+        dataset.insert(data)
+    except OSError as error:
+        if (
+            not case._running_in_old_venv
+            or "cannot be written by this version" not in str(error)
+        ):
+            raise
+        _assert_row_address_writes_fenced(dataset, data, case.compat_version)
+        return False
+    return True
+
+
 @compat_test(min_version="0.30.0")
 class BTreeIndex(UpgradeDowngradeTest):
     """Test BTREE scalar index compatibility (introduced in 0.20.0).
@@ -235,7 +254,8 @@ class BTreeRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        if not _insert_unless_fenced(self, ds, data):
+            return
         # Rebuild legacy row-id-domain segments rather than merging domains.
         ds.optimize.optimize_indices()
         ds.optimize.compact_files()
@@ -493,7 +513,8 @@ class BitmapRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        if not _insert_unless_fenced(self, ds, data):
+            return
         # Rebuild legacy row-id-domain segments rather than merging domains.
         ds.optimize.optimize_indices()
         ds.optimize.compact_files()
@@ -684,7 +705,8 @@ class LabelListRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        if not _insert_unless_fenced(self, ds, data):
+            return
         # Rebuild legacy row-id-domain segments rather than merging domains.
         ds.optimize.optimize_indices()
         ds.optimize.compact_files()
@@ -927,7 +949,8 @@ class NgramRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        if not _insert_unless_fenced(self, ds, data):
+            return
         # For the current build updating a legacy row-id-domain segment,
         # this must rebuild (not merge) the index -- see the class docstring.
         ds.optimize.optimize_indices()
@@ -1348,7 +1371,8 @@ class JsonRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        ds.insert(data)
+        if not _insert_unless_fenced(self, ds, data):
+            return
         ds.optimize.compact_files()
         # Compaction can clear JSON index coverage, so index the compacted data
         # before the next reader checks whether it can use the index.
@@ -1828,15 +1852,7 @@ class InvertedRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        try:
-            ds.insert(data)
-        except OSError as error:
-            if (
-                not self._running_in_old_venv
-                or "cannot be written by this version" not in str(error)
-            ):
-                raise
-            _assert_row_address_writes_fenced(ds, data, self.compat_version)
+        if not _insert_unless_fenced(self, ds, data):
             return
         # For the current build updating a legacy row-id-domain segment,
         # this must rebuild (not merge) the index -- see the class docstring.

@@ -164,8 +164,11 @@ compacting a list of blobs into `2.1`. Use `2.2` or later for lists of blobs.
 
 Append with `data_storage_version="2.2"` to start writing Blob v2 into an
 existing `2.0` or `2.1` dataset. Both legacy blob-marked binary inputs and
-`blob_field` / `blob_array` inputs are accepted. No separate upgrade operation
-or historical-payload rewrite is required.
+`blob_field` / `blob_array` inputs are accepted. Existing payloads are not rewritten.
+
+The dataset must first allow files of several versions:
+`dataset.update_features(enable=["mixed_data_file_versions"])`. See
+[Table Features and Editions](table_features.md) for the clients that can still use it.
 
 When the first Blob v2 file for a legacy column is committed, the snapshot uses
 the Blob v2 logical schema for that column. Descriptor scans return the v2

@@ -459,6 +459,7 @@ pub fn constrain_candidate_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::FeatureChange;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::index::DatasetIndexRemapperOptions;
     use crate::dataset::optimize::{
@@ -492,6 +493,7 @@ mod tests {
     use lance_index::vector::sq::builder::SQBuildParams;
     use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, IndexType};
     use lance_linalg::distance::DistanceType;
+    use lance_table::feature_flags::Feature;
     use lance_table::format::IndexFile;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1510,6 +1512,7 @@ mod tests {
             test_dir.as_str(),
             Some(WriteParams {
                 max_rows_per_file: 32,
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
                 ..Default::default()
             }),
         )

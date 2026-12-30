@@ -93,3 +93,16 @@ def test_update_features(tmp_path, table):
     with pytest.raises(ValueError, match="stable_row_ids"):
         dataset.update_features(disable=["stable_row_ids"])
     assert dataset.version == version
+
+
+def test_mixed_file_versions_are_opt_in(tmp_path, table):
+    dataset = lance.write_dataset(table, tmp_path, data_storage_version="2.1")
+    append = {"mode": "append", "data_storage_version": "2.2"}
+    with pytest.raises(OSError, match="needs feature mixed_data_file_versions"):
+        lance.write_dataset(table, tmp_path, **append)
+
+    dataset.update_features(enable=["mixed_data_file_versions"])
+    assert lance.write_dataset(table, tmp_path, **append).count_rows() == 6
+
+    with pytest.raises(ValueError, match="mixed_data_file_versions"):
+        lance.dataset(tmp_path).update_features(disable=["mixed_data_file_versions"])

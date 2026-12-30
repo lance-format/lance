@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{RecordBatchIterator, StringArray};
@@ -73,6 +74,10 @@ async fn fixture_with_columns(
             commit_handler: Some(Arc::new(
                 lance_table::io::commit::ConditionalPutCommitHandler,
             )),
+            features: FeatureChange::enabling([
+                Feature::ObjectMetadata,
+                Feature::IndependentCoveringFields,
+            ]),
             ..Default::default()
         }),
     )

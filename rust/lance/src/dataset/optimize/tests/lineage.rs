@@ -619,9 +619,10 @@ async fn test_recorded_moves_keep_row_identity_with_spilled_lineage(
 
     let mut restored = dataset.checkout_version(unrecorded_version).await.unwrap();
     restored.restore().await.unwrap();
+    // Restoring brings back the contents, not the enabled features.
     assert_eq!(
         flag_words(&restored, Feature::FragReuseWithStableRowIds.test_mask()),
-        (false, false)
+        (true, true)
     );
     let mut restored = restored.checkout_version(recorded_version).await.unwrap();
     restored.restore().await.unwrap();

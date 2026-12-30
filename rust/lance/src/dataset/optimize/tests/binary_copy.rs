@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::dataset::NewColumnTransform;
 use crate::dataset::transaction::TransactionBuilder;
 use crate::dataset::write::CommitBuilder;
@@ -118,6 +119,7 @@ async fn test_compaction_exact_target(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )
@@ -2233,6 +2235,7 @@ async fn test_binary_copy_mixed_version_nested_columns(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )

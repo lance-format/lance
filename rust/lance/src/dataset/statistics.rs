@@ -2078,6 +2078,8 @@ fn count_key_order(left: &CountKey, right: &CountKey) -> std::cmp::Ordering {
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
+    use lance_table::feature_flags::Feature;
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -3071,6 +3073,7 @@ mod tests {
             Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids: true,
+                features: FeatureChange::enabling([Feature::LocalFragmentAliases]),
                 ..Default::default()
             }),
         )

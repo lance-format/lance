@@ -28,6 +28,7 @@ from .compat_decorator import (
 # migration, not of any one index type.
 from .test_scalar_indices import (
     _assert_row_address_writes_fenced,
+    _insert_unless_fenced,
     _writer_supports_row_address_indices,
 )
 from .util import safe_data_storage_version
@@ -567,8 +568,8 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
                 ),
             }
         )
-        # Only a row-address index fences an older writer. A row-id-domain one
-        # is the format that writer already produced, so it keeps writing.
+        # A row-id-domain index does not fence an older writer by itself, since it is
+        # the format that writer already produced.
         if (
             self._running_in_old_venv
             and self._index_is_row_address_domain()
@@ -576,15 +577,7 @@ class VectorRowAddressDomainIndex(UpgradeDowngradeTest):
         ):
             _assert_row_address_writes_fenced(ds, data, self.compat_version)
             return
-        try:
-            ds.insert(data)
-        except OSError as error:
-            if (
-                not self._running_in_old_venv
-                or "cannot be written by this version" not in str(error)
-            ):
-                raise
-            _assert_row_address_writes_fenced(ds, data, self.compat_version)
+        if not _insert_unless_fenced(self, ds, data):
             return
         # For the current build updating a legacy row-id-domain segment, this
         # merges in that same domain -- see the class docstring.

@@ -328,7 +328,7 @@ impl Manifest {
             index_section: None, // Caller should update index if they want to keep them.
             timestamp_nanos: 0,  // This will be set on commit
             tag: None,
-            feature_set: previous.feature_set.carry_forward(&[]),
+            feature_set: previous.feature_set.without_derived(),
             // Legacy manifests written before 0.31.0 omit `max_fragment_id`
             // when it is 0. Infer it from `previous` so deleting fragments
             // cannot reset the high-water mark and reuse an already-allocated ID.
@@ -394,25 +394,9 @@ impl Manifest {
             index_section: None, // These will be set on commit
             timestamp_nanos: self.timestamp_nanos,
             tag: None,
-            // Not derivable from the manifest, so it would be lost like any other
-            // zeroed word: a clone of a table with covering indexes would come
-            // back unfenced, and since the clone copies the index metadata
-            // wholesale -- `covering_fields` included -- a build that predates
-            // covering could then open it and read carried columns as keyed ones.
-            // Kept unconditionally rather than derived from the cloned indexes:
-            // over-fencing a clone is harmless, under-fencing one is not. The
-            // independent-layout bit goes with it, so the cloned entries are
-            // written back under the contract they were read with.
-            // Sticky capabilities are also retained because the clone keeps the
-            // source file identities that require them. So are stable row ids:
-            // they are otherwise derived from the fragments, so a clone of a table
-            // whose rows were all deleted would lose them and stop assigning ids
-            // from `next_row_id`.
-            feature_set: self.feature_set.carry_forward(&[
-                Feature::CoveredIndexMetadata,
-                Feature::IndependentCoveringFields,
-                Feature::StableRowIds,
-            ]),
+            // The clone holds the same fragments and indices, so it needs the same
+            // features. Whether to write a transaction file is decided per commit.
+            feature_set: self.feature_set,
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
             transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
@@ -1088,7 +1072,9 @@ impl ManifestBuildConfig {
 
     /// Recompute the manifest's feature flags from the fragments and settings.
     /// Passing `false` leaves whatever flags the previous manifest carried; the
-    /// commit still sets the Decimal32/Decimal64 bits its schema requires.
+    /// commit still sets the bits that its schema and indexes require.
+    /// With `true`, the commit is refused if its content needs a feature that the table
+    /// has not enabled. `false` skips that check.
     ///
     /// Default is `true`.
     pub fn with_auto_set_feature_flags(mut self, enabled: bool) -> Self {

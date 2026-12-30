@@ -285,7 +285,7 @@ fn append_row_id_error_precedence_and_manual_feature_flags_parity() {
     )
     .build_manifest(
         Some(&base),
-        vec![aliased_idx.clone()],
+        vec![aliased_idx],
         "txn",
         &default_build_config(),
     )
@@ -321,27 +321,13 @@ fn append_row_id_error_precedence_and_manual_feature_flags_parity() {
     )
     .build_manifest(
         Some(&stable_base),
-        vec![row_addr_idx, aliased_idx],
+        vec![row_addr_idx],
         "txn",
         &default_build_config().with_auto_set_feature_flags(false),
     )
     .unwrap();
-    assert_eq!(
-        manual_manifest.reader_feature_word() & Feature::StableRowIds.mask(),
-        0
-    );
-    assert_eq!(
-        manual_manifest.writer_feature_word() & Feature::RowAddrIndices.mask(),
-        0
-    );
-    assert_ne!(
-        manual_manifest.reader_feature_word() & Feature::LocalFragmentAliases.mask(),
-        0
-    );
-    assert_ne!(
-        manual_manifest.writer_feature_word() & Feature::LocalFragmentAliases.mask(),
-        0
-    );
+    // The caller sets the flags, so not even the missing one for the index is added.
+    assert_eq!(manual_manifest.feature_set, stable_base.feature_set);
 }
 
 #[tokio::test]

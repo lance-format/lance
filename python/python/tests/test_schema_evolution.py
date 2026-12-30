@@ -280,6 +280,7 @@ def test_add_columns_udf_infers_schema_from_blob_list_next_to_blob_v2(
         tmp_path / "table",
         data_storage_version="2.0",
         initial_bases=bases,
+        features=["mixed_data_file_versions"],
     )
     external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
     lance.write_dataset(
@@ -318,7 +319,10 @@ def test_add_columns_udf_infers_schema_from_mixed_blobs(
     schema = pa.schema([legacy_blob("old"), pa.field("s", nested)])
     rows = [{"old": b"abc", "s": {"old": b"defg", "new": b"hi"}}]
     lance.write_dataset(
-        pa.Table.from_pylist(rows, schema), tmp_path, data_storage_version="2.1"
+        pa.Table.from_pylist(rows, schema),
+        tmp_path,
+        data_storage_version="2.1",
+        features=["mixed_data_file_versions"],
     )
     # Appending only "s.new" with 2.2 turns that column into Blob v2.
     schema = pa.schema([pa.field("s", pa.struct([legacy_blob("new")]))])
@@ -452,6 +456,7 @@ def test_add_columns_udf_schema_reads_only_legacy_blobs(tmp_path):
         tmp_path / "table",
         data_storage_version="2.1",
         initial_bases=bases,
+        features=["mixed_data_file_versions"],
     )
     external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
     column = pa.StructArray.from_arrays([external], names=["new"])

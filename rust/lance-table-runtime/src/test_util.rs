@@ -8,7 +8,7 @@ use lance_core::datatypes::Schema;
 use lance_file::{version::ConcreteFileVersion, versions};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
-use lance_table::feature_flags::apply_feature_flags;
+use lance_table::feature_flags::{Feature, FeatureChange, apply_feature_flags};
 use lance_table::format::{DataFile, Manifest};
 use lance_table::io::commit::{ManifestNamingScheme, write_manifest_file_to_path};
 
@@ -48,6 +48,8 @@ pub async fn publish_manifest(store: &Storage, base: &Path, manifest: &mut Manif
 }
 
 /// Build a committed in-memory table using the standalone writer entry point.
+///
+/// Fragments and indices of the table may carry metadata.
 pub async fn test_commit_table(num_rows: usize, num_fragments: usize) -> crate::Table {
     test_commit_table_at_uri("memory://", num_rows, num_fragments).await
 }
@@ -108,6 +110,7 @@ pub async fn test_commit_table_at_uri(
     crate::CommitBuilder::new(uri)
         .with_session(session)
         .with_storage(store)
+        .with_feature_change(FeatureChange::enabling([Feature::ObjectMetadata]))
         .execute(lance_table::transaction::Transaction::new(
             0, operation, None,
         ))

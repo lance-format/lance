@@ -7,7 +7,7 @@ mod rewrite;
 mod update;
 
 use super::*;
-use crate::feature_flags::Feature;
+use crate::feature_flags::{Feature, ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_flags};
 use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;
 use crate::format::{
@@ -20,7 +20,7 @@ use crate::transaction::UpdateMode::RewriteRows;
 use crate::transaction::test_support::{
     created_at_versions, default_build_config, last_updated_at_versions,
     make_stable_row_id_manifest, overlay_with_field, sample_index_metadata, sample_manifest,
-    tagged_entry,
+    tagged_entry, with_features,
 };
 use crate::transaction::{
     DataOverlayGroup, DataReplacementGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
@@ -1697,7 +1697,10 @@ fn test_assign_fragment_id_deletion_path() {
             None,
         )
         .build_manifest(
-            Some(&sample_manifest_with_fragments(existing)),
+            Some(&with_features(
+                sample_manifest_with_fragments(existing),
+                &[Feature::DeletionFilePaths, Feature::InlineDeletions],
+            )),
             vec![],
             "txn",
             &default_build_config(),
@@ -1733,7 +1736,10 @@ fn test_assign_fragment_id_deletion_path() {
     assert_eq!(fragment.deletion_file.as_ref(), Some(&inline));
 
     let build_merge = |deletion_file: &DeletionFile, existing: std::ops::Range<u64>| {
-        let current = sample_manifest_with_fragments(existing.clone());
+        let current = with_features(
+            sample_manifest_with_fragments(existing.clone()),
+            &[Feature::DeletionFilePaths, Feature::InlineDeletions],
+        );
         let mut fragments: Vec<Fragment> = existing.map(Fragment::new).collect();
         let mut fragment = Fragment::new(0).with_physical_rows(10);
         fragment.deletion_file = Some(deletion_file.clone());
@@ -1799,6 +1805,9 @@ fn row_addr_index_writer_fence_follows_final_indices(
     #[values(false, true)] has_object_metadata: bool,
 ) {
     let mut manifest = sample_manifest_with_fragments(0..2);
+    if has_object_metadata {
+        manifest = with_features(manifest, &[Feature::ObjectMetadata]);
+    }
     if stable_row_ids {
         for fragment in Arc::make_mut(&mut manifest.fragments) {
             fragment.row_id_meta = Some(RowIdMeta::Inline(
@@ -1829,17 +1838,32 @@ fn row_addr_index_writer_fence_follows_final_indices(
         },
         None,
     );
-    let (manifest, indices) = transaction
-        .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
-        .unwrap();
     let flag = Feature::RowAddrIndices.mask();
+    let build = |manifest: &Manifest| {
+        transaction.build_manifest(Some(manifest), vec![], "txn", &default_build_config())
+    };
+    if needs_fence {
+        let error = build(&manifest).unwrap_err();
+        assert!(
+            error.to_string().contains(if needs_v15_fence {
+                "needs features row_addr_indices and index_minor_versions"
+            } else {
+                "needs feature row_addr_indices"
+            }),
+            "{error}"
+        );
+        manifest = with_features(manifest, &[Feature::RowAddrIndices]);
+        if needs_v15_fence {
+            manifest = with_features(manifest, &[Feature::IndexMinorVersions]);
+        }
+    }
+    let (manifest, indices) = build(&manifest).unwrap();
     let v15_fence = Feature::IndexMinorVersions.mask();
     assert_eq!(manifest.reader_feature_word() & v15_fence, 0);
     assert_eq!(
         manifest.writer_feature_word() & v15_fence != 0,
         needs_v15_fence
     );
-    // The commit that sets the bit already records minor versions.
     assert_eq!(
         indices[0].minor_version,
         if needs_v15_fence { 2 } else { 0 }
@@ -1891,12 +1915,52 @@ fn row_addr_index_writer_fence_follows_final_indices(
         .build_manifest(Some(&manifest), indices, "txn", &default_build_config())
         .unwrap();
     assert!(indices.is_empty());
-    assert_eq!(manifest.writer_feature_word() & flag, 0);
-    // Unlike the row-address bit, this one is never cleared.
+    assert_eq!(manifest.writer_feature_word() & flag != 0, needs_fence);
+    // A table keeps both features when its last such index is gone.
     assert_eq!(
         manifest.writer_feature_word() & v15_fence != 0,
         needs_v15_fence
     );
+    assert_eq!(
+        manifest.feature_set.contains(Feature::ObjectMetadata),
+        has_object_metadata
+    );
+}
+
+/// Older releases could store such an index without setting the flag. The next
+/// commit sets it, whichever way it is built.
+#[rstest]
+fn an_unflagged_row_addr_index_gets_its_flag_on_the_next_commit(
+    #[values(false, true)] as_actions: bool,
+) {
+    use crate::transaction::action::{Action, CompositeOperation, ReserveFragmentIds, UserStep};
+    let mut manifest = sample_manifest_with_fragments(0..1);
+    for fragment in Arc::make_mut(&mut manifest.fragments) {
+        fragment.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from(0..1)).into(),
+        ));
+    }
+    apply_feature_flags(&mut manifest, true, false).unwrap();
+    manifest.next_row_id = 1;
+    let mut index = sample_index_metadata("id_idx");
+    index.index_version = 1;
+    index.index_details = Some(Arc::new(prost_types::Any {
+        type_url: "type.googleapis.com/lance.index.pb.BTreeIndexDetails".into(),
+        value: vec![],
+    }));
+    let operation = if as_actions {
+        let reserve = Action::ReserveFragmentIds(ReserveFragmentIds::new(1));
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "step",
+            vec![reserve],
+        )]))
+    } else {
+        Operation::Append { fragments: vec![] }
+    };
+    let (built, _) = Transaction::new(manifest.version, operation, None)
+        .build_manifest(Some(&manifest), vec![index], "txn", &default_build_config())
+        .unwrap();
+    assert!(built.feature_set.is_enabled(Feature::RowAddrIndices));
 }
 
 #[rstest]
@@ -2245,19 +2309,25 @@ fn covered_index(name: &str, fields: Vec<i32>, covering_fields: Vec<i32>) -> Ind
     }
 }
 
-/// The commit derives both covering bits from the index list it commits.
-/// A suffix-layout entry needs only the covering bit, so a table with only
-/// those stays readable by builds without the independent layout.
+/// A suffix-layout entry needs only the covering bit. The independent layout is
+/// a feature of its own.
 #[rstest]
 #[case::uncovered(vec![], 0)]
 #[case::suffix_only(vec![(vec![0, 1], vec![1])], Feature::CoveredIndexMetadata.mask())]
 #[case::independent(vec![(vec![0], vec![0, 1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
 #[case::mixed(vec![(vec![0, 1], vec![1]), (vec![0], vec![1])], Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
-fn build_manifest_derives_the_covering_bits(
+fn build_manifest_keeps_the_covering_bits(
     #[case] declarations: Vec<(Vec<i32>, Vec<i32>)>,
     #[case] expected: u64,
 ) {
-    let manifest = sample_manifest();
+    let features: Vec<_> = [
+        Feature::CoveredIndexMetadata,
+        Feature::IndependentCoveringFields,
+    ]
+    .into_iter()
+    .filter(|feature| expected & feature.mask() != 0)
+    .collect();
+    let manifest = with_features(sample_manifest(), &features);
     let new_indices = declarations
         .into_iter()
         .enumerate()
@@ -2284,18 +2354,14 @@ fn build_manifest_derives_the_covering_bits(
     assert_eq!(built.writer_feature_word() & covering_flags, expected);
 }
 
-/// Dropping the last entry that needs the independent layout clears its
-/// bit, and the covering bit with it unless a covered entry remains. The
-/// remaining entries have the shapes a reader decodes from the manifest:
-/// a single-key suffix entry the flag normalized reads back keys-only and
-/// keeps the bit, while a composite one reads back in the suffix layout.
+/// The independent layout is enabled, not inferred: dropping the last entry
+/// that uses it leaves the bits set, whatever entries remain.
 #[rstest]
-#[case::last_covered_index(None, 0)]
-#[case::normalized_entry_remains(Some((vec![0], vec![1])), Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask())]
-#[case::composite_suffix_entry_remains(Some((vec![0, 1, 1], vec![1])), Feature::CoveredIndexMetadata.mask())]
-fn dropping_the_last_independent_entry_clears_its_bit(
+#[case::last_covered_index(None)]
+#[case::normalized_entry_remains(Some((vec![0], vec![1])))]
+#[case::composite_suffix_entry_remains(Some((vec![0, 1, 1], vec![1])))]
+fn dropping_the_last_independent_entry_keeps_the_feature_enabled(
     #[case] remaining: Option<(Vec<i32>, Vec<i32>)>,
-    #[case] expected: u64,
 ) {
     let covering_flags =
         Feature::CoveredIndexMetadata.mask() | Feature::IndependentCoveringFields.mask();
@@ -2326,8 +2392,8 @@ fn dropping_the_last_independent_entry_clears_its_bit(
         )
         .unwrap();
 
-    assert_eq!(built.reader_feature_word() & covering_flags, expected);
-    assert_eq!(built.writer_feature_word() & covering_flags, expected);
+    assert_eq!(built.reader_feature_word() & covering_flags, covering_flags);
+    assert_eq!(built.writer_feature_word() & covering_flags, covering_flags);
     assert_eq!(final_indices.len(), usize::from(keep_remaining));
 }
 
@@ -2447,8 +2513,10 @@ fn test_update_build_manifest_does_not_restore_projected_files(
 ) {
     let mut manifest = sample_manifest_with_fragments(0..3);
     if with_spilled_lineage {
-        *manifest.reader_feature_word_mut() = Feature::StableRowIds.mask();
-        *manifest.writer_feature_word_mut() = Feature::StableRowIds.mask();
+        manifest = with_features(
+            manifest,
+            &[Feature::StableRowIds, Feature::SpilledRowLineage],
+        );
         manifest.next_row_id = 126;
         for fragment in Arc::make_mut(&mut manifest.fragments) {
             let start = fragment.id * 42;
@@ -4208,6 +4276,12 @@ fn replace_fields(
         HashMap::new(),
     );
     manifest.version = manifest_version;
+    if manifest.fragments[0].row_id_meta == Some(RowIdMeta::Column) {
+        manifest = with_features(
+            manifest,
+            &[Feature::StableRowIds, Feature::SpilledRowLineage],
+        );
+    }
 
     let column_indices = (0..fields.len() as i32).collect();
     let txn = Transaction::new(
@@ -4432,8 +4506,10 @@ fn project_keeps_file_carrying_spilled_row_lineage() {
         DataStorageFormat::new(ConcreteFileVersion::V2_0),
         HashMap::new(),
     );
-    *manifest.reader_feature_word_mut() = Feature::StableRowIds.mask();
-    *manifest.writer_feature_word_mut() = Feature::StableRowIds.mask();
+    manifest = with_features(
+        manifest,
+        &[Feature::StableRowIds, Feature::SpilledRowLineage],
+    );
 
     // Drop field 1, as `drop_columns(["b"])` would.
     let transaction = Transaction::new(
@@ -5316,7 +5392,7 @@ mod mem_wal_index_coverage {
 /// Object metadata on fragment 0 of `sample_manifest`: a clustering
 /// reference plus one entry this build understands and one it does not.
 fn manifest_with_object_metadata() -> (Manifest, HashMap<String, String>) {
-    let mut manifest = sample_manifest();
+    let mut manifest = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
     let metadata = HashMap::from([
         ("org.example.cluster.bucket".to_string(), "3".to_string()),
         ("org.example.unknown".to_string(), "opaque".to_string()),
@@ -5675,7 +5751,10 @@ fn a_definitions_update_walks_the_table_only_to_check_a_removal() {
         provider: "org.example.cluster".into(),
         version: 1,
     };
-    let mut current = sample_manifest_with_fragments(0..2_000);
+    let mut current = with_features(
+        sample_manifest_with_fragments(0..2_000),
+        &[Feature::ObjectMetadata],
+    );
     current.clustering = vec![definition(1), definition(2), definition(3)];
     current.max_clustering_id = 3;
     let segments = vec![sample_index_metadata("a"), sample_index_metadata("b")];
@@ -5744,7 +5823,7 @@ fn allocating_a_definition_activates_non_reusable_field_ids_in_the_same_candidat
     assert_eq!(result.max_allocated_field_id, Some(7));
 
     // Removing, or an empty target on an unconfigured table, activates nothing.
-    let mut configured = sample_manifest();
+    let mut configured = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
     configured.clustering = vec![definition(1)];
     configured.max_clustering_id = 1;
     for (base, desired) in [(&configured, vec![]), (&current, vec![])] {
@@ -5809,9 +5888,9 @@ fn a_rebased_submission_is_refused_only_when_an_allocated_key_changed_type() {
         )]))
         .unwrap()
     };
-    let mut read = sample_manifest();
+    let mut read = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
     read.schema = schema_of("region", DataType::Int32);
-    let mut landing = sample_manifest();
+    let mut landing = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
     landing.version = read.version + 1;
     let build = |transaction: &Transaction,
                  config: &ManifestBuildConfig,
@@ -5984,10 +6063,10 @@ fn rejects_fragment_referencing_an_undefined_clustering_definition() {
 }
 
 /// Metadata only on an index segment, with no definition and no fragment
-/// metadata, still fences old writers: the bit comes from the index section.
+/// metadata, keeps old writers fenced.
 #[test]
-fn index_segment_metadata_alone_sets_the_writer_flag() {
-    let manifest = sample_manifest();
+fn index_segment_metadata_keeps_the_writer_flag() {
+    let manifest = with_features(sample_manifest(), &[Feature::ObjectMetadata]);
     let mut segment = sample_index_metadata("idx");
     segment
         .metadata
@@ -6013,7 +6092,7 @@ fn index_segment_metadata_alone_sets_the_writer_flag() {
     );
     assert_eq!(indices[0].metadata["org.example.unknown"], "opaque");
 
-    // Nothing clustering-related: the bit is not inherited from anywhere.
+    // The feature stays enabled in versions that do not use it.
     let (plain, _) = Transaction::new(
         manifest.version,
         Operation::Append {
@@ -6023,10 +6102,7 @@ fn index_segment_metadata_alone_sets_the_writer_flag() {
     )
     .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
     .unwrap();
-    assert_eq!(
-        plain.writer_feature_word() & Feature::ObjectMetadata.mask(),
-        0
-    );
+    assert!(plain.feature_set.contains(Feature::ObjectMetadata));
 }
 
 /// A fragment with two data files of known size, as current writers produce.

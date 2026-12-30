@@ -446,10 +446,7 @@ fn validate_repack_fragment_spec(
     options: &CompactionOptions,
 ) -> Result<()> {
     let write_version = options.write_version(dataset);
-    validate_write_version(
-        dataset.manifest.data_storage_format.lance_file_format(),
-        write_version,
-    )?;
+    validate_write_version(&dataset.manifest, write_version)?;
     if write_version == ConcreteFileVersion::V1 {
         return Err(Error::not_supported_source(
             "explicit column repacks require a V2 file version".into(),
@@ -533,10 +530,7 @@ pub fn plan_repack_columns_with_output_bases(
 ) -> Result<RepackPlanWithOutputBases> {
     validate_repack_options(&options)?;
     let write_version = options.write_version(dataset);
-    validate_write_version(
-        dataset.manifest.data_storage_format.lance_file_format(),
-        write_version,
-    )?;
+    validate_write_version(&dataset.manifest, write_version)?;
 
     let mut seen_fragments = HashSet::with_capacity(requests.len());
     let mut tasks = Vec::with_capacity(requests.len());
@@ -730,10 +724,7 @@ pub(crate) async fn execute_repack_with_targets_and_policy(
     constrained_policy: Option<ConstrainedCompactionPolicy>,
 ) -> Result<RewriteResult> {
     let write_version = options.write_version(dataset);
-    validate_write_version(
-        dataset.manifest.data_storage_format.lance_file_format(),
-        write_version,
-    )?;
+    validate_write_version(&dataset.manifest, write_version)?;
 
     let _compaction_permit = match constrained_policy {
         Some(policy) => Some(acquire_compaction_permit(policy.max_concurrent_tasks).await),

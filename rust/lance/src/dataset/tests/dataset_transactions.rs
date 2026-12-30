@@ -9,8 +9,8 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::transaction::{Operation, Transaction, UpdateMode, UpdatedFragmentOffsets};
 use crate::dataset::{
-    ColumnAlteration, MergeInsertBuilder, NewColumnTransform, ReadParams, TRANSACTIONS_DIR,
-    UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
+    ColumnAlteration, FeatureChange, MergeInsertBuilder, NewColumnTransform, ReadParams,
+    TRANSACTIONS_DIR, UncommittedMergeInsert, UpdateBuilder, WhenMatched, write_manifest_file,
 };
 use crate::io::StorageParams;
 use crate::session::Session;
@@ -3953,7 +3953,16 @@ async fn test_create_index_commits_independent_covering_fields(
     )
     .unwrap();
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
-    let mut dataset = Dataset::write(reader, uri, None).await.unwrap();
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
 
     let index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -4049,6 +4058,7 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         local_fragment_aliases: Default::default(),
         minor_version: 0,
     };
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     dataset
         .apply_commit(
             Transaction::new(
@@ -4171,10 +4181,7 @@ async fn test_row_addr_index_writer_fence_survives_dataset_operations() {
     assert_fenced(&cloned);
 
     dataset.drop_index("id_idx").await.unwrap();
-    assert_eq!(
-        dataset.manifest.writer_feature_word() & Feature::RowAddrIndices.test_mask(),
-        0
-    );
+    assert_fenced(&dataset);
 
     let mut dataset = dataset.checkout_version(indexed_version).await.unwrap();
     dataset.restore().await.unwrap();
@@ -4204,13 +4211,12 @@ async fn test_row_addr_fts_index_fences_v15_writers() {
     )
     .await
     .unwrap();
-    let unindexed_version = dataset.version().version;
     let is_fenced = |dataset: &Dataset| {
         let flag = Feature::IndexMinorVersions.test_mask();
         assert_eq!(dataset.manifest.reader_feature_word() & flag, 0);
         dataset.manifest.writer_feature_word() & flag != 0
     };
-    assert!(!is_fenced(&dataset));
+    assert!(is_fenced(&dataset));
 
     dataset
         .create_index(
@@ -4238,19 +4244,13 @@ async fn test_row_addr_fts_index_fences_v15_writers() {
     assert!(is_fenced(&dataset));
     dataset.drop_index("text_idx").await.unwrap();
     assert!(is_fenced(&dataset));
-
-    let mut dataset = dataset.checkout_version(unindexed_version).await.unwrap();
-    assert!(!is_fenced(&dataset));
-    dataset.restore().await.unwrap();
-    assert!(is_fenced(&dataset));
 }
 
 /// Covering redefines what `fields` means, so a build that predates it would
 /// select a vector index by membership of `fields` and answer a query on a
 /// merely-carried column with an index keyed on a different one. The fence is
-/// the feature flag: a covering commit must set it in both words so such a
-/// build refuses the table outright, and dropping the last covering index
-/// must clear it again rather than fence the table forever.
+/// the feature flag: a covering commit is refused until the feature is enabled,
+/// which sets the flag in both words so such a build refuses the table outright.
 #[tokio::test]
 async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     let dir = TempStrDir::default();
@@ -4296,16 +4296,38 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     };
     let uuid = index.uuid;
 
+    let covering_commit = |dataset: &Dataset| {
+        Transaction::new(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: vec![index.clone()],
+                removed_indices: vec![],
+            },
+            None,
+        )
+    };
+    let error = dataset
+        .clone()
+        .apply_commit(
+            covering_commit(&dataset),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("needs feature covered_index_metadata"),
+        "{error}"
+    );
+
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::CoveredIndexMetadata]))
+        .await
+        .unwrap();
     dataset
         .apply_commit(
-            Transaction::new(
-                dataset.manifest.version,
-                Operation::CreateIndex {
-                    new_indices: vec![index.clone()],
-                    removed_indices: vec![],
-                },
-                None,
-            ),
+            covering_commit(&dataset),
             &Default::default(),
             &Default::default(),
         )
@@ -4325,9 +4347,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         "a covering commit must fence writers"
     );
 
-    // The flag has to survive the reload, not just the in-memory manifest:
-    // `apply_feature_flags` runs a second time in `write_manifest_file` and
-    // resets both words.
+    // The flag has to survive the reload, not just the in-memory manifest.
     let reopened = Dataset::open(uri).await.unwrap();
     assert_ne!(
         reopened.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
@@ -4336,10 +4356,7 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
     );
 
     // An ordinary commit that has nothing to do with indices must not drop the
-    // fence. `Manifest::new_from_previous` zeroes both flag words, so the bit
-    // survives only because `build_manifest` re-derives it from the surviving
-    // index list on every commit rather than inheriting it -- an append is the
-    // cheapest way to pin that.
+    // fence.
     let mut dataset = reopened;
     let more = RecordBatch::try_new(
         schema.clone(),
@@ -4367,10 +4384,8 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         "an ordinary append must not lift the writer half of the fence"
     );
 
-    // Dropping the last covering index lifts the fence. Nothing clears the bit
-    // explicitly -- the words start zeroed and it is simply not set again -- so
-    // this is the pin against someone making the fence sticky via an inherit
-    // step, the way MemWAL catch-up is.
+    // Dropping the last covering index keeps the feature enabled. Only a request to
+    // disable it lifts the fence.
     dataset
         .apply_commit(
             Transaction::new(
@@ -4386,10 +4401,16 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         )
         .await
         .unwrap();
-    assert_eq!(
+    assert_ne!(
         dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
         0,
-        "dropping the last covering index must clear the fence"
+        "dropping the last covering index must not disable the feature"
+    );
+    let disable = FeatureChange::parse(None, &[] as &[&str], &["covered_index_metadata"]).unwrap();
+    dataset.update_features(&disable).await.unwrap();
+    assert_eq!(
+        dataset.manifest.reader_feature_word() & Feature::CoveredIndexMetadata.test_mask(),
+        0
     );
 }
 
@@ -4525,12 +4546,9 @@ mod composite {
         try_commit(dataset, actions).await.unwrap()
     }
 
-    /// The covering fence is re-derived from the published index list on every
-    /// commit rather than inherited -- `Manifest::new_from_previous` zeroes both
-    /// flag words -- so every build path has to re-derive it. See
-    /// `test_covering_commit_fences_the_table_with_a_feature_flag` for what the
-    /// fence protects; without this, the first composite operation on a covered
-    /// table republishes its covering indices with the fence down.
+    /// A composite commit must keep the covering feature that the table already has. See
+    /// `test_covering_commit_fences_the_table_with_a_feature_flag` for what the fence
+    /// protects.
     #[tokio::test]
     async fn test_a_composite_commit_keeps_the_covering_fence() {
         // Two columns, so the index can be keyed on one and merely carry the
@@ -4573,6 +4591,7 @@ mod composite {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         };
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         dataset
             .apply_commit(
                 Transaction::new(
@@ -6128,7 +6147,7 @@ mod composite {
         let dir = TempStrDir::default();
         let data =
             arrow_array::record_batch!(("a", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap();
-        let dataset = InsertBuilder::new(dir.as_str())
+        let mut dataset = InsertBuilder::new(dir.as_str())
             .with_params(&WriteParams {
                 max_rows_per_file: 5,
                 ..Default::default()
@@ -6136,6 +6155,14 @@ mod composite {
             .execute(vec![data])
             .await
             .unwrap();
+        if has_metadata {
+            dataset
+                .update_features(&crate::dataset::FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                ]))
+                .await
+                .unwrap();
+        }
         let existing = dataset.fragments()[0].id;
         let file = existing_data_file(&dataset, 0);
         let fragment_metadata = Arc::new(if has_metadata {

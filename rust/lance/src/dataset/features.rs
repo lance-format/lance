@@ -196,7 +196,7 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-    use lance_index::IndexType;
+    use lance_index::{IndexType, scalar::InvertedIndexParams};
     use lance_table::transaction::action::{Action, CompositeOperation, ConfigUpdate, UserStep};
     use mock_instant::thread_local::MockClock;
     use rstest::rstest;
@@ -204,6 +204,7 @@ mod tests {
     use super::*;
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
+    use crate::utils::test::copy_test_data_to_tmp;
 
     fn change(edition: Option<&str>, enable: &[&str], disable: &[&str]) -> FeatureChange {
         FeatureChange::parse(edition, enable, disable).unwrap()
@@ -364,7 +365,7 @@ mod tests {
         &["inline_deletions"],
         "no edition +inline_deletions +pinned_features"
     )]
-    #[case::row_ids(None, &["stable_row_ids"], "no edition +stable_row_ids")]
+    #[case::row_ids(None, &["stable_row_ids"], "no edition +stable_row_ids +row_addr_indices +index_minor_versions")]
     #[case::field_ids(
         None,
         &["non_reusable_field_ids"],
@@ -536,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn test_refusals_come_before_the_data_is_written() {
         let dir = TempStrDir::default();
-        let dataset = InsertBuilder::new(dir.as_str())
+        let mut dataset = InsertBuilder::new(dir.as_str())
             .with_params(&WriteParams {
                 data_storage_version: Some(LanceFileVersion::V2_1),
                 ..Default::default()
@@ -550,6 +551,7 @@ mod tests {
                 .count()
         };
         let before = files();
+        let mixed = "needs feature mixed_data_file_versions";
         let overwrite = |features: FeatureChange| WriteParams {
             mode: WriteMode::Overwrite,
             features,
@@ -563,7 +565,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Use update_features"), "{error}");
-        let error = InsertBuilder::new(table)
+        let error = InsertBuilder::new(table.clone())
             .with_params(&overwrite(change(Some("17"), &[], &[])))
             .execute_uncommitted(vec![batch()])
             .await
@@ -571,6 +573,56 @@ mod tests {
         assert!(error.to_string().contains("with_feature_change"), "{error}");
         assert!(error.to_string().contains("update_features"), "{error}");
 
+        let error = crate::dataset::UpdateBuilder::new(table)
+            .set("value", "0")
+            .unwrap()
+            .data_storage_version(LanceFileVersion::V2_2)
+            .build()
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(mixed), "{error}");
+        let options = crate::dataset::optimize::CompactionOptions {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let error = crate::dataset::optimize::compact_files(&mut dataset, options, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(mixed), "{error}");
+
+        let decimal = crate::dataset::NewColumnTransform::SqlExpressions(vec![(
+            "price".into(),
+            "arrow_cast(id, 'Decimal32(9, 2)')".into(),
+        )]);
+        let error = dataset.add_columns(decimal, None, None).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("needs feature decimal32_and_decimal64"),
+            "{error}"
+        );
+        // No edition has the feature.
+        assert!(
+            error
+                .to_string()
+                .contains("Enable it with update_features(enable=[\"decimal32_and_decimal64\"])"),
+            "{error}"
+        );
+        let price = arrow_array::Decimal32Array::from(vec![1])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let price = RecordBatch::try_from_iter([("price", Arc::new(price) as _)]).unwrap();
+        let error = InsertBuilder::new(Arc::new(dataset.clone()))
+            .with_params(&overwrite(FeatureChange::default()))
+            .execute(vec![price])
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Overwriting a table with a decimal32 or decimal64 column needs feature"),
+            "{error}"
+        );
         assert_eq!(files(), before);
 
         // The table accepts the same overwrite when the features can be enabled.
@@ -584,6 +636,120 @@ mod tests {
             dataset.manifest.data_storage_format.lance_file_format(),
             LanceFileVersion::V2_2.resolve()
         );
+    }
+
+    /// Stable row IDs from before editions come without `row_addr_indices`.
+    #[tokio::test]
+    async fn test_older_stable_row_id_table_needs_row_addr_indices_for_new_indices() {
+        let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
+        let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        assert!(dataset.features().is_enabled(Feature::StableRowIds));
+        assert!(!dataset.features().is_enabled(Feature::RowAddrIndices));
+        let params = lance_index::scalar::ScalarIndexParams::default();
+        let mut index = dataset
+            .create_index_builder(&["value"], IndexType::BTree, &params)
+            .name("new_idx".into());
+        let error = index.execute_uncommitted().await.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Creating a BTree index on a table with stable row IDs needs feature \
+                 row_addr_indices"
+            ),
+            "{error}"
+        );
+
+        // A JSON index is stored as its target.
+        let json: lance_index::scalar::ScalarIndexParams =
+            lance_index::scalar::json::JsonIndexParameters::new(
+                "a",
+                lance_index::scalar::ScalarIndexParams::for_builtin(
+                    lance_index::scalar::BuiltinIndexType::BTree,
+                ),
+            )
+            .into();
+        let error = dataset
+            .create_index_builder(&["value"], IndexType::Scalar, &json)
+            .name("json_idx".into())
+            .execute_uncommitted()
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("index on a table with stable row IDs needs feature row_addr_indices"),
+            "{error}"
+        );
+
+        // Asking for stable row IDs again brings what they need today.
+        dataset
+            .update_features(&change(None, &["stable_row_ids"], &[]))
+            .await
+            .unwrap();
+        assert!(dataset.features().is_enabled(Feature::RowAddrIndices));
+        dataset
+            .create_index(
+                &["value"],
+                IndexType::BTree,
+                Some("new_idx".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let error = dataset
+            .update_features(&change(None, &[], &["row_addr_indices"]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("because feature 'stable_row_ids' requires it"),
+            "{error}"
+        );
+    }
+
+    /// A caller that sets the flags itself still cannot publish an index that Lance 15
+    /// would misread.
+    #[tokio::test]
+    async fn test_row_addr_index_is_fenced_without_auto_set_flags() {
+        let batch = record_batch!(("id", Int32, [1, 2]), ("text", Utf8, ["a", "b"])).unwrap();
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let indices = dataset.load_indices().await.unwrap().as_ref().clone();
+        let mut manifest = dataset.manifest.as_ref().clone();
+        let fences = Feature::RowAddrIndices.test_mask() | Feature::IndexMinorVersions.test_mask();
+        *manifest.writer_feature_word_mut() &= !fences;
+        manifest.version += 1;
+        crate::dataset::write_manifest_file(
+            dataset.table_state.storage.as_ref(),
+            dataset.table_state.commit_handler.as_ref(),
+            &dataset.table_state.base,
+            &mut manifest,
+            Some(indices),
+            &lance_table::format::ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+            dataset.table_state.manifest_location.naming_scheme,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(manifest.writer_feature_word() & fences, fences);
     }
 
     #[tokio::test]
@@ -639,50 +805,63 @@ mod tests {
 
     #[tokio::test]
     async fn test_append_does_not_change_features() {
-        let dataset = create(FeatureChange::default()).await;
-        let error = InsertBuilder::new(Arc::new(dataset))
-            .with_params(&WriteParams {
-                mode: WriteMode::Append,
-                features: change(Some("17"), &[], &[]),
-                ..Default::default()
-            })
-            .execute(vec![batch()])
-            .await
-            .unwrap_err();
+        let dataset = Arc::new(create(FeatureChange::default()).await);
+        let append = |params: WriteParams| {
+            let dataset = dataset.clone();
+            async move {
+                InsertBuilder::new(dataset)
+                    .with_params(&params)
+                    .execute(vec![batch()])
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let error = append(WriteParams {
+            mode: WriteMode::Append,
+            features: change(Some("17"), &[], &[]),
+            ..Default::default()
+        })
+        .await;
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("update_features"), "{error}");
+
+        let error = append(WriteParams {
+            mode: WriteMode::Append,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            error
+                .to_string()
+                .contains("needs feature mixed_data_file_versions"),
+            "{error}"
+        );
     }
 
-    /// Enabling a feature either lasts or fails.
-    #[rstest]
-    #[case::unpinned(&["inline_deletions"], &["pinned_features"], None)]
-    #[case::not_pinned_by_name(&["frag_reuse_with_stable_row_ids"], &[], None)]
-    #[case::pinned(
-        &["inline_deletions"],
-        &[],
-        Some("no edition +inline_deletions +pinned_features")
-    )]
     #[tokio::test]
-    async fn test_enabled_feature_is_kept_or_refused(
-        #[case] enable: &[&str],
-        #[case] disable: &[&str],
-        #[case] expected: Option<&str>,
-    ) {
+    async fn test_refusal_names_every_missing_feature() {
         let mut dataset = create(FeatureChange::default()).await;
-        let result = dataset
-            .update_features(&change(None, enable, disable))
-            .await;
-        if let Some(expected) = expected {
-            result.unwrap();
-            assert_eq!(dataset.features().to_string(), expected);
-            dataset.delete("id = 1").await.unwrap();
-            assert_eq!(dataset.features().to_string(), expected);
-        } else {
-            let error = result.unwrap_err();
-            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-            assert!(error.to_string().contains("pinned_features"), "{error}");
-            assert_eq!(dataset.version_id(), 1);
-        }
+        let texts = record_batch!(("text", Utf8, ["a", "b", "c"]), ("id", Int32, [1, 2, 3]));
+        let schema = texts.as_ref().unwrap().schema();
+        let reader = arrow_array::RecordBatchIterator::new([texts], schema);
+        dataset.merge(reader, "id", "id").await.unwrap();
+        let params = InvertedIndexParams::default().with_covering_columns(vec!["value".into()]);
+        let error = dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "Creating a full-text index with covering columns needs features \
+                 independent_covering_fields and object_metadata, which this table has not \
+                 enabled. Move the table to edition 17 with update_features(edition=\"17\"), \
+                 or enable only these features with \
+                 update_features(enable=[\"independent_covering_fields\", \"object_metadata\"])"
+            ),
+            "{error}"
+        );
+        assert!(dataset.load_indices().await.unwrap().is_empty());
     }
 
     /// The migrations promise to conflict with writes that the handle has not seen, even

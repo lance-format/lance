@@ -298,12 +298,20 @@ async fn published_flags(dataset: &Dataset) -> Result<(u64, u64)> {
 }
 
 #[rstest::rstest]
-#[case::plain(false, 0)]
-#[case::stable_row_ids(true, Feature::StableRowIds.test_mask())]
+#[case::plain(false, 0, 0)]
+#[case::stable_row_ids(
+    true,
+    Feature::StableRowIds.test_mask(),
+    // Stable row IDs bring two features that only writers must understand.
+    Feature::StableRowIds.test_mask()
+        | Feature::RowAddrIndices.test_mask()
+        | Feature::IndexMinorVersions.test_mask()
+)]
 #[tokio::test]
 async fn published_flags_on_clone_and_restore(
     #[case] enable_stable_row_ids: bool,
-    #[case] row_id_flag: u64,
+    #[case] row_id_reader: u64,
+    #[case] row_id_writer: u64,
 ) -> Result<()> {
     let source = TempStrDir::default();
     let target = TempStrDir::default();
@@ -320,22 +328,29 @@ async fn published_flags_on_clone_and_restore(
     assert_eq!(
         published_flags(&ds).await?,
         (
-            row_id_flag,
-            row_id_flag | Feature::DisableTransactionFile.test_mask()
+            row_id_reader,
+            row_id_writer | Feature::DisableTransactionFile.test_mask()
         )
     );
 
     ds.delete("id = 1").await?;
-    let deleted = row_id_flag | Feature::DeletionFiles.test_mask();
-    assert_eq!(published_flags(&ds).await?, (deleted, deleted));
+    assert_eq!(
+        published_flags(&ds).await?,
+        (
+            row_id_reader | Feature::DeletionFiles.test_mask(),
+            row_id_writer | Feature::DeletionFiles.test_mask()
+        )
+    );
     let deleted_version = ds.version_id();
     ds.update_config([
         (ZONE_WRITE_SEEDS_VERSION_KEY, "1"),
         (INDEX_MINOR_VERSIONS_KEY, "true"),
     ])
     .await?;
-    let reader = row_id_flag | Feature::ZoneWriteSeeds.test_mask();
-    let writer = reader | Feature::IndexMinorVersions.test_mask();
+    let reader = row_id_reader | Feature::ZoneWriteSeeds.test_mask();
+    let writer = row_id_writer
+        | Feature::ZoneWriteSeeds.test_mask()
+        | Feature::IndexMinorVersions.test_mask();
     assert_eq!(
         published_flags(&ds).await?,
         (

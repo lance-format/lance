@@ -1932,7 +1932,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
             "moved.lance",
             vec![0],
             vec![0],
-            LanceFileVersion::Stable.resolve(),
+            ConcreteFileVersion::V2_1,
             NonZero::new(10),
         )
         .with_physical_rows(1);

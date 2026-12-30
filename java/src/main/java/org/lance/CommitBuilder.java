@@ -207,8 +207,8 @@ public class CommitBuilder {
    * <p>On creation, this sets the default storage version. If omitted, the version is inferred from
    * homogeneous data files, or uses the stable version for an empty table. Creating from mixed
    * prewritten files requires an explicit default. For an existing dataset, only overwrite changes
-   * the default; other operations preserve it. Commit finalization validates the referenced file
-   * versions and derives the required mixed-version capability.
+   * the default; other operations preserve it. A commit that adds files of another version fails
+   * unless the table has enabled the {@code mixed_data_file_versions} feature.
    *
    * <p>Valid values are the numeric versions ("0.1", "2.0", "2.1", "2.2", "2.3") and the release
    * selectors ("legacy", "stable", "next"), matching {@link

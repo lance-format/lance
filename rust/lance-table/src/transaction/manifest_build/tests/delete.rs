@@ -197,6 +197,7 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         HashMap::new(),
     );
     base.update_max_fragment_id();
+    base.enable_features(&[Feature::InlineDeletions]);
     write_manifest_message(&mut base).await;
     assert_eq!(cached_fragment_ids(&base), vec![0, 1, 2, 3]);
 
@@ -281,9 +282,7 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         ),
         (vec![0, 2], Some(3), 1)
     );
-    assert_eq!(
-        v3.reader_feature_word()
-            & (Feature::DeletionFiles.mask() | Feature::InlineDeletions.mask()),
-        0
-    );
+    assert!(!v3.feature_set.contains(Feature::DeletionFiles));
+    // The table keeps a feature that no fragment uses any more.
+    assert!(v3.feature_set.contains(Feature::InlineDeletions));
 }

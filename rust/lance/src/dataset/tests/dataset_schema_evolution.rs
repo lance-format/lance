@@ -4,6 +4,7 @@
 use super::dataset_io::file_object_store_uri;
 use super::dataset_take_deletions::{DelayedDeletionReads, open_dataset, write_dataset};
 use crate::Dataset;
+use crate::dataset::FeatureChange;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{
@@ -27,6 +28,7 @@ use lance_core::datatypes::{
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
 use lance_io::storage::StorageParams;
+use lance_table::feature_flags::Feature;
 use rstest::rstest;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
@@ -1748,6 +1750,7 @@ async fn add_decimal32_and_decimal64_columns_requires_2_3(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(version),
+            features: FeatureChange::enabling([Feature::Decimal32AndDecimal64]),
             ..Default::default()
         }),
     )
@@ -1811,7 +1814,7 @@ async fn add_decimal32_and_decimal64_columns_requires_2_3(
 /// reading or appending to a table whose schema they cannot parse. It stays set
 /// after the column is dropped and after restoring a version from before it.
 #[tokio::test]
-async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
+async fn decimal32_and_decimal64_feature_stays_enabled() {
     use lance_table::feature_flags::Feature;
 
     let has_flag = |dataset: &Dataset| {
@@ -1835,6 +1838,10 @@ async fn decimal32_and_decimal64_set_a_sticky_feature_flag() {
     .await
     .unwrap();
     assert_eq!(has_flag(&dataset), (false, false));
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::Decimal32AndDecimal64]))
+        .await
+        .unwrap();
 
     let added = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "price",

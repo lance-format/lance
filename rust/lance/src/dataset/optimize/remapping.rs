@@ -3633,6 +3633,7 @@ mod tests {
             .await
             .unwrap();
             if let RemapPath::Tagged = path {
+                crate::utils::test::covering::enable_covering(&mut dataset).await;
                 let original = stored_index(&dataset, "i_idx").await;
                 let field_ids: Vec<i32> = fields
                     .iter()
@@ -5263,6 +5264,12 @@ mod tests {
         let (vec_field_id, id_field_id) =
             covering::declare_covering(&mut dataset, "vec", "payload").await;
         if keys_only {
+            dataset
+                .update_features(&crate::dataset::FeatureChange::enabling([
+                    lance_table::feature_flags::Feature::IndependentCoveringFields,
+                ]))
+                .await
+                .unwrap();
             let suffix = dataset.load_indices().await.unwrap()[0].clone();
             let keys_only = IndexMetadata {
                 fields: vec![vec_field_id],

@@ -28,6 +28,45 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* A write no longer enables a table feature on its own. Features are enabled with
+  `update_features`, an edition, or an option that needs one; see
+  [Table Features and Editions](table_features.md). Tables keep the features they
+  have. These operations used to enable a feature and now fail on a table that does
+  not have it:
+
+    | Operation | Feature to enable |
+    |-----------|-------------------|
+    | Writing data files of another version than the table's default | `mixed_data_file_versions` |
+    | Creating an index with covering columns | `covered_index_metadata` |
+    | Creating most scalar and full-text indexes on a table with stable row IDs | `row_addr_indices` |
+    | Adding a `decimal32` or `decimal64` column to an existing table, or overwriting it with one | `decimal32_and_decimal64` |
+    | Setting metadata on a fragment or an index segment | `object_metadata` |
+    | Creating a full-text index with covering columns | `object_metadata` and `independent_covering_fields` |
+    | Committing another index whose covering columns are not the last of its `fields` | `independent_covering_fields` |
+    | Committing an index segment with local fragment aliases | `local_fragment_aliases` |
+    | Committing a deletion file with an explicit path | `deletion_file_paths` |
+    | Restoring a version that uses a feature the table no longer has | The feature named in the error |
+
+    ```python
+    ds.update_features(enable=["mixed_data_file_versions"])
+    ```
+
+    New tables get no edition and only the features you ask for. If all your clients use
+    Lance 17 or later, create them with `edition="17"`, which has every feature above except
+    `decimal32_and_decimal64`.
+
+    New tables with stable row IDs also get `row_addr_indices` and `index_minor_versions`.
+    Lance 15 and older cannot write them, even before they have an index.
+
+    Tables that already set `lance.deletions.inline_max_bytes` or
+    `lance.row_lineage.spill` keep using it only if their current version holds inline
+    deletions or spilled lineage. Otherwise the setting is ignored, without an error,
+    until you set it again or enable `inline_deletions` or `spilled_row_lineage`.
+
+    Rust code that writes manifests itself calls `finalize_feature_flags`, which replaces
+    `apply_local_fragment_alias_flag`, `apply_row_addr_index_feature_flag`,
+    `apply_index_object_metadata_flag` and `inherit_sticky_feature_flags`.
+
 * A table fails to open as corrupt if its manifest sets only the reader or only the
   writer bit of a feature that both must understand, such as `stable_row_ids`. Lance
   writes both bits, so tables written by Lance releases need no action. If another

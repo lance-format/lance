@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
+use lance_table::feature_flags::Feature;
 use lance_table_runtime::rowids::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
 };
@@ -96,6 +98,7 @@ async fn test_staged_delete_committed_and_local_fragments(
         .with_params(&WriteParams {
             enable_stable_row_ids: stable_row_ids,
             max_rows_per_file: 2,
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         })
         .execute(vec![id_batch(0..4)])
@@ -1076,6 +1079,7 @@ async fn test_staged_update_partial_rewrite_of_earlier_local_update_fragment() {
     let dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
             enable_stable_row_ids: true,
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         })
         .execute(vec![kv_batch(&[

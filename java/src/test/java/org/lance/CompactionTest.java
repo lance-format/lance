@@ -301,6 +301,7 @@ public class CompactionTest {
             version == DataStorageVersion.STABLE
                 ? "2.2"
                 : version == DataStorageVersion.NEXT ? "2.3" : version.toRustString();
+        TestUtils.enableFeatures(dataset, "mixed_data_file_versions");
         CompactionPlan compactionPlan = Compaction.planCompaction(dataset, compactionOptions);
 
         assertEquals(
@@ -546,7 +547,9 @@ public class CompactionTest {
     Map<String, String> metadata = hasMetadata ? Map.of("example.region", "west") : Map.of();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
       TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, datasetPath);
-      fixture.createEmptyDataset().close();
+      try (Dataset empty = fixture.createEmptyDataset()) {
+        TestUtils.enableFeatures(empty, "object_metadata");
+      }
       fixture.write(1, 10).close();
       try (Dataset input = fixture.write(2, 10);
           Transaction update =

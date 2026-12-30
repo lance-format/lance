@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow_array::{RecordBatch, RecordBatchIterator};
 use futures::future::join_all;
 use humantime::format_duration;
-use lance_core::datatypes::{NullabilityComparison, Schema};
+use lance_core::datatypes::{NullabilityComparison, Schema, first_decimal32_or_decimal64_field};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::tracing::{DATASET_WRITING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
@@ -15,7 +15,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
-use lance_table::feature_flags::validate_feature_change;
+use lance_table::feature_flags::{Feature, validate_feature_change};
 use lance_table::format::Fragment;
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
@@ -26,6 +26,7 @@ use crate::commit::{
     CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
+use crate::fragment::validate_write_version;
 use crate::{CommitBuilder, Table, TableBuilder, TableSession};
 
 use super::bases::inherit_table_bindings;
@@ -849,6 +850,7 @@ impl<'a> InsertBuilder<'a> {
                      update_features to change them",
                 ));
             }
+            validate_write_version(&dataset.manifest, context.storage_version)?;
             let mut schema_cmp_opts = schema_compare_options(version);
             schema_cmp_opts.compare_nullability = NullabilityComparison::Ignore;
             schema_cmp_opts.allow_missing_if_nullable = true;
@@ -870,6 +872,20 @@ impl<'a> InsertBuilder<'a> {
                 &context.params.features,
                 context.storage_version,
             )?;
+            // Only a new table gets this feature from its schema. The commit checks this
+            // too, but only after the data is written.
+            if let CommitDestination::Table(table) = &context.dest
+                && first_decimal32_or_decimal64_field(data_schema).is_some()
+            {
+                context
+                    .params
+                    .features
+                    .apply(*table.manifest.feature_set())?
+                    .ensure_enabled(
+                        &[Feature::Decimal32AndDecimal64],
+                        "Overwriting a table with a decimal32 or decimal64 column",
+                    )?;
+            }
         }
 
         validate_write_input_schema(data_schema, true)?;

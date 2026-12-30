@@ -24,7 +24,7 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, FeatureChange, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
@@ -86,6 +86,7 @@ use lance_io::storage::{
 use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::Feature;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
 use rand::{SeedableRng, rngs::StdRng};
@@ -3116,6 +3117,7 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
             ),
             target_bases: Some(vec![1]),
             data_storage_version: Some(LanceFileVersion::V2_2),
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         }),
     )
@@ -5485,6 +5487,7 @@ async fn overwrite_legacy_dataset_with_decimal32_and_decimal64_files() {
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
+            features: FeatureChange::enabling([Feature::Decimal32AndDecimal64]),
             ..Default::default()
         }),
     )

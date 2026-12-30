@@ -5492,6 +5492,8 @@ class LanceDataset(pa.dataset.Dataset):
             Top-level columns to store alongside a row-level FTS index. A search
             that projects these columns can read them from the index. For example,
             use ``covering_columns=["id", "tenant"]`` to carry both fields.
+            Needs the table features ``object_metadata`` and
+            ``independent_covering_fields``; see :meth:`update_features`.
             The default and an empty list create an ordinary FTS index.
         document_granularity: DocumentGranularity, optional
             This is for the ``INVERTED`` / ``FTS`` index. ``ROW`` treats all

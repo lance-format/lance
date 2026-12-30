@@ -20,6 +20,7 @@ import org.lance.FragmentOperation;
 import org.lance.LanceConstants;
 import org.lance.LanceException;
 import org.lance.ReadOptions;
+import org.lance.TestUtils;
 import org.lance.WriteParams;
 import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
@@ -751,6 +752,7 @@ class AggregateSplitPlanTest {
       root.setRowCount(3);
       write(allocator, root, 2);
       try (Dataset dataset = Dataset.open(path.toString(), allocator)) {
+        TestUtils.enableFeatures(dataset, "decimal32_and_decimal64");
         dataset.addColumns(
             new SqlExpressions.Builder()
                 .withExpression("x", "arrow_cast(id, '" + type + "')")

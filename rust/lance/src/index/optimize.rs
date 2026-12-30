@@ -130,6 +130,7 @@ use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::label_list::{
     LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
 };
+use lance_table::feature_flags::how_to_enable;
 use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
@@ -780,6 +781,20 @@ async fn optimization_unavailable_reason(
     tagged_history: Option<&IndexMetadata>,
     requires_local_tokenizer: bool,
 ) -> Result<Option<String>> {
+    let is_inverted = segments.iter().any(|s| segment_has_inverted_details(s));
+    if segments
+        .iter()
+        .any(|segment| rebuild_changes_index_version(&dataset.manifest, segment))
+        && let Some(missing) = scalar::missing_row_addr_features(dataset, is_inverted).await?
+    {
+        // A scan covers the rows that the index does not.
+        let names: Vec<_> = missing.iter().map(|feature| feature.name()).collect();
+        return Ok(Some(format!(
+            "rebuilding it on this table with stable row IDs needs {}. {}",
+            names.join(" and "),
+            how_to_enable(&missing)
+        )));
+    }
     for segment in segments {
         if let Some(history) = tagged_history {
             let cannot_translate = match segment_coverage_reason(dataset, segment).await? {
@@ -7021,6 +7036,7 @@ mod tests {
         .execute_uncommitted()
         .await
         .unwrap();
+        crate::utils::test::covering::enable_covering(&mut original).await;
         let field = original.schema().field("value").unwrap().id;
         covered.fields.push(field);
         covered.covering_fields = vec![field];
