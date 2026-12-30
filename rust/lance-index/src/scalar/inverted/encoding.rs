@@ -11,7 +11,7 @@ use super::tokenizer::LEGACY_BLOCK_SIZE;
 use super::tokenizer::validate_block_size;
 use arrow::array::LargeBinaryBuilder;
 use datafusion_execution::memory_pool::MemoryReservation;
-use lance_bitpacking::{BitPacker, BitPacker4x, BitPacker8x};
+use lance_bitpacking::{BitPacker, BitPacker4x, BitPacker8x, BitPackerUninit};
 use lance_core::{Error, Result};
 
 pub const MAX_POSTING_BLOCK_SIZE: usize = BitPacker8x::BLOCK_LEN;
@@ -277,19 +277,18 @@ fn compress_pfor_block_with<P: BitPacker>(
     Ok(())
 }
 
-fn decompress_pfor_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
-    let start = res.len();
-    res.resize(start + P::BLOCK_LEN, 0);
-    let out = &mut res[start..start + P::BLOCK_LEN];
+fn decompress_pfor_block_with<P: BitPackerUninit>(block: &[u8], res: &mut Vec<u32>) -> usize {
     let width = block[0];
     let exception_count = block[1] as usize;
+    let start = res.len();
     let compressor = P::new();
-    let num_bytes = compressor.decompress(&block[2..], out, width);
+    let num_bytes = compressor.decompress_append(&block[2..], res, width);
+    let out = &mut res[start..start + P::BLOCK_LEN];
     let mut offset = 2 + num_bytes;
     for _ in 0..exception_count {
         let index = block[offset] as usize;
         offset += 1;
-        let high = decode_varint_u32(block, &mut offset)
+        let high = decode_varint_u32_opt(block, &mut offset)
             .expect("pfor exception high bits should be a valid varint");
         out[index] |= high << width;
     }
@@ -775,27 +774,88 @@ impl PositionBlockBuilder {
     }
 }
 
-#[inline]
-pub fn decode_varint_u32(src: &[u8], offset: &mut usize) -> Result<u32> {
-    let mut value = 0u32;
-    let mut shift = 0u32;
-    while *offset < src.len() {
-        let byte = src[*offset];
-        *offset += 1;
+#[derive(Clone, Copy)]
+enum VarintError {
+    Eof,
+    Invalid,
+}
+
+#[cold]
+#[inline(never)]
+fn varint_u32_error(err: VarintError) -> Error {
+    match err {
+        VarintError::Eof => {
+            Error::index("unexpected EOF while decoding position stream".to_owned())
+        }
+        VarintError::Invalid => Error::index("invalid u32 varint in position stream".to_owned()),
+    }
+}
+
+/// Multi-byte varint slow path returning a compact 8-byte register result to
+/// avoid reserving a `lance_core::Error` stack slot in hot callers.
+#[inline(never)]
+fn decode_varint_u32_multi_raw(
+    src: &[u8],
+    offset: &mut usize,
+    first: u8,
+) -> std::result::Result<u32, VarintError> {
+    let mut pos = *offset + 1;
+    let mut value = u32::from(first & 0x7F);
+    if pos >= src.len() {
+        *offset = pos;
+        return Err(VarintError::Eof);
+    }
+    let b1 = src[pos];
+    pos += 1;
+    value |= u32::from(b1 & 0x7F) << 7;
+    if b1 < 0x80 {
+        *offset = pos;
+        return Ok(value);
+    }
+    let mut shift = 14u32;
+    while pos < src.len() {
+        let byte = src[pos];
+        pos += 1;
         value |= u32::from(byte & 0x7F) << shift;
-        if byte & 0x80 == 0 {
+        if byte < 0x80 {
+            *offset = pos;
             return Ok(value);
         }
         shift += 7;
         if shift >= 35 {
-            return Err(Error::index(
-                "invalid u32 varint in position stream".to_owned(),
-            ));
+            *offset = pos;
+            return Err(VarintError::Invalid);
         }
     }
-    Err(Error::index(
-        "unexpected EOF while decoding position stream".to_owned(),
-    ))
+    *offset = pos;
+    Err(VarintError::Eof)
+}
+
+/// Fast internal varint decoder returning `Option<u32>` in registers to avoid
+/// allocating a `Result<u32, Error>` stack slot in hot panic-on-corrupt loops.
+#[inline]
+fn decode_varint_u32_opt(src: &[u8], offset: &mut usize) -> Option<u32> {
+    let pos = *offset;
+    let first = *src.get(pos)?;
+    if first < 0x80 {
+        *offset = pos + 1;
+        return Some(u32::from(first));
+    }
+    decode_varint_u32_multi_raw(src, offset, first).ok()
+}
+
+#[inline]
+pub fn decode_varint_u32(src: &[u8], offset: &mut usize) -> Result<u32> {
+    let pos = *offset;
+    if let Some(&first) = src.get(pos) {
+        if first < 0x80 {
+            *offset = pos + 1;
+            return Ok(u32::from(first));
+        }
+        decode_varint_u32_multi_raw(src, offset, first).map_err(varint_u32_error)
+    } else {
+        Err(varint_u32_error(VarintError::Eof))
+    }
 }
 
 #[cfg(test)]
@@ -1474,10 +1534,13 @@ pub(super) fn decompress_posting_remainder_doc_ids(
             prefix_len + n * 4
         }
         PostingTailCodec::VarintDelta => {
+            // Every valid varint occupies at least 1 byte, so cap the pre-reservation
+            // by `payload.len()` to avoid over-allocating on malformed inputs.
+            doc_ids.reserve(n.min(payload.len()));
             let mut offset = 0usize;
             let mut previous = 0u32;
             for index in 0..n {
-                let delta = decode_varint_u32(payload, &mut offset)
+                let delta = decode_varint_u32_opt(payload, &mut offset)
                     .expect("posting tail doc ids should contain valid varints");
                 let doc_id = if index == 0 {
                     delta
@@ -1510,9 +1573,10 @@ pub(super) fn decompress_posting_remainder_frequencies(
             debug_assert_eq!(frequency_offset + n * 4, block.len());
         }
         PostingTailCodec::VarintDelta => {
+            frequencies.reserve(n.min(frequency_block.len()));
             let mut offset = 0usize;
             for _ in 0..n {
-                let frequency = decode_varint_u32(frequency_block, &mut offset)
+                let frequency = decode_varint_u32_opt(frequency_block, &mut offset)
                     .expect("posting tail frequencies should contain valid varints");
                 frequencies.push(frequency);
             }
@@ -1544,29 +1608,26 @@ pub fn decompress_sorted_block(
     decompress_sorted_block_with::<BitPacker4x>(block, res)
 }
 
-fn decompress_sorted_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
-    let start = res.len();
-    res.resize(start + P::BLOCK_LEN, 0);
-    let out = &mut res[start..start + P::BLOCK_LEN];
-    let compressor = P::new();
+fn decompress_sorted_block_with<P: BitPackerUninit>(block: &[u8], res: &mut Vec<u32>) -> usize {
     let initial = u32::from_le_bytes(block[0..4].try_into().unwrap());
     let num_bits = block[4];
-    let num_bytes = compressor.decompress_sorted(initial, &block[5..], out, num_bits);
+    let compressor = P::new();
+    let num_bytes = compressor.decompress_sorted_append(initial, &block[5..], res, num_bits);
     5 + num_bytes
 }
 
-fn decompress_block_with<P: BitPacker>(block: &[u8], res: &mut Vec<u32>) -> usize {
-    let start = res.len();
-    res.resize(start + P::BLOCK_LEN, 0);
-    let out = &mut res[start..start + P::BLOCK_LEN];
-    let compressor = P::new();
+fn decompress_block_with<P: BitPackerUninit>(block: &[u8], res: &mut Vec<u32>) -> usize {
     let num_bits = block[0];
-    let num_bytes = compressor.decompress(&block[1..], out, num_bits);
+    let compressor = P::new();
+    let num_bytes = compressor.decompress_append(&block[1..], res, num_bits);
     1 + num_bytes
 }
 
 pub fn decompress_raw_remainder(compressed: &[u8], n: usize, dest: &mut Vec<u32>) {
-    for bytes in compressed.as_chunks::<4>().0.iter().take(n) {
+    let chunks = compressed.as_chunks::<4>().0;
+    let count = n.min(chunks.len());
+    dest.reserve(count);
+    for bytes in &chunks[..count] {
         let data = u32::from_le_bytes(*bytes);
         dest.push(data);
     }
@@ -1584,7 +1645,7 @@ pub fn read_posting_tail_first_doc(
         }
         PostingTailCodec::VarintDelta => {
             let mut offset = prefix;
-            decode_varint_u32(block, &mut offset)
+            decode_varint_u32_opt(block, &mut offset)
                 .expect("posting tail block should contain a valid first doc id")
         }
     }
@@ -2188,5 +2249,148 @@ mod tests {
             .is_err()
         );
         assert_eq!(dst, prefix);
+    }
+
+    #[test]
+    fn test_decode_varint_u32_fast_and_error_paths() {
+        let cases: &[u32] = &[
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1 << 21) - 1,
+            1 << 21,
+            (1 << 28) - 1,
+            1 << 28,
+            u32::MAX,
+        ];
+        let mut encoded = Vec::new();
+        for &value in cases {
+            encode_varint_u32(&mut encoded, value);
+        }
+        let mut off_res = 0usize;
+        let mut off_opt = 0usize;
+        for &expected in cases {
+            assert_eq!(decode_varint_u32(&encoded, &mut off_res).unwrap(), expected);
+            assert_eq!(
+                decode_varint_u32_opt(&encoded, &mut off_opt),
+                Some(expected)
+            );
+            assert_eq!(off_res, off_opt);
+        }
+        assert_eq!(off_res, encoded.len());
+
+        // Empty slice and offset >= len leave offset unchanged and report EOF.
+        for (slice, start_off) in [
+            (&[][..], 0usize),
+            (&encoded[..], encoded.len()),
+            (&encoded[..], encoded.len() + 3),
+        ] {
+            let mut off = start_off;
+            let err = decode_varint_u32(slice, &mut off).unwrap_err();
+            assert!(matches!(err, Error::Index { .. }));
+            assert!(err.to_string().contains("unexpected EOF"));
+            assert_eq!(off, start_off);
+            let mut off_opt = start_off;
+            assert_eq!(decode_varint_u32_opt(slice, &mut off_opt), None);
+            assert_eq!(off_opt, start_off);
+        }
+
+        // 1-, 2-, 3-, and 4-byte truncated multi-byte varints advance offset to end and report EOF.
+        for truncated in [
+            &[0x80u8][..],
+            &[0x80u8, 0x81u8][..],
+            &[0x80u8, 0x81u8, 0x82u8][..],
+            &[0x80u8, 0x81u8, 0x82u8, 0x83u8][..],
+        ] {
+            let mut off = 0usize;
+            let err = decode_varint_u32(truncated, &mut off).unwrap_err();
+            assert!(matches!(err, Error::Index { .. }));
+            assert!(err.to_string().contains("unexpected EOF"));
+            assert_eq!(off, truncated.len());
+            let mut off_opt = 0usize;
+            assert_eq!(decode_varint_u32_opt(truncated, &mut off_opt), None);
+            assert_eq!(off_opt, truncated.len());
+        }
+
+        // 5- and 6-byte sequences with continuation bit set report invalid varint at offset 5.
+        for overflow in [&[0x80u8; 5][..], &[0x80u8; 6][..]] {
+            let mut off = 0usize;
+            let err = decode_varint_u32(overflow, &mut off).unwrap_err();
+            assert!(matches!(err, Error::Index { .. }));
+            assert!(err.to_string().contains("invalid u32 varint"));
+            assert_eq!(off, 5);
+            let mut off_opt = 0usize;
+            assert_eq!(decode_varint_u32_opt(overflow, &mut off_opt), None);
+            assert_eq!(off_opt, 5);
+        }
+    }
+
+    #[test]
+    fn test_decompress_posting_block_into_nonempty_and_pfor_multibyte_exceptions() -> Result<()> {
+        for block_size in [BitPacker4x::BLOCK_LEN, BitPacker8x::BLOCK_LEN] {
+            let doc_ids: Vec<u32> = vec![42; block_size];
+            let mut frequencies: Vec<u32> = vec![1; block_size];
+            frequencies[0] = 5;
+            frequencies[17] = 1_000;
+            frequencies[block_size - 1] = u32::MAX;
+
+            let posting_list = compress_posting_list_with_tail_codec_and_block_size(
+                doc_ids.len(),
+                doc_ids.iter(),
+                frequencies.iter(),
+                std::iter::once(1.0),
+                PostingTailCodec::VarintDelta,
+                block_size,
+            )?;
+            let block = posting_list.value(0);
+
+            let mut out_docs = vec![999u32, 1000u32];
+            out_docs.shrink_to_fit();
+            let freq_off =
+                decompress_posting_block_doc_ids_direct(block, &mut out_docs, block_size);
+            assert_eq!(&out_docs[..2], &[999, 1000]);
+            assert_eq!(&out_docs[2..], doc_ids.as_slice());
+
+            let mut out_freqs = vec![77u32];
+            out_freqs.shrink_to_fit();
+            decompress_posting_block_frequencies_direct(
+                block,
+                freq_off,
+                &mut out_freqs,
+                block_size,
+            );
+            assert_eq!(&out_freqs[..1], &[77]);
+            assert_eq!(&out_freqs[1..], frequencies.as_slice());
+
+            // Truncated doc-ID block must panic without exposing uninitialized elements.
+            let mut guarded = vec![11u32, 22u32];
+            let mut bad = vec![0u8; posting_block_score_prefix_len(block_size) + 6];
+            let header_num_bits = posting_block_score_prefix_len(block_size) + 4;
+            bad[header_num_bits] = 8; // claims 8-bit packed payload but provides only 1 byte
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decompress_posting_block_doc_ids_direct(&bad, &mut guarded, block_size);
+            }));
+            assert!(res.is_err());
+            assert_eq!(guarded, vec![11, 22]);
+
+            // Truncated and wide-num-bits frequency blocks must likewise preserve `guarded`.
+            for bad_freq in [&[8u8, 0u8, 0u8][..], &[33u8, 0u8, 0u8][..]] {
+                let mut guarded_freq = vec![33u32, 44u32];
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decompress_posting_block_frequencies_direct(
+                        bad_freq,
+                        0,
+                        &mut guarded_freq,
+                        block_size,
+                    );
+                }));
+                assert!(res.is_err());
+                assert_eq!(guarded_freq, vec![33, 44]);
+            }
+        }
+        Ok(())
     }
 }

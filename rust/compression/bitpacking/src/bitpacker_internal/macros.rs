@@ -465,7 +465,7 @@ macro_rules! declare_bitpacker {
             #[$cpufeature]
             unsafe fn decompress(
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(
@@ -483,7 +483,7 @@ macro_rules! declare_bitpacker {
             unsafe fn decompress_sorted(
                 initial: u32,
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(
@@ -501,7 +501,7 @@ macro_rules! declare_bitpacker {
             unsafe fn decompress_strictly_sorted(
                 initial: Option<u32>,
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(

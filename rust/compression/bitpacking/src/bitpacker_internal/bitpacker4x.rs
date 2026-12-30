@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::BitPacker;
+use super::{BitPacker, BitPackerUninit};
 
 use crate::bitpacker_internal::{Available, UnsafeBitPacker};
 
@@ -509,24 +509,18 @@ impl BitPacker for BitPacker4x {
     }
 
     fn decompress(&self, compressed: &[u8], decompressed: &mut [u32], num_bits: u8) -> usize {
-        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
-        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
-        // and all their loads and stores are unaligned.
-        unsafe {
-            match self.0 {
-                #[cfg(target_arch = "x86_64")]
-                InstructionSet::SSE3 => {
-                    sse3::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
-                }
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                InstructionSet::NEON => {
-                    neon::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
-                }
-                InstructionSet::Scalar => {
-                    scalar::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
-                }
-            }
-        }
+        // SAFETY: `MaybeUninit<u32>` has the exact same layout as `u32`. All
+        // bounds assertions run before any write and the kernels only ever write
+        // initialized `u32` values, so `decompressed` remains valid even on panic.
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(
+                decompressed
+                    .as_mut_ptr()
+                    .cast::<core::mem::MaybeUninit<u32>>(),
+                decompressed.len(),
+            )
+        };
+        self.decompress_into_uninit(compressed, uninit, num_bits)
     }
 
     fn decompress_strictly_sorted(
@@ -536,33 +530,18 @@ impl BitPacker for BitPacker4x {
         decompressed: &mut [u32],
         num_bits: u8,
     ) -> usize {
-        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
-        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
-        // and all their loads and stores are unaligned.
-        unsafe {
-            match self.0 {
-                #[cfg(target_arch = "x86_64")]
-                InstructionSet::SSE3 => sse3::UnsafeBitPackerImpl::decompress_strictly_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                InstructionSet::NEON => neon::UnsafeBitPackerImpl::decompress_strictly_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-                InstructionSet::Scalar => scalar::UnsafeBitPackerImpl::decompress_strictly_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-            }
-        }
+        // SAFETY: `MaybeUninit<u32>` has the exact same layout as `u32`. All
+        // bounds assertions run before any write and the kernels only ever write
+        // initialized `u32` values, so `decompressed` remains valid even on panic.
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(
+                decompressed
+                    .as_mut_ptr()
+                    .cast::<core::mem::MaybeUninit<u32>>(),
+                decompressed.len(),
+            )
+        };
+        self.decompress_strictly_sorted_into_uninit(initial, compressed, uninit, num_bits)
     }
 
     fn decompress_sorted(
@@ -572,33 +551,18 @@ impl BitPacker for BitPacker4x {
         decompressed: &mut [u32],
         num_bits: u8,
     ) -> usize {
-        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
-        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
-        // and all their loads and stores are unaligned.
-        unsafe {
-            match self.0 {
-                #[cfg(target_arch = "x86_64")]
-                InstructionSet::SSE3 => sse3::UnsafeBitPackerImpl::decompress_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-                InstructionSet::NEON => neon::UnsafeBitPackerImpl::decompress_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-                InstructionSet::Scalar => scalar::UnsafeBitPackerImpl::decompress_sorted(
-                    initial,
-                    compressed,
-                    decompressed,
-                    num_bits,
-                ),
-            }
-        }
+        // SAFETY: `MaybeUninit<u32>` has the exact same layout as `u32`. All
+        // bounds assertions run before any write and the kernels only ever write
+        // initialized `u32` values, so `decompressed` remains valid even on panic.
+        let uninit = unsafe {
+            core::slice::from_raw_parts_mut(
+                decompressed
+                    .as_mut_ptr()
+                    .cast::<core::mem::MaybeUninit<u32>>(),
+                decompressed.len(),
+            )
+        };
+        self.decompress_sorted_into_uninit(initial, compressed, uninit, num_bits)
     }
 
     fn num_bits(&self, decompressed: &[u32]) -> u8 {
@@ -651,6 +615,106 @@ impl BitPacker for BitPacker4x {
                 InstructionSet::Scalar => {
                     scalar::UnsafeBitPackerImpl::num_bits_strictly_sorted(initial, decompressed)
                 }
+            }
+        }
+    }
+}
+
+impl BitPackerUninit for BitPacker4x {
+    fn decompress_into_uninit(
+        &self,
+        compressed: &[u8],
+        decompressed: &mut [core::mem::MaybeUninit<u32>],
+        num_bits: u8,
+    ) -> usize {
+        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
+        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
+        // and all their loads and stores are unaligned.
+        unsafe {
+            match self.0 {
+                #[cfg(target_arch = "x86_64")]
+                InstructionSet::SSE3 => {
+                    sse3::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
+                }
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                InstructionSet::NEON => {
+                    neon::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
+                }
+                InstructionSet::Scalar => {
+                    scalar::UnsafeBitPackerImpl::decompress(compressed, decompressed, num_bits)
+                }
+            }
+        }
+    }
+
+    fn decompress_sorted_into_uninit(
+        &self,
+        initial: u32,
+        compressed: &[u8],
+        decompressed: &mut [core::mem::MaybeUninit<u32>],
+        num_bits: u8,
+    ) -> usize {
+        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
+        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
+        // and all their loads and stores are unaligned.
+        unsafe {
+            match self.0 {
+                #[cfg(target_arch = "x86_64")]
+                InstructionSet::SSE3 => sse3::UnsafeBitPackerImpl::decompress_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                InstructionSet::NEON => neon::UnsafeBitPackerImpl::decompress_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
+                InstructionSet::Scalar => scalar::UnsafeBitPackerImpl::decompress_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
+            }
+        }
+    }
+
+    fn decompress_strictly_sorted_into_uninit(
+        &self,
+        initial: Option<u32>,
+        compressed: &[u8],
+        decompressed: &mut [core::mem::MaybeUninit<u32>],
+        num_bits: u8,
+    ) -> usize {
+        // SAFETY: `self.0` is `SSE3` or `NEON` only if its constructor detected that feature at
+        // runtime. The kernels check `num_bits` and each slice's length before touching the slice,
+        // and all their loads and stores are unaligned.
+        unsafe {
+            match self.0 {
+                #[cfg(target_arch = "x86_64")]
+                InstructionSet::SSE3 => sse3::UnsafeBitPackerImpl::decompress_strictly_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
+                #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                InstructionSet::NEON => neon::UnsafeBitPackerImpl::decompress_strictly_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
+                InstructionSet::Scalar => scalar::UnsafeBitPackerImpl::decompress_strictly_sorted(
+                    initial,
+                    compressed,
+                    decompressed,
+                    num_bits,
+                ),
             }
         }
     }
