@@ -107,6 +107,7 @@
 //! fail the optimization.
 
 mod consolidate;
+pub(crate) use consolidate::is_consolidation;
 mod size_tiers;
 mod zonemap;
 
@@ -347,7 +348,7 @@ fn needs_no_rewrite_if_covered(
 /// query listing. `None` for an index whose manifest coverage needs no such check,
 /// so that a zone index does not change how its siblings are optimized, and for one
 /// with a segment that has no fragment bitmap, which the listing can leave out.
-fn verified_zone_coverage(
+pub(crate) fn verified_zone_coverage(
     name: &str,
     segments: &[&IndexMetadata],
     verified: Option<&[IndexMetadata]>,
@@ -774,7 +775,7 @@ pub(crate) enum OptimizeExecution {
 /// process-local tokenizer must not prevent maintenance of the other indices.
 /// Check every sibling, since optimizing only part of a name can overlap the
 /// segment left behind. Metadata and storage errors still propagate.
-async fn optimization_unavailable_reason(
+pub(crate) async fn optimization_unavailable_reason(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
     tagged_history: Option<&IndexMetadata>,
@@ -2245,11 +2246,48 @@ pub async fn commit_optimize_indices(
     commit_optimize_indices_with_config(dataset, results, options, &CommitConfig::default()).await
 }
 
+pub(crate) async fn commit_optimize_indices_with_local_built(
+    dataset: &mut Dataset,
+    results: Vec<IndexSegmentResult>,
+    local_built_indices: Vec<IndexMetadata>,
+    preserve_order_names: &HashSet<String>,
+    options: &OptimizeOptions,
+) -> Result<()> {
+    commit_optimize_indices_inner(
+        dataset,
+        results,
+        options,
+        &CommitConfig::default(),
+        local_built_indices,
+        preserve_order_names,
+    )
+    .await
+}
+
 async fn commit_optimize_indices_with_config(
     dataset: &mut Dataset,
     results: Vec<IndexSegmentResult>,
     options: &OptimizeOptions,
     commit_config: &CommitConfig,
+) -> Result<()> {
+    commit_optimize_indices_inner(
+        dataset,
+        results,
+        options,
+        commit_config,
+        Vec::new(),
+        &HashSet::new(),
+    )
+    .await
+}
+
+async fn commit_optimize_indices_inner(
+    dataset: &mut Dataset,
+    results: Vec<IndexSegmentResult>,
+    options: &OptimizeOptions,
+    commit_config: &CommitConfig,
+    local_built_indices: Vec<IndexMetadata>,
+    preserve_order_names: &HashSet<String>,
 ) -> Result<()> {
     options.index_build_options.validate()?;
     options
@@ -2342,7 +2380,7 @@ async fn commit_optimize_indices_with_config(
     };
 
     let mut replaced: HashSet<Uuid> = HashSet::new();
-    let mut by_name: BTreeMap<String, Vec<IndexMetadata>> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<IndexSegmentResult>> = BTreeMap::new();
     for result in results {
         // A result only ever replaces segments of its own index.
         let name = &result.segment.name;
@@ -2356,15 +2394,35 @@ async fn commit_optimize_indices_with_config(
                  have at dataset version {read_version}"
             )));
         }
-        replaced.extend(result.replaces);
+        replaced.extend(result.replaces.iter().copied());
         by_name
             .entry(result.segment.name.clone())
             .or_default()
-            .push(result.segment);
+            .push(result);
     }
 
+    // Raw physical manifest segments are needed only when preserving logical
+    // manifest order for local non-consolidation FRI catch-up replacements.
+    // Consolidation, upgrade, and distributed callers pass an empty set and
+    // keep exact existing commit behavior.
+    let raw_committed = if !consolidation && !preserve_order_names.is_empty() {
+        Some(
+            planned
+                .table_state
+                .read_index_metadata(&planned.manifest)
+                .await?,
+        )
+    } else {
+        None
+    };
+
     let mut new_indices = Vec::new();
-    for (name, segments) in by_name {
+    let mut relisted_uuids: HashSet<Uuid> = HashSet::new();
+    for (name, name_results) in by_name {
+        let segments: Vec<IndexMetadata> = name_results
+            .iter()
+            .map(|result| result.segment.clone())
+            .collect();
         let incoming = validate_segment_metadata(&name, &segments)?;
         // A retained segment and a new one must not both answer for a fragment.
         for old in committed_segments
@@ -2382,13 +2440,66 @@ async fn commit_optimize_indices_with_config(
                 )));
             }
         }
-        new_indices.extend(segments);
+        if preserve_order_names.contains(&name)
+            && let Some(raw_committed) = raw_committed.as_deref()
+        {
+            let raw_for_name: Vec<&IndexMetadata> = raw_committed
+                .iter()
+                .filter(|segment| segment.name == name)
+                .collect();
+            let pos_by_uuid: HashMap<Uuid, usize> = raw_for_name
+                .iter()
+                .enumerate()
+                .map(|(pos, segment)| (segment.uuid, pos))
+                .collect();
+            let first_replaced_pos = raw_for_name
+                .iter()
+                .position(|segment| replaced.contains(&segment.uuid));
+            // Anchor each replacement result at the newest slot it replaces so
+            // 1:1 catch-ups stay in place and multi-segment merges (including
+            // nonadjacent FTS deletion-cleanup merges) land at the newest slot
+            // they absorbed. Pure delta appends (`replaces.is_empty()`) go last.
+            let mut anchored: BTreeMap<usize, Vec<IndexMetadata>> = BTreeMap::new();
+            let mut appended: Vec<IndexMetadata> = Vec::new();
+            for result in name_results {
+                match result
+                    .replaces
+                    .iter()
+                    .filter_map(|uuid| pos_by_uuid.get(uuid).copied())
+                    .max()
+                {
+                    Some(anchor) => anchored.entry(anchor).or_default().push(result.segment),
+                    None => appended.push(result.segment),
+                }
+            }
+            for (pos, raw_seg) in raw_for_name.iter().enumerate() {
+                if !replaced.contains(&raw_seg.uuid)
+                    && first_replaced_pos.is_some_and(|first| pos > first)
+                {
+                    relisted_uuids.insert(raw_seg.uuid);
+                    new_indices.push((*raw_seg).clone());
+                }
+                if let Some(emitted) = anchored.remove(&pos) {
+                    new_indices.extend(emitted);
+                }
+            }
+            new_indices.extend(appended);
+        } else {
+            new_indices.extend(segments);
+        }
     }
-    let removed_indices = committed_segments
+    let mut removed_indices: Vec<IndexMetadata> = committed_segments
         .iter()
         .filter(|segment| replaced.contains(&segment.uuid))
         .cloned()
         .collect();
+    if let Some(raw_committed) = raw_committed.as_deref() {
+        for raw_seg in raw_committed {
+            if relisted_uuids.contains(&raw_seg.uuid) {
+                removed_indices.push(raw_seg.clone());
+            }
+        }
+    }
 
     let transaction = TransactionBuilder::new(
         read_version,
@@ -2400,7 +2511,12 @@ async fn commit_optimize_indices_with_config(
     .transaction_properties(options.transaction_properties.clone())
     .build();
     dataset
-        .apply_commit(transaction, &Default::default(), commit_config)
+        .apply_commit_with_local_built(
+            transaction,
+            &Default::default(),
+            commit_config,
+            local_built_indices,
+        )
         .await?;
     Ok(())
 }
@@ -4335,8 +4451,67 @@ mod tests {
         assert_eq!(compacted.len(), 1);
         assert!(compacted.is_disjoint(original.fragment_bitmap.as_ref().unwrap()));
         append(&mut dataset, SRID_FRAGMENT_ROWS, SRID_FRAGMENT_ROWS).await;
-        dataset
-            .optimize_indices(&OptimizeOptions::merge(1))
+        // Construct a genuine historical-watermark segment (zones of retired
+        // source fragments carried forward alongside the newly appended
+        // fragment, with `dataset_version = original.dataset_version` and
+        // live `fragment_bitmap`), simulating an older writer predating
+        // remap-aware summary merges.
+        let unindexed = dataset.unindexed_fragments(SCALAR_INDEX).await.unwrap();
+        let reference_index = dataset
+            .open_scalar_index_for_maintenance("value", &original.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let new_uuid = Uuid::new_v4();
+        use crate::dataset::index::LanceIndexStoreExt as _;
+        let new_store = lance_index::scalar::lance_format::LanceIndexStore::from_dataset_for_new(
+            &dataset, &new_uuid,
+        )
+        .unwrap();
+        let update_criteria = reference_index.update_criteria();
+        let new_data_stream = super::scalar::scan_training_data(
+            &dataset,
+            "value",
+            &update_criteria.data_criteria,
+            Some(super::scalar::TrainingRows::Fragments(unindexed)),
+            super::scalar::TrainingScanOptions::default(),
+        )
+        .await
+        .unwrap();
+        let created = reference_index
+            .update(new_data_stream, &new_store, None)
+            .await
+            .unwrap();
+        let built = super::scalar::BuiltScalarIndex::from_created(created, &new_store);
+        let historical_segment = IndexMetadata {
+            uuid: new_uuid,
+            name: original.name.clone(),
+            fields: original.fields.clone(),
+            covering_fields: original.covering_fields.clone(),
+            dataset_version: original.dataset_version,
+            fragment_bitmap: Some(dataset.fragment_bitmap().as_ref().clone()),
+            index_details: Some(Arc::new(built.index_details)),
+            index_version: built.index_version as i32,
+            created_at: original.created_at,
+            base_id: None,
+            files: Some(built.files),
+            clustering_id: original.clustering_id,
+            metadata: original.metadata.clone(),
+            local_fragment_aliases: Default::default(),
+            minor_version: crate::index::segment::merged_minor_version([&original]),
+        };
+        crate::index::provenance::record_written_coverage(&dataset, &historical_segment)
+            .await
+            .unwrap();
+        CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_local_built_indices(vec![historical_segment.clone()])
+            .execute(Transaction::new(
+                dataset.version_id(),
+                crate::dataset::transaction::Operation::CreateIndex {
+                    new_indices: vec![historical_segment],
+                    removed_indices: vec![original.clone()],
+                },
+                None,
+            ))
             .await
             .unwrap();
         let dataset = Dataset::open(dir.as_str()).await.unwrap();
@@ -5977,8 +6152,9 @@ mod tests {
         assert_eq!(plan.merges[0].old_segments.len(), 2);
     }
 
-    /// Only a rebuild catches up a pending compaction remap, so the segments it
-    /// affects are rebuilt, in one task even when the optimize is bounded.
+    /// Compatible BloomFilter segments under a pending compaction remap merge
+    /// their zones and null rows in memory without rereading compacted data
+    /// files, advancing the watermark so FRI can drain.
     #[tokio::test]
     async fn test_bloom_filter_segments_rebuild_under_a_pending_remap() {
         let test_dir = TempStrDir::default();
@@ -6022,7 +6198,7 @@ mod tests {
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();
-        assert!(read_any(&read_paths(&dataset), &compacted_files));
+        assert!(!read_any(&read_paths(&dataset), &compacted_files));
         let segments = segments(&dataset, BLOOM_INDEX).await;
         assert_eq!(segments.len(), 1);
         assert!(!fragment_reuse_affects_segments(

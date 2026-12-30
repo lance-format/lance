@@ -853,7 +853,7 @@ impl Dataset {
     }
 
     /// Cached verified query listing plus any unverifiable logical index names.
-    pub(super) async fn load_verified_index_listing(
+    pub(crate) async fn load_verified_index_listing(
         &self,
         raw_indices: &Arc<Vec<IndexMetadata>>,
     ) -> Result<(Arc<Vec<IndexMetadata>>, BTreeSet<String>)> {
@@ -2932,9 +2932,25 @@ impl DatasetIndexExt for Dataset {
             }
             merge_stage.complete();
 
+            let remap_stage = stages.start("remap_frag_reuse");
+            let (catchup_results, catchup_local_built, preserve_order_names) =
+                crate::dataset::optimize::remapping::plan_and_build_frag_reuse_catchup(
+                    self, &options, &merged,
+                )
+                .await?;
+            merged.extend(catchup_results);
+            remap_stage.complete();
+
             // Without results this still commits when MemWAL catch-up needs it.
             let commit_stage = stages.start("commit");
-            optimize::commit_optimize_indices(self, merged, &options).await?;
+            optimize::commit_optimize_indices_with_local_built(
+                self,
+                merged,
+                catchup_local_built,
+                &preserve_order_names,
+                &options,
+            )
+            .await?;
             commit_stage.complete();
             scope.finish();
             Ok(())
