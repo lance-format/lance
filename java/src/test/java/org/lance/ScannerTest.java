@@ -107,6 +107,7 @@ public class ScannerTest {
     assertEquals(4, options.getBatchReadahead());
     assertEquals(2, options.getFragmentReadahead().orElseThrow());
     assertFalse(options.isScanInOrder());
+    assertTrue(options.isOrderedResults());
     assertEquals(materialization, options.getLateMaterialization().orElseThrow());
     assertEquals("heuristic", MaterializationStyle.heuristic().toRustString());
     assertEquals("all_late", MaterializationStyle.allLate().toRustString());
@@ -124,7 +125,13 @@ public class ScannerTest {
     assertTrue(defaults.getIoBufferSize().isEmpty());
     assertTrue(defaults.getFragmentReadahead().isEmpty());
     assertTrue(defaults.isScanInOrder());
+    assertTrue(defaults.isOrderedResults());
     assertTrue(defaults.getLateMaterialization().isEmpty());
+
+    ScanOptions unordered = new ScanOptions.Builder().orderedResults(false).build();
+    assertTrue(unordered.isScanInOrder());
+    assertFalse(unordered.isOrderedResults());
+    assertFalse(new ScanOptions.Builder(unordered).build().isOrderedResults());
 
     assertThrows(
         IllegalArgumentException.class, () -> new ScanOptions.Builder().batchSizeBytes(0).build());

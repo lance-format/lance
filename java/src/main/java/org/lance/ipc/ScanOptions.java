@@ -104,6 +104,7 @@ public class ScanOptions {
   final Optional<Integer> batchReadahead;
   private final Optional<Integer> fragmentReadahead;
   private final boolean scanInOrder;
+  private final boolean orderedResults;
   private final Optional<MaterializationStyle> lateMaterialization;
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
@@ -308,6 +309,7 @@ public class ScanOptions {
         Optional.of(batchReadahead),
         Optional.empty(),
         true,
+        true,
         Optional.empty(),
         columnOrderings,
         useScalarIndex,
@@ -344,6 +346,7 @@ public class ScanOptions {
       Optional<Integer> batchReadahead,
       Optional<Integer> fragmentReadahead,
       boolean scanInOrder,
+      boolean orderedResults,
       Optional<MaterializationStyle> lateMaterialization,
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
@@ -402,6 +405,7 @@ public class ScanOptions {
     this.batchReadahead = batchReadahead;
     this.fragmentReadahead = fragmentReadahead;
     this.scanInOrder = scanInOrder;
+    this.orderedResults = orderedResults;
     this.lateMaterialization = lateMaterialization;
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
@@ -646,6 +650,11 @@ public class ScanOptions {
     return scanInOrder;
   }
 
+  /** Returns whether vector and full-text search results must be delivered in rank order. */
+  public boolean isOrderedResults() {
+    return orderedResults;
+  }
+
   /**
    * Get the materialization policy for projected columns.
    *
@@ -772,6 +781,7 @@ public class ScanOptions {
         .add("batchReadahead", batchReadahead)
         .add("fragmentReadahead", fragmentReadahead.orElse(null))
         .add("scanInOrder", scanInOrder)
+        .add("orderedResults", orderedResults)
         .add("lateMaterialization", lateMaterialization.orElse(null))
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
@@ -814,6 +824,7 @@ public class ScanOptions {
     private Optional<Integer> batchReadahead = Optional.empty();
     private Optional<Integer> fragmentReadahead = Optional.empty();
     private boolean scanInOrder = true;
+    private boolean orderedResults = true;
     private Optional<MaterializationStyle> lateMaterialization = Optional.empty();
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
@@ -859,6 +870,7 @@ public class ScanOptions {
       this.batchReadahead = options.batchReadahead;
       this.fragmentReadahead = options.getFragmentReadahead();
       this.scanInOrder = options.isScanInOrder();
+      this.orderedResults = options.isOrderedResults();
       this.lateMaterialization = options.getLateMaterialization();
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
@@ -1175,13 +1187,38 @@ public class ScanOptions {
      *
      * <p>Disabling ordering can increase scan concurrency at the cost of additional memory. This
      * option is ignored for v2 files, which always scan in order. It is also ignored when a column
-     * ordering or nearest-neighbor query is configured; the query determines the result order.
+     * ordering or nearest-neighbor query is configured. Use {@link #orderedResults(boolean)} to
+     * control the delivery order of vector and full-text search results.
      *
      * @param scanInOrder true to preserve scan order, false to return ready batches immediately.
      * @return Builder instance for method chaining.
      */
     public Builder scanInOrder(boolean scanInOrder) {
       this.scanInOrder = scanInOrder;
+      return this;
+    }
+
+    /**
+     * Sets whether vector and full-text search results must be delivered in rank order (default
+     * true). For ordinary scans, see {@link #scanInOrder(boolean)}.
+     *
+     * <p>Set to false to allow storage or completion order after selecting the same ranked page.
+     * Ties at the cutoff follow the search's existing tie handling. Explicit column ordering and
+     * pages with a positive offset retain their order.
+     *
+     * <pre>{@code
+     * ScanOptions options = new ScanOptions.Builder()
+     *     .fullTextQuery(FullTextQuery.match("apple", "text"))
+     *     .limit(10)
+     *     .orderedResults(false)
+     *     .build();
+     * }</pre>
+     *
+     * @param orderedResults true to require rank order, false to allow any delivery order.
+     * @return Builder instance for method chaining.
+     */
+    public Builder orderedResults(boolean orderedResults) {
+      this.orderedResults = orderedResults;
       return this;
     }
 
@@ -1399,6 +1436,7 @@ public class ScanOptions {
           batchReadahead,
           fragmentReadahead,
           scanInOrder,
+          orderedResults,
           lateMaterialization,
           columnOrderings,
           useScalarIndex,
