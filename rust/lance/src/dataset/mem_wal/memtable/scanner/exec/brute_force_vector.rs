@@ -694,8 +694,14 @@ impl MemTableBruteForceVectorExec {
             current_row = end;
         }
 
+        struct RankedRow {
+            offset: u32,
+            distance: f32,
+            pos: u64,
+        }
+
         let mut batch_slots: HashMap<usize, usize> = HashMap::new();
-        let mut grouped: Vec<(usize, Vec<(u32, f32, u64)>)> = Vec::new();
+        let mut grouped: Vec<(usize, Vec<RankedRow>)> = Vec::new();
         let mut interleave_indices: Vec<(usize, usize)> = Vec::with_capacity(results.len());
         for &(distance, pos) in results {
             let pos_usize = pos as usize;
@@ -711,9 +717,11 @@ impl MemTableBruteForceVectorExec {
                         }
                     };
                     let local_idx = grouped[slot].1.len();
-                    grouped[slot]
-                        .1
-                        .push(((pos_usize - start) as u32, distance, pos));
+                    grouped[slot].1.push(RankedRow {
+                        offset: (pos_usize - start) as u32,
+                        distance,
+                        pos,
+                    });
                     interleave_indices.push((slot, local_idx));
                     break;
                 }
@@ -724,10 +732,9 @@ impl MemTableBruteForceVectorExec {
         for (batch_id, rows_with_dist) in grouped {
             if let Some(stored) = self.batch_store.get(batch_id) {
                 let data = scan_record_batch(&stored.data)?;
-                let rows: Vec<u32> = rows_with_dist.iter().map(|&(r, _, _)| r).collect();
-                let distances: Vec<f32> = rows_with_dist.iter().map(|&(_, d, _)| d).collect();
-                let row_positions: Vec<u64> =
-                    rows_with_dist.iter().map(|&(_, _, pos)| pos).collect();
+                let rows: Vec<u32> = rows_with_dist.iter().map(|r| r.offset).collect();
+                let distances: Vec<f32> = rows_with_dist.iter().map(|r| r.distance).collect();
+                let row_positions: Vec<u64> = rows_with_dist.iter().map(|r| r.pos).collect();
 
                 let indices = UInt32Array::from(rows);
 
