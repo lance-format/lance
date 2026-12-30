@@ -2294,3 +2294,128 @@ async fn test_positional_capacity_based_nested_bound_after_doc0_and_zero_delta_f
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+/// Step 2A r7 Finding 1 regression: single-token `TokenDictionary` insertion
+/// uses `Vec::extend_from_slice` (bulk reserve), so a 160 KiB raw ASCII token
+/// fits the 256 KiB per-worker single-doc limit under `memory_limit_mb(1)` /
+/// `num_workers(4)` without an over-conservative power-of-two 256 KiB estimate.
+#[tokio::test]
+async fn test_memory_pool_single_160kib_raw_token_fits_256kib_worker_limit() -> Result<()> {
+    let dir = TempDir::default();
+    let store = make_local_store(&dir);
+    let params = InvertedIndexParams::default()
+        .base_tokenizer("raw".to_owned())
+        .with_position(false)
+        .max_token_length(None)
+        .stem(false)
+        .memory_limit_mb(1)
+        .num_workers(4);
+    let mut builder = InvertedIndexBuilder::new(params);
+    let big_token = "a".repeat(160 * 1024);
+    let batch = make_batch(&[(0u64, big_token)]);
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        futures::stream::iter(vec![Ok(batch)]),
+    ));
+    builder.update(stream, store.as_ref(), None).await?;
+    assert_eq!(builder.new_partitions.len(), 1);
+    Ok(())
+}
+
+/// Step 2A r7 Finding 2 regression: without an unconditional private worker
+/// flush watermark, repeated identical 128 KiB raw documents under
+/// `memory_limit_mb(1)` / `num_workers(4)` coalesce into one token dictionary
+/// entry and one partition with zero spurious flushes.
+#[tokio::test]
+async fn test_memory_pool_repeated_128kib_raw_docs_coalesce_without_private_cap() -> Result<()> {
+    let dir = TempDir::default();
+    let store = make_local_store(&dir);
+    let params = InvertedIndexParams::default()
+        .base_tokenizer("raw".to_owned())
+        .with_position(false)
+        .max_token_length(None)
+        .stem(false)
+        .memory_limit_mb(1)
+        .num_workers(4);
+    let mut builder = InvertedIndexBuilder::new(params);
+    let doc = "b".repeat(128 * 1024);
+    let docs: Vec<(u64, String)> = (0..8u64).map(|i| (i, doc.clone())).collect();
+    let batch = make_batch(&docs);
+    let stream = Box::pin(RecordBatchStreamAdapter::new(
+        batch.schema(),
+        futures::stream::iter(vec![Ok(batch)]),
+    ));
+    builder.update(stream, store.as_ref(), None).await?;
+    assert_eq!(
+        builder.new_partitions.len(),
+        1,
+        "identical 128 KiB raw documents must coalesce into one partition instead of flushing per row"
+    );
+    assert_eq!(builder.memory_stats().reactive_flushes, 0);
+    Ok(())
+}
+
+/// Pool-backed constrained-cgroup flush headroom: verifies that
+/// `FlushHeadroomPolicy` reserves both fixed write buffers and
+/// partition-proportional serialization headroom directly inside DataFusion's
+/// `MemoryPool` (no private worker watermark), prevents a single worker from
+/// monopolizing the pool when siblings are idle, preserves single-document
+/// feasibility up to `pool / num_workers`, and releases back to 0 on drop.
+#[tokio::test]
+async fn test_flush_headroom_pool_backed_admission_and_zero_leak() -> Result<()> {
+    let pool_limit = 4 * 1024 * 1024; // 4 MiB across 4 workers
+    let fixed_bytes = 1024 * 1024; // 1 MiB (pool_limit / 4)
+    let pool = PeakTrackingPool::fair(pool_limit);
+    let stats = Arc::new(FtsMemoryStats::default());
+    let broker = FtsMemoryBroker::new_with_flush_headroom(
+        pool.clone(),
+        4,
+        false,
+        None,
+        super::memory_pool::FlushHeadroomPolicy {
+            fixed_bytes,
+            max_worker_multiplier: 2,
+        },
+        stats.clone(),
+    );
+
+    // A single worker can reserve up to `(pool_limit - fixed_bytes) / 3 = 1 MiB`
+    // (preserving full `pool_limit / 4` single-document feasibility), while
+    // reserving `1 MiB + 2*1 MiB + 1 MiB = 4 MiB` directly in `MemoryPool`.
+    let mut w1 = broker.new_worker_lease(1, None);
+    w1.try_grow(1024 * 1024).unwrap();
+    assert_eq!(pool.reserved(), 4 * 1024 * 1024);
+
+    // Attempting to monopolize more while siblings are idle is denied by
+    // `MemoryPool::try_grow` (`AcquireError::Exhausted`), NOT a private cap.
+    let err = w1.try_grow(64 * 1024).unwrap_err();
+    assert!(
+        matches!(err, super::memory_pool::AcquireError::Exhausted(_)),
+        "expected real pool denial, got {err:?}"
+    );
+    assert_eq!(stats.snapshot().try_grow_failures, 1);
+
+    // Shrinking worker 1 releases both active bytes and proportional headroom.
+    w1.shrink_to(512 * 1024);
+    assert_eq!(pool.reserved(), 512 * 1024 + 2 * 512 * 1024 + fixed_bytes);
+
+    // A second worker up to 512 KiB adds ONLY its own bytes (max_worker stays
+    // 512 KiB), proving shared headroom rather than per-worker static carving.
+    let mut w2 = broker.new_worker_lease(2, None);
+    w2.try_grow(512 * 1024).unwrap();
+    assert_eq!(pool.reserved(), 1024 * 1024 + 2 * 512 * 1024 + fixed_bytes);
+
+    // Converting worker 1 to a tail shrinks flush headroom automatically, and
+    // dropping all leases returns `pool.reserved()` to 0 with peak <= pool_limit.
+    w1.convert_to_tail();
+    assert_eq!(
+        pool.reserved(),
+        512 * 1024 + 512 * 1024 + 2 * 512 * 1024 + fixed_bytes
+    );
+    drop(w2);
+    assert_eq!(pool.reserved(), 512 * 1024);
+    drop(w1);
+    assert_eq!(pool.reserved(), 0);
+    assert!(pool.peak() <= pool_limit);
+    Ok(())
+}

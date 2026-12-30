@@ -1331,11 +1331,41 @@ impl InvertedIndexBuilder {
                 .min((pool_limit / num_workers.max(1)).max(1) as u64),
             _ => policy.worker_memory_limit_bytes,
         };
-        let broker = FtsMemoryBroker::new(
+        // Inside constrained Linux cgroups (< 2 GiB), reserve flush
+        // serialization working-set headroom directly inside the DataFusion
+        // `MemoryPool` (no private worker watermark): every byte of flush
+        // headroom is tracked by the pool's `MemoryReservation` and sized so
+        // any single document up to `pool_limit / num_workers` still fits once
+        // sibling workers drain.
+        let flush_headroom = if policy.constrained_cgroup_limit.is_some() && num_workers > 1 {
+            let max_worker_multiplier = num_workers.saturating_sub(1).min(2);
+            let fixed_bytes = match pool.memory_limit() {
+                MemoryLimit::Finite(pool_limit) => {
+                    let per_worker_share = pool_limit / num_workers;
+                    let single_doc_with_headroom =
+                        per_worker_share.saturating_mul(1 + max_worker_multiplier);
+                    let slack = pool_limit.saturating_sub(single_doc_with_headroom);
+                    let fixed_raw = policy
+                        .write_buffer_bytes
+                        .unwrap_or(0)
+                        .saturating_add(policy.write_options.posting_batch_bytes as u64);
+                    usize::try_from(fixed_raw).unwrap_or(usize::MAX).min(slack)
+                }
+                _ => 0,
+            };
+            memory_pool::FlushHeadroomPolicy {
+                fixed_bytes,
+                max_worker_multiplier,
+            }
+        } else {
+            memory_pool::FlushHeadroomPolicy::default()
+        };
+        let broker = FtsMemoryBroker::new_with_flush_headroom(
             pool,
             num_workers,
             allow_soft_oversize,
             None,
+            flush_headroom,
             self.memory_stats.clone(),
         );
         let flush_semaphore = policy

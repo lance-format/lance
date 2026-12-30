@@ -1605,11 +1605,19 @@ impl TokenDictionary {
         if new_tokens == 0 {
             return 0;
         }
-        let bytes_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
-            self.bytes.len(),
-            self.bytes.capacity(),
-            new_bytes,
-        );
+        let bytes_growth = if new_tokens == 1 {
+            super::super::builder::memory_pool::vec_bulk_reserve_growth_bound_bytes::<u8>(
+                self.bytes.len(),
+                self.bytes.capacity(),
+                new_bytes,
+            )
+        } else {
+            super::super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                self.bytes.len(),
+                self.bytes.capacity(),
+                new_bytes,
+            )
+        };
         let ends_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u64>(
             self.ends.len(),
             self.ends.capacity(),

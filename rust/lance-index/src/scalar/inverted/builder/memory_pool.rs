@@ -155,14 +155,38 @@ impl FtsMemoryStats {
     }
 }
 
+/// Pool-backed flush working-set headroom policy enforced directly inside
+/// `FtsMemoryBroker`'s DataFusion `MemoryReservation`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct FlushHeadroomPolicy {
+    /// Fixed flush writer/upload working-set bytes reserved while any worker
+    /// holds buffered state (e.g., `write_buffer_bytes + posting_batch_bytes`
+    /// under constrained Linux cgroups).
+    pub(super) fixed_bytes: usize,
+    /// Multiplier applied to the largest live worker's active reservation to
+    /// reserve partition-proportional flush serialization headroom (`tokens.to_batch()`,
+    /// posting batch encoding, and writer/upload buffers) in the `MemoryPool`.
+    pub(super) max_worker_multiplier: usize,
+}
+
+impl FlushHeadroomPolicy {
+    fn is_enabled(self) -> bool {
+        self.fixed_bytes > 0 || self.max_worker_multiplier > 0
+    }
+}
+
 struct BrokerState {
     /// Single spillable DataFusion reservation shared by all workers, queued
-    /// runs, in-flight flushes, and tail partitions of this FTS build.
+    /// runs, in-flight flushes, tail partitions, and reserved flush working-set
+    /// headroom of this FTS build.
     ///
-    /// Invariant: `reservation.size() == active_worker_bytes + tail_bytes`.
+    /// Invariant:
+    /// `reservation.size() == active_worker_bytes + tail_bytes + flush_headroom_bytes`.
     reservation: MemoryReservation,
     active_worker_bytes: usize,
     tail_bytes: usize,
+    flush_headroom_bytes: usize,
+    worker_bytes: Vec<usize>,
     permit_holder_id: u64,
     permit_holder_bytes: usize,
     drain_active: bool,
@@ -176,10 +200,75 @@ impl BrokerState {
             .saturating_sub(self.permit_holder_bytes)
     }
 
+    fn worker_slot(worker_id: u64) -> Option<usize> {
+        usize::try_from(worker_id.checked_sub(1)?).ok()
+    }
+
+    fn worker_current_bytes(&self, worker_id: u64) -> usize {
+        Self::worker_slot(worker_id)
+            .and_then(|idx| self.worker_bytes.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    fn add_worker_bytes(&mut self, worker_id: u64, delta: usize) {
+        if let Some(idx) = Self::worker_slot(worker_id) {
+            if idx >= self.worker_bytes.len() {
+                self.worker_bytes.resize(idx + 1, 0);
+            }
+            self.worker_bytes[idx] = self.worker_bytes[idx].saturating_add(delta);
+        }
+    }
+
+    fn sub_worker_bytes(&mut self, worker_id: u64, delta: usize) {
+        if let Some(idx) = Self::worker_slot(worker_id)
+            && let Some(slot) = self.worker_bytes.get_mut(idx)
+        {
+            *slot = slot.saturating_sub(delta);
+        }
+    }
+
+    fn desired_flush_headroom(&self, policy: FlushHeadroomPolicy) -> usize {
+        if !policy.is_enabled() || self.active_worker_bytes == 0 {
+            return 0;
+        }
+        let max_worker = self.worker_bytes.iter().copied().max().unwrap_or(0);
+        policy
+            .fixed_bytes
+            .saturating_add(max_worker.saturating_mul(policy.max_worker_multiplier))
+    }
+
+    fn flush_headroom_delta_for_growth(
+        &self,
+        worker_id: u64,
+        delta: usize,
+        is_tail: bool,
+        policy: FlushHeadroomPolicy,
+    ) -> usize {
+        if is_tail || !policy.is_enabled() || delta == 0 {
+            return 0;
+        }
+        let current_max = self.worker_bytes.iter().copied().max().unwrap_or(0);
+        let candidate_worker = self.worker_current_bytes(worker_id).saturating_add(delta);
+        let new_max = current_max.max(candidate_worker);
+        let target = policy
+            .fixed_bytes
+            .saturating_add(new_max.saturating_mul(policy.max_worker_multiplier));
+        target.saturating_sub(self.flush_headroom_bytes)
+    }
+
+    fn shrink_excess_flush_headroom(&mut self, policy: FlushHeadroomPolicy) -> usize {
+        let target = self.desired_flush_headroom(policy);
+        let release = self.flush_headroom_bytes.saturating_sub(target);
+        if release > 0 {
+            self.flush_headroom_bytes -= release;
+        }
+        release
+    }
+
     fn debug_check_conservation(&self) {
         debug_assert_eq!(
             self.reservation.size(),
-            self.active_worker_bytes + self.tail_bytes,
+            self.active_worker_bytes + self.tail_bytes + self.flush_headroom_bytes,
             "FtsMemoryBroker conservation law violated"
         );
     }
@@ -196,6 +285,7 @@ pub(super) struct FtsMemoryBroker {
     max_retained_credit_bytes: usize,
     allow_soft_oversize: bool,
     max_builder_bytes: Option<usize>,
+    flush_headroom: FlushHeadroomPolicy,
     drain_tx: watch::Sender<u64>,
     ingesting_tx: watch::Sender<usize>,
     freed_notify: Notify,
@@ -211,6 +301,7 @@ impl std::fmt::Debug for FtsMemoryBroker {
             .field("max_retained_credit_bytes", &self.max_retained_credit_bytes)
             .field("allow_soft_oversize", &self.allow_soft_oversize)
             .field("max_builder_bytes", &self.max_builder_bytes)
+            .field("flush_headroom", &self.flush_headroom)
             .finish()
     }
 }
@@ -227,6 +318,24 @@ impl FtsMemoryBroker {
         num_workers: usize,
         allow_soft_oversize: bool,
         max_builder_bytes: Option<usize>,
+        stats: Arc<FtsMemoryStats>,
+    ) -> Arc<Self> {
+        Self::new_with_flush_headroom(
+            pool,
+            num_workers,
+            allow_soft_oversize,
+            max_builder_bytes,
+            FlushHeadroomPolicy::default(),
+            stats,
+        )
+    }
+
+    pub(super) fn new_with_flush_headroom(
+        pool: Arc<dyn MemoryPool>,
+        num_workers: usize,
+        allow_soft_oversize: bool,
+        max_builder_bytes: Option<usize>,
+        flush_headroom: FlushHeadroomPolicy,
         stats: Arc<FtsMemoryStats>,
     ) -> Arc<Self> {
         let workers = num_workers.max(1);
@@ -266,6 +375,8 @@ impl FtsMemoryBroker {
                 reservation,
                 active_worker_bytes: 0,
                 tail_bytes: 0,
+                flush_headroom_bytes: 0,
+                worker_bytes: vec![0; workers],
                 permit_holder_id: 0,
                 permit_holder_bytes: 0,
                 drain_active: false,
@@ -277,6 +388,7 @@ impl FtsMemoryBroker {
             max_retained_credit_bytes,
             allow_soft_oversize,
             max_builder_bytes,
+            flush_headroom,
             drain_tx,
             ingesting_tx,
             freed_notify: Notify::new(),
@@ -377,22 +489,45 @@ impl FtsMemoryBroker {
         if !is_tail && state.drain_active && state.permit_holder_id != worker_id {
             return Err(AcquireError::DrainActive);
         }
-        let granted = if preferred > min_bytes {
-            match state.reservation.try_grow(preferred) {
-                Ok(()) => preferred,
-                Err(_) => match state.reservation.try_grow(min_bytes) {
-                    Ok(()) => min_bytes,
-                    Err(err) => {
-                        if record_failure {
-                            self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+        let (granted, headroom_delta) = if preferred > min_bytes {
+            let pref_headroom = state.flush_headroom_delta_for_growth(
+                worker_id,
+                preferred,
+                is_tail,
+                self.flush_headroom,
+            );
+            let pref_total = preferred.saturating_add(pref_headroom);
+            match state.reservation.try_grow(pref_total) {
+                Ok(()) => (preferred, pref_headroom),
+                Err(_) => {
+                    let min_headroom = state.flush_headroom_delta_for_growth(
+                        worker_id,
+                        min_bytes,
+                        is_tail,
+                        self.flush_headroom,
+                    );
+                    let min_total = min_bytes.saturating_add(min_headroom);
+                    match state.reservation.try_grow(min_total) {
+                        Ok(()) => (min_bytes, min_headroom),
+                        Err(err) => {
+                            if record_failure {
+                                self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Err(AcquireError::Exhausted(err));
                         }
-                        return Err(AcquireError::Exhausted(err));
                     }
-                },
+                }
             }
         } else {
-            match state.reservation.try_grow(min_bytes) {
-                Ok(()) => min_bytes,
+            let min_headroom = state.flush_headroom_delta_for_growth(
+                worker_id,
+                min_bytes,
+                is_tail,
+                self.flush_headroom,
+            );
+            let min_total = min_bytes.saturating_add(min_headroom);
+            match state.reservation.try_grow(min_total) {
+                Ok(()) => (min_bytes, min_headroom),
                 Err(err) => {
                     if record_failure {
                         self.stats.try_grow_failures.fetch_add(1, Ordering::Relaxed);
@@ -406,6 +541,8 @@ impl FtsMemoryBroker {
             state.tail_bytes += granted;
         } else {
             state.active_worker_bytes += granted;
+            state.add_worker_bytes(worker_id, granted);
+            state.flush_headroom_bytes += headroom_delta;
             if state.permit_holder_id == worker_id && worker_id != 0 {
                 state.permit_holder_bytes += granted;
             }
@@ -423,6 +560,7 @@ impl FtsMemoryBroker {
         debug_assert!(state.drain_active && state.permit_holder_id == worker_id && worker_id != 0);
         state.reservation.grow(delta);
         state.active_worker_bytes += delta;
+        state.add_worker_bytes(worker_id, delta);
         state.permit_holder_bytes += delta;
         state.debug_check_conservation();
         self.stats.oversize_grants.fetch_add(1, Ordering::Relaxed);
@@ -433,15 +571,18 @@ impl FtsMemoryBroker {
             return;
         }
         let mut state = self.state.lock().expect("FtsMemoryBroker mutex poisoned");
-        state.reservation.shrink(bytes);
-        if is_tail {
+        let headroom_release = if is_tail {
             state.tail_bytes = state.tail_bytes.saturating_sub(bytes);
+            0
         } else {
             state.active_worker_bytes = state.active_worker_bytes.saturating_sub(bytes);
+            state.sub_worker_bytes(worker_id, bytes);
             if state.permit_holder_id == worker_id && worker_id != 0 {
                 state.permit_holder_bytes = state.permit_holder_bytes.saturating_sub(bytes);
             }
-        }
+            state.shrink_excess_flush_headroom(self.flush_headroom)
+        };
+        state.reservation.shrink(bytes + headroom_release);
         state.debug_check_conservation();
         drop(state);
         self.freed_notify.notify_waiters();
@@ -453,11 +594,20 @@ impl FtsMemoryBroker {
         }
         let mut state = self.state.lock().expect("FtsMemoryBroker mutex poisoned");
         state.active_worker_bytes = state.active_worker_bytes.saturating_sub(bytes);
+        state.sub_worker_bytes(worker_id, bytes);
         if state.permit_holder_id == worker_id && worker_id != 0 {
             state.permit_holder_bytes = state.permit_holder_bytes.saturating_sub(bytes);
         }
         state.tail_bytes += bytes;
+        let headroom_release = state.shrink_excess_flush_headroom(self.flush_headroom);
+        if headroom_release > 0 {
+            state.reservation.shrink(headroom_release);
+        }
         state.debug_check_conservation();
+        drop(state);
+        if headroom_release > 0 {
+            self.freed_notify.notify_waiters();
+        }
     }
 
     fn reassign_worker_bytes(&self, bytes: usize, from_worker: u64, to_worker: u64) {
@@ -465,13 +615,23 @@ impl FtsMemoryBroker {
             return;
         }
         let mut state = self.state.lock().expect("FtsMemoryBroker mutex poisoned");
+        state.sub_worker_bytes(from_worker, bytes);
+        state.add_worker_bytes(to_worker, bytes);
         if state.permit_holder_id == from_worker && from_worker != 0 {
             state.permit_holder_bytes = state.permit_holder_bytes.saturating_sub(bytes);
         }
         if state.permit_holder_id == to_worker && to_worker != 0 {
             state.permit_holder_bytes += bytes;
         }
+        let headroom_release = state.shrink_excess_flush_headroom(self.flush_headroom);
+        if headroom_release > 0 {
+            state.reservation.shrink(headroom_release);
+        }
         state.debug_check_conservation();
+        drop(state);
+        if headroom_release > 0 {
+            self.freed_notify.notify_waiters();
+        }
     }
 
     fn mark_worker_finished_ingesting(&self) {
@@ -593,10 +753,19 @@ impl DrainGuard {
                 if state.others_bytes() == 0 {
                     return Ok(DrainWaitOutcome::Quiesced);
                 }
-                if needed_bytes > 0 && state.reservation.try_grow(needed_bytes).is_ok() {
-                    state.reservation.shrink(needed_bytes);
-                    state.debug_check_conservation();
-                    return Ok(DrainWaitOutcome::HeadroomAvailable);
+                if needed_bytes > 0 {
+                    let headroom_delta = state.flush_headroom_delta_for_growth(
+                        self.worker_id,
+                        needed_bytes,
+                        false,
+                        self.broker.flush_headroom,
+                    );
+                    let probe = needed_bytes.saturating_add(headroom_delta);
+                    if state.reservation.try_grow(probe).is_ok() {
+                        state.reservation.shrink(probe);
+                        state.debug_check_conservation();
+                        return Ok(DrainWaitOutcome::HeadroomAvailable);
+                    }
                 }
             }
             tokio::select! {
