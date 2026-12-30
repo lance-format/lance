@@ -11,12 +11,16 @@
 //! or new rows in the window between commit and next memtable rotation), this
 //! exec keeps KNN correct by computing exact distances row-by-row.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use arrow_array::types::{Float16Type, Float32Type};
-use arrow_array::{Array, BooleanArray, Float32Array, RecordBatch, UInt64Array, cast::AsArray};
+use arrow_array::types::Float32Type;
+use arrow_array::{
+    Array, BooleanArray, Float32Array, ListArray, RecordBatch, UInt32Array, UInt64Array,
+    cast::AsArray,
+};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
@@ -43,13 +47,17 @@ use super::super::builder::VectorQuery;
 use super::newest_pk_positions;
 use super::vector::DISTANCE_COLUMN;
 
-use crate::dataset::mem_wal::hnsw::{HnswElement, is_f32_slice_eligible, is_fsl_row_eligible};
+use crate::dataset::mem_wal::hnsw::is_fsl_row_eligible;
 use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::index::{SearchContext, evaluate_index_filter};
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
-use crate::dataset::mem_wal::scanner::eligible_fsl_mask;
 use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
+use crate::dataset::mem_wal::scanner::{
+    VectorColumnShape, collect_eligible_multivector_indices, eligible_fsl_mask,
+    normalize_vector_query_to_fsl, resolve_field_in_schema, resolve_vector_column_shape,
+    resolve_vector_with_parent_nulls, validate_vector_distance_type,
+};
 
 /// Distance metric used when [`VectorQuery::distance_type`] is `None`. The
 /// indexed path defers to the index's own metric, but with no index there is
@@ -242,23 +250,55 @@ impl MemTableBruteForceVectorExec {
         }
     }
 
-    /// Extract the flat per-element query vector. `DistanceType::batch` wants
-    /// `(from: &dyn Array, to: &FixedSizeListArray)` where `from` is the raw
-    /// primitive array of one vector (NOT an FSL), so unwrap an FSL with one
-    /// row if that's how the caller built it.
-    fn query_as_flat(&self) -> Result<Arc<dyn Array>> {
-        let query_array = self.query.query_vector.as_ref();
-        crate::dataset::mem_wal::scanner::validate_query_non_null(query_array)?;
-        if let Some(fsl) = query_array.as_fixed_size_list_opt() {
-            if fsl.len() != 1 {
-                return Err(Error::invalid_input(format!(
-                    "brute-force vector search expects a single query vector, got {}",
-                    fsl.len()
-                )));
-            }
-            return Ok(fsl.value(0));
+    /// Build a row validity mask keeping only `rows` when `rows` is a strict
+    /// subset of `0..num_rows`. Returns `None` when every row is kept.
+    fn kept_rows_null_buffer(num_rows: usize, rows: &[u32]) -> Option<NullBuffer> {
+        if rows.len() == num_rows {
+            return None;
         }
-        Ok(self.query.query_vector.clone())
+        let mut valid = vec![false; num_rows];
+        for &row in rows {
+            valid[row as usize] = true;
+        }
+        Some(NullBuffer::from(valid))
+    }
+
+    /// Construct a zero-copy `ListArray` sharing `list`'s offsets and child
+    /// token buffers with an intersected outer document null bitmap so
+    /// `DistanceType::multivec` skips excluded rows without copying tokens.
+    fn mask_multivector_list(list: &ListArray, effective_nulls: Option<NullBuffer>) -> ListArray {
+        let DataType::List(item_field) = list.data_type() else {
+            unreachable!("multivector column must be List<FixedSizeList>");
+        };
+        ListArray::new(
+            item_field.clone(),
+            list.offsets().clone(),
+            list.values().clone(),
+            effective_nulls,
+        )
+    }
+
+    /// Resolve the vector column's shape from the first visible batch schema
+    /// (falling back to any stored batch or `output_schema` when the store has
+    /// no visible rows so direct callers still fail closed on bad metrics).
+    fn resolve_column_shape(&self, column_name: &str) -> Result<Option<VectorColumnShape>> {
+        if let Some(batch) = self
+            .batch_store
+            .iter()
+            .take(self.readable_count)
+            .find(|b| b.num_rows > 0)
+        {
+            return resolve_vector_column_shape(batch.data.schema().as_ref(), column_name)
+                .map(Some);
+        }
+        if let Some(batch) = self.batch_store.iter().next() {
+            return resolve_vector_column_shape(batch.data.schema().as_ref(), column_name)
+                .map(Some);
+        }
+        if resolve_field_in_schema(self.output_schema.as_ref(), column_name).is_some() {
+            return resolve_vector_column_shape(self.output_schema.as_ref(), column_name).map(Some);
+        }
+        Ok(None)
     }
 
     /// Ascending candidate positions from the filter indexes (`None`: every
@@ -362,33 +402,28 @@ impl MemTableBruteForceVectorExec {
     }
 
     /// Top-k `(distance, row_position)`, nearest first, over prefiltered
-    /// newest-version rows; null vectors and non-finite distances are skipped,
-    /// as in the HNSW search. Distances cover whole batches: copying a vector
-    /// out costs far more than its distance.
+    /// newest-version rows; null vectors, ineligible tokens, and non-finite
+    /// distances are skipped, matching HNSW and base/SSTable eligibility.
     fn compute_topk(&self) -> Result<Vec<(f32, u64)>> {
         if self.query.k == 0 {
             return Ok(Vec::new());
         }
-        let Some(max_readable_row) = self.compute_max_readable_row() else {
-            return Ok(Vec::new());
-        };
-        let query_flat = self.query_as_flat()?;
         let column_name = self.query.column.as_str();
         let distance_type = self.query.distance_type.unwrap_or(DEFAULT_DISTANCE_TYPE);
-        let query_is_eligible = match query_flat.data_type() {
-            DataType::Float16 => Float16Type::row_eligible(
-                query_flat.as_primitive::<Float16Type>().values(),
-                distance_type,
-            ),
-            DataType::Float32 => is_f32_slice_eligible(
-                query_flat.as_primitive::<Float32Type>().values(),
-                distance_type,
-            ),
-            _ => true,
+        let max_readable_row = self.compute_max_readable_row();
+        let Some(shape) = self.resolve_column_shape(column_name)? else {
+            return Ok(Vec::new());
         };
-        if !query_is_eligible {
+        let query_fsl =
+            normalize_vector_query_to_fsl(self.query.query_vector.as_ref(), &shape, column_name)?;
+        validate_vector_distance_type(distance_type, &shape, &query_fsl.value_type())?;
+        let Some(max_readable_row) = max_readable_row else {
+            return Ok(Vec::new());
+        };
+        if eligible_fsl_mask(&query_fsl, distance_type)?.is_some() {
             return Ok(Vec::new());
         }
+        let query_flat = query_fsl.values().clone();
 
         let passed = self.prefiltered_rows(max_readable_row)?;
         // When PK columns are configured, only the newest version of each PK is
@@ -432,12 +467,119 @@ impl MemTableBruteForceVectorExec {
                 continue;
             }
 
-            let column = scan_batch.column_by_name(column_name).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Vector column '{}' not found in memtable schema",
-                    column_name
-                ))
-            })?;
+            let (column, parent_nulls) = resolve_vector_with_parent_nulls(&scan_batch, column_name)
+                .map_err(|e| {
+                    Error::invalid_input(format!(
+                        "Vector column '{}' not found in memtable schema: {}",
+                        column_name, e
+                    ))
+                })?;
+
+            if shape.is_multivector {
+                let list = column.as_list_opt::<i32>().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Multivector column '{}' must be List<FixedSizeList>; got {:?}",
+                        column_name,
+                        column.data_type()
+                    ))
+                })?;
+                let DataType::List(item_field) = list.data_type() else {
+                    unreachable!("as_list_opt::<i32> guarantees DataType::List");
+                };
+                let offsets = list.value_offsets();
+                let start_tok = offsets[0] as usize;
+                let end_tok = offsets[list.len()] as usize;
+                if start_tok == end_tok {
+                    continue;
+                }
+                let flat_tokens = list.values().slice(start_tok, end_tok - start_tok);
+                let token_fsl = flat_tokens.as_fixed_size_list_opt().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Multivector column '{}' values must be FixedSizeList; got {:?}",
+                        column_name,
+                        flat_tokens.data_type()
+                    ))
+                })?;
+                let token_mask = eligible_fsl_mask(token_fsl, distance_type)?;
+                let kept_nulls = Self::kept_rows_null_buffer(list.len(), &rows);
+                let combined_nulls = NullBuffer::union(parent_nulls.as_ref(), list.nulls());
+                let effective_nulls =
+                    NullBuffer::union(combined_nulls.as_ref(), kept_nulls.as_ref());
+
+                if token_mask.is_none() {
+                    // Zero-copy path: reuse original offsets and child token buffers;
+                    // DistanceType::multivec skips null rows immediately.
+                    let masked;
+                    let scoring_list = if kept_nulls.is_none()
+                        && parent_nulls.as_ref().is_none_or(|n| n.null_count() == 0)
+                    {
+                        list
+                    } else {
+                        masked = Self::mask_multivector_list(list, effective_nulls);
+                        &masked
+                    };
+                    let distances = distance_type
+                        .multivec(query_flat.as_ref(), scoring_list)
+                        .map_err(|e| {
+                            Error::invalid_input(format!(
+                                "brute-force multivector distance computation failed for column '{}': {}",
+                                column_name, e
+                            ))
+                        })?;
+                    for row in rows {
+                        let dist = distances[row as usize];
+                        if dist.is_finite() {
+                            candidates.push((dist, start + row as u64));
+                        }
+                    }
+                } else {
+                    // Compaction path: strip genuinely ineligible tokens via the
+                    // shared MemWAL eligibility collector so base/SSTable/memtable
+                    // share exact token-level semantics.
+                    let (doc_keep, kept_token_indices, new_offsets) =
+                        collect_eligible_multivector_indices(
+                            offsets,
+                            start_tok,
+                            end_tok,
+                            effective_nulls.as_ref(),
+                            token_mask.as_ref(),
+                        )
+                        .map_err(|e| Error::invalid_input(e.to_string()))?;
+                    if kept_token_indices.is_empty() {
+                        continue;
+                    }
+                    let filtered_tokens = arrow_select::take::take(
+                        flat_tokens.as_ref(),
+                        &UInt32Array::from(kept_token_indices),
+                        None,
+                    )?;
+                    let eligible_list = ListArray::new(
+                        item_field.clone(),
+                        OffsetBuffer::new(new_offsets.into()),
+                        filtered_tokens,
+                        None,
+                    );
+                    let distances = distance_type
+                        .multivec(query_flat.as_ref(), &eligible_list)
+                        .map_err(|e| {
+                            Error::invalid_input(format!(
+                                "brute-force multivector distance computation failed for column '{}': {}",
+                                column_name, e
+                            ))
+                        })?;
+                    let kept_doc_rows = doc_keep
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(row_idx, &keep)| keep.then_some(row_idx as u64));
+                    for (row_idx, dist) in kept_doc_rows.zip(distances) {
+                        if dist.is_finite() {
+                            candidates.push((dist, start + row_idx));
+                        }
+                    }
+                }
+                continue;
+            }
+
             let column_fsl = column.as_fixed_size_list_opt().ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Vector column '{}' must be FixedSizeList; got {:?}",
@@ -464,6 +606,11 @@ impl MemTableBruteForceVectorExec {
 
             for row in rows {
                 let row_usize = row as usize;
+                if let Some(ref pnulls) = parent_nulls
+                    && pnulls.is_null(row_usize)
+                {
+                    continue;
+                }
                 if let Some(vals) = values_f32
                     && !is_fsl_row_eligible::<Float32Type>(
                         column_fsl,
@@ -491,9 +638,9 @@ impl MemTableBruteForceVectorExec {
             }
         }
 
-        // `partial_cmp` defaults Equal on NaN; we filtered non-finite above so
-        // every remaining value compares deterministically.
-        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // Every remaining distance is finite; break ties deterministically by
+        // row position so pagination and top-k cuts are reproducible.
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
         if self.query.distance_lower_bound.is_some() || self.query.distance_upper_bound.is_some() {
             candidates.retain(|&(dist, _)| {
@@ -507,10 +654,11 @@ impl MemTableBruteForceVectorExec {
         Ok(candidates)
     }
 
-    /// Materialize the top-k rows from the batch store, mirroring
-    /// `VectorIndexExec::materialize_rows`. Groups by batch so the per-batch
-    /// `take` is amortized; emits one output batch per source batch that
-    /// contributes.
+    /// Materialize the top-k rows from the batch store in exact `results`
+    /// ranked order (`distance ASC, row_position ASC`). Takes once per
+    /// contributing source batch and interleaves only when multiple batches
+    /// contribute, so downstream `GlobalLimitExec(offset, limit)` paginates
+    /// exact distance-ordered results.
     fn materialize_rows(&self, results: &[(f32, u64)]) -> DataFusionResult<Vec<RecordBatch>> {
         if results.is_empty() {
             return Ok(vec![]);
@@ -525,38 +673,48 @@ impl MemTableBruteForceVectorExec {
             current_row = end;
         }
 
-        let mut batches_data: std::collections::HashMap<usize, Vec<(usize, f32, u64)>> =
-            std::collections::HashMap::new();
+        let mut batch_slots: HashMap<usize, usize> = HashMap::new();
+        let mut grouped: Vec<(usize, Vec<(u32, f32, u64)>)> = Vec::new();
+        let mut interleave_indices: Vec<(usize, usize)> = Vec::with_capacity(results.len());
         for &(distance, pos) in results {
             let pos_usize = pos as usize;
             for (batch_id, &(start, end)) in batch_ranges.iter().enumerate() {
                 if pos_usize >= start && pos_usize < end {
-                    batches_data.entry(batch_id).or_default().push((
-                        pos_usize - start,
-                        distance,
-                        pos,
-                    ));
+                    let slot = match batch_slots.get(&batch_id) {
+                        Some(&slot) => slot,
+                        None => {
+                            let slot = grouped.len();
+                            batch_slots.insert(batch_id, slot);
+                            grouped.push((batch_id, Vec::new()));
+                            slot
+                        }
+                    };
+                    let local_idx = grouped[slot].1.len();
+                    grouped[slot]
+                        .1
+                        .push(((pos_usize - start) as u32, distance, pos));
+                    interleave_indices.push((slot, local_idx));
                     break;
                 }
             }
         }
 
-        let mut all_batches = Vec::new();
-        for (batch_id, rows_with_dist) in batches_data {
+        let mut taken_batches = Vec::with_capacity(grouped.len());
+        for (batch_id, rows_with_dist) in grouped {
             if let Some(stored) = self.batch_store.get(batch_id) {
                 let data = scan_record_batch(&stored.data)?;
-                let rows: Vec<u32> = rows_with_dist.iter().map(|&(r, _, _)| r as u32).collect();
+                let rows: Vec<u32> = rows_with_dist.iter().map(|&(r, _, _)| r).collect();
                 let distances: Vec<f32> = rows_with_dist.iter().map(|&(_, d, _)| d).collect();
                 let row_positions: Vec<u64> =
                     rows_with_dist.iter().map(|&(_, _, pos)| pos).collect();
 
-                let indices = arrow_array::UInt32Array::from(rows);
+                let indices = UInt32Array::from(rows);
 
-                let mut columns: Vec<Arc<dyn arrow_array::Array>> = data
+                let mut columns: Vec<Arc<dyn Array>> = data
                     .columns()
                     .iter()
-                    .map(|col| arrow_select::take::take(col.as_ref(), &indices, None).unwrap())
-                    .collect();
+                    .map(|col| arrow_select::take::take(col.as_ref(), &indices, None))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
 
                 columns.push(Arc::new(Float32Array::from(distances)));
 
@@ -581,11 +739,28 @@ impl MemTableBruteForceVectorExec {
                 }
 
                 let batch = RecordBatch::try_new(self.output_schema.clone(), final_columns)?;
-                all_batches.push(batch);
+                taken_batches.push(batch);
             }
         }
 
-        Ok(all_batches)
+        if taken_batches.len() <= 1 {
+            return Ok(taken_batches);
+        }
+
+        let num_cols = self.output_schema.fields().len();
+        let mut interleaved_columns = Vec::with_capacity(num_cols);
+        for col_idx in 0..num_cols {
+            let arrays: Vec<&dyn Array> = taken_batches
+                .iter()
+                .map(|batch| batch.column(col_idx).as_ref())
+                .collect();
+            interleaved_columns.push(arrow_select::interleave::interleave(
+                &arrays,
+                &interleave_indices,
+            )?);
+        }
+        let batch = RecordBatch::try_new(self.output_schema.clone(), interleaved_columns)?;
+        Ok(vec![batch])
     }
 }
 
@@ -1091,5 +1266,1035 @@ mod tests {
             vec![1, 2, 3],
             "empty PK columns should behave like no PK columns, not one empty tuple key"
         );
+    }
+
+    fn make_multivec_schema(element: DataType, dim: i32) -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::List(Arc::new(Field::new(
+                    "item",
+                    DataType::FixedSizeList(Arc::new(Field::new("item", element, true)), dim),
+                    true,
+                ))),
+                true,
+            ),
+            Field::new("active", DataType::Boolean, true),
+        ]))
+    }
+
+    fn make_f32_multivec_batch(
+        schema: SchemaRef,
+        ids: &[i32],
+        docs: &[Option<&[[f32; 2]]>],
+        active: &[bool],
+    ) -> RecordBatch {
+        let mut flat: Vec<f32> = Vec::new();
+        let mut offsets: Vec<i32> = Vec::with_capacity(docs.len() + 1);
+        offsets.push(0);
+        let mut validity: Vec<bool> = Vec::with_capacity(docs.len());
+        for doc in docs {
+            match doc {
+                Some(tokens) => {
+                    validity.push(true);
+                    for tok in *tokens {
+                        flat.extend_from_slice(tok);
+                    }
+                    offsets.push((flat.len() / 2) as i32);
+                }
+                None => {
+                    validity.push(false);
+                    offsets.push((flat.len() / 2) as i32);
+                }
+            }
+        }
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(flat)),
+                None,
+            )
+            .expect("build fsl"),
+        );
+        let nulls = validity
+            .iter()
+            .any(|&v| !v)
+            .then(|| NullBuffer::from(validity));
+        let list = ListArray::new(
+            Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+            OffsetBuffer::new(offsets.into()),
+            fsl,
+            nulls,
+        );
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids.to_vec())) as Arc<dyn Array>,
+                Arc::new(list) as Arc<dyn Array>,
+                Arc::new(BooleanArray::from(active.to_vec())) as Arc<dyn Array>,
+            ],
+        )
+        .expect("build multivec batch")
+    }
+
+    fn oracle_maxsim_f32(query: &[[f32; 2]], doc: &[[f32; 2]], metric: DistanceType) -> f32 {
+        query
+            .iter()
+            .map(|q| {
+                doc.iter()
+                    .map(|v| match metric {
+                        DistanceType::L2 => {
+                            let dx = q[0] - v[0];
+                            let dy = q[1] - v[1];
+                            dx * dx + dy * dy
+                        }
+                        DistanceType::Dot => 1.0 - (q[0] * v[0] + q[1] * v[1]),
+                        DistanceType::Cosine => {
+                            let qn = (q[0] * q[0] + q[1] * q[1]).sqrt();
+                            let vn = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                            1.0 - (q[0] * v[0] + q[1] * v[1]) / (qn * vn)
+                        }
+                        other => panic!("unexpected metric {other:?}"),
+                    })
+                    .min_by(f32::total_cmp)
+                    .unwrap()
+            })
+            .sum()
+    }
+
+    fn id_dist_from_batches(batches: &[RecordBatch]) -> Vec<(i32, f32)> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>();
+            let dists = batch
+                .column_by_name(DISTANCE_COLUMN)
+                .unwrap()
+                .as_primitive::<Float32Type>();
+            for i in 0..batch.num_rows() {
+                out.push((ids.value(i), dists.value(i)));
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn multivector_scores_match_oracle_across_metrics_dtypes_and_query_shapes() {
+        use arrow_array::{
+            Float16Array, Float64Array, LargeListArray, UInt8Array, types::Float32Type as F32T,
+        };
+        use half::f16;
+
+        let docs_data: &[&[[f32; 2]]] = &[
+            &[[1.0, 0.0], [0.0, 1.0]],
+            &[[0.5, 0.5], [2.0, 0.0]],
+            &[[-1.0, 0.0], [0.0, -1.0]],
+        ];
+        let query_tokens: &[[f32; 2]] = &[[1.0, 0.0], [0.0, 1.0]];
+        let schema = make_multivec_schema(DataType::Float32, 2);
+        let batch = make_f32_multivec_batch(
+            schema.clone(),
+            &[10, 20, 30],
+            &[Some(docs_data[0]), Some(docs_data[1]), Some(docs_data[2])],
+            &[true, true, true],
+        );
+        let store = store_with_batches(vec![batch]);
+
+        // Test L2, Cosine, Dot across multi-row FSL, sliced FSL, List, LargeList, and 1-token flat.
+        let full_fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![9.0, 9.0, 1.0, 0.0, 0.0, 1.0])),
+            None,
+        )
+        .unwrap();
+        let sliced_fsl: Arc<dyn Array> = Arc::new(full_fsl.slice(1, 2));
+        let list_query: Arc<dyn Array> = Arc::new(ListArray::from_iter_primitive::<F32T, _, _>([
+            Some(vec![Some(1.0_f32), Some(0.0)]),
+            Some(vec![Some(0.0_f32), Some(1.0)]),
+        ]));
+        let large_list_query: Arc<dyn Array> =
+            Arc::new(LargeListArray::from_iter_primitive::<F32T, _, _>([
+                Some(vec![Some(1.0_f32), Some(0.0)]),
+                Some(vec![Some(0.0_f32), Some(1.0)]),
+            ]));
+        let multi_shapes: Vec<Arc<dyn Array>> = vec![sliced_fsl, list_query, large_list_query];
+
+        for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+            let mut expected: Vec<(i32, f32)> = [10, 20, 30]
+                .iter()
+                .zip(docs_data.iter())
+                .map(|(&id, doc)| (id, oracle_maxsim_f32(query_tokens, doc, metric)))
+                .collect();
+            expected.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            for q in &multi_shapes {
+                let exec = Arc::new(
+                    MemTableBruteForceVectorExec::new(
+                        store.clone(),
+                        VectorQuery {
+                            column: "vector".to_string(),
+                            query_vector: q.clone(),
+                            k: 3,
+                            nprobes: 1,
+                            maximum_nprobes: None,
+                            distance_type: Some(metric),
+                            ef: None,
+                            refine_factor: None,
+                            distance_lower_bound: None,
+                            distance_upper_bound: None,
+                        },
+                        usize::MAX,
+                        None,
+                        schema.clone(),
+                        false,
+                    )
+                    .expect("ctor"),
+                );
+                let got = id_dist_from_batches(&execute_to_batches(exec).await);
+                assert_eq!(got.len(), expected.len());
+                for ((gid, gd), (eid, ed)) in got.iter().zip(expected.iter()) {
+                    assert_eq!(gid, eid, "metric={metric:?}");
+                    assert!(
+                        (gd - ed).abs() < 1e-5,
+                        "metric={metric:?} id={gid} got={gd} expected={ed}"
+                    );
+                }
+            }
+
+            // 1-token flat primitive query.
+            let flat_q: Arc<dyn Array> = Arc::new(Float32Array::from(vec![1.0_f32, 0.0]));
+            let mut exp_1: Vec<(i32, f32)> = [10, 20, 30]
+                .iter()
+                .zip(docs_data.iter())
+                .map(|(&id, doc)| (id, oracle_maxsim_f32(&[[1.0, 0.0]], doc, metric)))
+                .collect();
+            exp_1.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+            let exec = Arc::new(
+                MemTableBruteForceVectorExec::new(
+                    store.clone(),
+                    VectorQuery {
+                        column: "vector".to_string(),
+                        query_vector: flat_q,
+                        k: 3,
+                        nprobes: 1,
+                        maximum_nprobes: None,
+                        distance_type: Some(metric),
+                        ef: None,
+                        refine_factor: None,
+                        distance_lower_bound: None,
+                        distance_upper_bound: None,
+                    },
+                    usize::MAX,
+                    None,
+                    schema.clone(),
+                    false,
+                )
+                .expect("ctor"),
+            );
+            let got = id_dist_from_batches(&execute_to_batches(exec).await);
+            for ((gid, gd), (eid, ed)) in got.iter().zip(exp_1.iter()) {
+                assert_eq!(gid, eid);
+                assert!((gd - ed).abs() < 1e-5);
+            }
+        }
+
+        // Float16 & Float64 multivector columns with Float32 query coercion.
+        for (dtype, values) in [
+            (
+                DataType::Float16,
+                Arc::new(Float16Array::from_iter_values(
+                    [1.0_f32, 0.0, 0.0, 1.0, 0.5, 0.5, 2.0, 0.0]
+                        .into_iter()
+                        .map(f16::from_f32),
+                )) as Arc<dyn Array>,
+            ),
+            (
+                DataType::Float64,
+                Arc::new(Float64Array::from(vec![
+                    1.0_f64, 0.0, 0.0, 1.0, 0.5, 0.5, 2.0, 0.0,
+                ])) as Arc<dyn Array>,
+            ),
+        ] {
+            let s = make_multivec_schema(dtype.clone(), 2);
+            let fsl = Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", dtype, true)),
+                    2,
+                    values,
+                    None,
+                )
+                .unwrap(),
+            );
+            let list = ListArray::new(
+                Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+                OffsetBuffer::new(vec![0, 2, 4].into()),
+                fsl,
+                None,
+            );
+            let b = RecordBatch::try_new(
+                s.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                    Arc::new(list),
+                    Arc::new(BooleanArray::from(vec![true, true])),
+                ],
+            )
+            .unwrap();
+            let st = store_with_batches(vec![b]);
+            let f32_q = Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Float32, true)),
+                    2,
+                    Arc::new(Float32Array::from(vec![1.0_f32, 0.0, 0.0, 1.0])),
+                    None,
+                )
+                .unwrap(),
+            ) as Arc<dyn Array>;
+            let exec = Arc::new(
+                MemTableBruteForceVectorExec::new(
+                    st,
+                    VectorQuery {
+                        column: "vector".to_string(),
+                        query_vector: f32_q,
+                        k: 2,
+                        nprobes: 1,
+                        maximum_nprobes: None,
+                        distance_type: Some(DistanceType::Cosine),
+                        ef: None,
+                        refine_factor: None,
+                        distance_lower_bound: None,
+                        distance_upper_bound: None,
+                    },
+                    usize::MAX,
+                    None,
+                    s,
+                    false,
+                )
+                .expect("ctor"),
+            );
+            let got = id_dist_from_batches(&execute_to_batches(exec).await);
+            assert_eq!(got.len(), 2);
+            assert_eq!(got[0].0, 1);
+            assert!(got[0].1.abs() < 1e-3);
+            assert_eq!(got[1].0, 2);
+            let exp_2 = oracle_maxsim_f32(query_tokens, docs_data[1], DistanceType::Cosine);
+            assert!((got[1].1 - exp_2).abs() < 2e-3);
+        }
+
+        // UInt8 multivector + Hamming.
+        let u8_schema = make_multivec_schema(DataType::UInt8, 2);
+        let u8_fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::UInt8, true)),
+                2,
+                Arc::new(UInt8Array::from(vec![
+                    0b1111_0000_u8,
+                    0b0000_1111,
+                    0b1010_1010,
+                    0b0101_0101,
+                    0b0000_0000,
+                    0b0000_0000,
+                ])),
+                None,
+            )
+            .unwrap(),
+        );
+        let u8_list = ListArray::new(
+            Arc::new(Field::new("item", u8_fsl.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 2, 3].into()),
+            u8_fsl,
+            None,
+        );
+        let u8_batch = RecordBatch::try_new(
+            u8_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![100, 200])),
+                Arc::new(u8_list),
+                Arc::new(BooleanArray::from(vec![true, true])),
+            ],
+        )
+        .unwrap();
+        let u8_q = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::UInt8, true)),
+                2,
+                Arc::new(UInt8Array::from(vec![
+                    0b1111_0000_u8,
+                    0b0000_1111,
+                    0b0000_0000,
+                    0b0000_0000,
+                ])),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn Array>;
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store_with_batches(vec![u8_batch]),
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: u8_q,
+                    k: 2,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::Hamming),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                u8_schema,
+                false,
+            )
+            .expect("ctor"),
+        );
+        let got = id_dist_from_batches(&execute_to_batches(exec).await);
+        // Doc 100: min hamming to q0=0, to q1=8 -> sum 8.0
+        // Doc 200: min hamming to q0=8, to q1=0 -> sum 8.0
+        assert_eq!(got, vec![(100, 8.0), (200, 8.0)]);
+    }
+
+    #[tokio::test]
+    async fn multivector_sliced_zero_copy_mask_and_mixed_validity_compaction() {
+        // Check 1: sliced ListArray (offsets[0] > 0) with 90% retained docs reuses
+        // child & offset buffers zero-copy and matches oracle distances & projected vectors.
+        let schema = make_multivec_schema(DataType::Float32, 2);
+        let ids: Vec<i32> = (0..12).collect();
+        let active: Vec<bool> = (0..12).map(|i| i != 3).collect(); // 9/10 kept after slice(2, 10)
+        let owned_tokens: Vec<Vec<[f32; 2]>> = (0..12)
+            .map(|i| vec![[i as f32 + 1.0, 0.0], [0.0, i as f32 + 1.0]])
+            .collect();
+        let docs: Vec<Option<&[[f32; 2]]>> =
+            owned_tokens.iter().map(|v| Some(v.as_slice())).collect();
+        let full_batch = make_f32_multivec_batch(schema.clone(), &ids, &docs, &active);
+        let sliced_batch = full_batch.slice(2, 10);
+        let sliced_list = sliced_batch
+            .column_by_name("vector")
+            .unwrap()
+            .as_list::<i32>();
+        assert!(
+            sliced_list.value_offsets()[0] > 0,
+            "must exercise non-zero offset"
+        );
+
+        let kept: Vec<u32> = (0..10).filter(|&i| i != 1).collect();
+        let kept_nulls = MemTableBruteForceVectorExec::kept_rows_null_buffer(10, &kept);
+        let masked = MemTableBruteForceVectorExec::mask_multivector_list(sliced_list, kept_nulls);
+        assert!(Arc::ptr_eq(masked.values(), sliced_list.values()));
+        assert_eq!(
+            masked.offsets().inner().as_ptr(),
+            sliced_list.offsets().inner().as_ptr()
+        );
+
+        let store = store_with_batches(vec![sliced_batch]);
+        let filter = physical_filter(schema.clone(), col("active").eq(lit(true)));
+        let q = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(vec![3.0_f32, 0.0])),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn Array>;
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store,
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: q,
+                    k: 3,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::L2),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                schema.clone(),
+                false,
+            )
+            .expect("ctor")
+            .with_filter(Some(filter)),
+        );
+        let out = execute_to_batches(exec).await;
+        // id=3 (closest at 0.0? No: id=2 has [3,0] -> d=0; id=3 filtered out; id=4 has [5,0] -> d=4; id=5 has [6,0] -> d=9)
+        let got = id_dist_from_batches(&out);
+        assert_eq!(got, vec![(2, 0.0), (4, 4.0), (5, 9.0)]);
+
+        // Check 2: held-back sparse selection with mixed-validity tokens (NaN, ±Inf,
+        // zero-norm under Cosine, null token, child-null, empty doc, null doc) drops
+        // only ineligible tokens for scoring while preserving original projected vector.
+        let mut flat_vals: Vec<Option<f32>> = Vec::new();
+        let mut tok_valid: Vec<bool> = Vec::new();
+        let mut doc_offsets: Vec<i32> = vec![0];
+        let mut doc_valid: Vec<bool> = Vec::new();
+        let mut sparse_ids: Vec<i32> = Vec::new();
+        let mut sparse_active: Vec<bool> = Vec::new();
+
+        // 98 inactive background rows
+        for i in 0..98 {
+            sparse_ids.push(1000 + i);
+            sparse_active.push(false);
+            doc_valid.push(true);
+            flat_vals.extend([Some(1.0), Some(0.0)]);
+            tok_valid.push(true);
+            doc_offsets.push(tok_valid.len() as i32);
+        }
+        // Row 98 (active): mixed tokens [NaN, 1], [0, 0] (zero-norm), null token, [+Inf, 0], valid [0, 1]
+        sparse_ids.push(77);
+        sparse_active.push(true);
+        doc_valid.push(true);
+        flat_vals.extend([
+            Some(f32::NAN),
+            Some(1.0),
+            Some(0.0),
+            Some(0.0),
+            Some(9.0),
+            Some(9.0),
+            Some(f32::INFINITY),
+            Some(0.0),
+            Some(0.0),
+            Some(1.0),
+        ]);
+        tok_valid.extend([true, true, false, true, true]);
+        doc_offsets.push(tok_valid.len() as i32);
+
+        // Row 99 (active): all-ineligible (only NaN + zero-norm) -> excluded
+        sparse_ids.push(78);
+        sparse_active.push(true);
+        doc_valid.push(true);
+        flat_vals.extend([Some(f32::NAN), Some(0.0), Some(0.0), Some(0.0)]);
+        tok_valid.extend([true, true]);
+        doc_offsets.push(tok_valid.len() as i32);
+
+        // Row 100 (active): empty doc -> excluded
+        sparse_ids.push(79);
+        sparse_active.push(true);
+        doc_valid.push(true);
+        doc_offsets.push(tok_valid.len() as i32);
+
+        // Row 101 (active): null outer doc -> excluded
+        sparse_ids.push(80);
+        sparse_active.push(true);
+        doc_valid.push(false);
+        doc_offsets.push(tok_valid.len() as i32);
+
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(flat_vals)),
+                Some(NullBuffer::from(tok_valid)),
+            )
+            .unwrap(),
+        );
+        let list = ListArray::new(
+            Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+            OffsetBuffer::new(doc_offsets.into()),
+            fsl,
+            Some(NullBuffer::from(doc_valid)),
+        );
+        let mixed_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(sparse_ids)),
+                Arc::new(list),
+                Arc::new(BooleanArray::from(sparse_active)),
+            ],
+        )
+        .unwrap();
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store_with_batches(vec![mixed_batch]),
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: Arc::new(Float32Array::from(vec![1.0_f32, 0.0])),
+                    k: 10,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::Cosine),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                schema.clone(),
+                false,
+            )
+            .expect("ctor")
+            .with_filter(Some(physical_filter(schema, col("active").eq(lit(true))))),
+        );
+        let out = execute_to_batches(exec).await;
+        let got = id_dist_from_batches(&out);
+        // Only id=77 survives; eligible token [0, 1] has Cosine distance 1.0 from [1, 0].
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 77);
+        assert!((got[0].1 - 1.0).abs() < 1e-5);
+        // Original projected vector still carries all 5 raw tokens (including NaN and null token).
+        let projected_vec = out[0].column_by_name("vector").unwrap().as_list::<i32>();
+        let doc_tokens = projected_vec.value(0);
+        let doc_fsl = doc_tokens.as_fixed_size_list();
+        assert_eq!(
+            doc_fsl.len(),
+            5,
+            "original projected multivector must not be stripped"
+        );
+        assert!(doc_fsl.is_null(2));
+        assert!(
+            doc_fsl
+                .value(0)
+                .as_primitive::<Float32Type>()
+                .value(0)
+                .is_nan()
+        );
+    }
+
+    #[tokio::test]
+    async fn multivector_ineligible_query_and_f16_underflow_return_empty() {
+        use arrow_array::Float16Array;
+        use half::f16;
+
+        let schema = make_multivec_schema(DataType::Float16, 2);
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float16, true)),
+                2,
+                Arc::new(Float16Array::from_iter_values(
+                    [1.0_f32, 0.0].into_iter().map(f16::from_f32),
+                )),
+                None,
+            )
+            .unwrap(),
+        );
+        let list = ListArray::new(
+            Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1].into()),
+            fsl,
+            None,
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(list),
+                Arc::new(BooleanArray::from(vec![true])),
+            ],
+        )
+        .unwrap();
+        let store = store_with_batches(vec![batch]);
+
+        // Second query token underflows to Float16 [0.0, 0.0] -> zero norm under Cosine.
+        let underflow_q = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(vec![1.0_f32, 0.0, 1e-10, 0.0])),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn Array>;
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store.clone(),
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: underflow_q,
+                    k: 5,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::Cosine),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                schema.clone(),
+                false,
+            )
+            .expect("ctor"),
+        );
+        assert!(execute_to_batches(exec).await.is_empty());
+
+        // NaN token in multi-token query returns empty under L2.
+        let nan_q = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(vec![1.0_f32, 0.0, f32::NAN, 1.0])),
+                None,
+            )
+            .unwrap(),
+        ) as Arc<dyn Array>;
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store,
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: nan_q,
+                    k: 5,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::L2),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                schema,
+                false,
+            )
+            .expect("ctor"),
+        );
+        assert!(execute_to_batches(exec).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn multivector_pk_dedup_bounds_projection_and_empty_token_batch() {
+        let schema = make_multivec_schema(DataType::Float32, 2);
+        // Batch 0: only empty and null docs (start_tok == end_tok).
+        let b0 =
+            make_f32_multivec_batch(schema.clone(), &[1, 2], &[Some(&[]), None], &[true, true]);
+        // Batch 1: PK 5 near [0,0], PK 7 at [1,0] (d=1), PK 9 at [2,0] (d=4).
+        let b1 = make_f32_multivec_batch(
+            schema.clone(),
+            &[5, 7, 9],
+            &[
+                Some(&[[0.0, 0.0]]),
+                Some(&[[1.0, 0.0]]),
+                Some(&[[2.0, 0.0]]),
+            ],
+            &[true, true, true],
+        );
+        // Batch 2: PK 5 rewritten to [3,0] (d=9).
+        let b2 = make_f32_multivec_batch(schema.clone(), &[5], &[Some(&[[3.0, 0.0]])], &[true]);
+        let store = store_with_batches(vec![b0, b1, b2]);
+        let proj_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store,
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: Arc::new(Float32Array::from(vec![0.0_f32, 0.0])),
+                    k: 10,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::L2),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: Some(1.0),
+                    distance_upper_bound: Some(9.0),
+                },
+                usize::MAX,
+                Some(vec![0]),
+                proj_schema,
+                true,
+            )
+            .expect("ctor")
+            .with_pk_columns(Some(vec!["id".to_string()])),
+        );
+        let out = execute_to_batches(exec).await;
+        // PK 5 newest is d=9.0 (excluded by upper bound < 9.0); PK 7 (d=1.0) and PK 9 (d=4.0) remain.
+        assert_eq!(id_dist_from_batches(&out), vec![(7, 1.0), (9, 4.0)]);
+        assert!(out[0].column_by_name("vector").is_none());
+        let row_ids: Vec<u64> = out[0]
+            .column_by_name(lance_core::ROW_ID)
+            .unwrap()
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .to_vec();
+        assert_eq!(row_ids, vec![3, 4]);
+    }
+
+    #[tokio::test]
+    async fn multi_batch_materialize_preserves_ranked_order_for_limit_and_offset() {
+        use crate::dataset::mem_wal::memtable::scanner::MemTableScanner;
+
+        let schema = make_multivec_schema(DataType::Float32, 2);
+        // Batch 0: id=10 (d=0.01), id=40 (d=16.0)
+        let b0 = make_f32_multivec_batch(
+            schema.clone(),
+            &[10, 40],
+            &[Some(&[[0.1, 0.0]]), Some(&[[4.0, 0.0]])],
+            &[true, true],
+        );
+        // Batch 1: id=20 (d=1.0), id=30 (d=4.0)
+        let b1 = make_f32_multivec_batch(
+            schema.clone(),
+            &[20, 30],
+            &[Some(&[[1.0, 0.0]]), Some(&[[2.0, 0.0]])],
+            &[true, true],
+        );
+        let store = store_with_batches(vec![b0, b1]);
+        let indexes = Arc::new(IndexStore::new());
+        let q = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(vec![0.0_f32, 0.0])),
+            None,
+        )
+        .unwrap();
+
+        let mut scanner = MemTableScanner::new(store, indexes, schema);
+        scanner.nearest("vector", &q, 4).unwrap();
+        scanner.distance_metric(DistanceType::L2);
+        scanner.limit(Some(2), Some(1)).unwrap();
+        let plan = scanner.create_plan().await.unwrap();
+        let batches = execute_to_batches(plan).await;
+        // Exact distance order across batches is [10, 20, 30, 40]; offset=1, limit=2 must emit [20, 30].
+        assert_eq!(ids_from_batches(&batches), vec![20, 30]);
+    }
+
+    #[tokio::test]
+    async fn early_metric_validation_rejects_invalid_combinations_before_shortcuts() {
+        use crate::dataset::mem_wal::memtable::scanner::MemTableScanner;
+        use arrow_array::{Int8Array, UInt8Array};
+
+        // 1. UInt8 multivector + Cosine with zero-norm [0, 0] query must error (not Ok(empty)).
+        let u8_schema = make_multivec_schema(DataType::UInt8, 2);
+        let u8_fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::UInt8, true)),
+                2,
+                Arc::new(UInt8Array::from(vec![1u8, 2])),
+                None,
+            )
+            .unwrap(),
+        );
+        let u8_list = ListArray::new(
+            Arc::new(Field::new("item", u8_fsl.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1].into()),
+            u8_fsl,
+            None,
+        );
+        let u8_batch = RecordBatch::try_new(
+            u8_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(u8_list),
+                Arc::new(BooleanArray::from(vec![false])),
+            ],
+        )
+        .unwrap();
+        let zero_u8_q: Arc<dyn Array> = Arc::new(UInt8Array::from(vec![0u8, 0]));
+        let exec = Arc::new(
+            MemTableBruteForceVectorExec::new(
+                store_with_batches(vec![u8_batch.clone()]),
+                VectorQuery {
+                    column: "vector".to_string(),
+                    query_vector: zero_u8_q.clone(),
+                    k: 5,
+                    nprobes: 1,
+                    maximum_nprobes: None,
+                    distance_type: Some(DistanceType::Cosine),
+                    ef: None,
+                    refine_factor: None,
+                    distance_lower_bound: None,
+                    distance_upper_bound: None,
+                },
+                usize::MAX,
+                None,
+                u8_schema.clone(),
+                false,
+            )
+            .expect("ctor")
+            .with_filter(Some(physical_filter(
+                u8_schema.clone(),
+                col("active").eq(lit(true)),
+            ))),
+        );
+        assert!(
+            collect(exec, SessionContext::new().task_ctx())
+                .await
+                .is_err(),
+            "UInt8 + Cosine must fail even with zero-norm query and 0 matching rows"
+        );
+
+        // 2. Empty MemTableScanner with UInt8 + L2 must fail closed at plan time.
+        let mut empty_scanner = MemTableScanner::new(
+            Arc::new(BatchStore::with_capacity(4)),
+            Arc::new(IndexStore::new()),
+            u8_schema,
+        );
+        empty_scanner
+            .nearest("vector", zero_u8_q.as_ref(), 3)
+            .unwrap();
+        empty_scanner.distance_metric(DistanceType::L2);
+        assert!(empty_scanner.create_plan().await.is_err());
+
+        // 3. Int8 multivector rejected.
+        let i8_schema = make_multivec_schema(DataType::Int8, 2);
+        let mut i8_scanner = MemTableScanner::new(
+            Arc::new(BatchStore::with_capacity(4)),
+            Arc::new(IndexStore::new()),
+            i8_schema,
+        );
+        let i8_q = Int8Array::from(vec![1i8, 2]);
+        assert!(i8_scanner.nearest("vector", &i8_q, 3).is_err());
+
+        // 4. LargeList<FixedSizeList> column rejected.
+        let large_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::LargeList(Arc::new(Field::new(
+                    "item",
+                    DataType::FixedSizeList(
+                        Arc::new(Field::new("item", DataType::Float32, true)),
+                        2,
+                    ),
+                    true,
+                ))),
+                true,
+            ),
+        ]));
+        let mut large_scanner = MemTableScanner::new(
+            Arc::new(BatchStore::with_capacity(4)),
+            Arc::new(IndexStore::new()),
+            large_schema,
+        );
+        let f32_q = Float32Array::from(vec![1.0_f32, 0.0]);
+        assert!(large_scanner.nearest("vector", &f32_q, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn single_vector_legacy_int8_queries_and_multi_row_rejection() {
+        use arrow_array::{Int8Array, Int16Array};
+
+        // Legacy Int8 query (flat + 1-row FSL) against Float32, Int16, and Int32 single-vector columns.
+        for (dtype, values) in [
+            (
+                DataType::Float32,
+                Arc::new(Float32Array::from(vec![1.0_f32, 0.0, 5.0, 0.0])) as Arc<dyn Array>,
+            ),
+            (
+                DataType::Int16,
+                Arc::new(Int16Array::from(vec![1_i16, 0, 5, 0])) as Arc<dyn Array>,
+            ),
+            (
+                DataType::Int32,
+                Arc::new(Int32Array::from(vec![1_i32, 0, 5, 0])) as Arc<dyn Array>,
+            ),
+        ] {
+            let s = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new(
+                    "vector",
+                    DataType::FixedSizeList(Arc::new(Field::new("item", dtype.clone(), true)), 2),
+                    true,
+                ),
+            ]));
+            let fsl = FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", dtype, true)),
+                2,
+                values,
+                None,
+            )
+            .unwrap();
+            let batch = RecordBatch::try_new(
+                s.clone(),
+                vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(fsl)],
+            )
+            .unwrap();
+            let store = store_with_batches(vec![batch]);
+            let flat_i8: Arc<dyn Array> = Arc::new(Int8Array::from(vec![1_i8, 0]));
+            let fsl_i8: Arc<dyn Array> = Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::Int8, true)),
+                    2,
+                    Arc::new(Int8Array::from(vec![1_i8, 0])),
+                    None,
+                )
+                .unwrap(),
+            );
+            for q in [flat_i8, fsl_i8] {
+                let exec = Arc::new(
+                    MemTableBruteForceVectorExec::new(
+                        store.clone(),
+                        VectorQuery {
+                            column: "vector".to_string(),
+                            query_vector: q,
+                            k: 2,
+                            nprobes: 1,
+                            maximum_nprobes: None,
+                            distance_type: Some(DistanceType::L2),
+                            ef: None,
+                            refine_factor: None,
+                            distance_lower_bound: None,
+                            distance_upper_bound: None,
+                        },
+                        usize::MAX,
+                        None,
+                        s.clone(),
+                        false,
+                    )
+                    .expect("ctor"),
+                );
+                let got = id_dist_from_batches(&execute_to_batches(exec).await);
+                assert_eq!(got, vec![(1, 0.0), (2, 16.0)]);
+            }
+        }
+
+        // Single-vector column still rejects multi-row FSL and List queries.
+        let s = make_schema();
+        let batch = make_batch(s.clone(), &[1], &[[1.0, 0.0]]);
+        let store = store_with_batches(vec![batch]);
+        let two_row_fsl: Arc<dyn Array> = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                2,
+                Arc::new(Float32Array::from(vec![1.0_f32, 0.0, 0.0, 1.0])),
+                None,
+            )
+            .unwrap(),
+        );
+        let list_q: Arc<dyn Array> = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some(vec![Some(1.0_f32), Some(0.0)])],
+        ));
+        for bad_q in [two_row_fsl, list_q] {
+            let exec = Arc::new(
+                MemTableBruteForceVectorExec::new(
+                    store.clone(),
+                    VectorQuery {
+                        column: "vector".to_string(),
+                        query_vector: bad_q,
+                        k: 1,
+                        nprobes: 1,
+                        maximum_nprobes: None,
+                        distance_type: Some(DistanceType::L2),
+                        ef: None,
+                        refine_factor: None,
+                        distance_lower_bound: None,
+                        distance_upper_bound: None,
+                    },
+                    usize::MAX,
+                    None,
+                    s.clone(),
+                    false,
+                )
+                .expect("ctor"),
+            );
+            assert!(
+                collect(exec, SessionContext::new().task_ctx())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

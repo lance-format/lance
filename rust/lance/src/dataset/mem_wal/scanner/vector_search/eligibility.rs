@@ -136,7 +136,7 @@ pub fn eligible_fsl_mask(
 
 /// Resolve `column` (top-level or nested struct path) in `schema` and return its
 /// `FieldRef`, or `None` if absent.
-fn resolve_field_in_schema(
+pub(crate) fn resolve_field_in_schema(
     schema: &arrow_schema::Schema,
     column: &str,
 ) -> Option<arrow_schema::FieldRef> {
@@ -315,51 +315,7 @@ impl MemWalEligibleVectorsExec {
         batch: &arrow_array::RecordBatch,
         column: &str,
     ) -> datafusion::error::Result<(arrow_array::ArrayRef, Option<arrow_buffer::NullBuffer>)> {
-        use arrow_array::Array;
-        use arrow_buffer::NullBuffer;
-        use datafusion::error::DataFusionError;
-
-        let mut acc_nulls = batch
-            .column_by_name(lance_core::ROW_ID)
-            .and_then(|rowids| rowids.nulls().cloned());
-
-        if let Some(col) = batch.column_by_name(column) {
-            return Ok((col.clone(), acc_nulls));
-        }
-
-        let parts = lance_core::datatypes::parse_field_path(column).map_err(|e| {
-            DataFusionError::Internal(format!(
-                "MemWalEligibleVectorsExec failed to parse vector column path '{column}': {e}"
-            ))
-        })?;
-        if parts.is_empty() {
-            return Err(DataFusionError::Internal(format!(
-                "MemWalEligibleVectorsExec has empty vector column path '{column}'"
-            )));
-        }
-        let mut current = batch.column_by_name(&parts[0]).cloned().ok_or_else(|| {
-            DataFusionError::Internal(format!(
-                "MemWalEligibleVectorsExec missing root field '{}' for '{column}'",
-                parts[0]
-            ))
-        })?;
-        for part in &parts[1..] {
-            let struct_array = current
-                .as_any()
-                .downcast_ref::<arrow_array::StructArray>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "MemWalEligibleVectorsExec expected struct parent of '{part}' in '{column}'"
-                    ))
-                })?;
-            acc_nulls = NullBuffer::union(acc_nulls.as_ref(), struct_array.nulls());
-            current = struct_array.column_by_name(part).cloned().ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "MemWalEligibleVectorsExec missing nested field '{part}' in '{column}'"
-                ))
-            })?;
-        }
-        Ok((current, acc_nulls))
+        resolve_vector_with_parent_nulls(batch, column)
     }
 
     fn filter_multivector_batch(
@@ -566,7 +522,60 @@ fn push_new_offset(new_offsets: &mut Vec<i32>, len: usize) -> datafusion::error:
     Ok(())
 }
 
-fn collect_eligible_multivector_indices(
+/// Resolve a top-level or nested struct vector column in `batch`, unioning any
+/// `_rowid` and ancestor struct nulls into the returned parent null bitmap.
+pub(crate) fn resolve_vector_with_parent_nulls(
+    batch: &arrow_array::RecordBatch,
+    column: &str,
+) -> datafusion::error::Result<(arrow_array::ArrayRef, Option<arrow_buffer::NullBuffer>)> {
+    use arrow_array::Array;
+    use arrow_buffer::NullBuffer;
+    use datafusion::error::DataFusionError;
+
+    let mut acc_nulls = batch
+        .column_by_name(lance_core::ROW_ID)
+        .and_then(|rowids| rowids.nulls().cloned());
+
+    if let Some(col) = batch.column_by_name(column) {
+        return Ok((col.clone(), acc_nulls));
+    }
+
+    let parts = lance_core::datatypes::parse_field_path(column).map_err(|e| {
+        DataFusionError::Internal(format!(
+            "MemWalEligibleVectorsExec failed to parse vector column path '{column}': {e}"
+        ))
+    })?;
+    if parts.is_empty() {
+        return Err(DataFusionError::Internal(format!(
+            "MemWalEligibleVectorsExec has empty vector column path '{column}'"
+        )));
+    }
+    let mut current = batch.column_by_name(&parts[0]).cloned().ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "MemWalEligibleVectorsExec missing root field '{}' for '{column}'",
+            parts[0]
+        ))
+    })?;
+    for part in &parts[1..] {
+        let struct_array = current
+            .as_any()
+            .downcast_ref::<arrow_array::StructArray>()
+            .ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "MemWalEligibleVectorsExec expected struct parent of '{part}' in '{column}'"
+                ))
+            })?;
+        acc_nulls = NullBuffer::union(acc_nulls.as_ref(), struct_array.nulls());
+        current = struct_array.column_by_name(part).cloned().ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "MemWalEligibleVectorsExec missing nested field '{part}' in '{column}'"
+            ))
+        })?;
+    }
+    Ok((current, acc_nulls))
+}
+
+pub(crate) fn collect_eligible_multivector_indices(
     offsets: &[i32],
     start_tok: usize,
     end_tok: usize,
