@@ -5630,11 +5630,13 @@ mod tests {
     }
 
     /// Serves a file from memory, records every requested range, and reports
-    /// `coalesce_gap` as the I/O's coalescing gap.
+    /// `coalesce_gap` as the I/O's coalescing gap. Requests inside a stalled
+    /// range never complete.
     #[derive(Debug)]
     struct GapRecordingIo {
         data: Bytes,
         coalesce_gap: u64,
+        stalled: Vec<Range<u64>>,
         requests: std::sync::Mutex<Vec<Range<u64>>>,
     }
 
@@ -5643,8 +5645,14 @@ mod tests {
             Self {
                 data,
                 coalesce_gap,
+                stalled: Vec::new(),
                 requests: Default::default(),
             }
+        }
+
+        fn with_stalled_reads(mut self, stalled: Vec<Range<u64>>) -> Self {
+            self.stalled = stalled;
+            self
         }
 
         fn take_requests(&self) -> Vec<Range<u64>> {
@@ -5664,7 +5672,15 @@ mod tests {
                 .iter()
                 .map(|range| self.data.slice(range.start as usize..range.end as usize))
                 .collect();
+            let is_stalled = ranges.iter().any(|range| {
+                self.stalled
+                    .iter()
+                    .any(|stalled| range.start >= stalled.start && range.end <= stalled.end)
+            });
             self.requests.lock().unwrap().extend(ranges);
+            if is_stalled {
+                return futures::future::pending().boxed();
+            }
             std::future::ready(Ok(buffers)).boxed()
         }
 
@@ -5966,8 +5982,12 @@ mod tests {
 
         // A deferred page starts its value read once its index entries arrive,
         // before the decoder reaches the page, so a sparse take over many pages
-        // doesn't read their values one page at a time.
-        let (io, _pool, scheduler) = open(4096);
+        // doesn't read their values one page at a time. The value reads never
+        // complete, so dropping the take must cancel them.
+        let (_, _pool, scheduler) = open(4096);
+        let io = Arc::new(
+            GapRecordingIo::new(file_bytes.clone(), 4096).with_stalled_reads(data_ranges.clone()),
+        );
         let stream = scheduler
             .schedule_and_decode_direct(
                 crate::decoder::RequestedRows::Ranges(vec![
@@ -5997,6 +6017,17 @@ mod tests {
             "value reads must not wait for the decoder"
         );
         drop(stream);
+        for _ in 0..100 {
+            if Arc::strong_count(&io) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            Arc::strong_count(&io),
+            1,
+            "dropping a take must cancel its value reads"
+        );
 
         // On an object store one extra request outweighs this index, so even a
         // one-row take loads and caches it.

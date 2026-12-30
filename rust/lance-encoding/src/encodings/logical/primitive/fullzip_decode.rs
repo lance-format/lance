@@ -179,6 +179,16 @@ impl FullZipReadSource {
     }
 }
 
+/// Aborts a spawned page load when the decoder future that awaits it is
+/// dropped, so a cancelled read stops its I/O and releases its I/O handle.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// A scheduler for full-zip encoded data
 ///
 /// When the data type has a fixed-width then we simply need to map from
@@ -975,7 +985,12 @@ impl FullZipScheduler {
             && tokio::runtime::Handle::try_current().is_ok()
         {
             let load = lance_core::utils::tokio::spawn(load_task);
-            async move { load.await.map_err(|err| Error::wrapped(err.into()))? }.boxed()
+            let abort_on_drop = AbortOnDrop(load.abort_handle());
+            async move {
+                let _abort_on_drop = abort_on_drop;
+                load.await.map_err(|err| Error::wrapped(err.into()))?
+            }
+            .boxed()
         } else {
             load_task
         };
