@@ -117,6 +117,7 @@ public class MergeInsertTest {
           Assertions.assertTrue(error.getMessage().contains("V1 and V2"));
           return;
         }
+        TestUtils.enableFeatures(dataset, "mixed_data_file_versions");
         String exactVersion =
             version == DataStorageVersion.STABLE
                 ? "2.2"

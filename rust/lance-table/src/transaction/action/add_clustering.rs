@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn test_concurrent_type_change_is_rejected_at_apply() {
         let mut read = unbacked_manifest();
-        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
+        Transaction::enable_clustering_features(&mut read).unwrap();
         let mut current = read.clone();
         current.version += 1;
         current.schema.fields[0].logical_type = "string".into();
@@ -800,7 +800,7 @@ mod tests {
     #[test]
     fn test_committed_ref_cannot_bind_a_same_operation_definition_on_another_branch() {
         let mut read = unbacked_manifest();
-        Transaction::activate_field_identity_for_clustering(&mut read).unwrap();
+        Transaction::enable_clustering_features(&mut read).unwrap();
         read.max_clustering_id = 7;
         read.clustering = vec![ClusteringDefinition {
             id: 7,

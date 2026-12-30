@@ -5116,6 +5116,7 @@ public class DatasetTest {
           .close();
     }
     try (Dataset dataset = Dataset.open(path, allocator)) {
+      TestUtils.enableFeatures(dataset, "decimal32_and_decimal64");
       dataset.addColumns(
           new SqlExpressions.Builder()
               .withExpression("d", "arrow_cast(id, 'Decimal32(9, 2)')")
@@ -5559,6 +5560,7 @@ public class DatasetTest {
             .schema(schema)
             .dataStorageVersion(version)
             .execute();
+    TestUtils.enableFeatures(empty, "decimal32_and_decimal64");
     if (rows == 0) {
       return empty;
     }

@@ -2109,8 +2109,10 @@ impl ExecutionPlan for MaterializeIndexExec {
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
     use datafusion::physical_plan::StatisticsArgs;
     use datafusion::physical_plan::StatisticsContext;
+    use lance_table::feature_flags::Feature;
     use std::{collections::HashSet, ops::Bound, sync::Arc};
 
     use crate::index::DatasetIndexExt;
@@ -2651,6 +2653,10 @@ mod tests {
     async fn nullable_prefilter_combines_address_and_row_id_indices() {
         let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
         let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+            .await
+            .unwrap();
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
             .with_params(&serde_json::to_value(ZoneMapIndexBuilderParams::new(1)).unwrap());
         dataset

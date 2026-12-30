@@ -15,13 +15,16 @@ use super::{
 use crate::format::{DataStorageFormat, IndexMetadata, Manifest};
 use crate::system_index::frag_reuse::metadata::has_frag_reuse_with_stable_row_ids;
 
-/// The features beyond the baseline that `manifest` and `indices` use, except mixed
-/// file versions.
-fn features_in_use(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<Vec<Feature>> {
+/// The features beyond the baseline that `manifest` and `indices` use, each with the
+/// operation to name in an error. The storage contract checks mixed file versions.
+fn features_in_use(
+    manifest: &Manifest,
+    indices: &[IndexMetadata],
+) -> Result<Vec<(Feature, &'static str)>> {
     let mut in_use = Vec::new();
-    let mut note = |is_used: bool, feature| {
+    let mut note = |is_used: bool, feature, operation| {
         if is_used {
-            in_use.push(feature);
+            in_use.push((feature, operation));
         }
     };
     let fragments = || manifest.fragments.iter();
@@ -30,18 +33,22 @@ fn features_in_use(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<Vec
     note(
         deletion_files().any(|file| file.is_inline()),
         Feature::InlineDeletions,
+        "Storing deletions in the manifest",
     );
     note(
         deletion_files().any(|file| file.path.is_some()),
         Feature::DeletionFilePaths,
+        "Recording the path of a deletion file",
     );
     note(
         first_decimal32_or_decimal64_field(&manifest.schema).is_some(),
         Feature::Decimal32AndDecimal64,
+        "Adding a decimal32 or decimal64 column",
     );
     note(
         fragments().any(|frag| frag.has_spilled_row_lineage()),
         Feature::SpilledRowLineage,
+        "Storing row lineage in data files",
     );
     note(
         manifest.max_clustering_id != 0
@@ -51,22 +58,26 @@ fn features_in_use(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<Vec
                 .iter()
                 .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty()),
         Feature::ObjectMetadata,
+        "Adding clustering or metadata to a fragment or index",
     );
     note(
         indices
             .iter()
             .any(IndexMetadata::stores_fts_fragment_membership),
         Feature::ObjectMetadata,
+        "Creating a full-text index with covering columns",
     );
     note(
         indices
             .iter()
             .any(|index| !index.covering_fields.is_empty()),
         Feature::CoveredIndexMetadata,
+        "Creating an index with covering columns",
     );
     note(
         manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs),
         Feature::RowAddrIndices,
+        "Creating this index on a table with stable row IDs",
     );
     // v15 would corrupt these; see `Feature::IndexMinorVersions`.
     note(
@@ -75,34 +86,89 @@ fn features_in_use(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<Vec
                 .iter()
                 .any(IndexMetadata::is_row_addr_inverted_or_vector),
         Feature::IndexMinorVersions,
+        "Creating this index on a table with stable row IDs",
     );
     note(
         managed_blobs_enabled(&manifest.schema)?,
         Feature::ManagedBlobs,
+        "Storing managed blobs",
     );
     note(
         indices
             .iter()
             .any(IndexMetadata::requires_independent_contract),
         Feature::IndependentCoveringFields,
+        "Creating an index with these covering columns",
     );
     note(
         indices
             .iter()
             .any(|index| !index.local_fragment_aliases.is_empty()),
         Feature::LocalFragmentAliases,
+        "Adding an index segment that translates fragment IDs",
     );
     note(
         indices
             .iter()
             .any(crate::system_index::frag_reuse::metadata::is_tagged),
         Feature::FragmentReuseIndex,
+        "Deferring index remapping",
     );
     note(
         has_frag_reuse_with_stable_row_ids(manifest, indices),
         Feature::FragReuseWithStableRowIds,
+        "Deferring index remapping on a table with stable row IDs",
     );
     Ok(in_use)
+}
+
+/// Refuse a manifest whose content needs a feature the table has not enabled.
+pub fn ensure_features_enabled(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<()> {
+    let mut in_use = features_in_use(manifest, indices)?;
+    in_use.retain(|(feature, _)| !manifest.feature_set.is_enabled(*feature));
+    let Some((_, operation)) = in_use.first() else {
+        return Ok(());
+    };
+    // Names every missing feature, but only the first operation that needs one.
+    let features: Vec<_> = Feature::KNOWN
+        .iter()
+        .copied()
+        .filter(|feature| in_use.iter().any(|(used, _)| used == feature))
+        .collect();
+    manifest.feature_set.ensure_enabled(&features, operation)
+}
+
+/// The features that `manifest` uses without having them enabled. Older releases could
+/// write such content without setting the flag.
+///
+/// ```
+/// # use lance_table::{feature_flags::unrecorded_features, format::Manifest};
+/// # fn check(manifest: &Manifest) -> lance_core::Result<()> {
+/// for feature in unrecorded_features(manifest, &[])? {
+///     println!("the next commit enables {}", feature.name());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn unrecorded_features(manifest: &Manifest, indices: &[IndexMetadata]) -> Result<Vec<Feature>> {
+    let mut features = features_in_use(manifest, indices)?;
+    features.retain(|(feature, _)| !manifest.feature_set.is_enabled(*feature));
+    Ok(features.into_iter().map(|(feature, _)| feature).collect())
+}
+
+/// Enable what `manifest` still uses of `unrecorded`, the [`unrecorded_features`] of the
+/// version before it.
+pub fn enable_features_already_in_use(
+    manifest: &mut Manifest,
+    indices: &[IndexMetadata],
+    mut unrecorded: Vec<Feature>,
+) -> Result<()> {
+    if !unrecorded.is_empty() {
+        let in_use = features_in_use(manifest, indices)?;
+        unrecorded.retain(|feature| in_use.iter().any(|(used, _)| used == feature));
+        manifest.feature_set = manifest.feature_set.with(&unrecorded)?;
+    }
+    Ok(())
 }
 
 /// Whether `manifest` or its `indices` use `feature`, as far as they record it. For a
@@ -152,9 +218,9 @@ pub fn is_feature_in_use(
         | Feature::IndependentCoveringFields
         | Feature::LocalFragmentAliases
         | Feature::FragmentReuseIndex
-        | Feature::FragReuseWithStableRowIds => {
-            features_in_use(manifest, indices)?.contains(&feature)
-        }
+        | Feature::FragReuseWithStableRowIds => features_in_use(manifest, indices)?
+            .iter()
+            .any(|(used, _)| *used == feature),
         // Only a marker.
         Feature::PinnedFeatures => false,
         // These cannot be disabled, because they always apply, because no user enabled
@@ -250,21 +316,6 @@ pub fn apply_feature_change(
                     }
                     Some(_) => {}
                 }
-            }
-        }
-    }
-    if !after.is_enabled(Feature::PinnedFeatures) {
-        // The commit derives these again from what an unpinned table holds.
-        let indices = current.map_or(&[][..], |(_, indices)| indices);
-        for feature in after.known().filter(|f| !before.is_enabled(*f)) {
-            let is_dropped = feature.is_dropped_by_older_writers()
-                || feature == Feature::FragReuseWithStableRowIds;
-            if is_dropped && !is_feature_in_use(manifest, indices, feature)? {
-                return Err(Error::invalid_input(format!(
-                    "Feature '{}' cannot stay enabled on a table that does not use it yet, \
-                     unless feature 'pinned_features' is enabled too",
-                    feature.name()
-                )));
             }
         }
     }
@@ -377,45 +428,32 @@ pub fn validate_feature_change(
 #[cfg(test)]
 mod tests {
     use super::super::tests::{empty_manifest, fragment_with_deletion_path};
-    use super::super::{FeatureSet, apply_feature_flags};
+    use super::super::{FeatureSet, finalize_feature_flags};
     use super::*;
     use crate::format::*;
     use ConcreteFileVersion::{V1, V2_0, V2_2, V2_3};
 
-    /// The commit derives features from the content, so without the pin an unused one
-    /// does not outlive the commit that enables it.
-    #[rstest::rstest]
-    #[case::pinned(&[
-        Feature::NonReusableFieldIds,
-        Feature::MixedDataFileVersions,
-        Feature::InlineDeletions,
-        Feature::PinnedFeatures,
-    ], None)]
-    #[case::unpinned(
-        &[Feature::NonReusableFieldIds, Feature::MixedDataFileVersions, Feature::InlineDeletions],
-        Some(Feature::InlineDeletions),
-    )]
-    fn test_pinned_tables_keep_unused_features(
-        #[case] enabled: &[Feature],
-        #[case] dropped: Option<Feature>,
-    ) {
+    #[test]
+    fn test_derived_manifests_keep_enabled_features() {
         let mut source = empty_manifest();
         source.activate_non_reusable_field_ids();
+        let enabled = [
+            Feature::NonReusableFieldIds,
+            Feature::MixedDataFileVersions,
+            Feature::InlineDeletions,
+        ];
         source.feature_set = source
             .feature_set
-            .with(enabled)
+            .with(&enabled)
             .and_then(|set| set.with(&[Feature::DeletionFiles]))
             .unwrap();
         let mut next =
             Manifest::new_from_previous(&source, source.schema.clone(), Default::default());
-        apply_feature_flags(&mut next, false, false).unwrap();
+        finalize_feature_flags(&mut next, &[], false).unwrap();
         // Deletion files are part of every table, so their bit follows the content.
         assert_eq!(
             next.feature_set,
-            FeatureSet::default()
-                .with(enabled)
-                .and_then(|set| set.without(dropped.as_slice()))
-                .unwrap()
+            FeatureSet::default().with(&enabled).unwrap()
         );
     }
 

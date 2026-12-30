@@ -4,6 +4,7 @@
 //! Compaction tests for the blob contract area.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::dataset::blob::test_util::TrackedExternalBlob;
 
 #[tokio::test]
@@ -144,6 +145,7 @@ async fn test_compact_list_of_blobs_into_file_version(
         RecordBatchIterator::new(vec![Ok(batch)], schema),
         &test_dir,
         Some(WriteParams {
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             data_storage_version: Some(LanceFileVersion::V2_0),
             max_rows_per_file: 2,
             ..Default::default()

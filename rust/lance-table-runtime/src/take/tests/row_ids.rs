@@ -126,6 +126,7 @@ impl RowIdTable {
             Default::default(),
         );
         manifest.next_row_id = next_row_id;
+        manifest.enable_features(&[lance_table::feature_flags::Feature::SpilledRowLineage]);
         publish_manifest(&store, &base, &mut manifest).await;
         let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
         Self {

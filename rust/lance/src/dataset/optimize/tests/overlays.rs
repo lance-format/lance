@@ -4,6 +4,7 @@
 //! Compaction tests for the overlays contract area.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use lance_table_runtime::frag_reuse::normalize_source_fragments;
 
 #[rstest]
@@ -31,6 +32,7 @@ async fn test_compaction_target_preserves_overlays(
         "memory://",
         Some(WriteParams {
             data_storage_version: Some(default_version),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )

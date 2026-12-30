@@ -3742,6 +3742,15 @@ mod tests {
         carried: &str,
         keys_only: bool,
     ) {
+        if keys_only {
+            dataset
+                .update_features(&crate::dataset::FeatureChange::enabling([
+                    Feature::IndependentCoveringFields,
+                ]))
+                .await
+                .unwrap();
+        }
+        crate::utils::test::covering::enable_covering(dataset).await;
         let plain = dataset.load_indices_by_name(name).await.unwrap().remove(0);
         let carried = dataset.schema().field_id(carried).unwrap();
         let fields = if keys_only {

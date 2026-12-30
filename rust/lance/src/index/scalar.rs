@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use crate::index::DatasetIndexExt;
 use crate::index::create::CreateIndexBuilder;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::vector::details::is_vector_details_type;
 use crate::session::index_caches::ProstAny;
 use crate::{
@@ -80,6 +80,7 @@ use lance_index::scalar::inverted::{
     DocumentGranularity, FtsSearchMemory, InvertedIndex, InvertedIndexPlugin, METADATA_FILE,
     reserve_bytes,
 };
+use lance_index::scalar::json::json_wrapped_target_type;
 use lance_index::scalar::label_list::{
     LABEL_LIST_NULLS_METADATA_KEY, LABEL_LIST_NULLS_MIN_VERSION,
 };
@@ -97,7 +98,7 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexCriteria, IndexType};
 use lance_io::scheduler::SchedulerConfig;
-use lance_table::feature_flags::CoveringContract;
+use lance_table::feature_flags::{CoveringContract, Feature, unrecorded_features};
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
 use prost::Message;
@@ -848,6 +849,42 @@ impl IndexDetails {
     }
 }
 
+/// Whether new indexes of `index_type` store row addresses on a table with stable row
+/// IDs. A JSON index follows its target: pass that type. Plugins decide for themselves.
+fn writes_row_addrs(index_type: &str) -> bool {
+    row_id_domain_version(index_type).is_some()
+        || [
+            BuiltinIndexType::ZoneMap,
+            BuiltinIndexType::BloomFilter,
+            BuiltinIndexType::Inverted,
+            BuiltinIndexType::Fm,
+            BuiltinIndexType::MinHashLsh,
+        ]
+        .iter()
+        .any(|builtin| index_type.eq_ignore_ascii_case(builtin.as_str()))
+}
+
+/// The features that an index which stores row addresses needs, if it cannot be
+/// committed to `dataset` for lack of them. Tables from before editions may have stable
+/// row IDs without these features, or have such an index without its flags.
+pub(in crate::index) async fn missing_row_addr_features(
+    dataset: &Dataset,
+    is_inverted: bool,
+) -> Result<Option<Vec<Feature>>> {
+    let manifest = &dataset.manifest;
+    let mut missing = vec![Feature::RowAddrIndices];
+    if is_inverted {
+        missing.push(Feature::IndexMinorVersions);
+    }
+    missing.retain(|feature| !manifest.feature_set().is_enabled(*feature));
+    if !manifest.uses_stable_row_ids() || missing.is_empty() {
+        return Ok(None);
+    }
+    let in_use = unrecorded_features(manifest, &load_all_indices(dataset).await?)?;
+    let is_allowed = missing.iter().all(|feature| in_use.contains(feature));
+    Ok((!is_allowed).then_some(missing))
+}
+
 /// The format version of `index_type` from before it moved to the row-address
 /// domain, for the index types that did so with a version bump.
 pub(in crate::index) fn row_id_domain_version(index_type: &str) -> Option<u32> {
@@ -993,6 +1030,23 @@ pub(super) async fn build_scalar_index(
             format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.index_type).into(),
         )
     })?;
+    // The commit checks this too, but only after the index is built.
+    let json_target = params
+        .index_type
+        .eq_ignore_ascii_case("json")
+        .then(|| json_wrapped_target_type(params.params.as_deref()?))
+        .flatten();
+    if writes_row_addrs(json_target.as_deref().unwrap_or(plugin.name()))
+        && let Some(missing) = missing_row_addr_features(dataset, inverted_params.is_some()).await?
+    {
+        dataset.features().ensure_enabled(
+            &missing,
+            format!(
+                "Creating a {} index on a table with stable row IDs",
+                plugin.name()
+            ),
+        )?;
+    }
     let mut training_request =
         trainer.new_training_request(params.params.as_deref().unwrap_or("{}"), &field)?;
     // Only the plugin knows whether its stored layout depends on this, and the
@@ -4590,6 +4644,7 @@ mod tests {
         // here on top of a real single-field segment: read plumbing never touches
         // covered-column storage, so a declaration naming a real, uninvolved
         // column is a faithful stand-in for a genuinely covered segment.
+        crate::utils::test::covering::enable_covering(&mut ds).await;
         segment.fields.push(other_field_id);
         segment.covering_fields = vec![other_field_id];
         ds.commit_existing_index_segments("id_idx", "id", vec![segment])

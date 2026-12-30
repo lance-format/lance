@@ -13,6 +13,7 @@ use arrow_array::types::Int32Type;
 use arrow_array::{Array, Int32Array, RecordBatch, UInt64Array, cast::AsArray, record_batch};
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::address::RowAddress;
+use lance_table::feature_flags::{Feature, FeatureChange};
 use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::RowIdSequence;
 use lance_table::rowids::version::RowDatasetVersionSequence;
@@ -63,6 +64,7 @@ async fn commit(table: &Table, operation: Operation) -> Table {
 async fn write(uri: &str, batch: RecordBatch, rows_per_fragment: usize) -> Table {
     let params = WriteParams {
         enable_stable_row_ids: true,
+        features: FeatureChange::enabling([Feature::InlineDeletions, Feature::SpilledRowLineage]),
         max_rows_per_file: rows_per_fragment,
         session: Some(Arc::new(session(1 << 20, 0, Default::default()))),
         ..Default::default()

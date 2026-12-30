@@ -2084,8 +2084,13 @@ attempts. Existing files use the encoding selected when they were written.
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`
 without rewriting the other files. The dataset's `data_storage_version` property
 is the default for writes that omit a target, not a summary of its existing
-files. Create and overwrite establish this default; append, update, merge-insert,
-and compaction do not change it. V1 and V2 cannot be mixed.
+files. Create and overwrite establish this default, and moving to an
+[edition](table_features.md) can raise it; append, update, merge-insert, and
+compaction do not. V1 and V2 cannot be mixed.
+
+Files of several versions need the `mixed_data_file_versions`
+[feature](table_features.md). Selecting another version is an error until you
+enable it or move the dataset to edition 17.
 
 ```python
 import lance
@@ -2093,6 +2098,7 @@ import pyarrow as pa
 
 data = pa.table({"id": [1, 2], "value": [10, 20]})
 ds = lance.write_dataset(data, "./versions.lance", data_storage_version="2.1")
+ds.update_features(enable=["mixed_data_file_versions"])
 ds.update({"value": "value + 1"}, data_storage_version="2.2")
 assert ds.data_storage_version == "2.1"
 
@@ -2127,10 +2133,9 @@ an explicit operation target takes precedence.
 
 Before writing files that differ from the dataset default, upgrade every reader
 and writer to a mixed-version-aware release. Drain, restart, or fence writers
-that opened the dataset using an older release. The commit automatically sets
-the paired mixed-version reader/writer feature flags when needed; there is no
-separate activation API. These flags remain set even if compaction later makes
-the files homogeneous again.
+that opened the dataset using an older release. Then enable the
+`mixed_data_file_versions` [feature](table_features.md). It stays enabled if
+compaction later makes the files homogeneous again, and you can disable it then.
 
 Older clients that do not recognize the flags reject the resulting snapshots.
 The flags cannot retroactively fence an older writer that already read a prior

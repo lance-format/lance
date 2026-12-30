@@ -309,9 +309,8 @@ impl<'a> CommitBuilder<'a> {
     /// empty table. Creating from mixed prewritten files requires an explicit default.
     ///
     /// For an existing dataset, this only sets the manifest default on overwrite;
-    /// other operations preserve the existing default. If
-    /// prewritten fragments introduce another exact V2 version, the commit
-    /// derives the required mixed-version capability from the final manifest.
+    /// other operations preserve the existing default. A commit that adds fragments of
+    /// another version fails unless the table has enabled `mixed_data_file_versions`.
     pub fn with_storage_format(mut self, storage_format: LanceFileVersion) -> Self {
         self.manifest_config = self
             .manifest_config

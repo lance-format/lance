@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use crate::index::tests::support::*;
 use std::collections::HashMap;
 
@@ -300,11 +301,20 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
 #[case::keys_only(true)]
 #[tokio::test]
 async fn test_remap_index_drops_a_covered_index(#[case] keys_only: bool) {
-    let mut dataset = write_btree_table("memory://", &["a"], None).await;
+    let mut dataset = write_btree_table(
+        "memory://",
+        &["a"],
+        keys_only.then(|| crate::dataset::WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let a = dataset.schema().field_id("a").unwrap();
     let b = dataset.schema().field_id("b").unwrap();
     let plain = dataset.load_indices().await.unwrap()[0].clone();
     let fields = if keys_only { vec![a] } else { vec![a, b] };
+    crate::utils::test::covering::enable_covering(&mut dataset).await;
     let transaction = redeclare_covering(&dataset, &plain, fields, vec![b]);
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())

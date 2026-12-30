@@ -14,7 +14,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 
 use crate::Dataset;
-use crate::dataset::{ProjectionRequest, ROW_ID, WriteParams};
+use crate::dataset::{Feature, FeatureChange, ProjectionRequest, ROW_ID, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
 
@@ -245,6 +245,10 @@ async fn test_fts_covering_json_column() -> crate::Result<()> {
     let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(vals)])?;
     let reader = |b: &RecordBatch| RecordBatchIterator::new([Ok(b.clone())], b.schema());
     let params = Some(WriteParams {
+        features: FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+            Feature::ObjectMetadata,
+        ]),
         max_rows_per_file: 2,
         ..Default::default()
     });

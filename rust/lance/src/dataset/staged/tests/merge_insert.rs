@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::dataset::{MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+use crate::dataset::{FeatureChange, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
 use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
@@ -12,6 +12,7 @@ use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::{IndexCriteria, IndexType};
+use lance_table::feature_flags::Feature;
 use lance_table_runtime::rowids::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
 };
@@ -759,6 +760,7 @@ async fn test_staged_local_external_deletion_explicit_path(
     let dir = TempStrDir::default();
     let mut dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             enable_stable_row_ids: stable_row_ids,
             ..Default::default()
         })
@@ -843,6 +845,7 @@ async fn test_staged_composed_append_update_delete_merge_insert(
     let dir = TempStrDir::default();
     let dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             enable_stable_row_ids: stable_row_ids,
             max_rows_per_file: 2,
             ..Default::default()
@@ -1842,6 +1845,7 @@ async fn test_staged_merge_insert_uncommitted_updates_and_rebase(
     let dir = TempStrDir::default();
     let mut dataset = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             enable_stable_row_ids: true,
             max_rows_per_file: 1,
             ..Default::default()

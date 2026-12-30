@@ -11,15 +11,15 @@
 //! metadata it stamps, the validation that runs before it.
 
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX,
-    ZONE_WRITE_SEEDS_VERSION_KEY, apply_feature_change, apply_feature_flags,
-    apply_index_minor_versions, apply_index_object_metadata_flag, apply_local_fragment_alias_flag,
-    apply_row_addr_index_feature_flag, apply_zone_write_seeds_version_config,
-    drop_mixed_file_versions, enable_managed_blobs_for_new_table, ensure_can_read_manifest,
-    ensure_can_write_manifest, inherit_sticky_feature_flags, managed_blobs_enabled,
-    raise_default_file_version, settings_with_prefix, validate_auto_cleanup_config,
-    validate_non_reusable_field_id_flags, validate_written_auto_cleanup_interval,
-    validate_zone_write_seeds_config,
+    AUTO_CLEANUP_INTERVAL_KEY, Feature, FeatureChange, INDEX_MINOR_VERSIONS_KEY,
+    ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
+    apply_decimal32_and_decimal64_feature_flag, apply_feature_change,
+    apply_frag_reuse_with_stable_row_ids_flag, apply_index_minor_versions, derive_feature_flags,
+    drop_mixed_file_versions, enable_features_already_in_use, enable_managed_blobs_for_new_table,
+    ensure_can_read_manifest, ensure_can_write_manifest, ensure_features_enabled,
+    managed_blobs_enabled, raise_default_file_version, settings_with_prefix, unrecorded_features,
+    validate_auto_cleanup_config, validate_feature_state, validate_non_reusable_field_id_flags,
+    validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{ChangedReferences, validate_clustering_of};
 
@@ -167,10 +167,6 @@ fn changes_auto_cleanup_config(operation: &Operation) -> bool {
         }
         _ => false,
     }
-}
-
-fn writes_zone_write_seeds_version_config(operation: &Operation) -> bool {
-    writes_config_key(operation, ZONE_WRITE_SEEDS_VERSION_KEY)
 }
 
 /// Whether `operation` itself writes or deletes config `key`.
@@ -629,7 +625,6 @@ impl Transaction {
             target.max_allocated_field_id = target
                 .max_allocated_field_id
                 .max(current.max_allocated_field_id);
-            target.feature_set = target.feature_set.with(&[Feature::NonReusableFieldIds])?;
         }
         // Keep the target's definitions and labels, including labels whose
         // definition has since been dropped. Only the counters move forward.
@@ -637,7 +632,11 @@ impl Transaction {
         target.next_row_id = target.next_row_id.max(current.next_row_id);
         target.max_clustering_id = target.max_clustering_id.max(current.max_clustering_id);
         target.table_uuid = current.table_uuid;
-        inherit_sticky_feature_flags(&mut target, current)?;
+        // Restoring content does not change what the table has enabled. The commit
+        // is refused if the restored version needs more, except that indexes which
+        // older clients would misread get their flags back.
+        validate_feature_state(current)?;
+        target.feature_set = current.feature_set;
         target.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         target.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
         Ok(target)
@@ -1182,6 +1181,10 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
+        let unrecorded_features = current_manifest
+            .map(|current| unrecorded_features(current, prepared.original()))
+            .transpose()?
+            .unwrap_or_default();
         // Append, DataOverlay, DataReplacement, Delete, Rewrite, and Update
         // against an existing manifest run pure logical preparation once
         // (preconditions, write gate, claim checks, fragment normalization /
@@ -1205,6 +1208,7 @@ impl Transaction {
                 transaction_file_path,
                 config,
                 read_version_state,
+                unrecorded_features,
             )?));
         }
 
@@ -1588,6 +1592,7 @@ impl Transaction {
             transaction_file_path,
             config,
             read_version_state,
+            unrecorded_features,
         )?))
     }
 
@@ -1884,6 +1889,7 @@ impl Transaction {
         transaction_file_path: &str,
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
+        unrecorded_features: Vec<Feature>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         let PreparedManifest {
             schema,
@@ -1934,16 +1940,8 @@ impl Transaction {
         )?;
 
         if let Some(current_manifest) = current_manifest {
-            inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+            validate_feature_state(current_manifest)?;
         }
-        // After the inherited features, so that a request can disable one.
-        Self::change_features(
-            &mut manifest,
-            current_manifest,
-            &final_indices,
-            overwrite_storage_format,
-            config,
-        )?;
 
         // Refusing a field metadata update that changes how a field decodes
         // waits for the blob nesting check, which has the more specific error.
@@ -1991,7 +1989,7 @@ impl Transaction {
                         commit_version,
                     )?;
                     if manifest.max_clustering_id > mark_before {
-                        Self::activate_field_identity_for_clustering(&mut manifest)?;
+                        Self::enable_clustering_features(&mut manifest)?;
                     }
                 }
                 if let Some(config_updates) = config_updates {
@@ -2216,12 +2214,12 @@ impl Transaction {
             manifest.feature_set = manifest.feature_set.with(&[Feature::ManagedBlobs])?;
         }
 
-        apply_zone_write_seeds_version_config(
-            &mut manifest,
-            writes_zone_write_seeds_version_config(&self.operation),
-        )?;
+        apply_config_opt_ins(&mut manifest, |key| writes_config_key(&self.operation, key))?;
 
-        apply_index_object_metadata_flag(&mut manifest, &final_indices)?;
+        // Before the minor versions, which only a table that tracks them keeps.
+        if config.auto_set_feature_flags() {
+            enable_features_already_in_use(&mut manifest, &final_indices, unrecorded_features)?;
+        }
         apply_index_minor_versions(
             &mut manifest,
             &mut final_indices,
@@ -2234,46 +2232,10 @@ impl Transaction {
         }
 
         validate_non_reusable_field_id_flags(&manifest)?;
+        if config.auto_set_feature_flags() {
+            ensure_features_enabled(&manifest, &final_indices)?;
+        }
         Ok((manifest, final_indices))
-    }
-
-    /// Make the change to the table's features that the user requested, if any.
-    fn change_features(
-        manifest: &mut Manifest,
-        current_manifest: Option<&Manifest>,
-        indices: &[IndexMetadata],
-        overwrite_storage_format: bool,
-        config: &ManifestBuildConfig,
-    ) -> Result<()> {
-        // Only an overwrite moves a table to legacy files, and it replaced every file.
-        if current_manifest.is_some()
-            && manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
-        {
-            manifest.feature_set = drop_mixed_file_versions(manifest.feature_set)?;
-        }
-
-        let Some(change) = config.feature_change() else {
-            return Ok(());
-        };
-        let requested = change.apply(manifest.feature_set)?;
-        if current_manifest.is_some() && requested.is_enabled(Feature::NonReusableFieldIds) {
-            Self::activate_non_reusable_field_ids(manifest, "change the features")?;
-        }
-        apply_feature_change(
-            manifest,
-            change,
-            current_manifest.map(|current| (current, indices)),
-            config.feature_history_checked_through(),
-        )?;
-        // An overwrite already took the file version of the new files.
-        let is_replaced = overwrite_storage_format && config.storage_format().is_some();
-        if let Some(edition) = change.edition()
-            && current_manifest.is_some()
-            && !is_replaced
-        {
-            raise_default_file_version(manifest, edition)?;
-        }
-        Ok(())
     }
 
     /// Definitions key on field ids, so allocating one commits the table to
@@ -2284,8 +2246,10 @@ impl Transaction {
     /// the landing candidate actually holds; a table already under the
     /// contract is left alone. Duplicate file field ids are the one state the
     /// explicit migration repairs first and activation would freeze, so they
-    /// are refused here rather than activated over.
-    pub(super) fn activate_field_identity_for_clustering(manifest: &mut Manifest) -> Result<()> {
+    /// are refused here rather than activated over. Defining a clustering is also
+    /// the request for object metadata.
+    pub(super) fn enable_clustering_features(manifest: &mut Manifest) -> Result<()> {
+        manifest.feature_set = manifest.feature_set.with(&[Feature::ObjectMetadata])?;
         Self::activate_non_reusable_field_ids(manifest, "allocate a clustering definition")
     }
 
@@ -2527,64 +2491,65 @@ impl Transaction {
             }
         }
 
+        // The row ids were assigned above, so a change may name the feature.
+        let had_stable_row_ids = current_manifest.is_some_and(Manifest::uses_stable_row_ids);
+        if config.use_stable_row_ids() && !had_stable_row_ids {
+            manifest.feature_set =
+                FeatureChange::enabling([Feature::StableRowIds]).apply(manifest.feature_set)?;
+        }
+
+        // Only an overwrite moves a table to legacy files, and it replaced every file.
+        if current_manifest.is_some()
+            && manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
+        {
+            manifest.feature_set = drop_mixed_file_versions(manifest.feature_set)?;
+        }
+
+        if let Some(change) = config.feature_change() {
+            let requested = change.apply(manifest.feature_set)?;
+            if current_manifest.is_some() && requested.is_enabled(Feature::NonReusableFieldIds) {
+                Self::activate_non_reusable_field_ids(&mut manifest, "change the features")?;
+            }
+            apply_feature_change(
+                &mut manifest,
+                change,
+                current_manifest.map(|current| (current, indices)),
+                config.feature_history_checked_through(),
+            )?;
+            // An overwrite already took the file version of the new files.
+            let is_replaced = overwrite_storage_format && user_requested_version.is_some();
+            if let Some(edition) = change.edition()
+                && current_manifest.is_some()
+                && !is_replaced
+            {
+                raise_default_file_version(&mut manifest, edition)?;
+            }
+        }
+
+        if current_manifest.is_none() {
+            // Creating a table with such a column is the request for the feature.
+            apply_decimal32_and_decimal64_feature_flag(&mut manifest)?;
+        }
+
         manifest.tag = tag.map(str::to_owned);
 
         if config.auto_set_feature_flags() {
             // Internal operations (e.g. CreateIndex) build with the default config,
-            // which has use_stable_row_ids = false. Without inheriting from the previous
-            // manifest, apply_feature_flags would clear FLAG_STABLE_ROW_IDS.
-            let inherited = current_manifest
-                .map(|m| m.uses_stable_row_ids())
-                .unwrap_or(false);
-            let use_stable_row_ids = config.use_stable_row_ids() || inherited;
-            apply_feature_flags(
+            // which has use_stable_row_ids = false, so follow the previous manifest too.
+            let use_stable_row_ids = config.use_stable_row_ids() || manifest.uses_stable_row_ids();
+            derive_feature_flags(
                 &mut manifest,
                 use_stable_row_ids,
                 config.disable_transaction_file(),
             )?;
         }
 
-        // Set after apply_feature_flags, which resets both flag words -- and a
-        // `Manifest` only points at its index section, so the flag cannot be
-        // derived there.
-        //
-        // Derived fresh from the published indices on every commit, never
-        // inherited. Every manifest this reaches starts without the covering
-        // bit, so there is no stale bit to clear. Dropping the last covering
-        // index lifts the fence by simply not setting it again. Inheriting it
-        // from the previous manifest instead would make the fence permanent.
-        //
-        // Both words: a reader that selects a vector index by membership of
-        // `fields` would answer a query on a merely-carried column with an index
-        // keyed on another one, and a writer that treats every entry of `fields`
-        // as keyed would mismaintain it.
-        if indices
-            .iter()
-            .any(|index| !index.covering_fields.is_empty())
-        {
-            manifest.feature_set = manifest
-                .feature_set
-                .with(&[Feature::CoveredIndexMetadata])?;
-        }
-        // Derived the same way. Leaving it unset is the atomic reverse
-        // conversion the format asks for: every entry left is in the suffix
-        // layout, and the manifest writer stores them all that way. A
-        // single-key entry the bit once normalized reads back keys-only, so the
-        // bit stays until that entry goes too.
-        if indices
-            .iter()
-            .any(IndexMetadata::requires_independent_contract)
-        {
-            manifest.feature_set = manifest
-                .feature_set
-                .with(&[Feature::IndependentCoveringFields])?;
-        }
+        // Deferring a remap on such a table is the request for the feature.
+        apply_frag_reuse_with_stable_row_ids_flag(&mut manifest, indices)?;
         let uses_stable_row_ids = manifest.uses_stable_row_ids();
         for index in indices {
             index.validate_local_fragment_aliases_for_manifest(uses_stable_row_ids)?;
         }
-        apply_row_addr_index_feature_flag(&mut manifest, indices)?;
-        apply_local_fragment_alias_flag(&mut manifest, indices)?;
 
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
 

@@ -186,6 +186,7 @@ mod tests {
         apply, backed_manifest, manifest_with_base, mint_base,
     };
     use crate::transaction::action::{Action, AddFragment, AddFragmentParts, Ref};
+    use crate::transaction::test_support::with_features;
     use bytes::Bytes;
     use rstest::rstest;
 
@@ -355,7 +356,9 @@ mod tests {
                     })),
                     Action::SetDeletionFile(set_deletion_file),
                 ];
-                apply(&backed_manifest(), actions)
+                let features = [Feature::DeletionFilePaths, Feature::InlineDeletions];
+                let manifest = with_features(backed_manifest(), &features);
+                apply(&manifest, actions)
             });
 
         match expected {

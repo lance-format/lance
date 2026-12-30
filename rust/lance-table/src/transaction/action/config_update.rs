@@ -7,8 +7,7 @@ use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{ConfigMap, FieldRef, Footprint};
 use crate::feature_flags::{
-    AUTO_CLEANUP_INTERVAL_KEY, INDEX_MINOR_VERSIONS_KEY, MANAGED_BLOBS_META_KEY,
-    ZONE_WRITE_SEEDS_VERSION_KEY, managed_blobs_enabled,
+    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, managed_blobs_enabled,
 };
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
@@ -133,22 +132,7 @@ impl ConfigUpdate {
             {
                 state.mark_auto_cleanup_interval_written();
             }
-            if updates.replace
-                || updates
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == ZONE_WRITE_SEEDS_VERSION_KEY)
-            {
-                state.mark_zone_write_seeds_version_written();
-            }
-            if updates.replace
-                || updates
-                    .update_entries
-                    .iter()
-                    .any(|entry| entry.key == INDEX_MINOR_VERSIONS_KEY)
-            {
-                state.mark_index_minor_versions_written();
-            }
+            state.mark_config_written(updates.update_entries.iter().map(|entry| entry.key.clone()));
             apply_update_map(state.config_mut(), updates);
         }
         if let Some(updates) = &self.table_metadata {

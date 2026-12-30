@@ -21,6 +21,12 @@ impl Manifest {
         self.feature_set.writer
     }
 
+    /// Enables `features` without a commit, for fixtures that build their own manifest.
+    #[doc(hidden)]
+    pub fn enable_features(&mut self, features: &[super::Feature]) {
+        self.feature_set = self.feature_set.with(features).unwrap();
+    }
+
     /// Bypasses the checks a [`FeatureSet`](super::FeatureSet) otherwise guarantees.
     #[doc(hidden)]
     pub fn reader_feature_word_mut(&mut self) -> &mut u64 {

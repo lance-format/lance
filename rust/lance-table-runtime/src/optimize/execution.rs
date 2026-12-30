@@ -483,10 +483,7 @@ pub(crate) async fn rewrite_files_with_policy(
 ) -> Result<RewriteResult> {
     let mut metrics = CompactionMetrics::default();
     let write_version = options.write_version(dataset);
-    validate_write_version(
-        dataset.manifest.data_storage_format.lance_file_format(),
-        write_version,
-    )?;
+    validate_write_version(&dataset.manifest, write_version)?;
     refuse_stale_output_clustering(&dataset.manifest, task)?;
 
     if task.fragments.is_empty() {

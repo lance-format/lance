@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 use lance_table::transaction::Operation;
 
 fn staged_history(tx: &StagedTransaction) -> (String, Vec<String>) {
@@ -125,6 +127,7 @@ async fn mixed_statements_match_the_private_snapshot_at_each_step(
     let base = InsertBuilder::new(dir.as_str())
         .with_params(&WriteParams {
             enable_stable_row_ids: stable_row_ids,
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         })
         .execute(vec![id_batch([1, 2, 4])])

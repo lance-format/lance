@@ -2488,6 +2488,7 @@ mod tests {
         // touches covered-column storage, so declaring the uninvolved `id`
         // column as carried is a faithful stand-in for a genuinely covered
         // FTS segment.
+        crate::utils::test::covering::enable_covering(&mut dataset).await;
         let covered = IndexMetadata {
             fields: vec![tags_field_id, id_field_id],
             covering_fields: vec![id_field_id],
@@ -2746,8 +2747,10 @@ mod tests {
         #[case] delete_after_build: bool,
         #[case] missing_population: bool,
     ) {
+        use crate::dataset::FeatureChange;
         use lance_core::utils::tempfile::TempDir;
         use lance_index::IndexType;
+        use lance_table::feature_flags::Feature;
 
         lance_testing::define_stage_event_progress!(
             RecordingProgress,
@@ -2767,6 +2770,10 @@ mod tests {
             &uri,
             Some(WriteParams {
                 enable_stable_row_ids: true,
+                features: FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                    Feature::IndependentCoveringFields,
+                ]),
                 max_rows_per_file: 2,
                 max_rows_per_group: 2,
                 ..Default::default()

@@ -274,7 +274,9 @@ def test_fts_covering_cache_projects_encoded_columns(tmp_path: Path):
             "wide": [b"hit", wide] + [b"small"] * (count - 2),
         }
     )
-    ds = lance.write_dataset(source, tmp_path)
+    ds = lance.write_dataset(
+        source, tmp_path, features=["independent_covering_fields", "object_metadata"]
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=["id", "wide"])
 
     session = lance.Session(index_cache_size_bytes=128 * 1024 * 1024)
@@ -312,7 +314,9 @@ def test_fts_covering_cache_projects_encoded_columns(tmp_path: Path):
 
 def test_fts_covering_analyze_plan_metrics(tmp_path: Path):
     source = pa.table({"text": ["shared"], "id": ["indexed"]})
-    ds = lance.write_dataset(source, tmp_path)
+    ds = lance.write_dataset(
+        source, tmp_path, features=["independent_covering_fields", "object_metadata"]
+    )
     ds.create_scalar_index("text", "FTS", covering_columns=["id"])
     lance.write_dataset(
         pa.table({"text": ["shared"], "id": ["tail"]}), tmp_path, mode="append"

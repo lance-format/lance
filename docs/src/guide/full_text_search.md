@@ -138,6 +138,7 @@ can skip fetching the winning rows from the data files.
 ```python
 from lance.query import MatchQuery
 
+dataset.update_features(enable=["object_metadata", "independent_covering_fields"])
 dataset.create_scalar_index("body", "FTS", covering_columns=["id", "category"])
 hits = dataset.to_table(
     full_text_query=MatchQuery("format", "body"),
@@ -162,10 +163,11 @@ pool, even a query projecting a single covered ID uses `Take` to fetch it
 from the table. Repeated queries still read the table, including after
 `prewarm_index` or with a larger index cache.
 
-Enabling `covering_columns` activates independent covering metadata for the
-dataset snapshot. Lance v14.0.3 and earlier releases that lack this feature
-cannot open that snapshot, even for an ordinary table scan. Before enabling
-it, upgrade every reader and writer that needs to open the new version.
+An index with `covering_columns` needs the `object_metadata` and
+`independent_covering_fields` [table features](table_features.md), which edition 17
+includes. Lance v14.0.3 and earlier releases that lack this feature
+cannot open a snapshot with them, even for an ordinary table scan. Before enabling
+them, upgrade every reader and writer that needs to open the new version.
 Earlier snapshots retain their original feature flags.
 
 On datasets with stable row IDs, a newly built FTS index stores physical row

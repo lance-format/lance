@@ -98,6 +98,7 @@ public class UpdateTest {
         version == DataStorageVersion.STABLE
             ? "2.2"
             : version == DataStorageVersion.NEXT ? "2.3" : version.toRustString();
+    TestUtils.enableFeatures(dataset, "mixed_data_file_versions");
     UpdateResult result =
         dataset.update(
             new UpdateParams(ImmutableMap.of("name", "'updated'")).withDataStorageVersion(version));

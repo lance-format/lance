@@ -335,7 +335,9 @@ mod tests {
         apply, apply_with_indices, one_column_file, unbacked_manifest,
     };
     use crate::transaction::action::{Action, AddDataFile, FieldRef, ReserveFragmentIds};
-    use crate::transaction::test_support::{make_stable_row_id_manifest, sample_index_metadata};
+    use crate::transaction::test_support::{
+        make_stable_row_id_manifest, sample_index_metadata, with_features,
+    };
     use lance_core::Error;
     use roaring::RoaringBitmap;
     use rstest::rstest;
@@ -362,7 +364,7 @@ mod tests {
         #[case] clustering_id: Option<u32>,
         #[case] has_metadata: bool,
     ) {
-        let mut manifest = unbacked_manifest();
+        let mut manifest = with_features(unbacked_manifest(), &[Feature::ObjectMetadata]);
         if let Some(id) = clustering_id {
             manifest.clustering.push(ClusteringDefinition {
                 id,
@@ -418,14 +420,7 @@ mod tests {
         assert_eq!(minted.clustering_id, clustering_id);
         assert_eq!(minted.metadata, metadata);
         assert_eq!(next.fragments[0], manifest.fragments[0]);
-        assert_eq!(
-            next.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
-            clustering_id.is_some() || has_metadata
-        );
-        assert_eq!(
-            next.reader_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
+        assert_eq!(next.feature_set, manifest.feature_set);
     }
 
     #[test]

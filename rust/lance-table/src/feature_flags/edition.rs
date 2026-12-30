@@ -269,12 +269,16 @@ impl FeatureChange {
 
     /// The set this change turns `current` into. Whether the table's content
     /// allows it is checked separately, when the change is committed.
+    ///
+    /// Some features bring others along: `stable_row_ids` brings `row_addr_indices`,
+    /// which most new indexes on such a table need, and that brings
+    /// `index_minor_versions`.
     pub fn apply(&self, current: FeatureSet) -> Result<FeatureSet> {
         let mut enable = self.enable.clone();
         enable.extend(self.edition.iter().flat_map(|edition| edition.features));
         let mut next = 0;
         while let Some(feature) = enable.get(next).copied() {
-            enable.extend(feature.requires());
+            enable.extend(feature.requires().iter().chain(feature.brings()));
             next += 1;
         }
         let edition = self.edition.or(current.edition());
@@ -293,11 +297,9 @@ impl FeatureChange {
                 )));
             }
             let is_kept = |f: &Feature| !self.disable.contains(f);
-            if let Some(dependent) = current
-                .known()
-                .chain(enable.iter().copied())
-                .find(|f| is_kept(f) && f.requires().contains(feature))
-            {
+            if let Some(dependent) = current.known().chain(enable.iter().copied()).find(|f| {
+                is_kept(f) && (f.requires().contains(feature) || f.brings().contains(feature))
+            }) {
                 return Err(Error::invalid_input(format!(
                     "Feature '{}' cannot be disabled because feature '{}' requires it",
                     feature.name(),
@@ -331,8 +333,8 @@ mod tests {
     #[case::stable_row_ids(
         None,
         &["stable_row_ids"],
-        "no edition +stable_row_ids",
-        Some("1.0")
+        "no edition +stable_row_ids +row_addr_indices +index_minor_versions",
+        Some("16.0")
     )]
     #[case::pins(
         None,
@@ -407,8 +409,22 @@ mod tests {
         assert_eq!(moved.to_string(), "17 +stable_row_ids");
     }
 
+    /// Tables from before editions can have stable row IDs without the features that
+    /// enabling them brings now.
+    #[test]
+    fn test_older_stable_row_id_tables_can_catch_up() {
+        let old = FeatureSet::default()
+            .with(&[Feature::StableRowIds])
+            .unwrap();
+        for feature in [Feature::StableRowIds, Feature::RowAddrIndices] {
+            let change = FeatureChange::enabling([feature]);
+            assert_eq!(change.apply(old).unwrap(), set(None, &["stable_row_ids"]));
+        }
+    }
+
     #[rstest]
     #[case::stored("independent_covering_fields", "covered_index_metadata")]
+    #[case::brought("stable_row_ids", "row_addr_indices")]
     fn test_a_required_feature_cannot_be_disabled(#[case] dependent: &str, #[case] required: &str) {
         let refusal = format!("feature '{dependent}' requires it");
         let enabled = set(None, &[dependent]);
