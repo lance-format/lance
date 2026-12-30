@@ -970,7 +970,6 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         progress: options.progress.clone(),
         optimize_options: Some(options.clone()),
         target_partition_size,
-        address_domain,
         ..BuildOptions::new(
             dataset.clone(),
             column.to_owned(),
@@ -981,6 +980,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
             None,
             sub_index_params,
             frag_reuse_index,
+            address_domain,
         )
     };
     let mut input = BuildInput {
@@ -10520,9 +10520,8 @@ mod tests {
                 [dataset.schema().field("vector").unwrap().id],
                 Arc::new(vector_index_details(&params, None)),
                 crate::index::vector::vector_index_version_for(
-                    &dataset,
                     params.index_type(),
-                    &params,
+                    crate::index::vector::vector_build_stores_row_addrs(&dataset, &params),
                 ) as i32,
                 dataset.version().version,
                 [],

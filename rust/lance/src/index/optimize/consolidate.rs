@@ -559,6 +559,7 @@ async fn plan_selection(
             &newest,
             &params,
             Some(&fragments),
+            newest.results_are_row_addrs(),
             options.progress.clone(),
         )
         .await?
