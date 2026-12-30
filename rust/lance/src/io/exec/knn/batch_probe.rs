@@ -50,7 +50,8 @@ use uuid::Uuid;
 
 use super::adaptive_probe::{AutoProbePolicy, FilteredProbeBudget};
 use super::direct_take::{
-    DirectTakeCandidate, IvfGuaranteedWork, execute_direct_take, try_reserve_direct_take_memory,
+    DirectTakeCandidate, IvfGuaranteedWork, SegmentProbes, execute_direct_take,
+    try_reserve_direct_take_memory,
 };
 use super::{
     AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
@@ -316,9 +317,10 @@ impl BatchDirectTake {
         if delta.filter.prefilter.selects_nothing() {
             return Ok(());
         }
+        let mut segment = SegmentProbes::new(delta.index.as_ref());
         for (plan, work) in delta.plans.iter().zip(&mut self.work) {
             let partitions = &plan.partitions.values()[..plan.early_end];
-            work.add_probes(delta.index.as_ref(), partitions).await;
+            work.add_probes(&mut segment, partitions).await;
         }
         Ok(())
     }
@@ -348,13 +350,17 @@ impl BatchDirectTake {
         k: usize,
     ) {
         let stop_at = self.candidate.rows.min(k);
+        let mut segments = deltas
+            .iter()
+            .map(|delta| SegmentProbes::new(delta.index.as_ref()))
+            .collect::<Vec<_>>();
         for (query_index, hits) in candidates.iter().enumerate() {
             let found = k - hits.missing();
             if self.is_chosen[query_index] || found >= stop_at {
                 continue;
             }
             let mut expected_work = IvfGuaranteedWork::default();
-            for delta in deltas.iter() {
+            for (delta, segment) in deltas.iter().zip(&mut segments) {
                 if !delta.joins_late_search(query_index) {
                     continue;
                 }
@@ -364,9 +370,7 @@ impl BatchDirectTake {
                     .late_search_horizon(stop_at - found, found, plan.partitions.len())
                     .min(plan.late_end - plan.early_end);
                 let partitions = &plan.partitions.values()[plan.early_end..][..horizon];
-                expected_work
-                    .add_probes(delta.index.as_ref(), partitions)
-                    .await;
+                expected_work.add_probes(segment, partitions).await;
             }
             if self.candidate.beats_late_search(&expected_work) {
                 self.choose(query_index);
@@ -1025,6 +1029,22 @@ mod tests {
         assert!(Arc::ptr_eq(&unchanged, &query.key));
     }
 
+    fn direct_take_of_one_row(query_count: usize) -> BatchDirectTake {
+        let candidate = DirectTakeCandidate {
+            mask: Arc::new(RowAddrMask::allow_nothing()),
+            rows: 1,
+            io: TakeIoEstimate {
+                distinct_fragments: 1,
+                coalesced_ranges: 1,
+                take_cold_gets: 7,
+                take_bytes: 4,
+            },
+        };
+        let (index, ..) = prepared_index_multi(vec![vec![]]);
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        BatchDirectTake::new(candidate, (Uuid::new_v4(), index), query_count, pool)
+    }
+
     /// While the queries compare the work of all deltas with a direct take, only the
     /// rankings that fit into the limit stay in memory.
     #[rstest]
@@ -1041,26 +1061,39 @@ mod tests {
             let (delta, _) = delta(vec![vec![]; partition_count], 2, pre_filter.clone());
             planning.push(async { Ok(delta) }.boxed());
         }
-        let candidate = DirectTakeCandidate {
-            mask: Arc::new(RowAddrMask::allow_nothing()),
-            rows: 1,
-            io: TakeIoEstimate {
-                distinct_fragments: 1,
-                coalesced_ranges: 1,
-                take_cold_gets: 7,
-                take_bytes: 4,
-            },
-        };
-        let (index, ..) = prepared_index_multi(vec![vec![]]);
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-        let mut direct_take = BatchDirectTake::new(candidate, (Uuid::new_v4(), index), 2, pool);
-
-        let deltas = direct_take
+        let deltas = direct_take_of_one_row(2)
             .choose_before_early_search(planning)
             .await
             .unwrap();
         let is_held = deltas.iter().map(|delta| !delta.plans.is_empty());
         assert_eq!(is_held.collect::<Vec<_>>(), expected);
+    }
+
+    /// The queries of a batch share the cache lookups for the partitions they probe.
+    #[tokio::test]
+    async fn test_batch_looks_up_each_partition_once() {
+        let (mut delta, _) = delta(vec![vec![]; 5], 3, empty_prefilter().await);
+        for (plan, early_end) in delta.plans.iter_mut().zip([2, 1, 3]) {
+            plan.early_end = early_end;
+        }
+        let mut direct_take = direct_take_of_one_row(3);
+        let mut deltas = direct_take
+            .choose_before_early_search(vec![async { Ok(delta) }.boxed()])
+            .await
+            .unwrap();
+        let cold_probes = direct_take.work.iter().map(|work| work.cold_min_probes);
+        assert_eq!(cold_probes.collect::<Vec<_>>(), [2, 1, 3]);
+        let index = deltas[0].index.clone();
+        let index: &PreparedThreadCapturingIndex = index.as_any().downcast_ref().unwrap();
+        assert_eq!(*index.cache_lookups.lock().unwrap(), [0, 1, 2]);
+
+        index.cache_lookups.lock().unwrap().clear();
+        let candidates = (0..3).map(|_| TopHits::new(1)).collect::<Vec<_>>();
+        direct_take
+            .choose_before_late_search(&mut deltas, &candidates, 1)
+            .await;
+        // The first two queries go on from partitions 2 and 1, the last one from 3.
+        assert_eq!(*index.cache_lookups.lock().unwrap(), [2, 3, 4, 1]);
     }
 
     #[rstest]

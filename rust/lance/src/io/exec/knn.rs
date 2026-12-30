@@ -3744,7 +3744,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             let min_probes = seg.query.minimum_nprobes.min(seg.part_ids.len());
                             ivf_work
                                 .add_probes(
-                                    seg.raw_index.as_ref(),
+                                    &mut direct_take::SegmentProbes::new(seg.raw_index.as_ref()),
                                     &seg.part_ids.values()[..min_probes],
                                 )
                                 .await;
@@ -3875,7 +3875,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     .min(max_p - min_p);
                                 expected_work
                                     .add_probes(
-                                        ws.seg.raw_index.as_ref(),
+                                        &mut direct_take::SegmentProbes::new(
+                                            ws.seg.raw_index.as_ref(),
+                                        ),
                                         &ws.seg.part_ids.values()[min_p..min_p + horizon],
                                     )
                                     .await;
@@ -5115,6 +5117,8 @@ mod tests {
         /// The rows each partition returns, indexed by partition id.
         row_ids: Vec<Vec<u64>>,
         pub(super) batch_sizes: Arc<Mutex<Vec<usize>>>,
+        /// The partitions looked up in the caches, which hold none of them.
+        pub(super) cache_lookups: Arc<Mutex<Vec<u32>>>,
     }
 
     #[async_trait]
@@ -5281,6 +5285,11 @@ mod tests {
 
         fn total_partitions(&self) -> usize {
             self.row_ids.len()
+        }
+
+        async fn count_cold_partitions(&self, partition_ids: &[u32], _stop_at: usize) -> usize {
+            self.cache_lookups.lock().unwrap().extend(partition_ids);
+            partition_ids.len()
         }
 
         async fn search_in_partition(
@@ -6262,6 +6271,7 @@ mod tests {
             search_threads: search_threads.clone(),
             row_ids,
             batch_sizes: Arc::default(),
+            cache_lookups: Arc::default(),
         });
         (
             index,
@@ -6280,6 +6290,7 @@ mod tests {
             search_threads: Arc::default(),
             row_ids: Vec::new(),
             batch_sizes: Arc::default(),
+            cache_lookups: Arc::default(),
         })
     }
 
@@ -6355,6 +6366,7 @@ mod tests {
             search_threads: Arc::default(),
             row_ids: vec![vec![1], vec![2]],
             batch_sizes: Arc::default(),
+            cache_lookups: Arc::default(),
         };
         let mut called = false;
         let result = AutoProbePolicy::select_with_config(&query, &index, |_, _| {

@@ -9,7 +9,8 @@
 //! exact distances avoids an IVF partition GET storm while delivering 100% exact
 //! recall.
 
-use std::collections::BinaryHeap;
+use std::cell::OnceCell;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use arrow::datatypes::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type, UInt64Type};
@@ -173,6 +174,49 @@ pub(super) struct TakeIoEstimate {
     pub take_bytes: usize,
 }
 
+/// The partitions of one segment as a source of probes for one or more queries.
+///
+/// The queries of a batch probe many of the same partitions, so each partition is looked
+/// up in the caches once.
+pub(super) struct SegmentProbes<'a> {
+    index: &'a dyn VectorIndex,
+    payload_bytes: OnceCell<Option<Vec<u64>>>,
+    is_cold: HashMap<u32, bool>,
+}
+
+impl<'a> SegmentProbes<'a> {
+    pub(super) fn new(index: &'a dyn VectorIndex) -> Self {
+        Self {
+            index,
+            payload_bytes: OnceCell::new(),
+            is_cold: HashMap::new(),
+        }
+    }
+
+    /// The bytes that each partition stores, read when the first cold one is found.
+    fn payload_bytes(&self) -> Option<&[u64]> {
+        self.payload_bytes
+            .get_or_init(|| self.index.ivf_partition_payload_bytes().ok().flatten())
+            .as_deref()
+    }
+
+    async fn count_cold(&mut self, partitions: &[u32]) -> usize {
+        let mut cold = 0;
+        for &partition in partitions {
+            let is_cold = match self.is_cold.get(&partition) {
+                Some(is_cold) => *is_cold,
+                None => {
+                    let is_cold = self.index.count_cold_partitions(&[partition], 1).await > 0;
+                    self.is_cold.insert(partition, is_cold);
+                    is_cold
+                }
+            };
+            cold += usize::from(is_cold);
+        }
+        cold
+    }
+}
+
 /// IVF work across all active segments: the guaranteed Wave-1 probes (computed after
 /// `AutoProbePolicy`), or the probes a late search is expected to add.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -186,18 +230,18 @@ pub(super) struct IvfGuaranteedWork {
 
 impl IvfGuaranteedWork {
     /// Add the probes of `partitions` of one segment.
-    pub(super) async fn add_probes(&mut self, index: &dyn VectorIndex, partitions: &[u32]) {
+    pub(super) async fn add_probes(&mut self, segment: &mut SegmentProbes<'_>, partitions: &[u32]) {
         let num_probes = partitions.len();
         if num_probes == 0 {
             return;
         }
-        let cold = index.count_cold_partitions(partitions, num_probes).await;
+        let cold = segment.count_cold(partitions).await;
         let warm = num_probes.saturating_sub(cold);
         self.total_min_probes += num_probes;
         self.cold_min_probes += cold;
         self.warm_min_probes += warm;
         if cold > 0
-            && let Ok(Some(payload_bytes)) = index.ivf_partition_payload_bytes()
+            && let Some(payload_bytes) = segment.payload_bytes()
         {
             let total_bytes: u64 = partitions
                 .iter()
@@ -210,7 +254,7 @@ impl IvfGuaranteedWork {
         if warm > 0 {
             let total_rows: usize = partitions
                 .iter()
-                .map(|&partition| index.partition_size(partition as usize))
+                .map(|&partition| segment.index.partition_size(partition as usize))
                 .sum();
             self.warm_ivf_rows = self
                 .warm_ivf_rows
