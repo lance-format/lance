@@ -2709,8 +2709,8 @@ fn doc_lengths_builder_quantize_and_residual_and_hoisted_transitions() {
         15,
         16,         // AllZero prefix
         17,         // triggers ResidualU8 (residual = 1)
-        5_000,      // exception >= 255, promotes at 8*exc >= expected_num_docs (expected=10)
-        60_000,     // still fits ResidualU16
+        5_000,      // first exception (residual >= 255), stays in ResidualU8 (8*1 < 10)
+        60_000,     // second exception -> 8*2 >= expected(10), promotes to ResidualU16
         10_000_000, // residual > u16::MAX -> promotes to RawU32
         u32::MAX,   // exercises RawU32 slice append
         42,

@@ -12,7 +12,7 @@ use crate::scalar::lance_format::index_payload_budget;
 use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
 use lance_core::utils::address::RowAddress;
 use smallvec::SmallVec;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Zero-I/O priority bucket for cursor-guided partition ordering under
@@ -2322,15 +2322,18 @@ impl InvertedIndex {
                                 )?;
                                 let candidate_memory =
                                     memory.as_deref().map(FtsSearchMemory::reservation);
+                                let resolver_run_hint = AtomicUsize::new(0);
                                 let resolver = |doc_id: u64| -> Result<Option<u64>> {
                                     let Ok(doc_id) = u32::try_from(doc_id) else {
                                         return Ok(None);
                                     };
-                                    let Some(stored) =
-                                        address_projection.address(DocId::new(doc_id))
+                                    let mut hint = resolver_run_hint.load(Ordering::Relaxed);
+                                    let Some(stored) = address_projection
+                                        .address_with_hint(DocId::new(doc_id), &mut hint)
                                     else {
                                         return Ok(None);
                                     };
+                                    resolver_run_hint.store(hint, Ordering::Relaxed);
                                     match scoped_rank_key.as_ref().or(resolve_rank_key.as_ref()) {
                                         Some(map) => map(stored),
                                         None => Ok(Some(stored)),

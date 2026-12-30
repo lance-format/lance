@@ -1785,9 +1785,10 @@ impl ResidentAddressProjection {
                 visit(self.stored_address(index), DocId::new(index as u32));
             }
         } else {
+            let mut run_hint = 0usize;
             for index in 0..self.len() {
                 let doc_id = DocId::new(index as u32);
-                if let Some(address) = self.address(doc_id)
+                if let Some(address) = self.address_with_hint(doc_id, &mut run_hint)
                     && window.contains(&address)
                 {
                     visit(address, doc_id);
