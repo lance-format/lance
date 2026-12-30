@@ -8538,20 +8538,14 @@ def validate_distributed_fts(
             **index_params,
         )
 
-    # Build distributed indices for all required columns
-    distributed_ds = dataset  # Start with the original dataset
-    for column in columns_list:
-        distributed_ds = build_distributed_fts_index(
-            distributed_ds,
-            column,
-            index_name=f"{column}_distributed_idx",
-            **index_params,
-        )
-
-    # Execute queries
     single_results = dataset.scanner(full_text_query=query, **query_params).to_table()
 
-    distributed_results = distributed_ds.scanner(
+    # Unnamed queries can otherwise select the single-machine index again.
+    for column in columns_list:
+        dataset.drop_index(f"{column}_single_idx")
+        build_distributed_fts_index(dataset, column, **index_params)
+
+    distributed_results = dataset.scanner(
         full_text_query=query, **query_params
     ).to_table()
 
@@ -11630,14 +11624,12 @@ def test_vector_filter_fts_search(tmp_path):
         "use_index": True,
     }
 
-    # Case 1: search with prefilter=true, query_filter=vector([300,300,300,300])
+    # Case 1: prefiltering fills all five slots from matching rows.
     scanner = ds.scanner(
-        prefilter=False, nearest=vector_query, filter=MatchQuery("text", "text")
+        prefilter=True, nearest=vector_query, filter=MatchQuery("text", "text")
     )
     result = scanner.to_table()
-    # The approximate IVF_PQ index can return the two nearest "text" matches
-    # (299 and 300) in either order, so assert the set of ids, not the order.
-    assert sorted(result["id"].to_pylist()) == [299, 300]
+    assert sorted(result["id"].to_pylist()) == [253, 254, 255, 299, 300]
 
     # Case 2: search with prefilter=true, search_filter=match("text"),
     #         filter="category='geography'"
