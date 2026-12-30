@@ -9,7 +9,7 @@
 //! any_element(detections, 'label = ''car'' AND confidence > 0.9')
 //! ```
 //!
-//! (see [`lance_datafusion::udf::ANY_ELEMENT`]) from an index, keeping one row
+//! (see [`AnyElementUdf`]) from an index, keeping one row
 //! per list. It holds one entry per list element: the key is a tuple of the
 //! element's `keys` fields, here `(label, confidence)`, encoded with Arrow's row
 //! format (ascending, nulls first), whose bytes compare like the tuples they
@@ -76,10 +76,10 @@ use lance_core::{
     Error, ROW_ADDR, Result, cache::LanceCache, datatypes::LogicalType, deepsize::DeepSizeOf,
     utils::row_addr_remap::RowAddrRemap,
 };
-use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
 use lance_datafusion_exec::exec::{
     LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
+use lance_datafusion_exec::udf::element::{ANY_ELEMENT, AnyElementUdf, any_element_predicate};
 use lance_derive::async_trait;
 use lance_index_core::remapping::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
@@ -868,6 +868,16 @@ impl ListElementQueryParser {
         if func.name() != ANY_ELEMENT {
             return None;
         }
+        // Every session registers this type under the name, so another type is
+        // a bug: the query is still right, but it scans every row.
+        let Some(any_element) = func.inner().downcast_ref::<AnyElementUdf>() else {
+            log::warn!(
+                "index '{}' cannot answer {ANY_ELEMENT}: the function is {:?}, not AnyElementUdf",
+                self.index_name,
+                func.inner()
+            );
+            return None;
+        };
         let [_, predicate] = args else {
             return None;
         };
@@ -883,7 +893,7 @@ impl ListElementQueryParser {
         }
         // A predicate that does not parse is left to `any_element`, which
         // reports the same error.
-        let predicate = plan_element_predicate(data_type, predicate).ok()?;
+        let predicate = any_element.plan_predicate(data_type, predicate).ok()?;
         let call = Expr::ScalarFunction(ScalarFunction::new_udf(
             Arc::new(func.clone()),
             args.to_vec(),
@@ -2150,6 +2160,28 @@ mod tests {
             let query = parse(&q(pred)).unwrap_or_else(|| panic!("{pred} not planned"));
             assert!(!query.is_exact(), "{pred}: {query:?}");
         }
+    }
+
+    /// Only the `any_element` Lance registers can plan its predicate, so another
+    /// function of that name is left to the scan.
+    #[test]
+    fn test_unknown_any_element_implementation_declines() {
+        let func = datafusion_expr::create_udf(
+            ANY_ELEMENT,
+            vec![list_type(), DataType::Utf8],
+            DataType::Boolean,
+            datafusion_expr::Volatility::Immutable,
+            Arc::new(|_| unreachable!("the function is only planned")),
+        );
+        let args = [
+            Expr::Column("detections".into()),
+            datafusion_expr::lit("label = 'car'"),
+        ];
+        let parser = ListElementQueryParser {
+            index_name: "det_idx".to_string(),
+            codec: codec(),
+        };
+        assert!(parser.plan(&list_type(), &func, &args).is_none());
     }
 
     #[test]

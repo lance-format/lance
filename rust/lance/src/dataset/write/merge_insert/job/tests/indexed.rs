@@ -713,6 +713,7 @@ async fn test_indexed_insert_only_projects_only_target_keys() {
             None,
             SchemaComparison::FullCompatible,
             None,
+            Arc::new(AtomicU64::new(0)),
         )
         .await
         .unwrap();
@@ -876,6 +877,7 @@ async fn test_indexed_update_all_projects_only_target_keys_and_batches_probes() 
             None,
             SchemaComparison::FullCompatible,
             None,
+            Arc::new(AtomicU64::new(0)),
         )
         .await
         .unwrap();
@@ -1038,6 +1040,7 @@ async fn test_indexed_partial_struct_retains_checked_struct_and_skips_unrelated_
             None,
             SchemaComparison::Subschema,
             None,
+            Arc::new(AtomicU64::new(0)),
         )
         .await
         .unwrap();
@@ -1179,4 +1182,165 @@ async fn test_merge_on_key_name_that_needs_quoting(
         .collect::<Vec<_>>();
     rows.sort_unstable();
     assert_eq!(rows, expected);
+}
+
+#[test]
+fn test_normalize_float_zero_phys_types_and_dictionary_passthrough() {
+    use arrow_array::types::{Float16Type, Float32Type, Float64Type};
+    use arrow_array::{DictionaryArray, Float16Array, Float32Array, Float64Array};
+
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f16", DataType::Float16, true),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f64", DataType::Float64, true),
+        Field::new("dict_f64", dict_type, false),
+    ]));
+    let dict_col = DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 1, 2, 0]),
+        Arc::new(Float64Array::from(vec![-0.0_f64, 0.0_f64, -1.5_f64])),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Float16Array::from(vec![
+                Some(half::f16::NEG_ZERO),
+                Some(half::f16::ZERO),
+                Some(half::f16::from_f32(-1.5)),
+                None,
+            ])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![
+                Some(-0.0_f32),
+                Some(0.0_f32),
+                Some(-1.5_f32),
+                None,
+            ])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![
+                Some(-0.0_f64),
+                Some(0.0_f64),
+                Some(-1.5_f64),
+                None,
+            ])) as ArrayRef,
+            Arc::new(dict_col) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    // Top-level Float16/Float32/Float64 normalize -0.0 -> +0.0 using matching-type zero literals.
+    let f16_expr = normalize_float_zero_phys(Arc::new(Column::new("f16", 0)), &schema).unwrap();
+    assert_eq!(f16_expr.data_type(&schema).unwrap(), DataType::Float16);
+    let f16_out = f16_expr
+        .evaluate(&batch)
+        .unwrap()
+        .into_array(batch.num_rows())
+        .unwrap();
+    let f16_arr = f16_out.as_primitive::<Float16Type>();
+    assert_eq!(f16_arr.value(0).to_bits(), half::f16::ZERO.to_bits());
+    assert_eq!(f16_arr.value(1).to_bits(), half::f16::ZERO.to_bits());
+    assert_eq!(
+        f16_arr.value(2).to_bits(),
+        half::f16::from_f32(-1.5).to_bits()
+    );
+    assert!(f16_arr.is_null(3));
+
+    let f32_expr = normalize_float_zero_phys(Arc::new(Column::new("f32", 1)), &schema).unwrap();
+    assert_eq!(f32_expr.data_type(&schema).unwrap(), DataType::Float32);
+    let f32_out = f32_expr
+        .evaluate(&batch)
+        .unwrap()
+        .into_array(batch.num_rows())
+        .unwrap();
+    let f32_arr = f32_out.as_primitive::<Float32Type>();
+    assert_eq!(f32_arr.value(0).to_bits(), (0.0_f32).to_bits());
+    assert_eq!(f32_arr.value(1).to_bits(), (0.0_f32).to_bits());
+    assert_eq!(f32_arr.value(2).to_bits(), (-1.5_f32).to_bits());
+    assert!(f32_arr.is_null(3));
+
+    let f64_expr = normalize_float_zero_phys(Arc::new(Column::new("f64", 2)), &schema).unwrap();
+    assert_eq!(f64_expr.data_type(&schema).unwrap(), DataType::Float64);
+    let f64_out = f64_expr
+        .evaluate(&batch)
+        .unwrap()
+        .into_array(batch.num_rows())
+        .unwrap();
+    let f64_arr = f64_out.as_primitive::<Float64Type>();
+    assert_eq!(f64_arr.value(0).to_bits(), (0.0_f64).to_bits());
+    assert_eq!(f64_arr.value(1).to_bits(), (0.0_f64).to_bits());
+    assert_eq!(f64_arr.value(2).to_bits(), (-1.5_f64).to_bits());
+    assert!(f64_arr.is_null(3));
+
+    // Dictionary(_, Float64) is neither recursed nor cast; -0.0 remains distinct from +0.0.
+    let dict_col_expr: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dict_f64", 3));
+    let dict_expr = normalize_float_zero_phys(dict_col_expr.clone(), &schema).unwrap();
+    assert!(Arc::ptr_eq(&dict_col_expr, &dict_expr));
+    let dict_out = dict_expr
+        .evaluate(&batch)
+        .unwrap()
+        .into_array(batch.num_rows())
+        .unwrap();
+    let dict_arr = dict_out.as_dictionary::<Int32Type>();
+    let dict_values = dict_arr.values().as_primitive::<Float64Type>();
+    assert_eq!(
+        dict_values.value(dict_arr.key(0).unwrap()).to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert_eq!(
+        dict_values.value(dict_arr.key(1).unwrap()).to_bits(),
+        (0.0_f64).to_bits()
+    );
+}
+
+#[tokio::test]
+async fn test_deduplicate_sorted_source_stream_cross_batch_nulls_and_all_duplicate_batch() {
+    let b1 = record_batch!(
+        ("k1", Int32, [Some(1), Some(1)]),
+        ("k2", Int32, [None, Some(1)]),
+        ("v", Int32, [10, 20])
+    )
+    .unwrap();
+    // Entire batch is duplicate of the last non-NULL key from b1.
+    let b2 = record_batch!(
+        ("k1", Int32, [Some(1), Some(1)]),
+        ("k2", Int32, [Some(1), Some(1)]),
+        ("v", Int32, [21, 22])
+    )
+    .unwrap();
+    // NULL key must pass through without clearing `last_key = (1, 1)`.
+    let b3 = record_batch!(
+        ("k1", Int32, [Some(1), Some(1), Some(2)]),
+        ("k2", Int32, [None, Some(1), Some(1)]),
+        ("v", Int32, [30, 23, 40])
+    )
+    .unwrap();
+    // Cross-batch duplicate of (2, 1).
+    let b4 = record_batch!(
+        ("k1", Int32, [Some(2)]),
+        ("k2", Int32, [Some(1)]),
+        ("v", Int32, [41])
+    )
+    .unwrap();
+
+    let schema = b1.schema();
+    let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::iter(vec![Ok(b1), Ok(b2), Ok(b3), Ok(b4)]),
+    ));
+    let skipped = Arc::new(AtomicU64::new(0));
+    let deduped = deduplicate_sorted_source_stream(
+        input,
+        vec!["k1".to_string(), "k2".to_string()],
+        skipped.clone(),
+    );
+    let out: Vec<RecordBatch> = deduped.try_collect().await.unwrap();
+
+    // All-duplicate batches (b2 and b4) are omitted rather than yielding 0-row batches.
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|b| b.num_rows() > 0));
+    let values: Vec<i32> = out
+        .iter()
+        .flat_map(|b| b["v"].as_primitive::<Int32Type>().values().iter().copied())
+        .collect();
+    assert_eq!(values, vec![10, 20, 30, 40]);
+    assert_eq!(skipped.load(Ordering::Relaxed), 4);
 }

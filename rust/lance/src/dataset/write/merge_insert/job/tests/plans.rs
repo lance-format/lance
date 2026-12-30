@@ -57,7 +57,7 @@ async fn test_plan_upsert() {
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
         LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, \
-        row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -907,7 +907,7 @@ async fn test_fast_path_update_only() {
       ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -944,17 +944,19 @@ async fn test_fast_path_conditional_update() {
         .await
         .unwrap();
 
-    // The optimized plan should use Inner join and include the UpdateIf condition.
-    // The sentinel IS NOT NULL condition is folded away (sentinel is lit(true)).
+    // The optimized plan should use Inner join and defer UpdateIf to
+    // MergeConditionExec (with take=[], no target columns scanned) so
+    // matched-target duplicate detection runs before guard evaluation.
     assert_plan_node_equals(
         plan,
-        "MergeInsert: on=[key], when_matched=UpdateIf(source.value > 20), when_not_matched=DoNothing, when_not_matched_by_source=Keep
-  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NOT NULL AND value@0 > 20 THEN 1 ELSE 0 END as __action]
-    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
-      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-        StreamingTableExec: partition_sizes=1, projection=[value, key]
-      CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        "MergeInsert: on=[key], when_matched=UpdateIf(MergeCondition), when_not_matched=DoNothing, when_not_matched_by_source=Keep
+  MergeCondition: update_if=value@0 > 20, take=[]
+    ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NOT NULL THEN 1 ELSE 0 END as __action]
+      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
+        ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+          StreamingTableExec: partition_sizes=1, projection=[value, key]
+        CooperativeExec
+          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     ).await.unwrap();
 }
 
@@ -1008,7 +1010,7 @@ async fn test_fast_path_find_or_create() {
       ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
         StreamingTableExec: partition_sizes=1, projection=[value, key]
       CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--, dynamic_filter=[DynamicFilter [ empty ]]"
     )
     .await
     .unwrap();

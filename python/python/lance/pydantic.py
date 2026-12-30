@@ -563,6 +563,9 @@ def _prepare_value(value, dtype, annotation, field, path, names_mode):
     # integers can silently discard a fractional part.
     if value is None or type(value) in (int, bool):
         return value
+    # Python floats already fit in a double. Other numbers can have a wider range.
+    if type(value) is float and pa.types.is_float64(dtype):
+        return value
     if isinstance(value, pa.Scalar):
         if not value.is_valid:
             return None

@@ -93,3 +93,24 @@ async fn ivf_shuffle_reads_session_spills_and_preserves_all_partitions() -> Resu
     assert_eq!(&actual["id"], &expected["id"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn ivf_shuffle_reclaims_all_spills_after_build_with_isolated_parent_dir() -> Result<()> {
+    let spill_parent = tempfile::tempdir()?;
+    let store = LocalSpillStore::new()?.with_parent_dir(spill_parent.path());
+    let metrics = store.metrics();
+    let mut dataset = dataset_with_spill(store).await?;
+    build_index(&mut dataset).await?;
+    let usage = metrics.snapshot();
+    assert_eq!(usage.files_created, 2, "{usage:?}");
+    assert_eq!(
+        usage.live_files, 0,
+        "all shuffle spills must be reclaimed: {usage:?}"
+    );
+    assert_eq!(
+        usage.charged_bytes, 0,
+        "charged bytes must return to 0: {usage:?}"
+    );
+    assert!(usage.bytes_written > 0 && usage.bytes_read > 0, "{usage:?}");
+    Ok(())
+}

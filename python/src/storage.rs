@@ -57,7 +57,9 @@ use lance_io::storage::BackendConfig;
 use lance_io::storage::providers::memory::MemoryStoreProvider;
 use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, PYTHON_CAPSULE_NAME, PYTHON_PROTOCOL_METHOD};
-use lance_io_ffi::export::{ExportProvider, ExportStore, ExportedProvider, OpenStoreRequest};
+use lance_io_ffi::export::{
+    ExportProvider, ExportStore, ExportedProvider, InvalidArgumentError, OpenStoreRequest,
+};
 use lance_io_ffi::host::ForeignProvider;
 
 /// Name that every capsule passed to [`PyStorageProvider::from_capsule`]
@@ -227,13 +229,23 @@ impl PyStorageProvider {
     }
 }
 
-/// Serves a local directory through the versioned C interface.
+/// Serves a local directory through the versioned C interface. It has no
+/// storage options of its own, so it rejects any `local_directory.*` option.
 #[derive(Debug)]
 struct LocalDirectory(PathBuf);
 
 #[async_trait::async_trait]
 impl ExportProvider for LocalDirectory {
-    async fn open_store(&self, _request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+    async fn open_store(&self, request: OpenStoreRequest) -> object_store::Result<ExportStore> {
+        if let Some(key) = request
+            .storage_options
+            .keys()
+            .find(|key| key.starts_with("local_directory."))
+        {
+            return Err(
+                InvalidArgumentError::new(format!("unknown storage option '{key}'")).into(),
+            );
+        }
         let store = object_store::local::LocalFileSystem::new_with_prefix(&self.0)?;
         Ok(ExportStore::new(Arc::new(store)))
     }
