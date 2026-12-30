@@ -336,6 +336,20 @@ increments the shared major version number.</p>
 <p>Run <code>optimize_indices</code> to improve index coverage, or retry the merge with
   <code>.use_index_join(false)</code> in Rust or <code>.use_index_join(False)</code> in Python to keep
   the legacy index probe available.</p>
+<p><strong>More files from small upserts on tables with stable row IDs.</strong> An IndexJoin
+  merge that can both update and insert writes updated and inserted rows to
+  separate data files, which bounds how much it buffers. A small upsert that
+  previously wrote one file can now write two. Compact the table as usual, or use
+  the same <code>use_index_join</code> option to keep a single file.</p>
+<p><strong>Staged merges that spill row lineage no longer rebase.</strong> On tables with
+  <code>lance.row_lineage.spill</code> enabled, an indexed merge in a staged transaction can
+  now spill the lineage of updated rows, as an unindexed merge already could. The
+  transaction then conflicts with a concurrent commit. Commit retries cannot
+  rebase the spilled lineage, and the commit attempt consumes the transaction.
+  On this conflict, open the latest dataset version, start a new transaction
+  with <code>begin_experimental_transaction()</code> and replay all staged operations.
+  To keep the previous behavior, call <code>.use_index_join(false)</code> on the Rust
+  staged merge builder before executing the merge.</p>
 <ul>
 <li>
 <p>The <code>simple</code>, <code>code</code>, and <code>icu/split</code> full-text tokenizers now keep Unicode combining
